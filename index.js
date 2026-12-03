@@ -27,6 +27,20 @@ import {
 } from './worktree.js'
 import { importHostModule } from './schema.js'
 import {
+  INTEGRATION_TASK_STATUS,
+  checkTaskScopeDiff,
+  describeWriteScopeConflicts,
+  ensureIntegrationWorktree,
+  findWriteScopeOverlaps,
+  inspectMissionIntegration,
+  isCommitAncestor,
+  mergeTaskBranch,
+  resolveGitHead,
+  resolveGitRev,
+  retireIntegrationWorktree,
+  topologicalTaskOrder,
+} from './integration.js'
+import {
   DEFAULT_MAX_VALIDATION_ROUNDS,
   MAX_HISTORY_ENTRIES,
   createMissionStore,
@@ -301,13 +315,22 @@ export function sanitizeWriteScopes(scopes) {
     if (typeof raw !== 'string') continue
     const trimmed = raw.trim()
     if (!trimmed) continue
+    // Repo-wide markers (`*` / `.`) stay declared so P0-7 can treat them as
+    // "whole repository" rather than silently dropping them.
+    if (trimmed === '*' || trimmed === '.' || trimmed === './') {
+      if (!seen.has(trimmed)) {
+        seen.add(trimmed)
+        clean.push(trimmed)
+      }
+      continue
+    }
     // Reject absolute POSIX/UNC paths and Windows drive paths BEFORE stripping leading ./
     if (trimmed.startsWith('/') || trimmed.startsWith('\\') || /^[a-zA-Z]:/u.test(trimmed)) continue
     const normalized = trimmed
       .replaceAll('\\', '/')
       .replace(/^(?:\.\/)+/u, '')
       .replace(/\/+$/u, '')
-    if (!normalized || normalized === '.' || normalized.startsWith('/') || /^[a-zA-Z]:/u.test(normalized)) continue
+    if (!normalized || normalized.startsWith('/') || /^[a-zA-Z]:/u.test(normalized)) continue
     const parts = normalized.split('/')
     if (parts.some(seg => !seg || seg === '.' || seg === '..')) continue
     if (!seen.has(normalized)) {
@@ -386,6 +409,13 @@ function validateProposedTasks(rawTasks) {
     color.set(id, 2)
   }
   for (const task of normalized) visit(task.id)
+
+  // P0-7: reject concurrent worktree tasks whose declared write_scopes overlap.
+  // Tasks that omit write_scopes stay permissive for backward compatibility.
+  const scopeConflicts = findWriteScopeOverlaps(normalized)
+  if (scopeConflicts.length > 0) {
+    throw new Error(describeWriteScopeConflicts(scopeConflicts))
+  }
 
   return normalized
 }
@@ -469,7 +499,7 @@ function buildWorkerPrompt(plan, task, wtInfo, retryNotes) {
 
 function buildValidatorPrompt(
   plan,
-  { inlineReport = '', snapshotPath = null, sourceReportPath = '', fileExcerpt = '', unmergedWorktrees = [] },
+  { inlineReport = '', snapshotPath = null, sourceReportPath = '', fileExcerpt = '', unmergedWorktrees = [], integration = null },
   focusAreas,
 ) {
   const MAX_TASK_DESC_CHARS = 1_200
@@ -511,6 +541,17 @@ function buildValidatorPrompt(
     ].join('\n')
     : ''
 
+  const integrationBlock = integration
+    ? [
+      '',
+      'MÃ NGUỒN ĐANG ĐƯỢC KIỂM ĐỊNH TRÊN MISSION INTEGRATION WORKTREE:',
+      `- Nhánh tích hợp: \`${integration.branch}\``,
+      `- HEAD tích hợp đã bind với lần kiểm định này: \`${integration.headSha}\``,
+      `- Worktree: \`${integration.worktreePath}\``,
+      '- Workspace hiện tại của bạn là integration worktree đã gộp (host-side) toàn bộ task worktree hoàn tất. Hãy đối chiếu git log/diff trên chính worktree này; checkout của Lead không bị thay đổi.',
+    ].join('\n')
+    : ''
+
   const header = [
     'Bạn là Mission Validator độc lập (cổng kiểm định chất lượng cuối cùng của DSH Mission).',
     '',
@@ -529,6 +570,7 @@ function buildValidatorPrompt(
     `Danh sách Task & Tiêu chí nghiệm thu:\n${taskLines || '(trống)'}`,
     focusBlock,
     unmergedBlock,
+    integrationBlock,
     snapshotBlock,
   ].filter(Boolean).join('\n')
 
@@ -964,6 +1006,9 @@ export function createController(
     if (plan.blockedReason === undefined) plan.blockedReason = null
     if (plan.planHash === undefined) plan.planHash = null
     if (plan.approvedAt === undefined) plan.approvedAt = null
+    if (plan.integration === undefined) plan.integration = null
+    if (plan.validatedHeadSha === undefined) plan.validatedHeadSha = null
+    if (plan.validatedPlanHash === undefined) plan.validatedPlanHash = null
     if (!Number.isInteger(plan.planVersion) || plan.planVersion < 0) plan.planVersion = 0
     if (plan.pendingReapproval === undefined) plan.pendingReapproval = false
     if (plan.lastValidationDiagnostic === undefined) plan.lastValidationDiagnostic = false
@@ -1006,6 +1051,11 @@ export function createController(
         mode: t.mode,
         workerName: t.workerName ?? null,
         branch: t.branch ?? null,
+        integrationStatus: t.integrationStatus ?? null,
+        integratedHead: t.integratedHead ?? null,
+        conflictFiles: Array.isArray(t.conflictFiles) ? [...t.conflictFiles] : [],
+        scopeViolation: t.scopeViolation ?? null,
+        changedFiles: Array.isArray(t.changedFiles) ? [...t.changedFiles] : [],
         route: t.route
           ? {
             provider: t.route.provider,
@@ -1015,6 +1065,17 @@ export function createController(
           }
           : null,
       })),
+      integration: plan.integration
+        ? {
+          branch: plan.integration.branch ?? null,
+          baseHead: plan.integration.baseHead ?? null,
+          worktreePath: plan.integration.worktreePath ?? null,
+          headSha: plan.integration.headSha ?? null,
+          conflictTaskIds: Object.keys(plan.integration.conflicts ?? {}),
+        }
+        : null,
+      validatedHeadSha: plan.validatedHeadSha ?? null,
+      validatedPlanHash: plan.validatedPlanHash ?? null,
       keptWorktreesCount: store.listKeptWorktrees().length,
       updatedAt: now(),
     }
@@ -1632,6 +1693,13 @@ export function createController(
           ? ` [branch=${ev.branch}${ev.commits ? `, ${ev.commits} commit` : ''}${ev.dirtyCount ? `, ${ev.dirtyCount} dirty` : ''}]`
           : ''
         lines.push(`- Worker @${ev.name}${ev.taskId ? ` (task ${ev.taskId})` : ''}: ${ev.stopReason}${ev.model ? ` [model=${ev.model}]` : ''}${gitBit}`)
+        if (ev.integrationStatus === INTEGRATION_TASK_STATUS.outOfScope) {
+          lines.push(`  ⚠️ OUT_OF_SCOPE: task sửa tệp ngoài write_scopes — ${ev.violatingPaths?.join(', ') || 'không rõ tệp'}. Hãy sửa/re-run trong phạm vi hoặc re-plan; task này bị giữ ngoài integration và chặn validation.`)
+        } else if (ev.integrationStatus === INTEGRATION_TASK_STATUS.conflict) {
+          lines.push(`  ⚠️ INTEGRATION CONFLICT: ${ev.conflictFiles?.join(', ') || 'không rõ tệp'}. Nhánh Worker vẫn được giữ nguyên; hãy xử lý rồi chạy mission_integrate.`)
+        } else if (ev.taskId && ev.stopReason === 'completed') {
+          lines.push('  → Hãy gọi `mission_integrate` để gộp task này vào integration branch trước khi kiểm định.')
+        }
         if (ev.summary) lines.push(`  Tóm tắt: ${clipText(ev.summary, 1000)}`)
       }
     }
@@ -1941,7 +2009,10 @@ export function createController(
       if (t.status === 'completed') {
         const branch = t.branch ? ` branch=${t.branch}` : ''
         const sha = t.gitSummary?.head ? ` sha=${t.gitSummary.head.slice(0, 10)}` : ''
-        return `  - ${t.id}: status=completed${model}${branch}${sha}`
+        const integration = t.integrationStatus
+          ? ` integration=${t.integrationStatus}${Array.isArray(t.conflictFiles) && t.conflictFiles.length ? ` conflicts=[${t.conflictFiles.join(',')}]` : ''}${t.scopeViolation?.violatingPaths?.length ? ` outOfScope=[${t.scopeViolation.violatingPaths.join(',')}]` : ''}`
+          : ''
+        return `  - ${t.id}: status=completed${model}${branch}${sha}${integration}`
       }
       const deps = t.blockedBy?.length ? ` blockedBy=[${t.blockedBy.join(',')}]` : ''
       const branch = t.branch ? ` branch=${t.branch}` : ''
@@ -1962,12 +2033,21 @@ export function createController(
       ? `⚠️ ĐÃ DÙNG HẾT NGÂN SÁCH KIỂM ĐỊNH (${Math.max(attemptsRun, roundsUsed)}/${maxRounds} lượt): hãy gọi mission_complete ngay để mở thẻ xin quyết định của người dùng (không gọi mission_validate thêm).`
       : null
     const objectiveLine = plan.phase === 'planning' ? plan.objective : clipText(plan.objective, 200)
+    const conflicts = Object.keys(plan.integration?.conflicts ?? {})
+    const integrationLine = plan.integration
+      ? `Integration: branch=${plan.integration.branch} head=${String(plan.integration.headSha ?? '').slice(0, 12) || '—'} (call mission_integrate before mission_validate)`
+        + (conflicts.length ? `; CONFLICTS: ${conflicts.join(', ')}` : '')
+        + ((plan.tasks ?? []).some(t => t.integrationStatus === INTEGRATION_TASK_STATUS.outOfScope)
+          ? `; OUT_OF_SCOPE: ${(plan.tasks ?? []).filter(t => t.integrationStatus === INTEGRATION_TASK_STATUS.outOfScope).map(t => t.id).join(', ')}`
+          : '')
+      : null
     return [
       `<mission-state id="${plan.id}" phase="${plan.phase}" paused="${plan.paused}" maxWorkers="${maxWorkers}" runningJobs="${plan.jobs.size}" runningWorkers="${runningWorkers}" runningValidators="${runningValidators}" stoppingUnconfirmed="${stoppingUnconfirmed}" roundsUsed="${roundsUsed}" attemptsRun="${attemptsRun}" maxValidationRounds="${maxRounds}">`,
       `Mục tiêu: ${objectiveLine}`,
       `Đang chạy (${runningWorkers} worker / trần ${maxWorkers}, ${runningValidators} validator${stoppingUnconfirmed ? `, ${stoppingUnconfirmed} stopping-unconfirmed` : ''}): ${running.length ? running.join(', ') : 'không có'}`,
       taskLines.length ? `Tasks (${plan.tasks.length}):\n${taskLines.join('\n')}` : 'Tasks: chưa lập kế hoạch (hãy gọi mission_propose_plan)',
       validationLine,
+      ...(integrationLine ? [integrationLine] : []),
       ...(limitAlert ? [limitAlert] : []),
       '</mission-state>',
     ].join('\n')
@@ -2240,6 +2320,382 @@ export function createController(
     }
   }
 
+  const GIT_SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i
+  const isSha = value => typeof value === 'string' && GIT_SHA_RE.test(value.trim())
+
+  async function resolveTaskHead(repoRoot, task) {
+    const fromSummary = task?.gitSummary?.head
+    if (isSha(fromSummary)) return fromSummary.trim()
+    const branch = task?.gitSummary?.branch ?? task?.branch ?? null
+    if (!branch) return null
+    return resolveGitRev(repoRoot, `refs/heads/${branch}`)
+  }
+
+  function completedWorktreeEntries(plan, taskIds) {
+    const ids = Array.isArray(taskIds) && taskIds.length > 0 ? new Set(taskIds) : null
+    return topologicalTaskOrder(plan.tasks ?? [])
+      .filter(task => task.mode === 'worktree' && task.status === 'completed')
+      .filter(task => !ids || ids.has(task.id))
+      .map(task => {
+        const wt = plan.worktrees?.[task.id] ?? null
+        return {
+          task,
+          taskId: task.id,
+          branch: task.gitSummary?.branch ?? task.branch ?? wt?.branch ?? null,
+          taskHead: isSha(task.gitSummary?.head) ? task.gitSummary.head.trim() : null,
+          baseHead: wt?.baseHead ?? task.gitSummary?.baseHead ?? null,
+          worktreePath: wt?.worktreeTop ?? task.worktree ?? null,
+          writeScopes: Array.isArray(task.writeScopes) ? task.writeScopes : [],
+        }
+      })
+  }
+
+  /** Provision (or reuse) the mission-owned integration branch/worktree. */
+  async function ensurePlanIntegration(agent, plan, { baseHead = null, persistState = true } = {}) {
+    if (plan.integration?.worktreePath && existsSync(plan.integration.worktreePath)) return plan.integration
+    const rootCwd = cwdOf(agent)
+    const wtRoot = resolveWorktreeRoot(agent)
+    if (!wtRoot) throw new Error('Không xác định được thư mục gốc worktree của Mission để tạo integration branch.')
+    const repo = await inspectGitRepo(rootCwd)
+    if (!repo.isGitRepo || repo.isBare || !repo.head) {
+      throw new Error(`Không thể tạo integration worktree vì "${rootCwd}" không phải Git repository đã có commit HEAD.`)
+    }
+    const info = await ensureIntegrationWorktree(rootCwd, {
+      worktreeRoot: wtRoot,
+      sessionId: agent.session.id,
+      missionId: plan.id,
+      baseHead: plan.integration?.baseHead ?? baseHead ?? repo.head,
+    })
+    plan.integration = {
+      repoRoot: info.repoRoot,
+      baseHead: plan.integration?.baseHead ?? info.baseHead,
+      branch: info.branch,
+      worktreePath: info.worktreePath,
+      headSha: info.headSha,
+      integratedTasks: plan.integration?.integratedTasks ?? {},
+      conflicts: plan.integration?.conflicts ?? {},
+      pendingMerge: plan.integration?.pendingMerge ?? null,
+    }
+    if (persistState) persist(agent, plan)
+    return plan.integration
+  }
+
+  function markIntegrationAdvanced(plan, nextHead) {
+    plan.integration.headSha = nextHead
+    if (plan.validatedHeadSha && plan.validatedHeadSha !== nextHead) {
+      // A prior PASS no longer describes the integrated tree.
+      plan.validatedCycle = -1
+    }
+  }
+
+  /**
+   * Serially integrate completed worktree branches (topological `blocked_by`
+   * order) into the mission integration worktree. Never mutates Lead checkout.
+   */
+  async function integrateTaskSet(agent, plan, taskIds = null, { auto = false } = {}) {
+    const rootCwd = cwdOf(agent)
+    const repo = await inspectGitRepo(rootCwd)
+    const result = {
+      integrated: [],
+      alreadyIntegrated: [],
+      conflicts: [],
+      outOfScope: [],
+      skipped: [],
+      auto,
+    }
+    const entries = completedWorktreeEntries(plan, taskIds)
+    if (entries.length === 0) {
+      return { ...result, integrationBranch: plan.integration?.branch ?? null, integrationHead: plan.integration?.headSha ?? null }
+    }
+
+    // Resolve heads first: entries without commits need no integration worktree.
+    for (const entry of entries) {
+      if (!entry.taskHead) entry.taskHead = await resolveTaskHead(repo.topLevel, entry.task)
+    }
+
+    let integration = plan.integration
+    let lockRunId = null
+    try {
+      for (const entry of entries) {
+        const { task } = entry
+        const head = entry.taskHead
+        if (!head) {
+          result.skipped.push({ taskId: entry.taskId, reason: 'không có commit trên nhánh task' })
+          continue
+        }
+        if (task.integrationStatus === INTEGRATION_TASK_STATUS.conflict) {
+          result.conflicts.push({
+            taskId: entry.taskId,
+            branch: entry.branch,
+            files: Array.isArray(task.conflictFiles) ? [...task.conflictFiles] : [],
+            message: 'task đã ở trạng thái conflict; hãy sửa/xoá conflict trong worktree rồi chạy lại',
+          })
+          continue
+        }
+
+        const record = integration?.integratedTasks?.[entry.taskId] ?? null
+        const integratedHead = integration?.headSha ?? null
+        const alreadyIntegrated = (record && record.taskHead === head)
+          || (integratedHead ? await isCommitAncestor(repo.topLevel, head, integratedHead) : false)
+        if (alreadyIntegrated) {
+          task.integrationStatus = INTEGRATION_TASK_STATUS.integrated
+          task.integratedHead = integratedHead ?? head
+          task.conflictFiles = []
+          if (integration?.conflicts) delete integration.conflicts[entry.taskId]
+          result.alreadyIntegrated.push({ taskId: entry.taskId, headSha: task.integratedHead })
+          continue
+        }
+
+        // Cleanliness: no uncommitted tracked/untracked edits. Disposable ignored
+        // build caches are fine; unknown ignored files are local data, not commits.
+        if (entry.worktreePath && existsSync(entry.worktreePath)) {
+          const state = await summarizeWorktreeState(entry.worktreePath, entry.baseHead)
+          if (!state) {
+            result.skipped.push({ taskId: entry.taskId, reason: 'không đọc được trạng thái Git của worktree' })
+            continue
+          }
+          if (state.dirtyFiles.length > 0) {
+            result.skipped.push({ taskId: entry.taskId, reason: `còn ${state.dirtyFiles.length} tệp chưa commit trong worktree` })
+            continue
+          }
+        }
+
+        // P0-7: post-task diff must stay inside declared write_scopes.
+        if (entry.writeScopes.length > 0) {
+          const diffCwd = entry.worktreePath && existsSync(entry.worktreePath) ? entry.worktreePath : repo.topLevel
+          const baseSha = entry.baseHead ?? plan.integration?.baseHead ?? repo.head
+          const scopeCheck = await checkTaskScopeDiff(diffCwd, baseSha, head, entry.writeScopes)
+          if (scopeCheck.enforced && !scopeCheck.ok) {
+            task.integrationStatus = INTEGRATION_TASK_STATUS.outOfScope
+            task.scopeViolation = { violatingPaths: scopeCheck.violatingPaths, checkedAt: now() }
+            result.outOfScope.push({
+              taskId: entry.taskId,
+              violatingPaths: scopeCheck.violatingPaths,
+              checkedPaths: scopeCheck.checkedPaths,
+            })
+            continue
+          }
+        }
+
+        integration = await ensurePlanIntegration(agent, plan, { persistState: false })
+        if (!lockRunId) {
+          lockRunId = `int-${token()}`
+          await acquireLock(integration.worktreePath, {
+            worktreeRoot: resolveWorktreeRoot(agent),
+            runId: lockRunId,
+            taskId: entry.taskId,
+            missionId: plan.id,
+          })
+        }
+
+        const before = integration.headSha
+        // Journal the candidate before merging so an HMR/crash mid-merge leaves
+        // an auditable record of exactly which refs were being combined.
+        integration.pendingMerge = {
+          taskId: entry.taskId,
+          branch: entry.branch,
+          taskHead: head,
+          integrationHead: before,
+          at: now(),
+        }
+        await persist(agent, plan)
+        const merged = await mergeTaskBranch({
+          repoRoot: integration.repoRoot,
+          integrationWorktree: integration.worktreePath,
+          integrationHead: before,
+          branch: entry.branch,
+          taskHead: head,
+        })
+        integration.pendingMerge = null
+
+        if (merged.status === 'integrated' || merged.status === 'already') {
+          markIntegrationAdvanced(plan, merged.headSha ?? before)
+          task.integrationStatus = INTEGRATION_TASK_STATUS.integrated
+          task.integratedHead = plan.integration.headSha
+          task.conflictFiles = []
+          task.scopeViolation = null
+          task.changedFiles = Array.isArray(merged.files) ? merged.files : []
+          integration.integratedTasks[entry.taskId] = {
+            branch: entry.branch,
+            taskHead: head,
+            integratedHead: plan.integration.headSha,
+            mergedAt: now(),
+            files: task.changedFiles,
+          }
+          delete integration.conflicts[entry.taskId]
+          if (merged.status === 'already') {
+            result.alreadyIntegrated.push({ taskId: entry.taskId, headSha: plan.integration.headSha })
+          } else {
+            result.integrated.push({
+              taskId: entry.taskId,
+              branch: entry.branch,
+              taskHead: head,
+              integrationHead: plan.integration.headSha,
+              files: task.changedFiles,
+              fastForward: Boolean(merged.fastForward),
+            })
+          }
+        } else if (merged.status === 'conflict') {
+          plan.integration.headSha = merged.headSha ?? before
+          task.integrationStatus = INTEGRATION_TASK_STATUS.conflict
+          task.conflictFiles = merged.conflictFiles
+          integration.conflicts[entry.taskId] = {
+            branch: entry.branch,
+            taskHead: head,
+            files: merged.conflictFiles,
+            message: merged.message,
+            at: now(),
+          }
+          result.conflicts.push({
+            taskId: entry.taskId,
+            branch: entry.branch,
+            files: merged.conflictFiles,
+            message: merged.message,
+            aborted: merged.aborted !== false,
+          })
+        } else {
+          result.skipped.push({ taskId: entry.taskId, reason: merged.message || 'merge thất bại' })
+        }
+      }
+    } finally {
+      if (lockRunId && integration?.worktreePath) {
+        await Promise.resolve(releaseLock(integration.worktreePath, {
+          runId: lockRunId,
+          worktreeRoot: resolveWorktreeRoot(agent),
+        })).catch(ignore)
+      }
+      if (integration) persist(agent, plan)
+    }
+
+    return {
+      ...result,
+      integrationBranch: plan.integration?.branch ?? null,
+      integrationHead: plan.integration?.headSha ?? null,
+    }
+  }
+
+  /**
+   * P0-1 lineage: before branching a dependent worktree task, make sure every
+   * completed worktree prerequisite is integrated (or already in Lead HEAD).
+   * Clean in-scope prerequisites are auto-integrated; conflict/out-of-scope
+   * prerequisites block the dependent with an actionable message.
+   */
+  async function prepareWorktreeLineage(agent, plan, task) {
+    const deps = (task.blockedBy ?? [])
+      .map(id => (plan.tasks ?? []).find(candidate => candidate.id === id))
+      .filter(dep => dep && dep.mode === 'worktree' && dep.status === 'completed')
+    if (deps.length === 0) return null
+
+    const rootCwd = cwdOf(agent)
+    const repo = await inspectGitRepo(rootCwd)
+    if (!repo.isGitRepo || repo.isBare || !repo.head) {
+      return 'không xác định được Git repository/HEAD của Lead để chuẩn bị lineage cho task phụ thuộc'
+    }
+    const pending = []
+    for (const dep of deps) {
+      const head = await resolveTaskHead(repo.topLevel, dep)
+      if (!head) continue
+      if (dep.integrationStatus === INTEGRATION_TASK_STATUS.conflict) {
+        return `task phụ thuộc "${dep.id}" đang CONFLICT (${(dep.conflictFiles ?? []).join(', ') || 'chưa rõ tệp'}); hãy xử lý conflict và chạy mission_integrate lại trước khi chạy "${task.id}"`
+      }
+      if (dep.integrationStatus === INTEGRATION_TASK_STATUS.outOfScope) {
+        return `task phụ thuộc "${dep.id}" vi phạm write_scopes (${(dep.scopeViolation?.violatingPaths ?? []).join(', ') || 'chưa rõ tệp'}); hãy sửa/chạy lại trong phạm vi hoặc re-plan trước khi chạy "${task.id}"`
+      }
+      const mergedIntoLead = await isCommitAncestor(repo.topLevel, head, repo.head)
+      if (mergedIntoLead) continue
+      if (plan.integration?.headSha && await isCommitAncestor(repo.topLevel, head, plan.integration.headSha)) continue
+      pending.push(dep.id)
+    }
+    if (pending.length === 0) return null
+
+    const integrated = await integrateTaskSet(agent, plan, pending, { auto: true })
+    if (integrated.conflicts.length > 0) {
+      return `tự động tích hợp task phụ thuộc thất bại do CONFLICT: ${integrated.conflicts.map(c => `${c.taskId} (${c.files.join(', ') || 'không rõ tệp'})`).join('; ')}. Hãy xử lý và chạy mission_integrate trước.`
+    }
+    if (integrated.outOfScope.length > 0) {
+      return `tự động tích hợp task phụ thuộc thất bại vì vi phạm write_scopes: ${integrated.outOfScope.map(c => `${c.taskId} (${c.violatingPaths.join(', ')})`).join('; ')}.`
+    }
+    if (integrated.skipped.length > 0) {
+      return `không thể tích hợp task phụ thuộc: ${integrated.skipped.map(c => `${c.taskId} (${c.reason})`).join('; ')}.`
+    }
+    return null
+  }
+
+  /** Effective HEAD bound to the current integrated tree. */
+  async function resolveCurrentMissionHead(agent, plan) {
+    if (plan.integration?.worktreePath && existsSync(plan.integration.worktreePath)) {
+      const head = await resolveGitHead(plan.integration.worktreePath)
+      if (head) return { headSha: head, worktreePath: plan.integration.worktreePath, source: 'integration' }
+    }
+    const rootCwd = cwdOf(agent)
+    const repo = await inspectGitRepo(rootCwd)
+    return { headSha: repo.isGitRepo && !repo.isBare ? repo.head : null, worktreePath: rootCwd, source: 'lead' }
+  }
+
+  async function integrateTasks(agent, { taskIds } = {}) {
+    if (!rootIsLive(agent)) throw new Error('Chỉ phiên Lead gốc mới được tích hợp kết quả worktree.')
+    const sessionId = agent.session.id
+    let plan
+    await withPlanLock(sessionId, async () => {
+      plan = getPlan(agent)
+      if (!plan || !plan.approved) throw new Error('Kế hoạch Mission chưa được duyệt.')
+      if (plan.phase === 'completed') throw new Error('Mission này đã đóng.')
+      if (plan.paused) throw new Error('Mission đang tạm dừng (/mission pause).')
+      if (plan.completing) throw new Error('Mission đang trong quá trình đóng (seal).')
+      if ([...plan.jobs].some(job => job.role === 'validator')) {
+        throw new Error('Validator đang chạy; không thể tích hợp. Hãy đợi Validator hoàn tất.')
+      }
+      const ids = Array.isArray(taskIds) ? [...new Set(taskIds.map(id => String(id ?? '').trim()).filter(Boolean))] : []
+      if (ids.length > 0) {
+        for (const id of ids) {
+          const task = (plan.tasks ?? []).find(candidate => candidate.id === id)
+          if (!task) throw new Error(`Không tìm thấy task "${id}" trong kế hoạch Mission.`)
+          if (task.mode !== 'worktree') throw new Error(`Task "${id}" là readonly, không có nhánh worktree để tích hợp.`)
+          if (task.status !== 'completed') throw new Error(`Task "${id}" chưa hoàn tất (status=${task.status}).`)
+        }
+      }
+      const hasCompletedWorktree = (plan.tasks ?? []).some(task => task.mode === 'worktree' && task.status === 'completed')
+      if (!hasCompletedWorktree) {
+        throw new Error('Chưa có task worktree nào hoàn tất để tích hợp.')
+      }
+    })
+
+    const result = await withPlanLock(sessionId, async () => {
+      const current = getPlan(agent)
+      if (current !== plan) throw new Error('Mission đã thay đổi; hãy thử lại.')
+      return integrateTaskSet(agent, plan, taskIds)
+    })
+
+    const lines = []
+    if (result.integrated.length > 0) {
+      lines.push(`Đã tích hợp ${result.integrated.length} task: ${result.integrated.map(item => `${item.taskId} → ${String(item.integrationHead).slice(0, 12)}`).join(', ')}.`)
+    }
+    if (result.alreadyIntegrated.length > 0) {
+      lines.push(`Đã có sẵn trong integration branch: ${result.alreadyIntegrated.map(item => item.taskId).join(', ')}.`)
+    }
+    if (result.conflicts.length > 0) {
+      lines.push(`CONFLICT (giữ nguyên nhánh Worker, đã abort merge): ${result.conflicts.map(item => `${item.taskId} [${item.files.join(', ') || 'không rõ tệp'}]`).join('; ')}.`)
+    }
+    if (result.outOfScope.length > 0) {
+      lines.push(`OUT_OF_SCOPE (giữ ngoài integration): ${result.outOfScope.map(item => `${item.taskId} [${item.violatingPaths.join(', ') || 'không rõ tệp'}]`).join('; ')}.`)
+    }
+    if (result.skipped.length > 0) {
+      lines.push(`Bỏ qua: ${result.skipped.map(item => `${item.taskId} (${item.reason})`).join('; ')}.`)
+    }
+    if (lines.length === 0) lines.push('Không có thay đổi mới cần tích hợp.')
+
+    return {
+      integrated: result.integrated,
+      already_integrated: result.alreadyIntegrated,
+      conflicts: result.conflicts,
+      out_of_scope: result.outOfScope,
+      skipped: result.skipped,
+      integration_branch: result.integrationBranch,
+      integration_head: result.integrationHead,
+      message: `${lines.join(' ')} Integration branch: ${result.integrationBranch ?? '(chưa tạo)'} @ ${String(result.integrationHead ?? '').slice(0, 12) || '—'}. Hãy gọi mission_validate khi mọi task worktree đã được tích hợp.`,
+    }
+  }
+
   async function dispatchTasks(agent, { taskIds, retryNotes, limit } = {}, signal) {
     if (!rootIsLive(agent)) throw new Error('Chỉ phiên Lead gốc mới được điều phối Worker.')
     if (limit !== undefined && limit !== null) {
@@ -2254,6 +2710,8 @@ export function createController(
     let toStart = []
     let deferred = []
     let earlyReturn = null
+    let preflightFailures = []
+    const taskBaseRefs = new Map()
 
     await withPlanLock(sessionId, async () => {
       plan = getPlan(agent)
@@ -2317,9 +2775,26 @@ export function createController(
       toStart = candidates.slice(0, effectiveLimit)
       deferred = candidates.slice(effectiveLimit).map(t => t.id)
       for (const task of toStart) plan.dispatchingTasks.add(task.id)
+
+      // P0-1: integrate completed dependency branches BEFORE branching dependents
+      // so a dependent Worker always starts from its prerequisite's integrated tree.
+      for (const task of [...toStart]) {
+        if (task.mode !== 'worktree') continue
+        const issue = await prepareWorktreeLineage(agent, plan, task)
+        if (issue) {
+          plan.dispatchingTasks.delete(task.id)
+          toStart = toStart.filter(candidate => candidate !== task)
+          preflightFailures.push({ task_id: task.id, error: issue })
+          continue
+        }
+        taskBaseRefs.set(task.id, plan.integration?.headSha ?? null)
+      }
     })
 
     if (earlyReturn) return earlyReturn
+    if (toStart.length === 0 && preflightFailures.length > 0) {
+      throw new Error(preflightFailures.map(failure => `${failure.task_id}: ${failure.error}`).join('; '))
+    }
 
     const releaseAllReservations = () => {
       for (const t of toStart) plan.dispatchingTasks.delete(t.id)
@@ -2345,7 +2820,7 @@ export function createController(
     }
 
     const started = []
-    const failed = []
+    const failed = [...preflightFailures]
     let bumpedCycle = false
 
     // Worker Pool bookkeeping for this wave.
@@ -2399,6 +2874,11 @@ export function createController(
         branch: task.branch,
         attempts: task.attempts,
         route: task.route,
+        integrationStatus: task.integrationStatus ?? null,
+        integratedHead: task.integratedHead ?? null,
+        conflictFiles: task.conflictFiles ?? null,
+        scopeViolation: task.scopeViolation ?? null,
+        changedFiles: task.changedFiles ?? null,
       }
 
       const rollbackTaskFields = () => {
@@ -2408,6 +2888,11 @@ export function createController(
         task.branch = prevSnapshot.branch
         task.attempts = prevSnapshot.attempts
         task.route = prevSnapshot.route
+        task.integrationStatus = prevSnapshot.integrationStatus
+        task.integratedHead = prevSnapshot.integratedHead
+        task.conflictFiles = prevSnapshot.conflictFiles
+        task.scopeViolation = prevSnapshot.scopeViolation
+        task.changedFiles = prevSnapshot.changedFiles
       }
 
       try {
@@ -2418,11 +2903,18 @@ export function createController(
         if (task.mode === 'readonly') requireGuardForReadonly('Worker chế độ readonly')
 
         if (task.mode === 'worktree') {
+          // A fresh attempt discards prior integration verdicts for the old head.
+          task.integrationStatus = null
+          task.integratedHead = null
+          task.conflictFiles = []
+          task.scopeViolation = null
+          task.changedFiles = []
           wtInfo = await ensureWorktree(rootCwd, {
             worktreeRoot: wtRoot,
             sessionId,
             missionId: plan.id,
             taskId: task.id,
+            baseRef: taskBaseRefs.get(task.id) ?? null,
           })
           // If /mission clear or pause happened mid-provisioning, cancel & clean up freshly created worktree.
           if (!usable(agent, plan, signal) || plan.generation !== startGen) {
@@ -2588,6 +3080,19 @@ export function createController(
               okRun = sum.reason === 'completed'
               if (task.mode === 'worktree' && wtInfo?.worktreeTop) {
                 task.gitSummary = await summarizeWorktreeState(wtInfo.worktreeTop, wtInfo.baseHead).catch(() => null)
+                // P0-7: surface scope violations immediately (also re-checked at integration).
+                if (okRun && task.gitSummary?.head && Array.isArray(task.writeScopes) && task.writeScopes.length > 0) {
+                  const scopeCheck = await checkTaskScopeDiff(
+                    wtInfo.worktreeTop,
+                    task.gitSummary.baseHead ?? wtInfo.baseHead,
+                    task.gitSummary.head,
+                    task.writeScopes,
+                  ).catch(() => null)
+                  if (scopeCheck?.enforced && !scopeCheck.ok) {
+                    task.integrationStatus = INTEGRATION_TASK_STATUS.outOfScope
+                    task.scopeViolation = { violatingPaths: scopeCheck.violatingPaths, checkedAt: now() }
+                  }
+                }
               }
               if (job.finished || job.terminalSettled) return
               task.status = okRun ? 'completed' : 'failed'
@@ -2610,6 +3115,9 @@ export function createController(
                   branch: task.gitSummary?.branch ?? task.branch ?? null,
                   commits: task.gitSummary?.commits?.length ?? 0,
                   dirtyCount: task.gitSummary?.dirtyFiles?.length ?? 0,
+                  integrationStatus: task.integrationStatus ?? null,
+                  conflictFiles: Array.isArray(task.conflictFiles) ? task.conflictFiles : [],
+                  violatingPaths: task.scopeViolation?.violatingPaths ?? [],
                 }, { immediate: plan.jobs.size === 0 })
               }
             }
@@ -2771,26 +3279,83 @@ export function createController(
       if (!isAbsolute(rootCwd ?? '')) throw new Error('Không xác định được thư mục làm việc của Lead.')
       requireGuardForReadonly('Validator chế độ chỉ đọc')
 
-      // FEAT-04: Pre-validation unmerged worktree guard.
+      // P0-1/P0-6: Validator must see the integrated tree. When every completed
+      // worktree task is integrated (or already merged into Lead HEAD), run on the
+      // mission integration worktree and bind the PASS to its exact HEAD.
       let unmergedWorktrees = []
-      if (Object.keys(plan.worktrees ?? {}).length > 0) {
-        const mergeCheck = await inspectUnmergedWorktrees(rootCwd, plan.worktrees)
-        if (!usable(agent, plan, signal) || plan.generation !== startGen) {
-          throw new Error('Mission đã đóng hoặc tạm dừng trong lúc kiểm tra worktree chưa gộp.')
-        }
-        if (!mergeCheck.ok) {
-          if (!allowUnmerged) {
-            const detail = mergeCheck.unmerged
-              .map(u => `- ${u.taskId} (${u.branch ?? 'detached'} @ ${u.worktreePath}): ${u.reason}`)
-              .join('\n')
-            throw new Error(
-              `Chưa thể chạy Validator vì còn ${mergeCheck.unmerged.length} worktree chưa được gộp sạch vào HEAD của Lead:\n${detail}\n`
-              + 'Hãy merge/tích hợp sạch vào nhánh Lead trước, hoặc truyền allow_unmerged: true nếu muốn Validator kiểm định trực tiếp trên các nhánh chưa gộp.',
-            )
+      let validatorCwd = rootCwd
+      let validationTarget = null
+      const completedWorktreeTasks = (plan.tasks ?? []).filter(t => t.mode === 'worktree' && t.status === 'completed')
+      if (completedWorktreeTasks.length > 0) {
+        const entries = completedWorktreeTasks.map(t => ({
+          taskId: t.id,
+          branch: t.gitSummary?.branch ?? t.branch ?? plan.worktrees?.[t.id]?.branch ?? null,
+          headSha: t.gitSummary?.head ?? null,
+          baseHead: plan.worktrees?.[t.id]?.baseHead ?? t.gitSummary?.baseHead ?? null,
+          worktreePath: plan.worktrees?.[t.id]?.worktreeTop ?? t.worktree ?? null,
+        }))
+        if (plan.integration?.worktreePath) {
+          const integrationCheck = await inspectMissionIntegration({
+            repoRoot: rootCwd,
+            integration: plan.integration,
+            entries,
+          })
+          if (!usable(agent, plan, signal) || plan.generation !== startGen) {
+            throw new Error('Mission đã đóng hoặc tạm dừng trong lúc kiểm tra integration worktree.')
           }
-          unmergedWorktrees = mergeCheck.unmerged
+          if (!integrationCheck.ok) {
+            if (!allowUnmerged) {
+              const detail = integrationCheck.blocked
+                .map(u => `- ${u.taskId} (${u.branch ?? 'detached'} @ ${u.worktreePath}): ${u.reason}`)
+                .join('\n')
+              throw new Error(
+                `Chưa thể chạy Validator vì còn ${integrationCheck.blocked.length} worktree chưa được tích hợp sạch vào integration branch/HEAD của Lead:\n${detail}\n`
+                + 'Hãy gọi mission_integrate để gộp sạch (hoặc merge vào nhánh Lead), rồi chạy lại; chỉ truyền allow_unmerged: true nếu muốn Validator kiểm định chẩn đoán trên các nhánh chưa gộp.',
+              )
+            }
+            unmergedWorktrees = integrationCheck.blocked
+          } else {
+            validatorCwd = plan.integration.worktreePath
+            validationTarget = {
+              headSha: integrationCheck.integrationHead,
+              worktreePath: plan.integration.worktreePath,
+              source: 'integration',
+            }
+          }
+        } else if (Object.keys(plan.worktrees ?? {}).length > 0) {
+          const mergeCheck = await inspectUnmergedWorktrees(rootCwd, plan.worktrees)
+          if (!usable(agent, plan, signal) || plan.generation !== startGen) {
+            throw new Error('Mission đã đóng hoặc tạm dừng trong lúc kiểm tra worktree chưa gộp.')
+          }
+          if (!mergeCheck.ok) {
+            if (!allowUnmerged) {
+              const detail = mergeCheck.unmerged
+                .map(u => `- ${u.taskId} (${u.branch ?? 'detached'} @ ${u.worktreePath}): ${u.reason}`)
+                .join('\n')
+              throw new Error(
+                `Chưa thể chạy Validator vì còn ${mergeCheck.unmerged.length} worktree chưa được gộp sạch vào HEAD của Lead:\n${detail}\n`
+                + 'Hãy gọi mission_integrate hoặc merge/tích hợp sạch vào nhánh Lead trước, hoặc truyền allow_unmerged: true nếu muốn Validator kiểm định trực tiếp trên các nhánh chưa gộp.',
+              )
+            }
+            unmergedWorktrees = mergeCheck.unmerged
+          }
         }
       }
+      if (!validationTarget) {
+        const repoAtValidation = await inspectGitRepo(rootCwd)
+        validationTarget = {
+          headSha: repoAtValidation.isGitRepo && !repoAtValidation.isBare ? repoAtValidation.head : null,
+          worktreePath: rootCwd,
+          source: 'lead',
+        }
+      }
+      const integrationPromptContext = validationTarget.source === 'integration'
+        ? {
+          branch: plan.integration.branch,
+          headSha: validationTarget.headSha,
+          worktreePath: validationTarget.worktreePath,
+        }
+        : null
 
       // P0-5: reserve the attempt durably BEFORE spawning. A crash/HMR during
       // validation can never refund it, and ERROR/timeout verdicts consume the
@@ -2848,6 +3413,7 @@ export function createController(
           sourceReportPath: safeReportPath,
           fileExcerpt: !inlineReport && fileContent ? clipText(fileContent, 6_000) : '',
           unmergedWorktrees,
+          integration: integrationPromptContext,
         },
         focusAreas,
       )
@@ -2859,7 +3425,9 @@ export function createController(
         mode: 'readonly',
         taskId: null,
         route: live.validator,
-        cwd: rootCwd,
+        cwd: validatorCwd,
+        targetHeadSha: validationTarget.headSha ?? null,
+        targetHeadSource: validationTarget.source,
         worktreeTop: null,
         leaseKey: null,
         lockAcquired: false,
@@ -2893,7 +3461,7 @@ export function createController(
           prompt,
           name: validatorName,
           label: 'Mission · validator',
-          cwd: rootCwd,
+          cwd: validatorCwd,
           delivery: 'caller',
           outputSchema: VALIDATOR_OUTPUT_SCHEMA,
           autoEnableTeams: live.autoEnableTeams,
@@ -2945,10 +3513,15 @@ export function createController(
               attempt: attemptAtStart,
               snapshotPath: snapshotPath ?? null,
               snapshotSha256: snapshotSha256 ?? null,
+              validatedHeadSha: job.targetHeadSha ?? null,
+              validatedPlanHash: plan.planHash ?? null,
               at: now(),
             }
             if (isPassingVerdict(outcome.verdict) && plan.validationCycle === cycleAtStart) {
               plan.validatedCycle = cycleAtStart
+              // Bind the PASS verdict to the exact integrated tree + approved plan.
+              plan.validatedHeadSha = job.targetHeadSha ?? null
+              plan.validatedPlanHash = plan.planHash ?? null
             }
             if (plan.phase === 'validating') plan.phase = 'executing'
           } catch (handlerErr) {
@@ -3026,11 +3599,11 @@ export function createController(
       return {
         validator_name: job.name,
         model: routeStr,
-        cwd: rootCwd,
+        cwd: validatorCwd,
         ...(snapshotPath ? { snapshot_path: snapshotPath } : {}),
         validation_round: nextRound,
         max_validation_rounds: maxRounds,
-        message: `Đã khởi chạy Validator độc lập @${job.name} (${routeStr}, vòng ${nextRound}/${maxRounds})${snapNote}. Hãy kết thúc lượt hiện tại và KHÔNG chỉnh sửa tệp báo cáo trong lúc chờ; biên bản kiểm định sẽ tự động gửi về đánh thức phiên Lead khi hoàn tất.`,
+        message: `Đã khởi chạy Validator độc lập @${job.name} (${routeStr}, vòng ${nextRound}/${maxRounds})${snapNote} trên ${validationTarget.source === 'integration' ? `integration worktree ${validatorCwd}` : 'workspace của Lead'}. Hãy kết thúc lượt hiện tại và KHÔNG chỉnh sửa tệp báo cáo trong lúc chờ; biên bản kiểm định sẽ tự động gửi về đánh thức phiên Lead khi hoàn tất.`,
       }
     } catch (error) {
       if (plan && plan.phase === 'validating') plan.phase = 'executing'
@@ -3077,6 +3650,28 @@ export function createController(
       let sealedWithWarning = false
       let finalVerdict = plan.lastValidation?.verdict ?? 'PASS'
       let warningNote = ''
+
+      // P0-1: a PASS verdict is bound to the exact integrated HEAD + plan hash.
+      // Any later commit (integration or Lead HEAD) invalidates an ordinary seal.
+      if (passed) {
+        const current = await resolveCurrentMissionHead(agent, plan)
+        if (plan.validatedPlanHash && plan.planHash && plan.validatedPlanHash !== plan.planHash) {
+          plan.validatedCycle = -1
+          plan.validatedHeadSha = null
+          persist(agent, plan)
+          throw new Error(
+            'Kế hoạch Mission đã thay đổi sau lần kiểm định PASS (planHash khác). Không thể đóng Mission thường; hãy chạy mission_validate lại trên kế hoạch hiện tại.',
+          )
+        }
+        if (plan.validatedHeadSha && current.headSha && plan.validatedHeadSha !== current.headSha) {
+          plan.validatedCycle = -1
+          persist(agent, plan)
+          throw new Error(
+            `Mã nguồn đã thay đổi sau lần kiểm định PASS: validatedHeadSha=${String(plan.validatedHeadSha).slice(0, 12)} nhưng HEAD hiện tại=${String(current.headSha).slice(0, 12)} (${current.source}). `
+            + 'PASS cũ không còn hiệu lực; hãy chạy mission_validate lại trên cây đã tích hợp trước khi đóng Mission.',
+          )
+        }
+      }
 
       if (!passed) {
         const roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? 0
@@ -3215,12 +3810,27 @@ export function createController(
 
       const rootCwd = cwdOf(agent)
       const wtRoot = resolveWorktreeRoot(agent)
+      const effectiveHead = await resolveCurrentMissionHead(agent, plan)
       const cleanup = rootCwd && Object.keys(plan.worktrees ?? {}).length > 0
         ? await cleanupMissionWorktrees(rootCwd, plan.worktrees, {
           worktreeRoot: wtRoot,
           protectedPaths: getProtectedPaths(plan),
+          mergedInto: effectiveHead.headSha ?? undefined,
         })
         : { removed: [], kept: [] }
+
+      // P0-1: remove the temporary integration checkout, preserving the branch
+      // ref (and exact handoff command) whenever it is ahead of Lead HEAD.
+      let integrationRetire = null
+      if (plan.integration?.worktreePath || plan.integration?.branch) {
+        const repoNow = await inspectGitRepo(rootCwd)
+        integrationRetire = await retireIntegrationWorktree({
+          repoRoot: plan.integration?.repoRoot ?? repoNow.topLevel ?? rootCwd,
+          integration: plan.integration,
+          worktreeRoot: wtRoot,
+          leadHead: repoNow.head ?? null,
+        }).catch(() => null)
+      }
 
       if (cleanup.kept.length > 0) {
         const keptRecords = cleanup.kept.map(k => ({
@@ -3255,6 +3865,11 @@ export function createController(
       const keptNote = cleanup.kept.length
         ? ` Giữ lại ${cleanup.kept.length} worktree còn thay đổi chưa gộp (${cleanup.kept.map(k => `${k.taskId}: ${k.cwd}`).join('; ')}).`
         : ''
+      const integrationNote = integrationRetire?.aheadOfLead
+        ? ` Integration branch ${integrationRetire.branch} giữ ${String(integrationRetire.branchHead ?? '').slice(0, 12)} và ĐANG ĐI TRƯỚC Lead HEAD; checkout của Lead không bị thay đổi. Để nhận kết quả: \`${integrationRetire.handoffCommand}\` (hoặc \`git merge ${integrationRetire.branch}\`).`
+        : (integrationRetire?.branchKept
+          ? ` Đã dọn integration worktree tạm; nhánh ${integrationRetire.branch} đã nằm trong Lead HEAD.`
+          : '')
       const verdictDesc = sealedWithWarning
         ? `được người dùng chấp nhận đóng kèm cảnh báo kiểm định (sau ${plan.roundsUsed} vòng)`
         : `nghiệm thu đạt chuẩn (${finalVerdict} bởi @${plan.lastValidation.validatorName})`
@@ -3263,7 +3878,7 @@ export function createController(
         validator_verdict: finalVerdict,
         removed_worktrees: cleanup.removed.length,
         kept_worktrees: cleanup.kept.length,
-        message: `Mission "${plan.title || plan.objective}" đã ${verdictDesc} và đóng thành công. Đã dọn ${cleanup.removed.length} worktree tạm.${keptNote} Hãy xuất báo cáo tổng hợp cuối cùng cho người dùng.`,
+        message: `Mission "${plan.title || plan.objective}" đã ${verdictDesc} và đóng thành công. Đã dọn ${cleanup.removed.length} worktree tạm.${keptNote}${integrationNote} Hãy xuất báo cáo tổng hợp cuối cùng cho người dùng.`,
       }
     } finally {
       if (plan) plan.completing = false
@@ -3363,6 +3978,18 @@ export function createController(
         : []),
       ...(plan.lastValidation || roundsUsed > 0 || attemptsRun > 0
         ? [`Kiểm định (${roundsUsed}/${maxRounds} vòng · ${attemptsRun} lượt chạy)${plan.lastValidation ? ` — gần nhất (@${plan.lastValidation.validatorName}): ${plan.lastValidation.verdict}` : ''}`]
+        : []),
+      ...(plan.integration
+        ? [
+          `Integration: ${plan.integration.branch ?? '(chưa có branch)'} @ ${String(plan.integration.headSha ?? '').slice(0, 12) || '—'}`
+            + ` (worktree: ${plan.integration.worktreePath ?? '—'})`,
+          ...(Object.keys(plan.integration.conflicts ?? {}).length > 0
+            ? [`  ⚠️ Conflict: ${Object.entries(plan.integration.conflicts).map(([id, c]) => `${id} [${(c.files ?? []).join(', ') || 'không rõ tệp'}]`).join('; ')}`]
+            : []),
+          ...((plan.tasks ?? []).filter(t => t.integrationStatus === INTEGRATION_TASK_STATUS.outOfScope).length > 0
+            ? [`  ⚠️ Out of scope: ${(plan.tasks ?? []).filter(t => t.integrationStatus === INTEGRATION_TASK_STATUS.outOfScope).map(t => `${t.id} [${(t.scopeViolation?.violatingPaths ?? []).join(', ') || 'không rõ tệp'}]`).join('; ')}`]
+            : []),
+        ]
         : []),
       ...plan.history.slice(-4).map(h =>
         `Kết quả @${h.name}: ${h.reason}${h.text ? '\n' + h.text.slice(0, 600) : ''}`),
@@ -3871,6 +4498,7 @@ export function createController(
     renderPromptContext,
     proposePlan,
     dispatchTasks,
+    integrateTasks,
     runValidator,
     completeMission,
     onGoalChanged,

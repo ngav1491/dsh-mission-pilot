@@ -281,6 +281,43 @@ function normalizeActiveJob(job, now) {
  * Optional per-task Worker route `{ provider, model, reasoningEffort?, priority }`.
  * Older v3 snapshots have no route; `null`/`undefined` stays backward compatible.
  */
+function cloneIntegrationRecord(value) {
+  if (!isPlainObject(value)) return value
+  return {
+    ...value,
+    files: Array.isArray(value.files) ? [...value.files] : [],
+  }
+}
+
+/**
+ * Normalize optional `plan.integration` (P0-1). Legacy v3 snapshots without it
+ * load cleanly as `null`.
+ */
+function normalizeIntegrationState(raw) {
+  if (!isPlainObject(raw)) return null
+  const map = field => (isPlainObject(field)
+    ? Object.fromEntries(Object.entries(field).map(([key, value]) => [key, cloneIntegrationRecord(value)]))
+    : {})
+  return {
+    repoRoot: typeof raw.repoRoot === 'string' ? raw.repoRoot : null,
+    baseHead: typeof raw.baseHead === 'string' ? raw.baseHead : null,
+    branch: typeof raw.branch === 'string' ? raw.branch : null,
+    worktreePath: typeof raw.worktreePath === 'string' ? raw.worktreePath : null,
+    headSha: typeof raw.headSha === 'string' ? raw.headSha : null,
+    integratedTasks: map(raw.integratedTasks),
+    conflicts: map(raw.conflicts),
+    pendingMerge: isPlainObject(raw.pendingMerge)
+      ? {
+        taskId: typeof raw.pendingMerge.taskId === 'string' ? raw.pendingMerge.taskId : null,
+        branch: typeof raw.pendingMerge.branch === 'string' ? raw.pendingMerge.branch : null,
+        taskHead: typeof raw.pendingMerge.taskHead === 'string' ? raw.pendingMerge.taskHead : null,
+        integrationHead: typeof raw.pendingMerge.integrationHead === 'string' ? raw.pendingMerge.integrationHead : null,
+        at: Number.isFinite(raw.pendingMerge.at) ? raw.pendingMerge.at : null,
+      }
+      : null,
+  }
+}
+
 function normalizeTaskRoute(raw) {
   if (raw === undefined || raw === null) return null
   if (!isPlainObject(raw)) {
@@ -609,6 +646,9 @@ export function migrateSnapshot(raw, { now = Date.now } = {}) {
     planVersion: Number.isInteger(current.planVersion) && current.planVersion >= 0 ? current.planVersion : 0,
     pendingReapproval: Boolean(current.pendingReapproval),
     lastValidationDiagnostic: Boolean(current.lastValidationDiagnostic),
+    integration: normalizeIntegrationState(current.integration),
+    validatedHeadSha: typeof current.validatedHeadSha === 'string' ? current.validatedHeadSha : null,
+    validatedPlanHash: typeof current.validatedPlanHash === 'string' ? current.validatedPlanHash : null,
     validationCycle: Number.isInteger(current.validationCycle) ? current.validationCycle : 0,
     validatedCycle: Number.isInteger(current.validatedCycle) ? current.validatedCycle : -1,
     validationAttempts,
@@ -685,6 +725,9 @@ export function serializePlan(plan, { now = Date.now } = {}) {
     planVersion: Number.isInteger(plan.planVersion) && plan.planVersion >= 0 ? plan.planVersion : 0,
     pendingReapproval: Boolean(plan.pendingReapproval),
     lastValidationDiagnostic: Boolean(plan.lastValidationDiagnostic),
+    integration: normalizeIntegrationState(plan.integration),
+    validatedHeadSha: typeof plan.validatedHeadSha === 'string' ? plan.validatedHeadSha : null,
+    validatedPlanHash: typeof plan.validatedPlanHash === 'string' ? plan.validatedPlanHash : null,
     validationCycle: Number.isInteger(plan.validationCycle) ? plan.validationCycle : 0,
     validatedCycle: Number.isInteger(plan.validatedCycle) ? plan.validatedCycle : -1,
     validationAttempts,
@@ -778,6 +821,9 @@ export function hydratePlan(snapshot, { now = Date.now } = {}) {
     planVersion: migrated.planVersion,
     pendingReapproval: migrated.pendingReapproval,
     lastValidationDiagnostic: migrated.lastValidationDiagnostic,
+    integration: migrated.integration ? normalizeIntegrationState(migrated.integration) : null,
+    validatedHeadSha: migrated.validatedHeadSha ?? null,
+    validatedPlanHash: migrated.validatedPlanHash ?? null,
     epoch: 0,
     validationCycle: migrated.validationCycle,
     validatedCycle: migrated.validatedCycle,

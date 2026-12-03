@@ -105,6 +105,7 @@ export const GOAL_MUTATING_TOOLS = Object.freeze(new Set([
 const PLANNING_EXPLICIT_DENY = new Set([
   ...READONLY_DENIED_TOOLS,
   'mission_dispatch',
+  'mission_integrate',
   'mission_validate',
   'mission_complete',
 ])

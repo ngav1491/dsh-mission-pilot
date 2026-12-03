@@ -6,6 +6,7 @@ const { apply, MISSION_PROJECTION_KEY } = await import('../index.js')
 const {
   MISSION_PROPOSE_PLAN,
   MISSION_DISPATCH,
+  MISSION_INTEGRATE,
   MISSION_VALIDATE,
   MISSION_COMPLETE,
   MAX_MISSION_TASKS,
@@ -149,6 +150,7 @@ test('apply registers /mission, orchestration tools, guard, projection, policy o
   assert.deepEqual(h.tools.map(t => t.def.name), [
     MISSION_PROPOSE_PLAN,
     MISSION_DISPATCH,
+    MISSION_INTEGRATE,
     MISSION_VALIDATE,
     MISSION_COMPLETE,
   ])
@@ -170,6 +172,7 @@ test('apply registers /mission, orchestration tools, guard, projection, policy o
   assert.equal(byName.get(MISSION_PROPOSE_PLAN).timeoutMs, undefined)
   assert.equal(byName.get(MISSION_COMPLETE).timeoutMs, undefined)
   assert.equal(byName.get(MISSION_DISPATCH).timeoutMs, 120_000)
+  assert.equal(byName.get(MISSION_INTEGRATE).timeoutMs, 240_000)
   assert.equal(byName.get(MISSION_VALIDATE).timeoutMs, 120_000)
 
   assert.deepEqual(h.configured[0].policy, { auto: false })
@@ -189,7 +192,7 @@ test('Cordis ctx.inject defers optional settings and sessionProjections without 
   apply(h.ctx, config)
 
   assert.equal(h.commands.length, 1)
-  assert.equal(h.tools.length, 4)
+  assert.equal(h.tools.length, 5)
   assert.equal(h.configured.length, 0)
   assert.equal(h.projections.length, 0)
 
@@ -203,7 +206,7 @@ test('Cordis ctx.inject defers optional settings and sessionProjections without 
   assert.deepEqual(h.configured[0].policy, { auto: false })
 })
 
-test('T-03: tools.js presentCall and presentResult render safely for all 4 Mission tools', () => {
+test('T-03: tools.js presentCall and presentResult render safely for all 5 Mission tools', () => {
   assert.equal(MAX_MISSION_TASKS, 16)
   const h = harness()
   apply(h.ctx, config)
@@ -253,6 +256,13 @@ test('T-03: tools.js presentCall and presentResult render safely for all 4 Missi
   assert.match(dispScoped.title, /giới hạn 3/)
   assert.equal(disp.presentResult({}, { isError: false, content: [] }).card, 'generic')
   assert.match(disp.presentResult({}, { isError: true, content: [] }).title, /Lỗi/)
+
+  // mission_integrate
+  const integ = byName.get(MISSION_INTEGRATE)
+  assert.match(integ.presentCall({}).title, /Tích hợp/)
+  assert.match(integ.presentCall({ task_ids: ['t1'] }).title, /t1/)
+  assert.equal(integ.presentResult({}, { isError: false, content: [] }).card, 'generic')
+  assert.match(integ.presentResult({}, { isError: true, content: [] }).title, /Lỗi/)
 
   // mission_validate
   const val = byName.get(MISSION_VALIDATE)

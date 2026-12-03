@@ -268,7 +268,7 @@ test('End-to-end WebUI Mission flow: PlanReviewPanel contract, dynamic limit, re
     assert.equal(h.sentFollowups.length, 1)
     assert.equal(h.sentFollowups[0].source?.kind, 'mission-pilot')
 
-    // Verify prompt assembly admits all 4 Mission tools + policy at tail + full objective in planning.
+    // Verify prompt assembly admits all 5 Mission tools + policy at tail + full objective in planning.
     const stepToolSet = await h.root.tools.resolve({
       agent: h.agent,
       modelSelection: leadRoute,
@@ -278,7 +278,7 @@ test('End-to-end WebUI Mission flow: PlanReviewPanel contract, dynamic limit, re
     stepToolSet.dispose()
     assert.deepEqual(
       assembly.tools.map(t => t.name).sort(),
-      ['mission_complete', 'mission_dispatch', 'mission_propose_plan', 'mission_validate'],
+      ['mission_complete', 'mission_dispatch', 'mission_integrate', 'mission_propose_plan', 'mission_validate'],
     )
     const policySection = assembly.sections.find(s => s.name === 'mission:policy')
     assert.ok(policySection && policySection.text.includes('mission_propose_plan'))

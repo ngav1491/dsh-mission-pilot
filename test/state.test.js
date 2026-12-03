@@ -1060,3 +1060,86 @@ test('P0-3: plan approval binding fields persist durably and legacy v3 snapshots
   assert.equal(sanitized.pendingReapproval, true)
   assert.equal(sanitized.lastValidationDiagnostic, true)
 })
+
+test('P0-1: integration journal and validated head/plan bindings persist; legacy v3 loads without them', () => {
+  const integration = {
+    repoRoot: '/repo',
+    baseHead: 'a'.repeat(40),
+    branch: 'mission/demo/integration',
+    worktreePath: '/worktrees/demo/integration',
+    headSha: 'b'.repeat(40),
+    integratedTasks: {
+      'task-1': {
+        branch: 'mission/demo/task-1',
+        taskHead: 'c'.repeat(40),
+        integratedHead: 'b'.repeat(40),
+        mergedAt: 1_700_000_000_000,
+        files: ['src/a.js'],
+      },
+    },
+    conflicts: {
+      'task-2': {
+        branch: 'mission/demo/task-2',
+        taskHead: 'd'.repeat(40),
+        files: ['src/a.js'],
+        message: 'merge conflict',
+        at: 1_700_000_000_001,
+      },
+    },
+    pendingMerge: null,
+  }
+  const plan = makePlan({
+    integration,
+    validatedHeadSha: 'b'.repeat(40),
+    validatedPlanHash: 'e'.repeat(64),
+    tasks: [
+      makeTask({
+        mode: 'worktree',
+        writeScopes: ['src'],
+        status: 'completed',
+        integrationStatus: 'integrated',
+        integratedHead: 'b'.repeat(40),
+        conflictFiles: [],
+        changedFiles: ['src/a.js'],
+        scopeViolation: null,
+      }),
+    ],
+  })
+  const snapshot = serializePlan(plan, { now: () => 1_700_000_000_000 })
+  assert.deepEqual(snapshot.integration, integration)
+  assert.equal(snapshot.validatedHeadSha, 'b'.repeat(40))
+  assert.equal(snapshot.validatedPlanHash, 'e'.repeat(64))
+  assert.equal(snapshot.tasks[0].integrationStatus, 'integrated')
+  assert.deepEqual(snapshot.tasks[0].changedFiles, ['src/a.js'])
+
+  // Serialized snapshot must not alias live nested integration objects.
+  snapshot.integration.conflicts['task-2'].files.push('mutated')
+  assert.deepEqual(integration.conflicts['task-2'].files, ['src/a.js'])
+
+  const hydrated = hydratePlan(snapshot, { now: () => 1_700_000_000_000 })
+  assert.equal(hydrated.integration.branch, 'mission/demo/integration')
+  assert.equal(hydrated.integration.integratedTasks['task-1'].taskHead, 'c'.repeat(40))
+  assert.deepEqual(hydrated.integration.conflicts['task-2'].files, ['src/a.js', 'mutated'])
+  assert.equal(hydrated.validatedHeadSha, 'b'.repeat(40))
+  assert.equal(hydrated.tasks[0].integrationStatus, 'integrated')
+
+  // Legacy v3 snapshot without integration bindings still loads cleanly.
+  const legacy = serializePlan(makePlan(), { now: () => 1_700_000_000_000 })
+  delete legacy.integration
+  delete legacy.validatedHeadSha
+  delete legacy.validatedPlanHash
+  const legacyHydrated = hydratePlan(legacy, { now: () => 1_700_000_000_000 })
+  assert.ok(legacyHydrated)
+  assert.equal(legacyHydrated.integration, null)
+  assert.equal(legacyHydrated.validatedHeadSha, null)
+  assert.equal(legacyHydrated.validatedPlanHash, null)
+
+  // Malformed integration is sanitized to a safe shape rather than rejecting.
+  const malformed = hydratePlan({
+    ...serializePlan(makePlan(), { now: () => 1_700_000_000_000 }),
+    integration: { branch: 42, integratedTasks: 'nope', conflicts: { bad: 'nope' } },
+  }, { now: () => 1_700_000_000_000 })
+  assert.equal(malformed.integration.branch, null)
+  assert.deepEqual(malformed.integration.integratedTasks, {})
+  assert.deepEqual(malformed.integration.conflicts, { bad: 'nope' })
+})

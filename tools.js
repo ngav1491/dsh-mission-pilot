@@ -9,6 +9,7 @@ export const MAX_MISSION_TASKS = 16
 
 export const MISSION_PROPOSE_PLAN = 'mission_propose_plan'
 export const MISSION_DISPATCH = 'mission_dispatch'
+export const MISSION_INTEGRATE = 'mission_integrate'
 export const MISSION_VALIDATE = 'mission_validate'
 export const MISSION_COMPLETE = 'mission_complete'
 
@@ -32,7 +33,10 @@ Quy trình điều phối bắt buộc trên WebUI:
      * Nếu có task mới vừa mở khóa phụ thuộc (ready) và còn slot trống, gọi \`mission_dispatch\` cho task đó rồi kết thúc lượt.
      * Nếu chưa có task mới cần chạy, hãy kết thúc lượt ngắn gọn để chờ nốt các Worker còn lại hoàn tất; TUYỆT ĐỐI KHÔNG gọi \`mission_validate\` hoặc kết luận sớm khi vẫn còn Worker đang chạy.
    - Khi tất cả task đã hoàn thành (runningJobs = 0):
-     * Nếu có task mode = "worktree" tạo commit/thay đổi, hãy kiểm tra \`git diff\` / test và tích hợp sạch vào nhánh làm việc của Lead trước khi gọi \`mission_validate\` (mặc định hệ thống sẽ chặn kiểm định nếu còn worktree chưa gộp/còn file bẩn, trừ khi bạn chủ động truyền \`allow_unmerged: true\`).
+     * Nếu có task mode = "worktree" tạo commit/thay đổi, hãy gọi \`mission_integrate\` để host tự động merge tuần tự theo thứ tự blocked_by vào mission integration branch/worktree (KHÔNG tự chạy git merge vào checkout của Lead). Kết quả trả về danh sách \`integrated\`, \`already_integrated\`, \`conflicts\` (kèm tệp conflict), \`out_of_scope\` (kèm tệp vi phạm write_scopes) và \`integration_head\`.
+     * Nếu có conflict: nhánh Worker vẫn được giữ nguyên và merge đã được abort; hãy xử lý conflict trong worktree của Worker rồi gọi \`mission_integrate\` lại, hoặc re-plan. KHÔNG gọi \`mission_validate\` khi còn conflict/out_of_scope.
+     * Nếu task vi phạm write_scopes (out_of_scope), task bị giữ ngoài integration và chặn validation; hãy sửa/re-run trong đúng phạm vi hoặc re-plan.
+     * Khi mọi task worktree đã integrated, Validator sẽ tự chạy trên mission integration worktree; mặc định hệ thống chặn kiểm định nếu còn worktree chưa tích hợp hoặc còn file bẩn/unknown ignored, trừ khi bạn chủ động truyền \`allow_unmerged: true\` (chỉ là chẩn đoán, không thể seal thường).
 
 3. CỔNG KIỂM ĐỊNH ĐỘC LẬP (Validator Gate) & CHỐNG XUNG ĐỘT:
    - Khi mọi task đã hoàn thành và runningJobs = 0, BẮT BUỘC gọi \`mission_validate\` kèm \`candidate_report\` (hoặc \`report_path\` trỏ tới tệp .md/.txt/.json/.log nằm trong workspace của Lead; đường dẫn ngoài workspace, symlink và tệp nhạy cảm bị từ chối. Hệ thống tự tạo bản chụp snapshot bất biến cho Validator), rồi kết thúc lượt chờ Validator trả biên bản.
@@ -307,6 +311,116 @@ export function registerMissionTools(toolCtx, control) {
     },
   })
 
+  const integrateTool = defineTool({
+    name: MISSION_INTEGRATE,
+    timeoutMs: 240_000,
+    description: 'Tích hợp (host-side) các nhánh worktree đã hoàn tất vào mission integration branch theo thứ tự blocked_by. Không bao giờ merge vào checkout của Lead; conflict được abort an toàn và trả về danh sách tệp xung đột. Task vi phạm write_scopes bị đánh dấu out_of_scope và giữ ngoài integration.',
+    parameters: {
+      task_ids: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Tùy chọn: chỉ tích hợp các task ID này (theo thứ tự topological). Bỏ trống để tích hợp mọi task worktree đã hoàn tất.',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          integrated: {
+            type: 'array',
+            required: true,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                taskId: { type: 'string', required: true },
+                branch: { type: 'string' },
+                taskHead: { type: 'string' },
+                integrationHead: { type: 'string' },
+                files: { type: 'array', items: { type: 'string' } },
+                fastForward: { type: 'boolean' },
+              },
+            },
+          },
+          already_integrated: {
+            type: 'array',
+            required: true,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                taskId: { type: 'string', required: true },
+                headSha: { type: 'string' },
+              },
+            },
+          },
+          conflicts: {
+            type: 'array',
+            required: true,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                taskId: { type: 'string', required: true },
+                branch: { type: 'string' },
+                files: { type: 'array', items: { type: 'string' } },
+                message: { type: 'string' },
+                aborted: { type: 'boolean' },
+              },
+            },
+          },
+          out_of_scope: {
+            type: 'array',
+            required: true,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                taskId: { type: 'string', required: true },
+                violatingPaths: { type: 'array', items: { type: 'string' } },
+                checkedPaths: { type: 'array', items: { type: 'string' } },
+              },
+            },
+          },
+          skipped: {
+            type: 'array',
+            required: true,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                taskId: { type: 'string', required: true },
+                reason: { type: 'string', required: true },
+              },
+            },
+          },
+          integration_branch: { type: 'string' },
+          integration_head: { type: 'string' },
+          message: { type: 'string', required: true },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.message }],
+    },
+    presentCall: args => {
+      const ids = Array.isArray(args?.task_ids) && args.task_ids.length > 0 ? args.task_ids.join(', ') : null
+      return {
+        card: 'generic',
+        title: ids ? `Tích hợp Worktree: ${ids}` : 'Tích hợp các Worktree đã hoàn tất',
+        kind: 'execute',
+      }
+    },
+    presentResult: (_args, result) => ({
+      card: 'generic',
+      title: result?.isError ? 'Lỗi tích hợp Worktree' : 'Kết quả tích hợp Worktree',
+      content: Array.isArray(result?.content) ? result.content : [],
+    }),
+    async execute(args, exec) {
+      if (!exec.agent) throw new Error('mission_integrate yêu cầu phiên Agent hợp lệ.')
+      return control.integrateTasks(exec.agent, { taskIds: args.task_ids })
+    },
+  })
+
   const validateTool = defineTool({
     name: MISSION_VALIDATE,
     timeoutMs: 120_000,
@@ -418,6 +532,7 @@ export function registerMissionTools(toolCtx, control) {
     disposeContext,
     toolCtx.tools.register(proposePlanTool, { when: whenLead }),
     toolCtx.tools.register(dispatchTool, { when: whenLead }),
+    toolCtx.tools.register(integrateTool, { when: whenLead }),
     toolCtx.tools.register(validateTool, { when: whenLead }),
     toolCtx.tools.register(completeTool, { when: whenLead }),
   ]

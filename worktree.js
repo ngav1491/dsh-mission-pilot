@@ -274,6 +274,72 @@ function safeSlug(input, maxLen = 28) {
   return clean || 'task'
 }
 
+// P0-6: reproducible build/dependency/cache artifacts that `.gitignore` hides.
+// They may be discarded (or ignored) without risking user data.
+export const DISPOSABLE_IGNORED_DIRS = Object.freeze(new Set([
+  'node_modules',
+  '.next',
+  '.nuxt',
+  '.turbo',
+  '.parcel-cache',
+  '.vite',
+  '.cache',
+  'dist',
+  'build',
+  'out',
+  'coverage',
+  '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.ruff_cache',
+  '.venv',
+  'venv',
+  'target',
+  '.gradle',
+]))
+
+export const DISPOSABLE_IGNORED_FILES = Object.freeze(new Set([
+  '.DS_Store',
+]))
+
+export const DISPOSABLE_IGNORED_EXTENSIONS = Object.freeze(new Set([
+  '.pyc',
+  '.pyo',
+]))
+
+/** True when an ignored path is a known disposable build/dependency artifact. */
+export function isDisposableIgnoredPath(inputPath) {
+  if (typeof inputPath !== 'string' || !inputPath) return false
+  const normalized = inputPath.replaceAll('\\', '/').replace(/^(?:\.\/)+/u, '').replace(/\/+$/u, '')
+  if (!normalized) return false
+  const segments = normalized.split('/').filter(Boolean)
+  if (segments.length === 0) return false
+  for (const segment of segments) {
+    if (DISPOSABLE_IGNORED_DIRS.has(segment)) return true
+    if (DISPOSABLE_IGNORED_FILES.has(segment)) return true
+  }
+  const base = segments[segments.length - 1]
+  const dot = base.lastIndexOf('.')
+  if (dot > 0 && DISPOSABLE_IGNORED_EXTENSIONS.has(base.slice(dot).toLowerCase())) return true
+  return false
+}
+
+/**
+ * Split `.gitignore`d paths into disposable build/cache artifacts and unknown
+ * local files that must be preserved (fail closed).
+ * @param {string[]} ignoredFiles
+ */
+export function classifyIgnoredPaths(ignoredFiles) {
+  const disposableIgnored = []
+  const unknownIgnored = []
+  for (const filePath of Array.isArray(ignoredFiles) ? ignoredFiles : []) {
+    if (typeof filePath !== 'string' || !filePath) continue
+    if (isDisposableIgnoredPath(filePath)) disposableIgnored.push(filePath)
+    else unknownIgnored.push(filePath)
+  }
+  return { disposableIgnored, unknownIgnored }
+}
+
 // ---------------------------------------------------------------------------
 // Cross-HMR per-worktree lockfiles stored OUTSIDE the worktree working tree
 // under `<lockRoot>/.locks/<sha256(wtReal)>.lock` so `git status` stays clean.
@@ -622,7 +688,7 @@ export async function validateWorktree(rootCwd, candidate) {
  * @param {string} rootCwd Lead working directory
  * @param {{ worktreeRoot: string, sessionId?: string, missionId: string, taskId: string }} options
  */
-export async function ensureTaskWorktree(rootCwd, { worktreeRoot, sessionId = '', missionId, taskId } = {}) {
+export async function ensureTaskWorktree(rootCwd, { worktreeRoot, sessionId = '', missionId, taskId, baseRef = null } = {}) {
   await checkGitVersion()
 
   const repo = await inspectGitRepo(rootCwd)
@@ -637,6 +703,9 @@ export async function ensureTaskWorktree(rootCwd, { worktreeRoot, sessionId = ''
   if (!repo.head) {
     throw new Error(`Repository Git tại "${repo.topLevel}" chưa có commit khởi tạo (HEAD) nên chưa thể tách worktree.`)
   }
+  // Lineage: dependent worktrees branch from the integrated mission HEAD so they
+  // inherit every prerequisite commit instead of a stale Lead HEAD.
+  const startPoint = isValidGitSha(baseRef) ? baseRef.trim() : repo.head
   if (typeof worktreeRoot !== 'string' || !isAbsolute(worktreeRoot) || /[\x00-\x1f]/.test(worktreeRoot)) {
     throw new Error('Thư mục gốc lưu trữ worktree của Mission phải là đường dẫn tuyệt đối, không chứa ký tự điều khiển.')
   }
@@ -712,7 +781,10 @@ export async function ensureTaskWorktree(rootCwd, { worktreeRoot, sessionId = ''
           `Thư mục con "${repo.subPath}" không tồn tại trong HEAD của worktree "${existing}" (có thể là thư mục chưa được commit vào Git). Hãy commit thư mục này hoặc mở Lead tại gốc repository "${repo.topLevel}".`,
         )
       }
-      return { worktreeTop: existing, cwd, branch, baseHead: repo.head, reused: true }
+      // Derive the task's real fork point so commits already integrated before a
+      // retry are not re-attributed to this task's scope check.
+      const reusedBase = await gitRaw(existing, ['merge-base', startPoint, 'HEAD']).catch(() => startPoint)
+      return { worktreeTop: existing, cwd, branch, baseHead: isValidGitSha(reusedBase) ? reusedBase.trim() : startPoint, reused: true }
     } catch (error) {
       // Only fall through to fresh creation if the directory disappeared concurrently (ENOENT).
       // Rethrow locked, detached HEAD, timeout, ENOBUFS, symlink, or subPath errors immediately.
@@ -740,7 +812,7 @@ export async function ensureTaskWorktree(rootCwd, { worktreeRoot, sessionId = ''
     if (branchExists) continue
 
     try {
-      await git(repo.topLevel, 'worktree', 'add', '-q', '-b', branch, candidateDir, repo.head)
+      await git(repo.topLevel, 'worktree', 'add', '-q', '-b', branch, candidateDir, startPoint)
       created = true
       break
     } catch (error) {
@@ -774,7 +846,7 @@ export async function ensureTaskWorktree(rootCwd, { worktreeRoot, sessionId = ''
     )
   }
 
-  return { worktreeTop: verifiedTop, cwd, branch, baseHead: repo.head, reused: false }
+  return { worktreeTop: verifiedTop, cwd, branch, baseHead: startPoint, reused: false }
 }
 
 /**
@@ -791,19 +863,25 @@ export async function summarizeWorktreeState(worktreeTop, baseHead) {
       head = null
     }
     const branch = await gitRaw(worktreeTop, ['symbolic-ref', '--short', '-q', 'HEAD']).catch(() => null)
-    const statusRaw = await gitRaw(worktreeTop, ['status', '--porcelain', '--ignored=matching'])
+    const statusRaw = await gitRaw(worktreeTop, ['status', '--porcelain=v1', '-z', '--ignored=matching'])
     const dirtyFiles = []
     const ignoredFiles = []
-    for (const rawLine of statusRaw.split(/\r?\n/)) {
-      if (!rawLine) continue
-      if (rawLine.startsWith('!! ')) {
-        const ignoredPath = rawLine.slice(3).trim()
-        if (ignoredPath) ignoredFiles.push(ignoredPath)
-      } else {
-        const trimmed = rawLine.trim()
-        if (trimmed) dirtyFiles.push(trimmed)
+    const tokens = statusRaw.split('\0')
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i]
+      if (!token) continue
+      const code = token.slice(0, 2)
+      const entryPath = token.slice(3)
+      if (code === '!!') {
+        if (entryPath) ignoredFiles.push(entryPath)
+        continue
       }
+      const trimmed = token.trim()
+      if (trimmed) dirtyFiles.push(trimmed)
+      // Rename/copy records carry the original path as the next NUL token.
+      if (/^[RC]/u.test(code)) i++
     }
+    const { disposableIgnored, unknownIgnored } = classifyIgnoredPaths(ignoredFiles)
     let commits = []
     if (baseHead && head && baseHead !== head) {
       const logRaw = await gitRaw(worktreeTop, ['log', '--oneline', `${baseHead}..HEAD`]).catch(() => '')
@@ -816,6 +894,8 @@ export async function summarizeWorktreeState(worktreeTop, baseHead) {
       commits,
       dirtyFiles,
       ignoredFiles,
+      disposableIgnored,
+      unknownIgnored,
     }
   } catch {
     return null
@@ -932,8 +1012,9 @@ export async function inspectUnmergedWorktrees(rootCwd, worktrees = {}) {
     if (state.dirtyFiles.length > 0) {
       reasons.push(`còn ${state.dirtyFiles.length} tệp chưa commit`)
     }
-    if (state.ignoredFiles.length > 0) {
-      reasons.push(`còn ${state.ignoredFiles.length} tệp bị .gitignore`)
+    const unknownIgnored = state.unknownIgnored ?? state.ignoredFiles ?? []
+    if (unknownIgnored.length > 0) {
+      reasons.push(`còn ${unknownIgnored.length} tệp bị .gitignore không xác định (cần giữ lại)`)
     }
 
     if (reasons.length > 0) {
@@ -944,7 +1025,9 @@ export async function inspectUnmergedWorktrees(rootCwd, worktrees = {}) {
         worktreePath: wtPath,
         reason: reasons.join('; '),
         dirtyCount: state.dirtyFiles.length,
-        ignoredCount: state.ignoredFiles.length,
+        ignoredCount: unknownIgnored.length,
+        disposableIgnoredCount: state.disposableIgnored?.length ?? 0,
+        unknownIgnoredCount: unknownIgnored.length,
       })
     }
   }
@@ -970,12 +1053,13 @@ async function buildNormalizedPathSet(paths) {
 /**
  * Safely remove temporary Mission worktrees that are strictly inside `worktreeRoot`,
  * registered in `git worktree list --porcelain -z`, unlocked, unprotected, have NO
- * uncommitted files, NO `.gitignore`d files, and NO unmerged commits relative to
- * the Lead repository `HEAD`. Fail-closed on every error so zero data is ever lost.
+ * uncommitted files, NO unknown `.gitignore`d files (disposable build caches are
+ * allowed), and NO unmerged commits relative to `mergedInto` (defaults to the Lead
+ * repository `HEAD`). Fail-closed on every error so zero data is ever lost.
  *
  * @param {string} rootCwd
  * @param {Record<string, { worktreeTop?: string, cwd?: string, branch?: string, baseHead?: string }>} [worktrees]
- * @param {{ worktreeRoot?: string, protectedPaths?: Iterable<string> } | string} [options]
+ * @param {{ worktreeRoot?: string, protectedPaths?: Iterable<string>, mergedInto?: string } | string} [options]
  */
 export async function cleanupMissionWorktrees(rootCwd, worktrees = {}, options = {}) {
   const removed = []
@@ -1133,20 +1217,23 @@ export async function cleanupMissionWorktrees(rootCwd, worktrees = {}, options =
       kept.push({ taskId, cwd: wtPath, branch: state.branch, reason: `còn ${state.dirtyFiles.length} tệp chưa commit` })
       continue
     }
-    if (state.ignoredFiles.length > 0) {
+    const unknownIgnored = state.unknownIgnored ?? state.ignoredFiles ?? []
+    if (unknownIgnored.length > 0) {
       kept.push({
         taskId,
         cwd: wtPath,
         branch: state.branch,
-        reason: `còn ${state.ignoredFiles.length} tệp bị .gitignore (giữ lại để tránh mất dữ liệu cục bộ)`,
+        reason: `còn ${unknownIgnored.length} tệp bị .gitignore không xác định (giữ lại để tránh mất dữ liệu cục bộ)`,
       })
       continue
     }
 
-    // Fail-closed: default false; only true when both SHAs are valid and merged into Lead HEAD.
-    const mergedIntoLead = await isHeadMergedIntoLead(repo.topLevel, state.head, repo.head)
+    // Fail-closed: default false; only true when both SHAs are valid and merged
+    // into the integration HEAD (or Lead HEAD when no integration exists).
+    const targetHead = isValidGitSha(opts.mergedInto) ? opts.mergedInto.trim() : repo.head
+    const mergedIntoLead = await isHeadMergedIntoLead(repo.topLevel, state.head, targetHead)
     if (!mergedIntoLead) {
-      const reason = (!isValidGitSha(state.head) || !isValidGitSha(repo.head))
+      const reason = (!isValidGitSha(state.head) || !isValidGitSha(targetHead))
         ? 'không xác định được HEAD hợp lệ để xác minh đã gộp vào nhánh chính'
         : 'còn commit trên nhánh task chưa gộp vào nhánh chính'
       kept.push({ taskId, cwd: wtPath, branch: state.branch, reason })

@@ -156,6 +156,49 @@ test('cleanup preserves worktrees containing .gitignore-d files', async () => {
   } finally { rmSync(base, { recursive: true, force: true }) }
 })
 
+test('P0-6: disposable ignored build caches never block validation/cleanup while unknown ignored files do', async () => {
+  const { base, main } = repo()
+  const wtRoot = join(base, 'managed-worktrees')
+  try {
+    writeFileSync(join(main, '.gitignore'), 'node_modules/\ncoverage/\ndist/\n*.local\n')
+    execFileSync('git', ['-C', main, 'add', '.gitignore'], { stdio: 'pipe' })
+    execFileSync('git', ['-C', main, 'commit', '-qm', 'ignore artifacts'], { stdio: 'pipe' })
+
+    const cached = await ensureTaskWorktree(main, { worktreeRoot: wtRoot, missionId: 'm-cache', taskId: 't-cache' })
+    mkdirSync(join(cached.cwd, 'node_modules/pkg'), { recursive: true })
+    mkdirSync(join(cached.cwd, 'coverage'), { recursive: true })
+    writeFileSync(join(cached.cwd, 'node_modules/pkg/index.js'), 'x\n')
+    writeFileSync(join(cached.cwd, 'coverage/lcov.info'), 'x\n')
+
+    const state = await summarizeWorktreeState(cached.cwd, cached.baseHead)
+    assert.deepEqual(state.dirtyFiles, [])
+    assert.deepEqual(state.unknownIgnored, [])
+    assert.ok(state.disposableIgnored.includes('node_modules/'))
+    assert.ok(state.disposableIgnored.includes('coverage/'))
+
+    // Disposable ignored files alone do not mark the worktree unmerged.
+    const check = await inspectUnmergedWorktrees(main, { cached })
+    assert.equal(check.ok, true)
+
+    // Cleanup removes a worktree whose only ignored entries are disposable caches.
+    const cleanup = await cleanupMissionWorktrees(main, { cached }, { worktreeRoot: wtRoot })
+    assert.equal(cleanup.removed.length, 1)
+    assert.equal(existsSync(cached.cwd), false)
+
+    // An unknown ignored local file still blocks cleanup (fail closed).
+    const local = await ensureTaskWorktree(main, { worktreeRoot: wtRoot, missionId: 'm-cache', taskId: 't-local' })
+    writeFileSync(join(local.cwd, 'notes.local'), 'private data\n')
+    const localState = await summarizeWorktreeState(local.cwd, local.baseHead)
+    assert.deepEqual(localState.unknownIgnored, ['notes.local'])
+    const keptCheck = await cleanupMissionWorktrees(main, { local }, { worktreeRoot: wtRoot })
+    assert.equal(keptCheck.removed.length, 0)
+    assert.equal(keptCheck.kept.length, 1)
+    assert.match(keptCheck.kept[0].reason, /\.gitignore/)
+    assert.match(keptCheck.kept[0].reason, /không xác định/)
+    assert.equal(existsSync(local.cwd), true)
+  } finally { rmSync(base, { recursive: true, force: true }) }
+})
+
 test('cleanup refuses external worktrees outside worktreeRoot, omitted worktreeRoot, unlisted dirs and protectedPaths', async () => {
   const { base, main, git } = repo()
   const wtRoot = join(base, 'managed-worktrees')
