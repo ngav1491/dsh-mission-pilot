@@ -53,9 +53,26 @@
 ## WebUI Surfaces
 
 - **Composer Dock (`MissionDock`)**: compact live strip above the input box showing current phase, task progress (`done/total`), running Workers vs `maxWorkers`, validation rounds (`used/max`), and one-click **Pause / Resume**, **Rescue**, and **Board** actions.
-- **Mission Board (Right Sidebar & Session Header)**: live task list (ID, status, mode, assigned `@worker`, Git branch), milestone progress, validation-contract assertion status/evidence, separate Scrutiny & User Testing verdict pills, last Validator verdict & summary, and kept-worktree notices.
+- **Mission Board (Right Sidebar & Session Header)**: live tasks with mode, assigned model (full route tooltip), `@worker`, branch, integration status (`integrated` / `conflict (N files)` / `out_of_scope (N files)`), short commit SHA and formatted duration; milestone pills with status + task counts and dual Scrutiny/User Testing verdicts; **validation history** rows (round/attempt, kind, route, verdict, short head SHA, duration); **assertion evidence** with `PASS`/`FAIL`/`BLOCKED`/`PENDING` badges and evidence text; last Validator verdict & summary; kept-worktree notices. Host-reported usage is shown only when present.
 - **Session Sidebar Badge**: compact status dot on left-sidebar sessions with an active or paused Mission.
-- **`/mission` Command Palette**: typing bare `/mission` opens a searchable action menu (`status`, `models`, `board`, `worktrees`, `pause`, `resume`, `rescue`, and `clear` with built-in confirmation).
+- **`/mission` Command Palette**: typing bare `/mission` opens a searchable action menu (`status`, `models`, `board`, `history`, `worktrees`, `pause`, `resume`, `rescue`, and `clear` with built-in confirmation).
+
+## Module architecture (`P1-5`)
+
+`index.js` is a clean Cordis entry (`apply`, `inject`, `Config`, session projection definition, re-exports) and stays well under 800 lines. Implementation modules:
+
+| Module | Responsibility |
+|---|---|
+| `controller.js` | Controller factory, per-session state maps, atomic persistence, job lifecycle/deadlines, integration/lineage, seal, module wiring |
+| `plan-review.js` | Plan validation, plan-review markdown/card, bounded `ask()` + `reviewTimeoutMs` + `inFlightReview` self-heal, durable approval, Teams sync, Goal re-approval |
+| `projection.js` | WebUI wire view (task timing/commit/integration metadata, milestones, contracts, validation history), Goal UI and Agent Teams sync |
+| `commands.js` | `/mission` parse/handlers including history and resume-by-id |
+| `worker-runner.js` | Worker Pool dispatch/failover, isolated worktrees, lineage, deadlines, settlement |
+| `validation.js` | Validator modes/kinds, strict verdict parsing, assertion contract, Scrutiny → User Testing chain with `validatingStarting` held across the handoff |
+| `history.js` | Atomic bounded `missions-index.json` receipts and lookup helpers |
+| `contract.js`, `artifacts.js`, `guard.js`, `integration.js`, `worktree.js`, `state.js`, `models.js`, `pool.js`, `dispatch.js`, `tools.js`, `util.js` | Milestones/assertions, artifacts, guards, Git integration, state, routing/pool, schemas, shared helpers |
+
+Every production `.js` module is registered in `package.json` `files`/`exports`.
 
 ## `/mission` Commands
 
@@ -66,6 +83,9 @@
 | `/mission` / `/mission status` | Show live phase, task progress, active Workers/Validators, validation rounds, and role routes |
 | `/mission models` | Inspect `lead`, `worker`, `validator` routes, runtime settings, and live LLM preflight checks |
 | `/mission board` | Show the Agent Teams Shared Tasks board |
+| `/mission history [limit]` | List recent missions from `missions-index.json` (default 20, max 100): short id, title/objective, phase, milestone/task counts, last verdict, integration branch, update time |
+| `/mission resume` | Resume dispatching on a paused Mission in the current session |
+| `/mission resume <missionId>` | Restore a paused/executing/planning/validating mission from history into this session: in-progress tasks reset to pending, stale worker names cleared, worktrees/integration/artifacts preserved. A completed mission prints its historical summary without mutation. Refuses if the current session already has an open Mission (clear it or resume in its original session) |
 | `/mission worktrees` | Inspect managed Git worktrees, branches, and any worktrees preserved with unmerged changes |
 | `/mission pause` / `/mission resume` | Pause or resume dispatching new Workers/Validators |
 | `/mission rescue` | Recover a Mission stuck in an unconfirmed stopping or orphaned state |
@@ -105,6 +125,7 @@ Model dropdowns are populated live from `remote.session.modelCatalog()` and stay
 ## Storage, Persistence & Requirements
 
 - **Storage path (`DSH_HOME`)**: Session state is persisted under `$DSH_HOME/storages/mission-pilot/sessions/` (default `~/.dsh/storages/mission-pilot/sessions/`) and managed Git worktrees under `$DSH_HOME/storages/mission-pilot/worktrees/`. Active Mission state survives plugin HMR reloads when editing settings mid-mission.
+- **Mission history index (`P1-6`)**: `$DSH_HOME/storages/mission-pilot/missions-index.json` stores the latest 100 lightweight receipts (`missionId`, `sessionId`, title/objective, phase, timestamps, milestone/task counts, integration branch/head, last verdict, attempts/rounds, final summary). Updates are non-blocking on create/approve/pause/resume/validation/complete/clear; writes are atomic (`temp + rename`, `0o600`), and completed/cleared entries remain as receipts. `/mission history` and `/mission resume <id>` read this index, then hydrate the original session snapshot.
 - **Mission directory (`P1-3`)**: each session keeps `sessions/<sanitized-session>/mission/` with `plan.md` (approved plan, milestones, tasks, dependencies, scopes, `planHash`, `approvedAt`), `validation-contract.md` (assertions, verifiers, hints, latest status/evidence), `tasks.json` (live task/milestone/route/commit/integration summary), `knowledge.md` (durable Lead/Scrutiny notes, 64 KB cap, oldest dropped) and `reports/` (mirrored immutable candidate/validator snapshots). The directory is `0o700`; files are written atomically with `0o600`. Worker/Scrutiny/User Testing guard allowlists include this directory so prompts can point at artifacts instead of duplicating the plan inline. It is removed by `/mission clear` and TTL GC together with session state.
 - **Git ≥ 2.36 requirement**: Tasks using `mode: "worktree"` require **Git ≥ 2.36** and a Git repository with at least one HEAD commit. Pure analysis/review tasks using `mode: "readonly"` do not require Git.
 - **Host-side `git` execution**: Worktree provisioning, inspection, and cleanup invoke `git` directly on the **DSH Host** process (outside child subagent sandboxes) using strict path containment checks.

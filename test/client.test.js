@@ -1130,9 +1130,30 @@ test('WebUI slots, MissionDock, MissionBoardTab, commandUi.decorate, session bad
     roundsUsed: 1,
     attemptsRun: 1,
     maxValidationRounds: 3,
-    lastValidation: { validatorName: 'mv-check-1', verdict: 'RETRY', summary: 'Missing edge test' },
+    lastValidation: { validatorName: 'mv-check-1', verdict: 'RETRY', summary: 'Missing edge test', milestoneId: 'M1' },
+    milestones: [{
+      id: 'M1', title: 'Core refactor', status: 'active', total: 2, completed: 1,
+      scrutiny: { verdict: 'PASS' }, userTesting: { verdict: 'RETRY' },
+    }],
+    validationContract: [{
+      id: 'A1', description: 'Login rejects expired token', milestoneId: 'M1', verifier: 'both',
+      required: true, status: 'fail', evidence: 'Observed 200 instead of 401',
+    }],
+    validationHistory: [{
+      kind: 'scrutiny', verdict: 'PASS', round: 1, attempt: 1, headSha: 'abcdef1234567890',
+      durationMs: 42_000, route: 'dsh-opencode-go / deepseek-v4.1-flash',
+    }],
+    scrutinyValidation: { verdict: 'PASS' },
+    userTestingValidation: { verdict: 'RETRY' },
+    integration: { branch: 'mission/m-42', headSha: 'abcdef1234567890' },
     tasks: [
-      { id: 't1', subject: 'Audit middleware', status: 'completed', mode: 'readonly', workerName: 'mw-t1-a', branch: null },
+      {
+        id: 't1', subject: 'Audit middleware', status: 'completed', mode: 'readonly', workerName: 'mw-t1-a', branch: null,
+        route: { provider: 'dsh-opencode-go', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' },
+        integrationStatus: 'integrated', integratedHead: 'abcdef1234567890',
+        gitSummary: { head: 'abcdef1234567890', branch: 'mission/m-42/t1', commits: 2, dirtyFiles: 0 },
+        startedAt: 1_000, finishedAt: 43_000, durationMs: 42_000,
+      },
       { id: 't2', subject: 'Patch token parser', status: 'in_progress', mode: 'worktree', workerName: 'mw-t2-b', branch: 'mission/m-42/t2' },
     ],
     keptWorktreesCount: 1,
@@ -1224,6 +1245,22 @@ test('WebUI slots, MissionDock, MissionBoardTab, commandUi.decorate, session bad
   assert.ok(boardText.includes('mission/m-42/t2'))
   assert.ok(boardText.includes('RETRY'))
   assert.ok(boardText.includes('Missing edge test'))
+  // P1-7 observability: milestone pills, dual validator badges, history rows,
+  // assertion evidence breakdown, and task integration/commit/duration badges.
+  assert.ok(boardText.includes('M1 — Core refactor'))
+  assert.ok(boardText.includes('1/2 tasks'))
+  assert.ok(boardText.includes('Scrutiny: PASS'))
+  assert.ok(boardText.includes('User Testing: RETRY'))
+  assert.ok(boardText.includes('Validation history (1)'))
+  assert.ok(boardText.includes('round 1 · attempt 1'))
+  assert.ok(boardText.includes('abcdef12'))
+  assert.ok(boardText.includes('42s'))
+  assert.ok(boardText.includes('A1 — Login rejects expired token'))
+  assert.ok(boardText.includes('FAIL'))
+  assert.ok(boardText.includes('Observed 200 instead of 401'))
+  assert.ok(boardText.includes('integrated'))
+  assert.ok(boardText.includes('commit abcdef12'))
+  assert.ok(boardText.includes('deepseek-v4.1-flash'))
   boardView.unmount()
 
   const titleSlot = registeredSlots.get('sidebar.right.pane.tab.title')
@@ -1245,7 +1282,7 @@ test('WebUI slots, MissionDock, MissionBoardTab, commandUi.decorate, session bad
   // Verify /mission commandUi.decorate options, confirmation on clear, and onSelect execution.
   assert.ok(decoratedCommand && decoratedCommand.name === 'mission')
   const opts = await decoratedCommand.ui.options({ sessionId: 'sess-1' }, new AbortController().signal)
-  assert.deepEqual(plain(opts.map(o => o.id)), ['status', 'models', 'board', 'worktrees', 'pause', 'resume', 'rescue', 'clear'])
+  assert.deepEqual(plain(opts.map(o => o.id)), ['status', 'models', 'board', 'history', 'worktrees', 'pause', 'resume', 'rescue', 'clear'])
   const clearOpt = opts.find(o => o.id === 'clear')
   assert.ok(clearOpt.confirmation && clearOpt.confirmation.title && clearOpt.confirmation.confirmLabel)
   await decoratedCommand.ui.onSelect(opts.find(o => o.id === 'rescue'), { sessionId: 'sess-1' })

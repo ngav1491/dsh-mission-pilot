@@ -1,0 +1,573 @@
+// Plan review card: proposal validation, bounded review wait, durable approval,
+// Agent Teams board sync, and Goal re-approval handling.
+import {
+  DEFAULT_MILESTONE_ID,
+  computePlanHash,
+  normalizePlanContract,
+  syncMilestoneStatuses,
+} from './contract.js'
+import { inspectGitRepo } from './worktree.js'
+import { formatRoute, resolveDisplayNames, validateLiveConfig } from './models.js'
+import { MAX_DISPATCH_PROMPT_CHARS } from './dispatch.js'
+import {
+  clipText,
+  escapeMarkdownCell,
+  poolDistributionLabel,
+} from './util.js'
+
+const APPROVE_LABEL = 'Duyệt & Chạy Mission'
+const REVISE_LABEL = 'Chỉnh sửa kế hoạch'
+const REVIEW_QUESTION_ID = 'mission-plan-review'
+// Extra slack on top of `reviewTimeoutMs` before a still-set `inFlightReview`
+// flag is treated as orphaned (the wait itself is aborted at the timeout).
+const REVIEW_STALE_GRACE_MS = 60_000
+export const DEFAULT_REVIEW_TIMEOUT_MS = 1_800_000
+
+export function buildPlanReviewMarkdown({ title, objective, summary, tasks, milestones = [], validationContract = [], live, displayNames }) {
+  const initialReady = tasks.filter(t => t.blockedBy.length === 0).length
+  const firstWave = Math.min(initialReady, live.maxWorkers)
+  const lines = [
+    `# ${title}`,
+    '',
+    `**Mục tiêu:** ${objective}`,
+    '',
+    '### Cấu hình thực thi Mission',
+    `- **Lead:** \`${formatRoute(live.lead, displayNames)}\``,
+    ...(live.workerPoolConfigured
+      ? [
+        `- **Worker Pool:** chế độ \`${live.workerPoolMode}\` — tối đa ${live.maxWorkers} worker song song`,
+        ...live.workerPool.map(tier =>
+          `  - #${tier.priority} \`${formatRoute(tier, displayNames)}\` — weight ${tier.weight}`),
+        ...(live.workerPoolWarnings ?? []).map(w => `  - ⚠️ #${w.priority} \`${w.route}\` không khả dụng: ${w.error}`),
+        `- **Phân bổ dự kiến (${firstWave} worker):** ${poolDistributionLabel(live.workerPool, firstWave, live.workerPoolMode)}`,
+      ]
+      : [
+        `- **Worker:** \`${formatRoute(live.worker, displayNames)}\` *(tối đa ${live.maxWorkers} worker song song)*`,
+        `- **Dự kiến chạy đợt đầu:** ${firstWave} / trần tối đa ${live.maxWorkers} worker`,
+      ]),
+    `- **Validator:** \`${formatRoute(live.validator, displayNames)}\` *(kiểm định độc lập)*`,
+    `- **Chế độ kiểm định:** \`${live.validatorMode ?? 'dual'}\``
+      + (live.validatorMode === 'single'
+        ? ' *(chỉ Scrutiny)*'
+        : ` — Scrutiny: \`${formatRoute(live.scrutinyValidator ?? live.validator, displayNames)}\`; User Testing: \`${formatRoute(live.userTestingValidator ?? live.validator, displayNames)}\``),
+    ...(live.validatorSameAsWorker
+      ? ['- ⚠️ Validator đang dùng cùng model với một bậc Worker Pool; nên đổi để giảm thiên lệch tự đánh giá.']
+      : []),
+    '',
+    '### Tóm tắt khảo sát & chiến lược',
+    summary,
+    '',
+  ]
+  if (milestones.length > 0 && !(milestones.length === 1 && milestones[0].id === DEFAULT_MILESTONE_ID)) {
+    lines.push('### Milestones', '| ID | Tiêu đề | Mô tả |', '|---|---|---|')
+    for (const milestone of milestones) {
+      lines.push(`| \`${escapeMarkdownCell(milestone.id)}\` | ${escapeMarkdownCell(milestone.title)} | ${escapeMarkdownCell(milestone.description ?? '')} |`)
+    }
+    lines.push('')
+  }
+  if (validationContract.length > 0) {
+    lines.push('### Validation Contract (assertions)', '| ID | Milestone | Verifier | Bắt buộc | Hành vi |', '|---|---|---|---|---|')
+    for (const assertion of validationContract) {
+      lines.push(
+        `| \`${escapeMarkdownCell(assertion.id)}\` | \`${escapeMarkdownCell(assertion.milestoneId)}\` | ${assertion.verifier} | `
+        + `${assertion.required !== false ? 'có' : 'không'} | ${escapeMarkdownCell(assertion.description)} |`,
+      )
+    }
+    lines.push('')
+  }
+  lines.push(
+    '### Danh sách gói công việc (Tasks)',
+    '| ID | Milestone | Công việc | Chế độ | Phụ thuộc | Phạm vi sửa file |',
+    '|---|---|---|---|---|---|',
+  )
+  for (const t of tasks) {
+    const modeLabel = t.mode === 'readonly' ? 'Chỉ đọc (`readonly`)' : 'Git Worktree (`worktree`)'
+    const deps = t.blockedBy.length ? t.blockedBy.map(d => `\`${escapeMarkdownCell(d)}\``).join(', ') : '—'
+    const scopes = t.writeScopes.length ? t.writeScopes.map(s => `\`${escapeMarkdownCell(s)}\``).join(', ') : '—'
+    lines.push(`| \`${escapeMarkdownCell(t.id)}\` | \`${escapeMarkdownCell(t.milestoneId ?? DEFAULT_MILESTONE_ID)}\` | ${escapeMarkdownCell(t.subject)} | ${modeLabel} | ${deps} | ${scopes} |`)
+  }
+  lines.push('', '### Chi tiết tiêu chí nghiệm thu từng Task')
+  for (const t of tasks) {
+    lines.push(`#### \`${t.id}\` — ${t.subject}`, t.description, '')
+  }
+  return lines.join('\n')
+}
+
+export function buildWorkerPrompt(plan, task, wtInfo, retryNotes) {
+  const modeGuidance = task.mode === 'readonly'
+    ? [
+      'CHẾ ĐỘ CHỈ ĐỌC (READ-ONLY WORKER):',
+      '- Chỉ đọc mã nguồn, tài liệu, cấu hình hoặc chạy lệnh kiểm tra không làm thay đổi tệp của dự án.',
+      '- TUYỆT ĐỐI KHÔNG tạo, sửa hoặc xóa tệp dự án (hệ thống chặn tự động các công cụ sửa tệp).',
+      '- Mọi nhận định phải kèm dẫn chứng cụ thể (đường dẫn tệp, dòng mã, kết quả kiểm tra thực tế).',
+    ].join('\n')
+    : [
+      'CHẾ ĐỘ WORKTREE CÔ LẬP (ISOLATED GIT WORKTREE WORKER):',
+      `- Bạn đang làm việc trên worktree cô lập tại "${wtInfo?.cwd}" (nhánh Git: "${wtInfo?.branch}").`,
+      `- Phạm vi tệp được giao sửa đổi: ${task.writeScopes.length ? task.writeScopes.join(', ') : 'theo yêu cầu của task'}.`,
+      '- Chỉ thực hiện đúng phạm vi của task này; không sửa lan sang phần việc của task khác, không merge sang nhánh chính.',
+      '- Sau khi hoàn tất và chạy kiểm thử liên quan, hãy commit gọn gàng trên nhánh hiện tại (nếu có sửa tệp) và báo cáo rõ commit SHA, danh sách tệp đã đổi, kết quả kiểm thử và rủi ro còn lại.',
+    ].join('\n')
+
+  const prompt = [
+    `Bạn là Mission Worker thực hiện task "${task.id}" — ${task.subject}.`,
+    'Không gọi subagent con, không đổi cấu hình hệ thống DSH.',
+    'KHÔNG gửi tin nhắn tiến độ giữa chừng cho Lead (không dùng send_message để báo trạng thái tạm); chỉ trả một báo cáo kết quả hoàn chỉnh duy nhất khi kết thúc lượt.',
+    '',
+    modeGuidance,
+    '',
+    'Bối cảnh mục tiêu chung của Mission (chỉ để hiểu ngữ cảnh, không tự mở rộng phạm vi):',
+    clipText(plan.objective, 6_000),
+    '',
+    `Nhiệm vụ được giao (${task.id} — ${task.subject}):`,
+    clipText(task.description, 12_000),
+    ...(retryNotes ? ['', 'Yêu cầu bổ sung / chỉnh sửa từ lần kiểm định trước:', clipText(String(retryNotes).trim(), 8_000)] : []),
+  ].join('\n')
+  return prompt.length <= MAX_DISPATCH_PROMPT_CHARS ? prompt : clipText(prompt, MAX_DISPATCH_PROMPT_CHARS)
+}
+
+export function buildValidatorPrompt(
+  plan,
+  { inlineReport = '', snapshotPath = null, sourceReportPath = '', fileExcerpt = '', unmergedWorktrees = [], integration = null },
+  focusAreas,
+) {
+  const MAX_TASK_DESC_CHARS = 1_200
+  const MAX_TASKS_BLOCK_CHARS = 14_000
+  const taskEntries = (plan.tasks ?? []).map(t => {
+    const gitLine = t.gitSummary?.branch
+      ? ` | branch: ${t.gitSummary.branch}${t.gitSummary.commits?.length ? ` (${t.gitSummary.commits.length} commit)` : ''}`
+      : ''
+    return `- [${t.id}] (${t.mode}${gitLine}) ${t.subject}\n  Tiêu chí: ${clipText(t.description, MAX_TASK_DESC_CHARS)}`
+  })
+  let taskLines = taskEntries.join('\n')
+  if (taskLines.length > MAX_TASKS_BLOCK_CHARS) {
+    taskLines = `${taskLines.slice(0, MAX_TASKS_BLOCK_CHARS - 80)}\n… (đã rút gọn danh sách tiêu chí để giữ trong giới hạn prompt)`
+  }
+
+  const focusBlock = Array.isArray(focusAreas) && focusAreas.length > 0
+    ? ['', 'Các trọng tâm cần kiểm tra kỹ:', ...focusAreas.slice(0, 20).map(item => `- ${clipText(String(item ?? '').trim(), 600)}`)].join('\n')
+    : ''
+
+  // Never fall back to mutable sourceReportPath (BUG-P0-02): only cite the immutable snapshot.
+  const snapshotBlock = snapshotPath
+    ? [
+      '',
+      `BẢN CHỤP BÁO CÁO ỨNG VIÊN BẤT BIẾN (FROZEN SNAPSHOT): ${snapshotPath}`,
+      ...(sourceReportPath && sourceReportPath !== snapshotPath
+        ? [`(Bản chụp cố định tạo từ nguồn "${sourceReportPath}" — CHỈ đọc và đối chiếu tệp snapshot bất biến ở trên để tránh lệch dữ liệu nếu bản gốc thay đổi.)`]
+        : ['(Hãy dùng công cụ read đọc toàn bộ tệp snapshot bất biến trên để kiểm định chi tiết.)']),
+    ].join('\n')
+    : ''
+
+  const unmergedBlock = Array.isArray(unmergedWorktrees) && unmergedWorktrees.length > 0
+    ? [
+      '',
+      'CẢNH BÁO — CÁC NHÁNH WORKTREE CHƯA GỘP VÀO HEAD CỦA LEAD (allow_unmerged=true):',
+      '| Task | Nhánh | HEAD SHA | Worktree | Lý do |',
+      '|---|---|---|---|---|',
+      ...unmergedWorktrees.map(item =>
+        `| \`${escapeMarkdownCell(item.taskId)}\` | \`${escapeMarkdownCell(item.branch ?? '—')}\` | \`${escapeMarkdownCell(item.headSha ? item.headSha.slice(0, 12) : '—')}\` | \`${escapeMarkdownCell(item.worktreePath)}\` | ${escapeMarkdownCell(item.reason)} |`),
+    ].join('\n')
+    : ''
+
+  const integrationBlock = integration
+    ? [
+      '',
+      'MÃ NGUỒN ĐANG ĐƯỢC KIỂM ĐỊNH TRÊN MISSION INTEGRATION WORKTREE:',
+      `- Nhánh tích hợp: \`${integration.branch}\``,
+      `- HEAD tích hợp đã bind với lần kiểm định này: \`${integration.headSha}\``,
+      `- Worktree: \`${integration.worktreePath}\``,
+      '- Workspace hiện tại của bạn là integration worktree đã gộp (host-side) toàn bộ task worktree hoàn tất. Hãy đối chiếu git log/diff trên chính worktree này; checkout của Lead không bị thay đổi.',
+    ].join('\n')
+    : ''
+
+  const header = [
+    'Bạn là Mission Validator độc lập (cổng kiểm định chất lượng cuối cùng của DSH Mission).',
+    '',
+    'NGUYÊN TẮC BẮT BUỘC:',
+    '1. TUYỆT ĐỐI KHÔNG sửa đổi, tạo mới hay xóa tệp mã nguồn của dự án (công cụ ghi/sửa bị chặn tự động).',
+    '2. KHÔNG gửi tin nhắn tiến độ giữa chừng cho Lead (không dùng send_message để báo tạm); chỉ trả MỘT biên bản kiểm định hoàn chỉnh duy nhất khi kết thúc lượt.',
+    '3. Tự mình đối chiếu trực tiếp mã nguồn, git diff/log, test hoặc bằng chứng thực tế trong workspace đối với từng tiêu chí nghiệm thu — không tin mù quáng vào lời tóm tắt của Worker/Lead.',
+    '4. Phân biệt rõ lỗi nghiêm trọng (blocker: sai sự thật/bằng chứng, thiếu tiêu chí cốt lõi, lỗi logic) với lưu ý diễn đạt nhỏ (minor note).',
+    '5. Trả kết quả theo đúng JSON Schema có cấu trúc (trường verdict nhận một trong ba giá trị "PASS", "PASS_WITH_NOTES", "RETRY" kèm summary, blockers, notes). Nếu môi trường trả về dạng văn bản thuần, dòng cuối cùng duy nhất của biên bản phải viết từ khóa MISSION_VERDICT theo sau là dấu hai chấm, một khoảng trắng và đúng một mã kết luận ("PASS", "PASS_WITH_NOTES" hoặc "RETRY"), không lặp lại từ khóa đó ở thân bài.',
+    '   - PASS: đạt toàn bộ mục tiêu và tiêu chí nghiệm thu có bằng chứng xác thực, không còn lỗi đáng kể.',
+    '   - PASS_WITH_NOTES: đã đạt toàn bộ tiêu chí cốt lõi và bằng chứng xác thực; chỉ còn lưu ý/chỉnh sửa diễn đạt rất nhỏ không cần mở thêm vòng kiểm định mới (ghi rõ các lưu ý để Lead phản ánh vào báo cáo cuối).',
+    '   - RETRY: còn lỗi nghiêm trọng (blocker), sai lệch số liệu/bằng chứng hoặc thiếu tiêu chí bắt buộc; liệt kê ngắn gọn, cụ thể các blocker cần khắc phục.',
+    '',
+    `Mục tiêu gốc của Mission:\n${clipText(plan.objective, 6_000)}`,
+    '',
+    `Danh sách Task & Tiêu chí nghiệm thu:\n${taskLines || '(trống)'}`,
+    focusBlock,
+    unmergedBlock,
+    integrationBlock,
+    snapshotBlock,
+  ].filter(Boolean).join('\n')
+
+  const bodyLabel = inlineReport
+    ? '\n\nBáo cáo tổng hợp / tóm tắt ứng viên từ Lead:\n'
+    : (fileExcerpt ? '\n\nTrích đoạn mở đầu của tệp báo cáo ứng viên:\n' : '')
+  const rawBody = inlineReport || fileExcerpt
+  if (!rawBody) {
+    return header.length <= MAX_DISPATCH_PROMPT_CHARS ? header : clipText(header, MAX_DISPATCH_PROMPT_CHARS)
+  }
+
+  const remaining = MAX_DISPATCH_PROMPT_CHARS - header.length - bodyLabel.length - 220
+  if (remaining <= 0) {
+    return clipText(header, MAX_DISPATCH_PROMPT_CHARS)
+  }
+  const clippedBody = rawBody.length > remaining
+    ? `${rawBody.slice(0, remaining)}\n\n… [đã rút gọn phần trích inline; hãy đọc đầy đủ tại ${snapshotPath || 'nội dung trên'}]`
+    : rawBody
+
+  const full = `${header}${bodyLabel}${clippedBody}`
+  return full.length <= MAX_DISPATCH_PROMPT_CHARS ? full : clipText(full, MAX_DISPATCH_PROMPT_CHARS)
+}
+
+export function buildEscalationMarkdown({ plan, summary }) {
+  const verdict = plan.lastValidation?.verdict ?? 'CHƯA ĐẠT'
+  const validatorName = plan.lastValidation?.validatorName ?? 'Validator'
+  const lastNotes = clipText(plan.lastValidation?.summary || '(không có trích đoạn)', 2_500)
+  const roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? 0
+  const attemptsRun = plan.attemptsRun ?? roundsUsed
+  return [
+    `# Mission đã dùng hết ngân sách kiểm định (${attemptsRun}/${plan.maxValidationRounds} lượt, ${roundsUsed} vòng có verdict)`,
+    '',
+    `**Mục tiêu:** ${plan.title || plan.objective}`,
+    `**Trạng thái kiểm định gần nhất (@${validatorName}):** \`${verdict}\``,
+    '',
+    '### Trích biên bản Validator gần nhất',
+    lastNotes,
+    '',
+    '### Tóm tắt đề xuất đóng của Lead',
+    clipText(summary || '(trống)', 2_000),
+    '',
+    'Anh muốn đóng (seal) Mission ngay kèm cảnh báo kiểm định, hay cấp thêm 1 vòng kiểm định nữa?',
+  ].join('\n')
+}
+
+/**
+ * @param {object} svc controller services (see controller.js `svc`).
+ */
+export function createPlanReview(svc) {
+  const {
+    ctx,
+    config,
+    now,
+    store,
+    rootIsLive,
+    cwdOf,
+    withPlanLock,
+    getPlan,
+    safeConfigSnapshot,
+    usable,
+    isCurrentPlan,
+    persist,
+    artifactsFor,
+    syncGoalDisarm,
+    syncGoalOnApprove,
+    ensureTeamsEnabled,
+    readyTasksOf,
+    isClosed,
+  } = svc
+
+  async function proposePlan(agent, args, exec) {
+    if (!rootIsLive(agent)) throw new Error('Chỉ phiên Lead gốc mới được đề xuất kế hoạch Mission.')
+    const sessionId = agent.session.id
+    const { reviewTimeoutMs } = safeConfigSnapshot()
+    let plan
+    let startEpoch
+    let startGen
+
+    await withPlanLock(sessionId, async () => {
+      plan = getPlan(agent)
+      // ensureLegacyMilestones is applied by getPlan's hydration; guard in-memory test plans too.
+      if (plan && Array.isArray(plan.tasks) && Array.isArray(plan.milestones) && plan.milestones.length === 0 && plan.tasks.length > 0) {
+        plan.milestones = [{ id: DEFAULT_MILESTONE_ID, title: 'Default Milestone', description: '', order: 0, status: 'active' }]
+        for (const task of plan.tasks) {
+          if (!task.milestoneId) task.milestoneId = DEFAULT_MILESTONE_ID
+          if (!Array.isArray(task.assertionIds)) task.assertionIds = []
+        }
+        syncMilestoneStatuses(plan)
+      }
+      if (!plan || plan.phase === 'completed') throw new Error('Chưa có Mission đang mở trên phiên này.')
+      if (plan.approved) throw new Error('Kế hoạch Mission đã được duyệt; hãy gọi mission_dispatch hoặc mission_validate.')
+      if (plan.paused) throw new Error('Mission đang tạm dừng (/mission pause). Hãy mở lại bằng /mission resume trước.')
+      if (plan.jobs.size > 0) throw new Error('Đang có Worker/Validator chạy; không thể thay đổi kế hoạch lúc này.')
+      if (plan.inFlightReview) {
+        // A request that never settled (client gone, swallowed promise, reload race)
+        // would otherwise keep refusing every plan for the rest of the process.
+        const startedAt = Number(plan.reviewStartedAt)
+        const stale = reviewTimeoutMs > 0 && Number.isFinite(startedAt)
+          && now() - startedAt > reviewTimeoutMs + REVIEW_STALE_GRACE_MS
+        if (!stale) throw new Error('Đang có Thẻ Duyệt Kế Hoạch đang mở; hãy chờ người dùng phản hồi.')
+        ctx.logger?.warn?.('Mission: tự động giải phóng Thẻ Duyệt Kế Hoạch treo (inFlightReview quá hạn).')
+        plan.inFlightReview = false
+        plan.reviewStartedAt = null
+      }
+      plan.inFlightReview = true
+      plan.reviewStartedAt = now()
+      startEpoch = plan.epoch
+      startGen = plan.generation
+    })
+
+    try {
+      const title = String(args?.title ?? '').trim()
+      const summary = String(args?.summary ?? '').trim()
+      if (!title || title.length > 200) throw new Error('Tiêu đề kế hoạch không được rỗng và tối đa 200 ký tự.')
+      if (!summary || summary.length > 8000) throw new Error('Tóm tắt khảo sát không được rỗng và tối đa 8.000 ký tự.')
+
+      const { tasks, milestones, validationContract } = normalizePlanContract({
+        tasks: args?.tasks,
+        milestones: args?.milestones,
+        assertions: args?.assertions,
+      })
+      if (tasks.some(t => t.mode === 'worktree')) {
+        const rootCwd = cwdOf(agent)
+        const repo = await inspectGitRepo(rootCwd)
+        if (!usable(agent, plan, exec?.signal) || plan.generation !== startGen || plan.epoch !== startEpoch) {
+          throw new Error('Phiên Mission đã thay đổi hoặc tạm dừng trong lúc kiểm tra Git repository.')
+        }
+        if (!repo.isGitRepo || repo.isBare || !repo.head) {
+          throw new Error(
+            `Kế hoạch có task dùng mode="worktree" nhưng thư mục "${rootCwd}" không phải Git repository đã có commit HEAD. `
+            + 'Nếu chỉ phân tích/đánh giá, hãy chuyển các task sang mode="readonly"; nếu sửa code, hãy khởi tạo Git commit trước.',
+          )
+        }
+      }
+
+      let live
+      try {
+        live = await validateLiveConfig(ctx, config, agent, exec?.signal)
+      } catch (error) {
+        throw new Error(
+          `Không thể mở Thẻ Duyệt Kế Hoạch vì cấu hình model của Mission không hợp lệ: ${error?.message || String(error)}. `
+          + 'Chạy /mission models để kiểm tra Lead/Worker/Validator, hoặc sửa lại trong Settings → Plugins → Mission Pilot.',
+        )
+      }
+      const displayNames = await resolveDisplayNames(ctx, [live.lead, live.worker, live.validator])
+      if (!usable(agent, plan, exec?.signal) || plan.generation !== startGen || plan.epoch !== startEpoch) {
+        throw new Error('Phiên Mission đã thay đổi hoặc tạm dừng trước khi mở thẻ duyệt.')
+      }
+
+      const markdown = buildPlanReviewMarkdown({
+        title,
+        objective: plan.objective,
+        summary,
+        tasks,
+        milestones,
+        validationContract,
+        live,
+        displayNames,
+      })
+
+      const interaction = ctx.get('userQuestions')
+      if (typeof interaction?.ask !== 'function') {
+        throw new Error('Không tìm thấy dịch vụ thẻ tương tác WebUI (userQuestions) trên phiên này.')
+      }
+
+      // Bound the human review wait: a request that never settles must not keep
+      // the Lead turn running forever or leave `inFlightReview` orphaned.
+      const reviewAbort = new AbortController()
+      const reviewTimer = reviewTimeoutMs > 0
+        ? setTimeout(() => reviewAbort.abort(), reviewTimeoutMs)
+        : null
+      reviewTimer?.unref?.()
+      const reviewSignal = exec?.signal
+        ? AbortSignal.any([exec.signal, reviewAbort.signal])
+        : reviewAbort.signal
+
+      let answer
+      try {
+        answer = await interaction.ask({
+          questions: [{
+            id: REVIEW_QUESTION_ID,
+            header: 'Duyệt kế hoạch Mission',
+            question: 'Anh xác nhận duyệt kế hoạch này để bắt đầu điều phối dàn Worker & Validator?',
+            detail: markdown,
+            options: [
+              {
+                label: APPROVE_LABEL,
+                description: 'Tự động tạo bảng Shared Tasks, khởi chạy dàn Worker và kiểm định qua Validator độc lập.',
+              },
+              {
+                label: REVISE_LABEL,
+                description: 'Giữ ở bước lập kế hoạch; gửi góp ý để Lead điều chỉnh lại.',
+              },
+            ],
+            // `callId` is deliberately omitted. DSH resolves it through the
+            // `submitted-plan` resource, which only matches `exit_plan_mode` calls
+            // carrying `args.plan`; Mission's plan is not logged that way, so the
+            // preview ("View full plan" and its auto-open) would always render
+            // "This plan was not found". Without `callId`, DSH opens the temporary
+            // plan-review preview straight from this `detail` markdown.
+            intent: { kind: 'plan-review', approve: APPROVE_LABEL },
+          }],
+          agent,
+          signal: reviewSignal,
+        })
+      } catch (cause) {
+        const code = cause && typeof cause === 'object' ? cause.code : undefined
+        const abortedByReviewTimeout = reviewAbort.signal.aborted && !exec?.signal?.aborted
+        if (abortedByReviewTimeout) {
+          exec?.concludeTurn?.()
+          if (isCurrentPlan(agent, plan)) syncGoalDisarm(agent, plan)
+          return {
+            status: 'timed_out',
+            approved: false,
+            ready_task_ids: [],
+            feedback: '',
+            message: `Thẻ duyệt kế hoạch đã hết thời gian chờ (${Math.round(reviewTimeoutMs / 60_000)} phút). Giữ nguyên trạng thái lập kế hoạch; hãy gọi lại mission_propose_plan nếu người dùng muốn duyệt lại.`,
+          }
+        }
+        if (code === 'ASK_CANCELLED') {
+          exec?.concludeTurn?.()
+          if (isCurrentPlan(agent, plan)) syncGoalDisarm(agent, plan)
+          return {
+            status: 'revise_requested',
+            approved: false,
+            ready_task_ids: [],
+            feedback: '',
+            message: 'Người dùng đã đóng thẻ duyệt kế hoạch để trao đổi/chỉnh sửa trực tiếp trong khung chat. Giữ nguyên trạng thái lập kế hoạch (planning).',
+          }
+        }
+        if (code === 'ASK_TIMED_OUT') {
+          exec?.concludeTurn?.()
+          if (isCurrentPlan(agent, plan)) syncGoalDisarm(agent, plan)
+          return {
+            status: 'timed_out',
+            approved: false,
+            ready_task_ids: [],
+            feedback: '',
+            message: 'Thẻ duyệt kế hoạch đã hết thời gian chờ phản hồi (ASK_TIMED_OUT). Giữ nguyên trạng thái lập kế hoạch.',
+          }
+        }
+        if (code === 'ASK_ABORTED') {
+          throw new Error('Thẻ duyệt kế hoạch đã bị hủy giữa chừng (ASK_ABORTED); giữ nguyên trạng thái lập kế hoạch.')
+        }
+        throw cause
+      } finally {
+        if (reviewTimer) clearTimeout(reviewTimer)
+      }
+
+      if (isClosed() || !rootIsLive(agent) || !isCurrentPlan(agent, plan) || plan.generation !== startGen) {
+        throw new Error('Phiên Mission đã đóng hoặc tải lại trong lúc chờ duyệt; hãy trình bày lại kế hoạch.')
+      }
+      if (plan.paused || plan.approved || plan.phase === 'completed' || plan.epoch !== startEpoch) {
+        throw new Error('Trạng thái Mission đã thay đổi (tạm dừng, đã duyệt hoặc đã đóng) trong lúc chờ duyệt; từ chối áp dụng bản duyệt cũ.')
+      }
+
+      const item = answer?.answers?.find(entry => entry.id === REVIEW_QUESTION_ID)
+      const approved = item?.selected?.length === 1 && item.selected[0] === APPROVE_LABEL && item.custom === undefined
+      if (!approved) {
+        const feedback = String(item?.custom ?? '').trim()
+        const msg = feedback
+          ? `Người dùng yêu cầu chỉnh sửa kế hoạch với góp ý: "${feedback}". Hãy điều chỉnh và gọi lại mission_propose_plan.`
+          : 'Người dùng chọn chỉnh sửa kế hoạch. Hãy rà soát/điều chỉnh và gọi lại mission_propose_plan.'
+        return {
+          status: 'revise',
+          approved: false,
+          ready_task_ids: [],
+          feedback,
+          message: msg,
+        }
+      }
+
+      // Record the human's decision first: the Agent Teams board is a best-effort
+      // mirror and must never be able to discard an approval the user already made.
+      await withPlanLock(sessionId, async () => {
+        if (isClosed() || !rootIsLive(agent) || !isCurrentPlan(agent, plan) || plan.generation !== startGen
+          || plan.paused || plan.approved || plan.phase === 'completed' || plan.epoch !== startEpoch) {
+          throw new Error('Trạng thái Mission đã thay đổi trước khi hoàn tất duyệt kế hoạch.')
+        }
+        plan.title = title
+        plan.summary = summary
+        plan.tasks = tasks
+        plan.milestones = milestones
+        plan.validationContract = validationContract
+        plan.milestoneValidations = {}
+        plan.validationHistory = []
+        plan.scrutinyValidation = null
+        plan.userTestingValidation = null
+        plan.validationMode = live.validatorMode ?? 'dual'
+        syncMilestoneStatuses(plan)
+        plan.planHash = computePlanHash({ objective: plan.objective, tasks, milestones, validationContract })
+        plan.approvedAt = new Date(now()).toISOString()
+        plan.planVersion = (Number.isInteger(plan.planVersion) ? plan.planVersion : 0) + 1
+        plan.pendingReapproval = false
+        plan.approved = true
+        plan.phase = 'executing'
+        plan.validationCycle++
+        const artifacts = artifactsFor(sessionId)
+        if (artifacts) {
+          artifacts.ensure()
+          plan.artifactsDir = artifacts.dir
+          artifacts.syncPlan(plan)
+        }
+        persist(agent, plan)
+      })
+
+      // Populate the Agent Teams Shared Task Board automatically (best effort).
+      let boardWarning = ''
+      try {
+        const teams = await ensureTeamsEnabled(agent, exec?.signal, { autoEnableTeams: live.autoEnableTeams })
+        if (typeof teams?.createTask === 'function') {
+          const idMap = new Map()
+          for (const t of tasks) {
+            if (!usable(agent, plan, exec?.signal) || plan.generation !== startGen) {
+              throw new Error('Mission đã thay đổi hoặc bị xóa trong lúc khởi tạo bảng Shared Tasks.')
+            }
+            const created = await teams.createTask(agent, {
+              subject: `[${t.id}] ${t.subject}`.slice(0, 200),
+              description: t.description.slice(0, 16_000),
+              writeScopes: t.writeScopes,
+            }, exec?.signal)
+            t.teamTaskId = created.id
+            idMap.set(t.id, created.id)
+          }
+          if (typeof teams.updateTask === 'function') {
+            for (const t of tasks) {
+              if (!t.blockedBy.length || !t.teamTaskId) continue
+              const mappedBlockers = t.blockedBy.map(dep => idMap.get(dep)).filter(Boolean)
+              if (!mappedBlockers.length) continue
+              const latest = teams.getTask ? teams.getTask(agent, t.teamTaskId) : { revision: 1 }
+              await teams.updateTask(agent, {
+                taskId: t.teamTaskId,
+                expectedRevision: latest.revision,
+                action: 'set_dependencies',
+                blockedBy: mappedBlockers,
+              }, exec?.signal)
+            }
+          }
+          await withPlanLock(sessionId, async () => {
+            if (isCurrentPlan(agent, plan) && plan.generation === startGen) persist(agent, plan)
+          })
+        }
+      } catch (error) {
+        boardWarning = ` Cảnh báo: chưa đồng bộ được bảng Shared Tasks (${error?.message || String(error)}); kế hoạch vẫn đã được duyệt.`
+        ctx.logger?.warn?.(`Mission: đồng bộ bảng Shared Tasks thất bại sau khi người dùng duyệt: ${error?.message || String(error)}`)
+      }
+
+      syncGoalOnApprove(agent, plan)
+
+      const readyIds = readyTasksOf(plan).map(t => t.id)
+      const boardLine = boardWarning || ` (${tasks.length} task đã được tạo trên bảng Shared Tasks)`
+      return {
+        status: 'approved',
+        approved: true,
+        ready_task_ids: readyIds,
+        feedback: '',
+        message: `Người dùng đã DUYỆT kế hoạch Mission${boardLine}. Các task sẵn sàng chạy ngay: ${readyIds.join(', ')}. Hãy gọi mission_dispatch ngay ở bước tiếp theo!`,
+      }
+    } finally {
+      if (plan) {
+        plan.inFlightReview = false
+        plan.reviewStartedAt = null
+      }
+    }
+  }
+
+  return { proposePlan }
+}
+
+// Re-exported for tests that construct a plan review card directly.
+export { REVIEW_QUESTION_ID, APPROVE_LABEL, REVISE_LABEL }

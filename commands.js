@@ -1,0 +1,878 @@
+// `/mission` command parsing and handlers.
+import { existsSync } from 'node:fs'
+import {
+  ROLES,
+  ensureMissionRoutes,
+  formatRoute,
+  inspectConfig,
+  resolveDisplayNames,
+  validateLiveConfig,
+} from './models.js'
+import { cleanupMissionWorktrees } from './worktree.js'
+import { INTEGRATION_TASK_STATUS } from './integration.js'
+import { hydratePlan } from './state.js'
+import {
+  listMissionHistory,
+  recordMissionHistory,
+  resolveMissionHistoryEntry,
+} from './history.js'
+import { jobCountsOf } from './projection.js'
+import {
+  clipText,
+  createMissionMessage,
+  formatDuration,
+  isPlainObject,
+  kickoffMessageText,
+  phaseLabel,
+  poolDistributionLabel,
+  poolTierModel,
+  printable,
+  stripBom,
+  token,
+} from './util.js'
+
+const HELP = `Mission — điều phối tự động trên DSH WebUI (Lead · Worker · Validator)
+/mission <mục tiêu> — khởi chạy luồng Mission trên WebUI: Lead khảo sát → hiện Thẻ Duyệt Kế Hoạch → chạy dàn Worker → kiểm định qua Validator độc lập → báo cáo nghiệm thu
+/mission plan <mục tiêu> — dạng tường minh để khởi tạo Mission mới (dùng khi mục tiêu bắt đầu bằng từ khóa lệnh)
+/mission — xem nhanh trạng thái Mission hiện tại, tiến độ các Task và cấu hình 3 vai trò model
+/mission models — kiểm tra chi tiết cấu hình model Lead / Worker / Validator và giới hạn maxWorkers
+/mission board — xem bảng Shared tasks của Agent Teams
+/mission history [limit] — xem các Mission gần đây từ missions-index.json (mặc định 20, tối đa 100)
+/mission pause | resume — tạm dừng hoặc mở lại việc cấp phát Worker/Validator mới
+/mission resume <missionId> — khôi phục Mission đã tạm dừng/đang dở từ lịch sử vào phiên hiện tại (hoặc in bản tổng kết nếu đã hoàn tất)
+/mission rescue — ngắt và giải phóng các Worker/Validator đang treo hoặc stopping-unconfirmed (giữ nguyên toàn bộ worktree)
+/mission clear [--force] — đóng/xóa Mission hiện tại (dùng --force để cưỡng bức tách phiên khi có tác vụ stopping-unconfirmed, vẫn giữ nguyên worktree)
+/mission worktrees — liệt kê các worktree tạm đang được giữ lại (kept) và cảnh báo bản cũ >7 ngày
+/mission gc [--prune-kept] — dọn trạng thái Mission đã hết hạn TTL (thêm --prune-kept để dọn các worktree kept cũ >7 ngày đã sạch/hợp nhất)`
+
+const STALE_KEPT_WORKTREE_MS = 7 * 24 * 60 * 60 * 1000
+
+const ok = text => ({ kind: 'success', text })
+const err = text => ({ kind: 'error', text })
+const usage = text => err(`${text}\nDùng /mission help để xem hướng dẫn.`)
+
+function formatTimestamp(value) {
+  const ms = Number(value)
+  if (!Number.isFinite(ms) || ms <= 0) return '—'
+  return new Date(ms).toISOString().slice(0, 16).replace('T', ' ')
+}
+
+function shortSha(value) {
+  const sha = String(value ?? '').trim()
+  return sha ? sha.slice(0, 8) : '—'
+}
+
+function historyLine(entry) {
+  const milestones = entry.milestoneCounts ?? { total: 0, validated: 0 }
+  const tasks = entry.taskCounts ?? { total: 0, completed: 0, failed: 0, conflict: 0, outOfScope: 0 }
+  const extras = []
+  if (tasks.failed) extras.push(`${tasks.failed} lỗi`)
+  if (tasks.conflict) extras.push(`${tasks.conflict} conflict`)
+  if (tasks.outOfScope) extras.push(`${tasks.outOfScope} out-of-scope`)
+  const taskText = `${tasks.completed}/${tasks.total}${extras.length ? ` (${extras.join(', ')})` : ''}`
+  const verdict = entry.lastVerdict ? ` · verdict ${entry.lastVerdict}` : ''
+  const integration = entry.integrationBranch
+    ? ` · ${entry.integrationBranch}@${shortSha(entry.integrationHead)}`
+    : ''
+  const stateTag = entry.clearedAt ? ' · đã clear' : (entry.phase === 'completed' ? ' · đã đóng' : '')
+  return `• [${entry.missionId}] ${entry.title || clipText(entry.objective || '', 90)} — ${entry.phase}${stateTag}`
+    + ` | milestone ${milestones.validated}/${milestones.total} | task ${taskText}${verdict}${integration}`
+    + ` | cập nhật ${formatTimestamp(entry.updatedAt)}`
+}
+
+export function createCommands(svc) {
+  const {
+    ctx,
+    config,
+    now,
+    store,
+    rootIsLive,
+    cwdOf,
+    withPlanLock,
+    getPlan,
+    safeConfigSnapshot,
+    persist,
+    forget,
+    stopJob,
+    artifactsFor,
+    publishProjection,
+    syncGoalStart,
+    syncGoalClear,
+    syncGoalPause,
+    syncGoalResume,
+    maybeRunLazyGc,
+    ensureTeamsEnabled,
+    resolveWorktreeRoot,
+    getProtectedPaths,
+    plans,
+    sessionGenerations,
+    clearedSessions,
+    missingSessions,
+    unsupportedVersionSessions,
+    bumpSessionGeneration,
+    adoptPlan,
+    isClosed,
+    defaultMaxValidationRounds,
+  } = svc
+
+  function resetSessionCaches(sessionId) {
+    clearedSessions.delete(sessionId)
+    missingSessions.delete(sessionId)
+    unsupportedVersionSessions.delete(sessionId)
+  }
+
+  async function renderModelsReport(agent, signal) {
+    const cfg = inspectConfig(config)
+    let live, preflightError
+    try {
+      live = await validateLiveConfig(ctx, config, agent, signal)
+    } catch (error) {
+      preflightError = error?.message
+    }
+    const display = live
+      ? await resolveDisplayNames(ctx, [live.lead, live.worker, live.validator])
+      : new Map()
+    const lines = ROLES.map(role => {
+      if (live) {
+        const inheritedTag = live.inherited[role]
+          ? (role === 'lead' ? ' [kế thừa phiên hiện tại]' : ' [kế thừa Lead]')
+          : ''
+        return `${role}: ${formatRoute(live[role], display)}${inheritedTag}`
+      }
+      return `${role}: ${Object.keys(cfg[role]).length ? formatRoute(cfg[role]) : 'kế thừa mặc định'}`
+    })
+    if (cfg.workerPool.length > 0 || live?.workerPoolConfigured) {
+      const pool = live?.workerPoolConfigured ? live.workerPool : cfg.workerPool
+      const mode = live?.workerPoolConfigured ? live.workerPoolMode : cfg.workerPoolMode
+      lines.push(`Worker Pool: chế độ ${mode} — ${pool.length} bậc`)
+      pool.forEach((tier, index) => {
+        lines.push(`  #${tier.priority ?? index + 1} ${formatRoute(tier, display)} — weight ${tier.weight ?? 1} [${live?.workerPoolConfigured ? 'OK' : 'chưa preflight'}]`)
+      })
+      if (live?.workerPoolConfigured) {
+        for (const warning of live.workerPoolWarnings ?? []) {
+          lines.push(`  #${warning.priority} ${warning.route} — DEGRADED: ${warning.error}`)
+        }
+      }
+      lines.push(
+        `  Phân bổ dự kiến (${cfg.maxWorkers} worker): `
+        + poolDistributionLabel(pool, cfg.maxWorkers, mode),
+      )
+    }
+    lines.push(
+      `maxWorkers: ${cfg.maxWorkers} (Lead tự chọn 1–${cfg.maxWorkers} worker song song theo độ phức tạp)`,
+      `autoEnableTeams: ${cfg.autoEnableTeams} | workerTimeoutMs: ${cfg.workerTimeoutMs} | validatorTimeoutMs: ${cfg.validatorTimeoutMs} | disposeGraceMs: ${cfg.disposeGraceMs} | stateTtlDays: ${cfg.stateTtlDays}`,
+      live
+        ? 'Preflight: SẴN SÀNG (cả 3 vai trò đều hợp lệ trên DSH runtime).'
+        : `Preflight: LỖI — ${preflightError ?? 'kiểm tra cấu hình model/effort trong Plugins → Mission pilot.'}`,
+    )
+    return { live, preflightError, text: lines.join('\n') }
+  }
+
+  function renderStatusReport(plan, agent) {
+    if (!plan) {
+      return 'Chưa có Mission đang mở. Gõ `/mission <mục tiêu>` trên khung chat WebUI để bắt đầu.'
+    }
+    const counts = { pending: 0, in_progress: 0, completed: 0, failed: 0 }
+    for (const t of plan.tasks ?? []) counts[t.status] = (counts[t.status] ?? 0) + 1
+    const taskProgress = plan.tasks?.length
+      ? `Tiến độ Task (${plan.tasks.length}): ${counts.completed} hoàn thành · ${counts.in_progress} đang chạy · ${counts.pending} chờ · ${counts.failed} lỗi`
+      : 'Tiến độ Task: đang chờ lập/duyệt kế hoạch'
+
+    const goals = ctx.get('goals')
+    const liveGoal = goals && typeof goals.get === 'function' && agent && plan.goalId
+      ? (() => {
+        try {
+          const current = goals.get(agent)
+          return current && current.id === plan.goalId ? current : null
+        } catch {
+          return null
+        }
+      })()
+      : null
+
+    const cfg = safeConfigSnapshot()
+    const { runningWorkers, runningValidators, stoppingUnconfirmed } = jobCountsOf(plan)
+    const roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? 0
+    const attemptsRun = plan.attemptsRun ?? roundsUsed
+    const maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
+
+    const runningSummary = `Đang chạy: ${runningWorkers} worker / trần ${cfg.maxWorkers}`
+      + (runningValidators > 0 ? ` · ${runningValidators} validator` : '')
+      + (stoppingUnconfirmed > 0 ? ` · ⚠️ ${stoppingUnconfirmed} stopping-unconfirmed (dùng /mission rescue)` : '')
+
+    return [
+      `Mission [${plan.id}]: ${phaseLabel(plan)}`,
+      ...(plan.title ? [`Tiêu đề: ${plan.title}`] : []),
+      `Mục tiêu: ${plan.objective}`,
+      ...(plan.blockedReason ? [`Lý do chặn Goal: [${plan.blockedReason.code}] ${plan.blockedReason.message}`] : []),
+      ...(liveGoal ? [`Goal UI: ${liveGoal.phase} (${liveGoal.activation}) — ${liveGoal.objective}`] : []),
+      taskProgress,
+      ...(plan.tasks ?? []).map(t =>
+        `  • [${t.status}] ${t.id} (${t.mode}${t.route ? ` · ${poolTierModel(t.route)}` : ''}${t.workerName ? ` · @${t.workerName}` : ''}${t.branch ? ` · ${t.branch}` : ''}) — ${t.subject}`),
+      runningSummary,
+      ...[...plan.jobs].map(j => `  • @${j.name} (${j.role}${j.state !== 'running' ? ` · ${j.state}` : ''} · ${formatRoute(j.route)}) — ${j.cwd}`),
+      ...(isPlainObject(plan.poolDegraded) && Object.keys(plan.poolDegraded).length > 0
+        ? [`Worker Pool degraded: ${Object.values(plan.poolDegraded)
+          .map(d => `#${d.priority ?? '?'} ${d.route} (${d.reason})`)
+          .join('; ')}`]
+        : []),
+      ...(cfg.workerPool.length > 0
+        ? [`Worker Pool: chế độ ${cfg.workerPoolMode} · ${poolDistributionLabel(cfg.workerPool, cfg.maxWorkers, cfg.workerPoolMode)}`]
+        : []),
+      ...(plan.lastValidation || roundsUsed > 0 || attemptsRun > 0
+        ? [`Kiểm định (${roundsUsed}/${maxRounds} vòng · ${attemptsRun} lượt chạy)${plan.lastValidation ? ` — gần nhất (@${plan.lastValidation.validatorName}): ${plan.lastValidation.verdict}` : ''}`]
+        : []),
+      ...(plan.integration
+        ? [
+          `Integration: ${plan.integration.branch ?? '(chưa có branch)'} @ ${String(plan.integration.headSha ?? '').slice(0, 12) || '—'}`
+            + ` (worktree: ${plan.integration.worktreePath ?? '—'})`,
+          ...(Object.keys(plan.integration.conflicts ?? {}).length > 0
+            ? [`  ⚠️ Conflict: ${Object.entries(plan.integration.conflicts).map(([id, c]) => `${id} [${(c.files ?? []).join(', ') || 'không rõ tệp'}]`).join('; ')}`]
+            : []),
+          ...((plan.tasks ?? []).filter(t => t.integrationStatus === INTEGRATION_TASK_STATUS.outOfScope).length > 0
+            ? [`  ⚠️ Out of scope: ${(plan.tasks ?? []).filter(t => t.integrationStatus === INTEGRATION_TASK_STATUS.outOfScope).map(t => `${t.id} [${(t.scopeViolation?.violatingPaths ?? []).join(', ') || 'không rõ tệp'}]`).join('; ')}`]
+            : []),
+        ]
+        : []),
+      ...plan.history.slice(-4).map(h =>
+        `Kết quả @${h.name}: ${h.reason}${h.text ? '\n' + h.text.slice(0, 600) : ''}`),
+    ].join('\n')
+  }
+
+  function renderHistoricalMission(entry, plan) {
+    const p = plan ?? null
+    const lines = [
+      `Mission [${entry.missionId}] — ${entry.phase}${entry.clearedAt ? ' (đã clear)' : ''}`,
+      ...(entry.title ? [`Tiêu đề: ${entry.title}`] : []),
+      `Mục tiêu: ${entry.objective}`,
+      `Milestone: ${entry.milestoneCounts?.validated ?? 0}/${entry.milestoneCounts?.total ?? 0} đã validated · Task: ${entry.taskCounts?.completed ?? 0}/${entry.taskCounts?.total ?? 0} hoàn tất`,
+      `Kiểm định: ${entry.roundsUsed ?? 0} vòng · ${entry.attemptsRun ?? 0} lượt${entry.lastVerdict ? ` · verdict cuối ${entry.lastVerdict}` : ''}`,
+      entry.integrationBranch
+        ? `Integration: ${entry.integrationBranch} @ ${shortSha(entry.integrationHead)}`
+        : 'Integration: (chưa có nhánh tích hợp)',
+      `Tạo lúc ${formatTimestamp(entry.createdAt)} · cập nhật ${formatTimestamp(entry.updatedAt)}${entry.completedAt ? ` · hoàn tất ${formatTimestamp(entry.completedAt)}` : ''}`,
+    ]
+    if (entry.finalSummary || p?.finalSummary) {
+      lines.push('', 'Tổng kết cuối:', String(p?.finalSummary ?? entry.finalSummary).slice(0, 4_000))
+    }
+    const history = Array.isArray(p?.validationHistory) ? p.validationHistory.slice(-8) : []
+    if (history.length > 0) {
+      lines.push('', 'Lịch sử kiểm định:')
+      for (const item of history) {
+        const duration = formatDuration(item.durationMs)
+        lines.push(
+          `  • vòng ${item.round ?? '—'} · ${item.kind ?? 'validator'} · ${item.verdict ?? '—'}`
+          + `${item.headSha ? ` · ${shortSha(item.headSha)}` : ''}${duration ? ` · ${duration}` : ''}`,
+        )
+      }
+    }
+    if (Array.isArray(p?.tasks) && p.tasks.length > 0) {
+      lines.push('', 'Task:')
+      for (const task of p.tasks) {
+        lines.push(`  • [${task.status}] ${task.id} (${task.mode}) — ${task.subject}`)
+      }
+    }
+    return lines.join('\n')
+  }
+
+  async function handleHistory(line) {
+    if (!store.stateDir) {
+      return err('Không có thư mục lưu trạng thái Mission để đọc lịch sử trên phiên này.')
+    }
+    const [, rawLimit] = line.split(/\s+/u)
+    let limit = 20
+    if (rawLimit !== undefined) {
+      const parsed = Number(rawLimit)
+      if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 100) {
+        return usage('Số lượng lịch sử phải là số nguyên từ 1 đến 100.')
+      }
+      limit = parsed
+    }
+    const entries = listMissionHistory(store.stateDir, { limit })
+    if (entries.length === 0) {
+      return ok('Chưa có Mission nào trong lịch sử (missions-index.json). Hãy chạy `/mission <mục tiêu>` để bắt đầu.')
+    }
+    return ok([
+      `Lịch sử Mission (${entries.length}/${Math.min(limit, 100)} gần nhất) — dùng \`/mission resume <missionId>\` để mở lại:`,
+      ...entries.map(historyLine),
+    ].join('\n'))
+  }
+
+  async function resumeById(agent, missionId) {
+    if (!store.stateDir) {
+      return err('Không có thư mục lưu trạng thái Mission để khôi phục lịch sử trên phiên này.')
+    }
+    const resolved = resolveMissionHistoryEntry(store.stateDir, missionId)
+    if (!resolved.entry) {
+      if (resolved.matches.length > 1) {
+        return err(
+          `MissionId "${missionId}" không duy nhất; các ứng viên: ${resolved.matches.map(m => m.missionId).join(', ')}. Hãy dùng ID đầy đủ.`,
+        )
+      }
+      return err(`Không tìm thấy Mission "${missionId}" trong lịch sử. Dùng \`/mission history\` để xem danh sách.`)
+    }
+    const entry = resolved.entry
+    const current = getPlan(agent)
+    if (current && current.phase !== 'completed') {
+      return err(
+        `Phiên này đang có Mission chưa đóng [${current.id}] ("${String(current.objective).slice(0, 80)}"). `
+        + 'Hãy `/mission clear` trước khi khôi phục Mission khác, hoặc mở lại Mission đó trong phiên gốc của nó.',
+      )
+    }
+    if (current && current.phase === 'completed' && current.id === entry.missionId) {
+      return ok(renderHistoricalMission(entry, current))
+    }
+
+    const detailed = store.loadDetailed(entry.sessionId)
+    if (detailed.status !== 'ok' || !detailed.plan) {
+      const reason = detailed.status === 'missing'
+        ? 'snapshot không còn trên đĩa'
+        : (detailed.error?.message || detailed.status)
+      return err(`Không thể khôi phục Mission "${entry.missionId}": ${reason}.`)
+    }
+    const source = hydratePlan(detailed.plan, { now })
+    if (!source) return err(`Snapshot của Mission "${entry.missionId}" không hợp lệ sau khi hydrate.`)
+
+    if (source.phase === 'completed' || entry.phase === 'completed') {
+      return ok(renderHistoricalMission(entry, source))
+    }
+    if (!['planning', 'executing', 'validating'].includes(source.phase)) {
+      return err(`Mission "${entry.missionId}" ở pha "${source.phase}" không thể resume.`)
+    }
+
+    const adopted = adoptPlan(agent, source)
+    return ok([
+      `Đã khôi phục Mission [${adopted.id}] vào phiên hiện tại từ ${formatTimestamp(entry.updatedAt)}.`,
+      `Mục tiêu: ${adopted.objective}`,
+      `Pha: ${phaseLabel(adopted)} · Task hoàn tất: ${(adopted.tasks ?? []).filter(t => t.status === 'completed').length}/${(adopted.tasks ?? []).length}`,
+      ...(adopted.integration?.branch ? [`Integration: ${adopted.integration.branch} @ ${shortSha(adopted.integration.headSha)}`] : []),
+      'Các task đang dở đã được đưa về pending và worker cũ đã được gỡ; worktree/integration/artifact được giữ nguyên.',
+      adopted.approved
+        ? 'Kế hoạch vẫn đã duyệt — hãy gọi mission_dispatch hoặc mission_validate để tiếp tục.'
+        : 'Kế hoạch chưa duyệt — hãy để Lead gọi mission_propose_plan.',
+    ].join('\n'))
+  }
+
+  async function beginPlanning(inv, objective) {
+    const text = String(objective ?? '').trim()
+    if (!text || text.length > 6000) return usage('Mục tiêu phải dài 1–6000 ký tự.')
+    if (!rootIsLive(inv.agent)) return err('Chỉ bắt đầu Mission từ phiên Lead gốc còn hoạt động.')
+
+    const sessionId = inv.agent.session.id
+    if (unsupportedVersionSessions.has(sessionId)) {
+      return err('Phiên này đang lưu trạng thái Mission ở phiên bản schema mới hơn; từ chối ghi đè. Hãy nâng cấp plugin Mission Pilot.')
+    }
+    if (svc.planningInFlight.has(sessionId)) {
+      return err('Đang khởi tạo Mission cho phiên này; vui lòng chờ hoàn tất.')
+    }
+
+    svc.planningInFlight.add(sessionId)
+    try {
+      maybeRunLazyGc()
+      const cfg = safeConfigSnapshot()
+      let routesInfo
+      try {
+        await ensureTeamsEnabled(inv.agent, inv.signal, { autoEnableTeams: cfg.autoEnableTeams })
+        routesInfo = await ensureMissionRoutes(ctx, config, inv.agent, inv.signal)
+      } catch (error) {
+        return err(`Không thể khởi tạo Mission: ${error?.message || String(error)}`)
+      }
+
+      if (isClosed() || !rootIsLive(inv.agent) || inv.signal?.aborted) {
+        return err('Phiên Lead đã đóng hoặc lệnh đã hủy trong lúc khởi tạo Mission.')
+      }
+
+      let plan
+      let createdErr = null
+      await withPlanLock(sessionId, async () => {
+        const existing = getPlan(inv.agent)
+        if (existing && existing.phase !== 'completed') {
+          createdErr = err(`Đang có Mission chưa đóng ("${existing.objective.slice(0, 80)}"). Dùng /mission clear trước khi tạo Mission mới.`)
+          return
+        }
+        if (existing && existing.phase === 'completed') {
+          await forget(inv.agent, { deletePersisted: true })
+        }
+        const missionId = token().slice(0, 8)
+        const gen = bumpSessionGeneration(sessionId)
+        clearedSessions.delete(sessionId)
+        missingSessions.delete(sessionId)
+        plan = {
+          id: missionId,
+          generation: gen,
+          objective: text,
+          title: null,
+          summary: null,
+          finalSummary: null,
+          goalId: null,
+          phase: 'planning',
+          paused: false,
+          blockedReason: null,
+          approved: false,
+          planHash: null,
+          approvedAt: null,
+          planVersion: 0,
+          pendingReapproval: false,
+          lastValidationDiagnostic: false,
+          epoch: 0,
+          validationCycle: 0,
+          validatedCycle: -1,
+          validationAttempts: 0,
+          roundsUsed: 0,
+          attemptsRun: 0,
+          maxValidationRounds: defaultMaxValidationRounds,
+          validationInterrupted: false,
+          sealedWithWarning: false,
+          lastValidation: null,
+          milestones: [],
+          validationContract: [],
+          milestoneValidations: {},
+          validationHistory: [],
+          scrutinyValidation: null,
+          userTestingValidation: null,
+          artifactsDir: null,
+          validationMode: 'dual',
+          pending: null,
+          inFlightReview: false,
+          completing: false,
+          validatingStarting: false,
+          tasks: [],
+          worktrees: {},
+          jobs: new Set(),
+          dispatchingTasks: new Set(),
+          protectedPaths: new Set(),
+          activeJobs: [],
+          keptWorktrees: [],
+          history: [],
+          revision: 0,
+          createdAt: now(),
+          completedAt: null,
+        }
+        plans.set(inv.agent, plan)
+        const artifacts = artifactsFor(sessionId)
+        if (artifacts) {
+          artifacts.ensure()
+          plan.artifactsDir = artifacts.dir
+        }
+        persist(inv.agent, plan)
+      })
+      if (createdErr) return createdErr
+
+      try {
+        const msg = createMissionMessage(
+          kickoffMessageText(text),
+          `Khởi tạo Mission: ${text}`,
+          inv.attachments ?? [],
+        )
+        inv.agent.followup(msg)
+      } catch (error) {
+        plans.delete(inv.agent)
+        bumpSessionGeneration(sessionId)
+        missingSessions.add(sessionId)
+        store.remove(sessionId)
+        publishProjection(inv.agent, null)
+        return err(`Không gửi được yêu cầu khởi chạy Mission cho Lead: ${error?.message || 'kiểm tra model của phiên rồi thử lại.'}`)
+      }
+
+      const goalSync = syncGoalStart(inv.agent, plan)
+      const display = await resolveDisplayNames(ctx, [routesInfo.lead, routesInfo.worker, routesInfo.validator])
+      const goalLine = goalSync.attached
+        ? '• Goal UI: đã bật tự động trên thanh Goal của DSH WebUI (đồng bộ Pause/Resume/Edit/Block/Complete).'
+        : goalSync.existing
+          ? '• Goal UI: phiên đang có sẵn Goal thủ công chưa đóng nên Mission giữ nguyên Goal đó (không ghi đè).'
+          : null
+      return ok([
+        `Đã khởi tạo Mission [${plan.id}] trên WebUI!`,
+        `• Lead: ${formatRoute(routesInfo.lead, display)}${routesInfo.switchedLead ? ' (đã tự động chuyển phiên sang model Lead)' : ''}`,
+        ...(routesInfo.workerPoolConfigured
+          ? [
+            `• Worker Pool (${routesInfo.workerPoolMode}): ${routesInfo.workerPool.length} bậc — trần ${routesInfo.maxWorkers} song song`,
+            ...routesInfo.workerPool.map(tier =>
+              `   #${tier.priority} ${formatRoute(tier, display)} — weight ${tier.weight}`),
+            ...(routesInfo.workerPoolWarnings ?? []).map(w =>
+              `   ⚠️ #${w.priority} ${w.route} không khả dụng: ${w.error}`),
+            `   Phân bổ dự kiến (${routesInfo.maxWorkers} worker): ${poolDistributionLabel(routesInfo.workerPool, routesInfo.maxWorkers, routesInfo.workerPoolMode)}`,
+          ]
+          : [`• Worker: ${formatRoute(routesInfo.worker, display)} (trần ${routesInfo.maxWorkers} song song — Lead tự chọn 1–${routesInfo.maxWorkers})`]),
+        `• Validator: ${formatRoute(routesInfo.validator, display)}`,
+        ...(goalLine ? [goalLine] : []),
+        'Lead đang khảo sát và sẽ hiển thị Thẻ Duyệt Kế Hoạch ngay trên khung chat để anh bấm duyệt.',
+      ].join('\n'))
+    } finally {
+      svc.planningInFlight.delete(sessionId)
+    }
+  }
+
+  async function handleRescue(agent, plan) {
+    if (plan.jobs.size === 0) {
+      return ok('Không có Worker/Validator nào đang chạy hoặc stopping-unconfirmed cần giải cứu.')
+    }
+    const subagents = ctx.get('subagents')
+    const wtRoot = resolveWorktreeRoot(agent)
+    const rescued = []
+    const keptToRecord = []
+
+    for (const job of [...plan.jobs]) {
+      job.ctrl.abort()
+      if (job.timer) {
+        clearTimeout(job.timer)
+        job.timer = null
+      }
+      if (job.childId && typeof subagents?.interrupt === 'function') {
+        try { subagents.interrupt(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
+      }
+      if (job.worktreeTop) {
+        plan.protectedPaths.add(job.worktreeTop)
+        const wtEntry = job.taskId ? plan.worktrees?.[job.taskId] : null
+        keptToRecord.push({
+          worktreePath: job.worktreeTop,
+          cwd: job.cwd || job.worktreeTop,
+          taskId: job.taskId,
+          sessionId: agent.session.id,
+          missionId: plan.id,
+          branch: wtEntry?.branch ?? null,
+          reason: 'giữ lại sau /mission rescue',
+          recordedAt: now(),
+        })
+      }
+      if (job.role === 'worker' && job.taskId) {
+        const task = (plan.tasks ?? []).find(t => t.id === job.taskId)
+        if (task && task.status === 'in_progress') {
+          task.status = 'failed'
+          task.finishedAt = now()
+          task.lastSummary = 'Đã ngắt & giải cứu qua /mission rescue.'
+          await svc.syncTeamTaskOnFinish(agent, task, false)
+        }
+      }
+      if (job.role === 'validator' && plan.phase === 'validating') {
+        plan.phase = 'executing'
+      }
+      svc.untrackReadonlyChild(job.runId)
+      job.finished = true
+      job.state = 'stopped'
+      plan.jobs.delete(job)
+      if (job.leaseKey && svc.leases.get(job.leaseKey) === job) svc.leases.delete(job.leaseKey)
+      if (job.lockAcquired && job.worktreeTop) {
+        job.lockAcquired = false
+        await Promise.resolve(svc.releaseLock(job.worktreeTop, { runId: job.runId, worktreeRoot: wtRoot })).catch(() => {})
+      }
+      rescued.push(`@${job.name} (${job.role}${job.taskId ? ` · ${job.taskId}` : ''})`)
+    }
+
+    if (keptToRecord.length > 0) {
+      await store.recordKeptWorktrees(keptToRecord)
+    }
+    if (plan.validatingStarting) plan.validatingStarting = false
+    for (const job of [...plan.jobs]) {
+      if (job.role === 'validator' && typeof job.onTimeout === 'function') {
+        try { job.onTimeout() } catch { /* best-effort settlement */ }
+      }
+    }
+    plan.epoch++
+    persist(agent, plan)
+    const wtNote = keptToRecord.length ? ` Đã bảo toàn nguyên vẹn ${keptToRecord.length} worktree.` : ''
+    return ok(`Đã giải cứu và giải phóng ${rescued.length} tác vụ (${rescued.join(', ')}).${wtNote}`)
+  }
+
+  async function handle(inv) {
+    const { agent, rawInput, signal } = inv
+    if (isClosed() || !signal || signal.aborted) return err('Mission đã đóng hoặc lệnh đã hủy.')
+    if (!printable(rawInput) || rawInput.length > 12_000) return err('Lệnh quá dài hoặc chứa ký tự điều khiển.')
+    const line = stripBom(rawInput).trim()
+
+    if (line === 'help') return ok(HELP)
+    if (!rootIsLive(agent)) {
+      return err('Chỉ dùng `/mission` từ phiên Lead gốc còn hoạt động (không chạy bên trong subagent).')
+    }
+
+    const plan = getPlan(agent)
+
+    // `/mission` with no arguments shows the unified WebUI overview (status + models + commands).
+    if (!line) {
+      if (inv.attachments?.length) {
+        return err('Tệp đính kèm chỉ đi kèm khi khởi tạo mục tiêu: `/mission <mục tiêu>`.')
+      }
+      const models = await renderModelsReport(agent, signal)
+      if (isClosed() || signal.aborted) return err('Lệnh đã hủy.')
+      return ok([
+        renderStatusReport(plan, agent),
+        '',
+        '--- Cấu hình Model Mission ---',
+        models.text,
+        '',
+        'Lệnh nhanh: `/mission <mục tiêu>` | `/mission pause` | `/mission resume` | `/mission history` | `/mission rescue` | `/mission clear` | `/mission worktrees` | `/mission gc`',
+      ].join('\n'))
+    }
+
+    const COMMAND_HEAD_RE = /^(help|models|status|board|history|pause|resume|clear|rescue|worktrees|gc|start|confirm|plan)(?:\s|$)/u
+    const isCreateInput = /^plan\s/u.test(line) || !COMMAND_HEAD_RE.test(line)
+    if (inv.attachments?.length && !isCreateInput) {
+      return err('Tệp đính kèm chỉ đi kèm khi khởi tạo mục tiêu: `/mission <mục tiêu>`.')
+    }
+
+    if (line === 'models') {
+      const models = await renderModelsReport(agent, signal)
+      if (isClosed() || signal.aborted) return err('Lệnh đã hủy.')
+      return ok(models.text)
+    }
+
+    if (line === 'status') return ok(renderStatusReport(plan, agent))
+
+    if (/^history(?:\s|$)/u.test(line)) return handleHistory(line)
+
+    // Resume by mission id works from history even when this session has no plan.
+    if (/^resume\s+\S+/u.test(line)) {
+      return resumeById(agent, line.slice('resume'.length).trim())
+    }
+
+    if (line === 'worktrees') {
+      const kept = store.listKeptWorktrees()
+      if (kept.length === 0) {
+        return ok('Không có worktree nào đang được giữ lại (kept).')
+      }
+      const currentTime = now()
+      const rows = kept.map(entry => {
+        const ageDays = Math.max(0, Math.floor((currentTime - (entry.recordedAt ?? currentTime)) / (24 * 60 * 60 * 1000)))
+        const staleFlag = (currentTime - (entry.recordedAt ?? currentTime)) > STALE_KEPT_WORKTREE_MS
+          ? ' ⚠️ [cũ >7 ngày — cân nhắc kiểm tra hoặc dọn bằng /mission gc --prune-kept]'
+          : ''
+        return `• ${entry.taskId || '(task)'} (${entry.branch || 'detached'}) — ${entry.worktreePath} | ${entry.reason} (${ageDays} ngày)${staleFlag}`
+      })
+      return ok([
+        `Danh sách worktree đang giữ lại (${kept.length}):`,
+        ...rows,
+      ].join('\n'))
+    }
+
+    if (line === 'gc' || line === 'gc --prune-kept') {
+      const pruneKept = line === 'gc --prune-kept'
+      const cfg = safeConfigSnapshot()
+      const gcRes = store.pruneExpiredState({ stateTtlDays: cfg.stateTtlDays, now })
+      const lines = [
+        `Đã chạy dọn rác trạng thái (TTL ${cfg.stateTtlDays} ngày): xóa ${gcRes.prunedSessions.length} phiên cũ, ${gcRes.prunedReports.length} bản chụp báo cáo, ${gcRes.prunedTempFiles.length} tệp tạm.`,
+      ]
+      const kept = store.listKeptWorktrees()
+      const currentTime = now()
+      const stale = kept.filter(e => (currentTime - (e.recordedAt ?? currentTime)) > STALE_KEPT_WORKTREE_MS)
+
+      if (pruneKept) {
+        if (stale.length === 0) {
+          lines.push('Không có worktree kept nào cũ hơn 7 ngày để dọn.')
+        } else {
+          const rootCwd = cwdOf(agent)
+          const wtRoot = resolveWorktreeRoot(agent)
+          const protectedSet = plan ? getProtectedPaths(plan) : new Set()
+          let removedCount = 0
+          let stillKeptCount = 0
+          for (const entry of stale) {
+            if (!existsSync(entry.worktreePath)) {
+              await store.removeKeptWorktreeRecord(entry.worktreePath)
+              removedCount++
+              continue
+            }
+            if (rootCwd && wtRoot) {
+              const res = await cleanupMissionWorktrees(
+                rootCwd,
+                { [entry.taskId || 'kept']: { worktreeTop: entry.worktreePath, cwd: entry.cwd, branch: entry.branch } },
+                { worktreeRoot: wtRoot, protectedPaths: protectedSet },
+              )
+              if (res.removed.length > 0) {
+                await store.removeKeptWorktreeRecord(entry.worktreePath)
+                removedCount++
+              } else {
+                stillKeptCount++
+              }
+            } else {
+              stillKeptCount++
+            }
+          }
+          lines.push(`Dọn kept worktrees cũ >7 ngày: đã gỡ ${removedCount}, giữ lại ${stillKeptCount} (còn thay đổi chưa gộp hoặc đang được bảo vệ).`)
+        }
+      } else if (stale.length > 0) {
+        lines.push(`Hiện có ${stale.length} worktree kept cũ >7 ngày (dùng \`/mission gc --prune-kept\` để chủ động dọn những bản đã hợp nhất/không còn tồn tại).`)
+      }
+      return ok(lines.join('\n'))
+    }
+
+    if (line === 'board') {
+      const teams = ctx.get('agentTeams')
+      if (typeof teams?.listTasks !== 'function') return err('Agent Teams không khả dụng trong hồ sơ này.')
+      if (teams.isEnabled(agent) !== true) {
+        return ok('Bảng Shared tasks chưa bật cho phiên này (sẽ tự động bật ngay khi anh chạy `/mission <mục tiêu>`).')
+      }
+      let tasks
+      try { tasks = teams.listTasks(agent) } catch (error) {
+        return err(`Không đọc được bảng Shared tasks: ${error?.message || 'lỗi không xác định'}`)
+      }
+      if (!Array.isArray(tasks) || tasks.length === 0) {
+        return ok('Bảng Shared tasks đang trống. Khi anh bấm [Duyệt & Chạy Mission] trên WebUI, các task sẽ tự động điền vào đây.')
+      }
+      const statusById = new Map(tasks.map(t => [t.id, t.status]))
+      const rows = tasks.slice(0, 60).map(task => {
+        const owner = task.ownerName ? `@${task.ownerName}` : 'chưa gán'
+        let blockerBit = ''
+        if (task.status === 'pending') {
+          if (typeof task.ready === 'boolean') {
+            if (task.ready) {
+              blockerBit = ' · sẵn sàng'
+            } else {
+              const incomplete = (task.blockedBy ?? []).filter(dep => statusById.get(dep) !== 'completed').length
+                || (task.blockedBy?.length ?? 0)
+              if (incomplete > 0) blockerBit = ` · chờ ${incomplete}`
+            }
+          } else {
+            const incomplete = (task.blockedBy ?? []).filter(dep => statusById.get(dep) !== 'completed').length
+            if (incomplete > 0) blockerBit = ` · chờ ${incomplete}`
+          }
+        }
+        const warn = task.writeScopeWarnings?.length ? ' · cảnh báo trùng scope' : ''
+        return `#${String(task.id).slice(0, 14)} [${task.status}] ${owner}${blockerBit}${warn} — ${String(task.subject).slice(0, 100)}`
+      })
+      return ok([
+        `Shared tasks (${tasks.length}):`,
+        ...rows,
+        tasks.length > 60 ? `… và ${tasks.length - 60} task khác.` : '',
+      ].filter(Boolean).join('\n'))
+    }
+
+    if (/^plan\s/u.test(line)) {
+      const objective = line.slice(5).trim()
+      if (!objective || objective.length > 6000) return usage('Mục tiêu phải dài 1–6000 ký tự.')
+      if (plan && plan.phase !== 'completed') {
+        return err(`Đang có Mission chưa đóng ("${plan.objective.slice(0, 80)}"). Dùng /mission clear trước khi tạo Mission mới.`)
+      }
+      return beginPlanning(inv, objective)
+    }
+
+    const commandLike = COMMAND_HEAD_RE.test(line)
+    if (!commandLike) {
+      if (plan && plan.phase !== 'completed') {
+        return err(`Mission hiện tại đang mở ("${plan.objective.slice(0, 80)}"). Dùng /mission clear trước khi bắt đầu Mission mới.`)
+      }
+      return beginPlanning(inv, line)
+    }
+
+    if (!plan) return usage('Chưa có Mission đang mở. Dùng `/mission <mục tiêu>` để bắt đầu.')
+
+    if (line === 'rescue') {
+      return handleRescue(agent, plan)
+    }
+
+    if (line === 'clear' || line === 'clear --force') {
+      const force = line === 'clear --force'
+      const { runningWorkers, runningValidators, stoppingUnconfirmed } = jobCountsOf(plan)
+      const runningTotal = runningWorkers + runningValidators
+
+      if (!force) {
+        if (stoppingUnconfirmed > 0) {
+          return err(
+            `Còn ${stoppingUnconfirmed} tác vụ ở trạng thái stopping-unconfirmed; từ chối /mission clear thường để tránh mất dữ liệu. `
+            + 'Hãy dùng `/mission rescue` để giải cứu hoặc `/mission clear --force` để tách phiên (giữ nguyên worktree).',
+          )
+        }
+        if (runningTotal > 0 || plan.dispatchingTasks.size > 0 || plan.validatingStarting) {
+          return err(`Còn ${runningTotal + plan.dispatchingTasks.size + (plan.validatingStarting ? 1 : 0)} Worker/Validator đang chạy; hãy đợi hoàn tất trước khi /mission clear (hoặc dùng /mission rescue).`)
+        }
+        const rootCwd = cwdOf(agent)
+        const wtRoot = resolveWorktreeRoot(agent)
+        const cleanup = rootCwd && Object.keys(plan.worktrees ?? {}).length > 0
+          ? await cleanupMissionWorktrees(rootCwd, plan.worktrees, {
+            worktreeRoot: wtRoot,
+            protectedPaths: getProtectedPaths(plan),
+          })
+          : { removed: [], kept: [] }
+        if (cleanup.kept.length > 0) {
+          await store.recordKeptWorktrees(cleanup.kept.map(k => ({
+            worktreePath: k.cwd,
+            cwd: k.cwd,
+            taskId: k.taskId,
+            sessionId: agent.session.id,
+            missionId: plan.id,
+            branch: k.branch,
+            reason: k.reason,
+            recordedAt: now(),
+          })))
+        }
+        syncGoalClear(agent, plan)
+        await recordMissionHistory(store.stateDir, plan, { now, clearedAt: now(), sessionId: agent.session.id })
+        await forget(agent, { deletePersisted: true })
+        const wtMsg = cleanup.removed.length ? ` Đã dọn ${cleanup.removed.length} worktree tạm sạch.` : ''
+        const keptMsg = cleanup.kept.length ? ` Giữ lại ${cleanup.kept.length} worktree còn thay đổi chưa gộp.` : ''
+        return ok(`Đã xóa trạng thái Mission hiện tại.${wtMsg}${keptMsg}`)
+      }
+
+      // `/mission clear --force`: interrupt children, record ALL worktrees as kept (never delete), detach Goal & state.
+      const subagents = ctx.get('subagents')
+      for (const job of [...plan.jobs]) {
+        job.ctrl.abort()
+        if (job.childId && typeof subagents?.interrupt === 'function') {
+          try { subagents.interrupt(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
+        }
+      }
+      const allKept = Object.entries(plan.worktrees ?? {})
+        .map(([taskId, info]) => {
+          const wtPath = info?.worktreeTop || info?.cwd
+          if (!wtPath) return null
+          return {
+            worktreePath: wtPath,
+            cwd: info?.cwd || wtPath,
+            taskId,
+            sessionId: agent.session.id,
+            missionId: plan.id,
+            branch: info?.branch ?? null,
+            reason: 'giữ lại do /mission clear --force',
+            recordedAt: now(),
+          }
+        })
+        .filter(Boolean)
+      if (allKept.length > 0) {
+        await store.recordKeptWorktrees(allKept)
+      }
+      syncGoalClear(agent, plan)
+      await recordMissionHistory(store.stateDir, plan, { now, clearedAt: now(), sessionId: agent.session.id })
+      await forget(agent, { deletePersisted: true, skipStopWait: true })
+      const keptNote = allKept.length ? ` Đã ghi nhận và bảo toàn ${allKept.length} worktree trong danh sách kept.` : ''
+      return ok(`Đã cưỡng bức đóng & tách trạng thái Mission hiện tại (--force).${keptNote}`)
+    }
+
+    // BUG-P1-05: Completed missions are immutable for pause/resume/start/confirm.
+    if (plan.phase === 'completed') {
+      return err('Mission này đã nghiệm thu và đóng. Dùng `/mission clear` hoặc `/mission <mục tiêu mới>` để mở Mission mới.')
+    }
+
+    if (line === 'pause') {
+      plan.paused = true
+      plan.epoch++
+      for (const job of plan.jobs) if (!job.activation) stopJob(job, 'paused').catch(() => {})
+      await persist(agent, plan)
+      syncGoalPause(agent, plan)
+      return ok('Đã tạm dừng nhận việc mới và hủy mã xem trước. Các Worker/Validator đã khởi chạy vẫn chạy nốt lượt hiện tại.')
+    }
+
+    if (line === 'resume') {
+      plan.paused = false
+      plan.blockedReason = null
+      await persist(agent, plan)
+      syncGoalResume(agent, plan)
+      return ok('Đã mở lại cổng điều phối Mission. Không tự động khởi chạy lại việc cũ.')
+    }
+
+    if (plan.paused) return err('Mission đang tạm dừng. Dùng `/mission resume` để mở lại.')
+
+    // Legacy manual admission is retired (P0-3). Workers/Validators may only be
+    // dispatched from an approved plan through mission_dispatch / mission_validate.
+    if (/^start(?:\s|$)/u.test(line) || /^confirm(?:\s|$)/u.test(line)) {
+      return err(
+        'Lệnh `/mission start` và `/mission confirm` đã bị gỡ bỏ vì có thể cấp việc trước khi kế hoạch được duyệt. '
+        + 'Hãy dùng `/mission <mục tiêu>`, để Lead gọi mission_propose_plan và người dùng duyệt trên Thẻ Duyệt Kế Hoạch; '
+        + 'sau đó Lead chỉ được cấp việc bằng mission_dispatch (và kiểm định bằng mission_validate).',
+      )
+    }
+
+    return usage('Cú pháp lệnh `/mission` không hợp lệ.')
+  }
+
+  return { handle, renderModelsReport, renderStatusReport, beginPlanning, handleRescue, HELP }
+}
+
+export { HELP, ok, err, usage }

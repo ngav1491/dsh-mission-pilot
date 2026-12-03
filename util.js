@@ -1,0 +1,200 @@
+// Small pure helpers shared across Mission Pilot modules.
+import { randomBytes } from 'node:crypto'
+import { computePoolAllocation, routeKey } from './pool.js'
+import { importHostModule } from './schema.js'
+
+export const ignore = () => {}
+export const token = () => randomBytes(8).toString('hex')
+
+const llmHost = await importHostModule('@deepseek-ai/dsh-llm')
+
+// Allow ZWJ (\u200D) & variation selectors for emojis, strip BOM (\uFEFF),
+// while still blocking C0/C1 controls and BiDi override/isolate controls.
+const CONTROL_OR_BIDI_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u
+
+export function printable(s) {
+  if (typeof s !== 'string') return false
+  const stripped = s.replace(/\ufeff/gu, '')
+  return !CONTROL_OR_BIDI_RE.test(stripped)
+}
+
+export function stripBom(s) {
+  return String(s ?? '').replace(/\ufeff/gu, '')
+}
+
+const ROUTE_FAILURE_RE = /route|model|provider|effort|adapter|resolveCallConfig|NO_ADAPTER|UNSUPPORTED_REASONING_EFFORT|không nhất quán|không khả dụng/iu
+const NON_ROUTE_FAILURE_RE = /worktree|thư mục|\bgit\b|DUPLICATE_AGENT_NAME|abort|hủy|tạm dừng|đã đóng|chỉ cấp việc từ phiên gốc|không còn hoạt động|Agent Teams|autoEnableTeams/iu
+
+/**
+ * Distinguish a route/model/provider rejection (safe to fail over to another
+ * pool tier) from worktree, abort, gate, duplicate-name, or policy failures
+ * (must surface or be handled by the caller unchanged).
+ */
+export function isRouteSelectionFailure(error) {
+  if (!error) return false
+  if (error.code === 'ABORT_ERR' || error.name === 'AbortError') return false
+  if (['NO_ADAPTER', 'UNSUPPORTED_REASONING_EFFORT', 'INVALID_MODEL', 'MODEL_NOT_FOUND', 'MODEL_UNAVAILABLE'].includes(error.code)) {
+    return true
+  }
+  const message = String(error.message ?? '')
+  if (!message || NON_ROUTE_FAILURE_RE.test(message)) return false
+  return ROUTE_FAILURE_RE.test(message)
+}
+
+export function poolTierModel(tier) {
+  if (!tier?.provider || !tier?.model) return 'chưa cấu hình'
+  return `${tier.provider}/${tier.model}${tier.reasoningEffort ? `@${tier.reasoningEffort}` : ''}`
+}
+
+export function tierRoute(tier) {
+  return {
+    provider: tier.provider,
+    model: tier.model,
+    ...(tier.reasoningEffort === undefined ? {} : { reasoningEffort: tier.reasoningEffort }),
+  }
+}
+
+/** `#1 provider/model ×3 · #2 …` preview used in plan review, models and status. */
+export function poolDistributionLabel(pool = [], slots = 0, mode = 'weighted') {
+  const counts = computePoolAllocation(pool, slots, mode)
+  const parts = []
+  pool.forEach((tier, index) => {
+    if (counts[index] <= 0) return
+    parts.push(`#${tier.priority ?? index + 1} ${poolTierModel(tier)} ×${counts[index]}`)
+  })
+  return parts.length ? parts.join(' · ') : 'không có Worker khả dụng'
+}
+
+export function markPoolTierDegraded(ctx, plan, tier, error, at = Date.now()) {
+  const key = routeKey(tier)
+  if (!key) return
+  if (!isPlainObject(plan.poolDegraded)) plan.poolDegraded = {}
+  if (plan.poolDegraded[key]) return
+  plan.poolDegraded[key] = {
+    priority: tier.priority ?? null,
+    route: key,
+    reason: error?.message ? String(error.message) : String(error),
+    at,
+  }
+  ctx.logger?.warn?.(
+    `Mission: Worker Pool #${tier.priority ?? '?'} (${key}) bị đánh dấu degraded cho Mission này: ${plan.poolDegraded[key].reason}`,
+  )
+}
+
+export function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+export function boundedSetAdd(set, key, maxEntries) {
+  if (set.has(key)) set.delete(key)
+  set.add(key)
+  while (set.size > maxEntries) {
+    const oldest = set.values().next().value
+    set.delete(oldest)
+  }
+}
+
+export function phaseLabel(plan) {
+  if (!plan) return 'chưa khởi tạo'
+  if (plan.paused) return `tạm dừng (${plan.phase})`
+  switch (plan.phase) {
+    case 'planning': return 'đang khảo sát & lập kế hoạch'
+    case 'executing': return 'đã duyệt — đang thực thi'
+    case 'validating': return 'đang kiểm định độc lập (Validator)'
+    case 'completed': return plan.sealedWithWarning ? 'đã nghiệm thu hoàn tất (có cảnh báo)' : 'đã nghiệm thu hoàn tất (PASS)'
+    default: return String(plan.phase)
+  }
+}
+
+export function isPassingVerdict(verdict) {
+  return verdict === 'PASS' || verdict === 'PASS_WITH_NOTES'
+}
+
+export function clipText(text, maxChars) {
+  const s = String(text ?? '')
+  if (s.length <= maxChars) return s
+  return `${s.slice(0, Math.max(0, maxChars - 1))}…`
+}
+
+export function boundNoticeSummary(summary) {
+  const s = String(summary ?? '').replace(/\s+/gu, ' ').trim() || 'DSH Mission update'
+  return s.length <= 120 ? s : `${s.slice(0, 119)}…`
+}
+
+export function escapeMarkdownCell(text) {
+  return String(text ?? '')
+    .replace(/\r?\n/g, ' ')
+    .replaceAll('\r', ' ')
+    .replaceAll('|', '\\|')
+}
+
+export function kickoffMessageText(objective) {
+  return [
+    '[DSH Mission] Mục tiêu mới từ người dùng:',
+    objective,
+    '',
+    'Hãy khảo sát nhanh hiện trạng liên quan bằng công cụ đọc, chia thành các task hợp lý (`mode: "readonly"` cho tác vụ chỉ đọc/đánh giá; `mode: "worktree"` cho tác vụ sửa code trong Git), rồi gọi ngay công cụ `mission_propose_plan` để hiển thị Thẻ Duyệt Kế Hoạch trên WebUI cho người dùng bấm duyệt.',
+  ].join('\n')
+}
+
+/**
+ * Create a plugin-sourced user-role message that NEVER carries `{ kind: 'user' }`,
+ * preventing Goal authority spoofing (`dsh-tool-goal/src/authority.ts`).
+ */
+export function createMissionMessage(text, summary, attachments = []) {
+  if (typeof llmHost?.createUserMessage !== 'function') {
+    throw new Error('Mission: Host không cung cấp createUserMessage.')
+  }
+  return llmHost.createUserMessage({
+    content: [...attachments, { type: 'text', text }],
+    source: {
+      kind: 'mission-pilot',
+      form: 'notice',
+      summary: boundNoticeSummary(summary),
+    },
+  })
+}
+
+export function summarize(result) {
+  const reason = ['completed', 'error', 'cancelled', 'aborted', 'max-tokens', 'refusal', 'interrupted', 'timeout']
+    .includes(result?.stopReason)
+    ? result.stopReason
+    : 'unknown'
+  let fullText = ''
+  for (const b of Array.isArray(result?.output) ? result.output : []) {
+    if (b?.type !== 'text' || typeof b.text !== 'string') continue
+    fullText += (fullText ? '\n' : '') + b.text
+  }
+  const clipped = fullText.slice(0, 2000).replace(/[\p{Cc}\p{Cf}]/gu, c => (c === '\n' ? c : ' '))
+    + (fullText.length > 2000 ? '…' : '')
+  return { reason, text: clipped, fullText }
+}
+
+export function withTimeout(promise, ms) {
+  let timer
+  return new Promise((resolve, reject) => {
+    timer = setTimeout(() => resolve({ timedOut: true }), ms)
+    timer.unref?.()
+    Promise.resolve(promise).then(
+      value => {
+        clearTimeout(timer)
+        resolve({ timedOut: false, value })
+      },
+      error => {
+        clearTimeout(timer)
+        reject(error)
+      },
+    )
+  })
+}
+
+export function formatDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return null
+  const totalSeconds = Math.round(ms / 1000)
+  if (totalSeconds < 60) return `${totalSeconds}s`
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  if (minutes < 60) return seconds ? `${minutes}m ${seconds}s` : `${minutes}m`
+  const hours = Math.floor(minutes / 60)
+  return `${hours}h ${minutes % 60}m`
+}

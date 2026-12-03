@@ -171,6 +171,20 @@ window.__ModuleLoader__.load({
       'board.assertionsHeading': 'Validation contract ({count})',
       'board.noAssertions': 'No contract assertions declared (Validator confirms task criteria).',
       'board.assertionRequired': 'required',
+      'board.assertionEvidence': 'Evidence',
+      'board.validationHistoryHeading': 'Validation history ({count})',
+      'board.noValidationHistory': 'No validation rounds recorded yet.',
+      'board.validationMeta': 'round {round} · attempt {attempt}',
+      'board.integrated': 'integrated',
+      'board.conflictFiles': 'conflict ({count} files)',
+      'board.outOfScopeFiles': 'out_of_scope ({count} files)',
+      'board.commit': 'commit {sha}',
+      'board.duration': '{duration}',
+      'board.milestoneTitle': '{id} — {title}',
+      'board.milestonePending': 'pending',
+      'board.milestoneActive': 'active',
+      'board.milestoneValidated': 'validated',
+      'board.milestoneFailed': 'failed',
       'board.validator.scrutiny': 'Scrutiny',
       'board.validator.userTesting': 'User Testing',
       'board.validator.skipped': 'skipped',
@@ -194,6 +208,8 @@ window.__ModuleLoader__.load({
       'cmd.models.detail': 'Inspect Lead / Worker / Validator routes and preflight status (/mission models)',
       'cmd.board.label': 'Mission board',
       'cmd.board.detail': 'Open the Mission Board sidebar or show Agent Teams tasks (/mission board)',
+      'cmd.history.label': 'Mission history',
+      'cmd.history.detail': 'List recent missions from the durable history index and resume one by id (/mission history)',
       'cmd.worktrees.label': 'Mission worktrees',
       'cmd.worktrees.detail': 'Inspect managed Git worktrees and unmerged changes (/mission worktrees)',
       'cmd.pause.label': 'Pause Mission',
@@ -348,6 +364,20 @@ window.__ModuleLoader__.load({
       'board.assertionsHeading': 'Validation contract ({count})',
       'board.noAssertions': 'Mission không khai báo assertion; Validator xác nhận tiêu chí task.',
       'board.assertionRequired': 'bắt buộc',
+      'board.assertionEvidence': 'Bằng chứng',
+      'board.validationHistoryHeading': 'Lịch sử kiểm định ({count})',
+      'board.noValidationHistory': 'Chưa có vòng kiểm định nào.',
+      'board.validationMeta': 'vòng {round} · lượt {attempt}',
+      'board.integrated': 'đã tích hợp',
+      'board.conflictFiles': 'conflict ({count} tệp)',
+      'board.outOfScopeFiles': 'out_of_scope ({count} tệp)',
+      'board.commit': 'commit {sha}',
+      'board.duration': '{duration}',
+      'board.milestoneTitle': '{id} — {title}',
+      'board.milestonePending': 'chờ',
+      'board.milestoneActive': 'đang chạy',
+      'board.milestoneValidated': 'đã xác nhận',
+      'board.milestoneFailed': 'lỗi',
       'board.validator.scrutiny': 'Scrutiny',
       'board.validator.userTesting': 'User Testing',
       'board.validator.skipped': 'bỏ qua',
@@ -371,6 +401,8 @@ window.__ModuleLoader__.load({
       'cmd.models.detail': 'Kiểm tra route Lead / Worker / Validator và preflight (/mission models)',
       'cmd.board.label': 'Bảng Mission',
       'cmd.board.detail': 'Mở bảng Mission ở thanh bên hoặc xem Shared Tasks (/mission board)',
+      'cmd.history.label': 'Lịch sử Mission',
+      'cmd.history.detail': 'Liệt kê các Mission gần đây từ chỉ mục lịch sử và mở lại theo missionId (/mission history)',
       'cmd.worktrees.label': 'Worktree Mission',
       'cmd.worktrees.detail': 'Kiểm tra các Git worktree tạm và thay đổi chưa gộp (/mission worktrees)',
       'cmd.pause.label': 'Tạm dừng Mission',
@@ -1622,6 +1654,50 @@ window.__ModuleLoader__.load({
       return S.pill
     }
 
+    function formatWireDuration(value) {
+      const ms = Number(value)
+      if (!Number.isFinite(ms) || ms < 0) return null
+      const totalSeconds = Math.round(ms / 1000)
+      if (totalSeconds < 60) return `${totalSeconds}s`
+      const minutes = Math.floor(totalSeconds / 60)
+      const seconds = totalSeconds % 60
+      if (minutes < 60) return seconds ? `${minutes}m ${seconds}s` : `${minutes}m`
+      const hours = Math.floor(minutes / 60)
+      return `${hours}h ${minutes % 60}m`
+    }
+
+    function shortCommit(value) {
+      const sha = String(value || '').trim()
+      return sha ? sha.slice(0, 8) : null
+    }
+
+    function taskIntegrationBadge(task, t) {
+      const status = task?.integrationStatus
+      if (status === 'integrated') return { label: t('board.integrated'), style: { ...S.pill, ...S.pillSuccess } }
+      if (status === 'conflict') {
+        const count = Array.isArray(task?.conflictFiles) ? task.conflictFiles.length : 0
+        return { label: t('board.conflictFiles', { count }), style: { ...S.pill, ...S.pillWarn }, title: (task.conflictFiles || []).join(', ') }
+      }
+      if (status === 'out_of_scope') {
+        const count = Array.isArray(task?.scopeViolation?.violatingPaths) ? task.scopeViolation.violatingPaths.length : 0
+        return { label: t('board.outOfScopeFiles', { count }), style: { ...S.pill, ...S.pillError }, title: (task?.scopeViolation?.violatingPaths || []).join(', ') }
+      }
+      return null
+    }
+
+    function milestoneStatusStyle(status) {
+      if (status === 'validated') return { ...S.pill, ...S.pillSuccess }
+      if (status === 'failed') return { ...S.pill, ...S.pillError }
+      if (status === 'active') return { ...S.pill, ...S.pillActive }
+      return S.pill
+    }
+
+    function assertionStatusStyle(status) {
+      if (status === 'pass') return { ...S.pill, ...S.pillSuccess }
+      if (status === 'fail' || status === 'blocked') return { ...S.pill, ...S.pillError }
+      return S.pill
+    }
+
     function statusDotColor(mission) {
       if (!mission) return 'var(--dsw-alias-state-idle-primary)'
       if (mission.stoppingUnconfirmed || mission.paused) return 'var(--dsw-alias-state-warn-primary)'
@@ -1796,8 +1872,10 @@ window.__ModuleLoader__.load({
             h('ul', { style: S.taskList },
               ...mission.milestones.map(milestone => h('li', { key: milestone.id, style: S.taskCard },
                 h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
-                  h('strong', { style: { fontSize: '12px' } }, `${milestone.id} — ${milestone.title || ''}`),
-                  h('span', { style: milestone.status === 'validated' ? { ...S.pill, ...S.pillSuccess } : milestone.status === 'failed' ? { ...S.pill, ...S.pillError } : S.pill }, String(milestone.status || 'pending'))),
+                  h('strong', { style: { fontSize: '12px' }, title: milestone.title || '' },
+                    t('board.milestoneTitle', { id: milestone.id, title: milestone.title || '' })),
+                  h('span', { style: milestoneStatusStyle(milestone.status) },
+                    t(milestone.status === 'validated' ? 'board.milestoneValidated' : milestone.status === 'failed' ? 'board.milestoneFailed' : milestone.status === 'active' ? 'board.milestoneActive' : 'board.milestonePending'))),
                 h('div', { style: S.row },
                   h('span', { style: S.pill }, t('board.milestoneTasks', { done: Number(milestone.completed ?? 0), total: Number(milestone.total ?? 0) })),
                   h('span', { style: verdictPillStyle(milestone.scrutiny?.verdict) },
@@ -1812,11 +1890,14 @@ window.__ModuleLoader__.load({
               ...mission.validationContract.map(assertion => h('li', { key: assertion.id, style: S.taskCard },
                 h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
                   h('strong', { style: { fontSize: '12px' } }, `${assertion.id} — ${assertion.description || ''}`),
-                  h('span', { style: S.pill }, String(assertion.verifier || 'both'))),
+                  h('span', { style: assertionStatusStyle(assertion.status) }, String(assertion.status || 'pending').toUpperCase())),
                 h('div', { style: S.row },
                   h('span', { style: S.pill }, `${assertion.milestoneId || 'M1'}`),
-                  assertion.required !== false ? h('span', { style: S.pill }, t('board.assertionRequired')) : null,
-                  h('span', { style: assertion.status === 'fail' || assertion.status === 'blocked' ? { ...S.pill, ...S.pillError } : assertion.status === 'pass' ? { ...S.pill, ...S.pillSuccess } : S.pill }, String(assertion.status || 'pending')))))))
+                  h('span', { style: S.pill }, String(assertion.verifier || 'both')),
+                  assertion.required !== false ? h('span', { style: S.pill }, t('board.assertionRequired')) : null),
+                assertion.evidence
+                  ? h('p', { style: S.note }, `${t('board.assertionEvidence')}: ${assertion.evidence}`)
+                  : null))))
           : null,
         mission.stoppingUnconfirmed
           ? h('p', { style: S.warnNotice, role: 'alert' }, t('board.stoppingWarning'))
@@ -1852,20 +1933,31 @@ window.__ModuleLoader__.load({
           tasks.length === 0
             ? h('p', { style: S.note }, t('board.noTasks'))
             : h('ul', { style: S.taskList },
-              ...tasks.map(task => h('li', { key: task.id, style: S.taskCard },
-                h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
-                  h('strong', { style: { fontSize: '12px' } }, `${task.id} — ${task.subject || ''}`),
-                  h('span', { style: S.pill }, String(task.status || 'pending'))),
-                h('div', { style: S.row },
-                  h('span', { style: S.pill }, String(task.mode || 'readonly')),
-                  task.route?.model
-                    ? h('span', {
-                      style: S.pill,
-                      title: `${task.route.provider || '?'}/${task.route.model}${task.route.reasoningEffort ? `@${task.route.reasoningEffort}` : ''}`,
-                    }, String(task.route.model))
-                    : null,
-                  task.workerName ? h('span', { style: S.pill }, `@${task.workerName}`) : null,
-                  task.branch ? h('span', { style: S.pill }, task.branch) : null))))),
+              ...tasks.map(task => {
+                const integration = taskIntegrationBadge(task, t)
+                const commit = shortCommit(task.integratedHead || task.gitSummary?.head)
+                const duration = formatWireDuration(task.durationMs)
+                return h('li', { key: task.id, style: S.taskCard },
+                  h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                    h('strong', { style: { fontSize: '12px' } }, `${task.id} — ${task.subject || ''}`),
+                    h('span', { style: S.pill }, String(task.status || 'pending'))),
+                  h('div', { style: S.row },
+                    h('span', { style: S.pill }, String(task.mode || 'readonly')),
+                    task.route?.model
+                      ? h('span', {
+                        style: S.pill,
+                        title: `${task.route.provider || '?'}/${task.route.model}${task.route.reasoningEffort ? `@${task.route.reasoningEffort}` : ''}`,
+                      }, String(task.route.model))
+                      : null,
+                    task.workerName ? h('span', { style: S.pill }, `@${task.workerName}`) : null,
+                    task.branch ? h('span', { style: S.pill }, task.branch) : null,
+                    integration ? h('span', { style: integration.style, title: integration.title || '' }, integration.label) : null,
+                    commit ? h('span', { style: S.pill, title: task.integratedHead || task.gitSummary?.head || '' }, t('board.commit', { sha: commit })) : null,
+                    duration ? h('span', { style: S.pill }, duration) : null,
+                    task.usage?.totalTokens !== undefined
+                      ? h('span', { style: S.pill }, `${task.usage.totalTokens} tok`)
+                      : null))
+              }))),
         h('section', { style: S.section },
           h('p', { style: S.title }, t('board.validationHeading')),
           mission.lastValidation
@@ -1875,6 +1967,9 @@ window.__ModuleLoader__.load({
                   String(mission.lastValidation.verdict || '')),
                 mission.lastValidation.validatorName
                   ? h('span', { style: S.note }, `@${mission.lastValidation.validatorName}`)
+                  : null,
+                mission.lastValidation.milestoneId
+                  ? h('span', { style: S.pill }, String(mission.lastValidation.milestoneId))
                   : null),
               mission.scrutinyValidation || mission.userTestingValidation
                 ? h('div', { style: S.row },
@@ -1886,7 +1981,22 @@ window.__ModuleLoader__.load({
               mission.lastValidation.summary
                 ? h('p', { style: S.note }, mission.lastValidation.summary)
                 : null)
-            : h('p', { style: S.note }, t('board.noValidation'))))
+            : h('p', { style: S.note }, t('board.noValidation')),
+          Array.isArray(mission.validationHistory) && mission.validationHistory.length > 0
+            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '8px' } },
+              h('p', { style: S.title }, t('board.validationHistoryHeading', { count: mission.validationHistory.length })),
+              ...mission.validationHistory.slice(-8).reverse().map((item, index) => {
+                const duration = formatWireDuration(item.durationMs)
+                const sha = shortCommit(item.headSha)
+                return h('div', { key: `${item.kind}-${item.round}-${item.attempt}-${index}`, style: S.row },
+                  h('span', { style: verdictPillStyle(item.verdict) }, String(item.verdict || '—')),
+                  h('span', { style: S.pill }, String(item.kind || 'validator')),
+                  h('span', { style: S.pill }, t('board.validationMeta', { round: item.round ?? '—', attempt: item.attempt ?? '—' })),
+                  item.route ? h('span', { style: S.pill, title: String(item.route) }, String(item.route)) : null,
+                  sha ? h('span', { style: S.pill }, sha) : null,
+                  duration ? h('span', { style: S.pill }, duration) : null)
+              }))
+            : h('p', { style: S.note }, t('board.noValidationHistory'))))
     }
 
     function MissionBoardTabTitle({ ctx, sessionId, useProjection, missionFace, sessions, t: propT }) {
@@ -1976,6 +2086,7 @@ window.__ModuleLoader__.load({
         { id: 'status', label: t('cmd.status.label'), detail: t('cmd.status.detail'), group: inspectGroup },
         { id: 'models', label: t('cmd.models.label'), detail: t('cmd.models.detail'), group: inspectGroup },
         { id: 'board', label: t('cmd.board.label'), detail: t('cmd.board.detail'), group: inspectGroup },
+        { id: 'history', label: t('cmd.history.label'), detail: t('cmd.history.detail'), group: inspectGroup },
         { id: 'worktrees', label: t('cmd.worktrees.label'), detail: t('cmd.worktrees.detail'), group: inspectGroup },
         { id: 'pause', label: t('cmd.pause.label'), detail: t('cmd.pause.detail'), group: controlGroup },
         { id: 'resume', label: t('cmd.resume.label'), detail: t('cmd.resume.detail'), group: controlGroup },

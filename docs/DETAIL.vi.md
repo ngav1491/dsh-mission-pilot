@@ -53,9 +53,26 @@
 ## Tiện ích trực quan trên DSH WebUI
 
 - **Thanh Dock trên khung nhập (`MissionDock`)**: hiển thị giai đoạn hiện tại, tiến độ task (`xong/tổng`), số Worker đang chạy trên trần `maxWorkers`, số vòng kiểm định (`đã dùng/tối đa`) cùng các nút thao tác nhanh **Tạm dừng / Tiếp tục**, **Cứu hộ** và **Bảng**.
-- **Bảng Mission (Thanh bên phải & Thanh tiêu đề phiên)**: liệt kê danh sách task trực tiếp (ID, trạng thái, chế độ, `@worker`, nhánh Git), tiến độ milestone, trạng thái/bằng chứng từng assertion của validation contract, hai pill kết luận **Scrutiny** và **User Testing**, kết luận + tóm tắt gần nhất của Validator và cảnh báo worktree còn giữ lại.
+- **Bảng Mission (Thanh bên phải & Thanh tiêu đề phiên)**: task với chế độ, model được giao (tooltip route đầy đủ), `@worker`, nhánh, trạng thái tích hợp (`integrated` / `conflict (N tệp)` / `out_of_scope (N tệp)`), commit SHA rút gọn và thời lượng; **milestone pill** kèm trạng thái + số task và verdict Scrutiny/User Testing; **lịch sử kiểm định** (vòng/lượt, kind, route, verdict, head SHA rút gọn, thời lượng); **danh sách bằng chứng assertion** với badge `PASS`/`FAIL`/`BLOCKED`/`PENDING` và nội dung bằng chứng; kết luận + tóm tắt Validator gần nhất; cảnh báo worktree còn giữ. Số token chỉ hiển thị khi host thực sự báo về.
 - **Dấu báo trên danh sách phiên (Thanh bên trái)**: chấm trạng thái nhỏ gọn cho biết phiên đang có Mission chạy hoặc tạm dừng.
-- **Menu lệnh `/mission`**: gõ `/mission` mở danh sách thao tác có ô lọc (`status`, `models`, `board`, `worktrees`, `pause`, `resume`, `rescue` và `clear` kèm hộp thoại xác nhận).
+- **Menu lệnh `/mission`**: gõ `/mission` mở danh sách thao tác có ô lọc (`status`, `models`, `board`, `history`, `worktrees`, `pause`, `resume`, `rescue` và `clear` kèm hộp thoại xác nhận).
+
+## Kiến trúc module (`P1-5`)
+
+`index.js` chỉ còn là điểm vào Cordis gọn (`apply`, `inject`, `Config`, định nghĩa session projection, re-exports) và giữ dưới 800 dòng. Các module triển khai:
+
+| Module | Trách nhiệm |
+|---|---|
+| `controller.js` | Controller factory, state theo phiên, persistence atomic, vòng đời job/deadline, integration/lineage, seal, nối module |
+| `plan-review.js` | Kiểm tra plan, markdown/card duyệt plan, `ask()` có giới hạn + `reviewTimeoutMs` + tự phục hồi `inFlightReview` treo, duyệt bền vững, đồng bộ Teams, re-approval khi Goal đổi |
+| `projection.js` | Wire view WebUI (thời gian/commit/tích hợp của task, milestone, contract, lịch sử kiểm định), đồng bộ Goal UI và Agent Teams |
+| `commands.js` | Phân tích/xử lý lệnh `/mission` gồm history và resume theo id |
+| `worker-runner.js` | Dispatch Worker Pool/failover, worktree cô lập, lineage, deadline, settlement |
+| `validation.js` | Chế độ/kind validator, parse verdict nghiêm ngặt, assertion contract, chuỗi Scrutiny → User Testing giữ `validatingStarting` xuyên suốt handoff |
+| `history.js` | Sổ lịch sử `missions-index.json` atomic, giới hạn 100 bản ghi và helper tra cứu |
+| `contract.js`, `artifacts.js`, `guard.js`, `integration.js`, `worktree.js`, `state.js`, `models.js`, `pool.js`, `dispatch.js`, `tools.js`, `util.js` | Milestone/assertion, artifacts, guard, Git integration, state, routing/pool, schema, helper dùng chung |
+
+Mọi module `.js` production đều có trong `package.json` `files`/`exports`.
 
 ## Lệnh `/mission`
 
@@ -66,6 +83,9 @@
 | `/mission` / `/mission status` | Xem giai đoạn hiện tại, tiến độ task, Worker/Validator đang chạy, số vòng kiểm định và cấu hình model |
 | `/mission models` | Kiểm tra route `lead`, `worker`, `validator`, tham số vận hành và preflight LLM trực tiếp |
 | `/mission board` | Xem bảng Shared Tasks của Agent Teams |
+| `/mission history [limit]` | Liệt kê Mission gần đây từ `missions-index.json` (mặc định 20, tối đa 100): id rút gọn, tiêu đề/mục tiêu, pha, số milestone/task, verdict cuối, nhánh tích hợp, thời điểm cập nhật |
+| `/mission resume` | Mở lại việc cấp phát cho Mission đang tạm dừng trong phiên hiện tại |
+| `/mission resume <missionId>` | Khôi phục Mission paused/executing/planning/validating từ lịch sử vào phiên hiện tại: task đang dở về pending, xóa tên worker cũ, giữ nguyên worktree/integration/artifact. Mission đã completed chỉ in tổng kết lịch sử, không sửa state. Từ chối nếu phiên đang có Mission chưa đóng (hãy clear hoặc resume trong phiên gốc) |
 | `/mission worktrees` | Kiểm tra các Git worktree tạm, nhánh và worktree đang giữ lại do còn thay đổi chưa gộp |
 | `/mission pause` / `/mission resume` | Tạm dừng hoặc mở lại việc cấp phát Worker/Validator mới |
 | `/mission rescue` | Cứu hộ khi Mission bị treo hoặc kẹt trạng thái dừng chưa xác nhận |
@@ -105,6 +125,7 @@ Danh sách provider, model và mức suy luận được nạp trực tiếp t�
 ## Lưu trữ, Độ bền & Yêu cầu hệ thống
 
 - **Đường dẫn lưu trữ (`DSH_HOME`)**: Trạng thái Mission theo từng phiên được lưu tại `$DSH_HOME/storages/mission-pilot/sessions/` (mặc định `~/.dsh/storages/mission-pilot/sessions/`) và Git worktree tạm tại `$DSH_HOME/storages/mission-pilot/worktrees/`. Trạng thái Mission đang mở **được giữ nguyên qua HMR reload** khi bạn chỉnh cấu hình giữa chừng.
+- **Sổ lịch sử Mission (`P1-6`)**: `$DSH_HOME/storages/mission-pilot/missions-index.json` giữ 100 bản ghi nhẹ gần nhất (`missionId`, `sessionId`, tiêu đề/mục tiêu, pha, mốc thời gian, số milestone/task, nhánh/head tích hợp, verdict cuối, attempts/rounds, tổng kết). Cập nhật không chặn khi tạo/duyệt/pause/resume/validation/complete/clear; ghi atomic (`temp + rename`, `0o600`), các bản completed/cleared được giữ làm receipt. `/mission history` và `/mission resume <id>` đọc sổ này rồi hydrate snapshot phiên gốc.
 - **Mission directory (`P1-3`)**: mỗi phiên còn có `sessions/<sessionKey>/mission/` gồm `plan.md` (kế hoạch đã duyệt, milestone, task, phụ thuộc, scope, `planHash`, `approvedAt`), `validation-contract.md` (assertion, verifier, hint, trạng thái/bằng chứng mới nhất), `tasks.json` (task/milestone/route/commit/integration trực tiếp), `knowledge.md` (ghi chú kiến trúc/pitfall của Lead và Scrutiny, giới hạn 64 KB, bỏ mục cũ nhất) và `reports/` (bản sao snapshot bất biến). Thư mục quyền `0o700`, tệp ghi nguyên tử `0o600`; guard của Worker/Scrutiny/User Testing được phép đọc trực tiếp. Thư mục bị xóa cùng trạng thái phiên khi `/mission clear` hoặc TTL GC.
 - **Yêu cầu Git ≥ 2.36**: Các task dùng `mode: "worktree"` yêu cầu **Git ≥ 2.36** và thư mục là Git repository đã có ít nhất một commit `HEAD`. Các task phân tích/rà soát dùng `mode: "readonly"` không yêu cầu Git.
 - **Thực thi `git` phía Host**: Quá trình tạo, kiểm tra và dọn dẹp worktree chạy lệnh `git` trực tiếp trên tiến trình **DSH Host** (bên ngoài sandbox của subagent) với cơ chế kiểm tra ràng buộc đường dẫn nghiêm ngặt.
