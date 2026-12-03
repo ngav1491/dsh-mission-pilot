@@ -13,7 +13,7 @@ For full localized guides, see [docs/DETAIL.md](docs/DETAIL.md) (English) and [d
    *(Or `/mission plan <objective>` when the objective starts with a reserved subcommand name.)*
 2. Mission Pilot automatically enables **Agent Teams** (when `autoEnableTeams` is `true`), switches the Lead session to the configured `lead` route (if set), attaches a synchronized **Goal UI** bar (without overwriting any existing user Goal), and starts Lead inspection.
 3. Lead inspects the scope and calls `mission_propose_plan`, presenting DSH's native **Plan Review Card** (`PlanReviewPanel` via `userQuestions` `plan-review` intent):
-   - Click **Approve** to accept the plan, populate the **Agent Teams** Shared Tasks board, and start execution.
+   - Click **Approve** to record your approval durably and start execution. The **Agent Teams** Shared Tasks board is populated best-effort afterwards, so a board error cannot discard an approval you already made.
    - Click **Request changes** to dismiss the card and reply with requested edits directly in the regular chat composer *(DSH's `PlanReviewPanel` has no inline feedback box on the card itself)*.
 4. Lead dispatches ready tasks via `mission_dispatch`:
    - `maxWorkers` (`1–8`, default `2`) is an **upper ceiling** — Lead dynamically scales between `1..maxWorkers` based on task complexity and can also pass `limit` (`1..maxWorkers`) on `mission_dispatch` to cap an individual wave.
@@ -59,6 +59,7 @@ Provider, model, and reasoning effort dropdowns are populated live from `remote.
 - **Advanced (collapsible)**:
   - `workerTimeoutMs` — per-Worker timeout in ms (`60,000–7,200,000`, default `1,200,000`; `0` disables).
   - `validatorTimeoutMs` — per-Validator timeout in ms (`60,000–7,200,000`, default `600,000`; `0` disables).
+  - `reviewTimeoutMs` — how long the plan approval card waits for you (`60,000–86,400,000`, default `1,800,000` = 30 min; `0` waits forever). When it elapses the plan stays in planning and can be proposed again.
   - `disposeGraceMs` — shutdown grace period in ms (`5,000–120,000`, default `15,000`).
   - `autoEnableTeams` — auto-enable Agent Teams on start/dispatch (default `true`).
   - `stateTtlDays` — retention days for completed Mission state files (`0–365`, default `14`; `0` disables).

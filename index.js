@@ -87,6 +87,10 @@ const DEFAULT_WAKE_BATCH_MS = 150
 const MAX_SESSION_CACHE_ENTRIES = 500
 const STALE_KEPT_WORKTREE_MS = 7 * 24 * 60 * 60 * 1000
 const LAZY_GC_INTERVAL_MS = 12 * 60 * 60 * 1000
+// Extra slack on top of `reviewTimeoutMs` before a still-set `inFlightReview`
+// flag is treated as orphaned (the wait itself is aborted at the timeout).
+const REVIEW_STALE_GRACE_MS = 60_000
+const DEFAULT_REVIEW_TIMEOUT_MS = 1_800_000
 
 const HELP = `Mission — điều phối tự động trên DSH WebUI (Lead · Worker · Validator)
 /mission <mục tiêu> — khởi chạy luồng Mission trên WebUI: Lead khảo sát → hiện Thẻ Duyệt Kế Hoạch → chạy dàn Worker → kiểm định qua Validator độc lập → báo cáo nghiệm thu
@@ -803,6 +807,7 @@ export function createController(
         maxWorkers: 2,
         workerTimeoutMs: 1_200_000,
         validatorTimeoutMs: 600_000,
+        reviewTimeoutMs: DEFAULT_REVIEW_TIMEOUT_MS,
         disposeGraceMs: 15_000,
         autoEnableTeams: true,
         stateTtlDays: 14,
@@ -1818,6 +1823,7 @@ export function createController(
   async function proposePlan(agent, args, exec) {
     if (!rootIsLive(agent)) throw new Error('Chỉ phiên Lead gốc mới được đề xuất kế hoạch Mission.')
     const sessionId = agent.session.id
+    const { reviewTimeoutMs } = safeConfigSnapshot()
     let plan
     let startEpoch
     let startGen
@@ -1828,8 +1834,19 @@ export function createController(
       if (plan.approved) throw new Error('Kế hoạch Mission đã được duyệt; hãy gọi mission_dispatch hoặc mission_validate.')
       if (plan.paused) throw new Error('Mission đang tạm dừng (/mission pause). Hãy mở lại bằng /mission resume trước.')
       if (plan.jobs.size > 0) throw new Error('Đang có Worker/Validator chạy; không thể thay đổi kế hoạch lúc này.')
-      if (plan.inFlightReview) throw new Error('Đang có Thẻ Duyệt Kế Hoạch đang mở; hãy chờ người dùng phản hồi.')
+      if (plan.inFlightReview) {
+        // A request that never settled (client gone, swallowed promise, reload race)
+        // would otherwise keep refusing every plan for the rest of the process.
+        const startedAt = Number(plan.reviewStartedAt)
+        const stale = reviewTimeoutMs > 0 && Number.isFinite(startedAt)
+          && now() - startedAt > reviewTimeoutMs + REVIEW_STALE_GRACE_MS
+        if (!stale) throw new Error('Đang có Thẻ Duyệt Kế Hoạch đang mở; hãy chờ người dùng phản hồi.')
+        ctx.logger?.warn?.('Mission: tự động giải phóng Thẻ Duyệt Kế Hoạch treo (inFlightReview quá hạn).')
+        plan.inFlightReview = false
+        plan.reviewStartedAt = null
+      }
       plan.inFlightReview = true
+      plan.reviewStartedAt = now()
       startEpoch = plan.epoch
       startGen = plan.generation
     })
@@ -1855,7 +1872,15 @@ export function createController(
         }
       }
 
-      const live = await validateLiveConfig(ctx, config, agent, exec?.signal)
+      let live
+      try {
+        live = await validateLiveConfig(ctx, config, agent, exec?.signal)
+      } catch (error) {
+        throw new Error(
+          `Không thể mở Thẻ Duyệt Kế Hoạch vì cấu hình model của Mission không hợp lệ: ${error?.message || String(error)}. `
+          + 'Chạy /mission models để kiểm tra Lead/Worker/Validator, hoặc sửa lại trong Settings → Plugins → Mission Pilot.',
+        )
+      }
       const displayNames = await resolveDisplayNames(ctx, [live.lead, live.worker, live.validator])
       if (!usable(agent, plan, exec?.signal) || plan.generation !== startGen || plan.epoch !== startEpoch) {
         throw new Error('Phiên Mission đã thay đổi hoặc tạm dừng trước khi mở thẻ duyệt.')
@@ -1875,6 +1900,17 @@ export function createController(
         throw new Error('Không tìm thấy dịch vụ thẻ tương tác WebUI (userQuestions) trên phiên này.')
       }
 
+      // Bound the human review wait: a request that never settles must not keep
+      // the Lead turn running forever or leave `inFlightReview` orphaned.
+      const reviewAbort = new AbortController()
+      const reviewTimer = reviewTimeoutMs > 0
+        ? setTimeout(() => reviewAbort.abort(), reviewTimeoutMs)
+        : null
+      reviewTimer?.unref?.()
+      const reviewSignal = exec?.signal
+        ? AbortSignal.any([exec.signal, reviewAbort.signal])
+        : reviewAbort.signal
+
       let answer
       try {
         answer = await interaction.ask({
@@ -1893,13 +1929,31 @@ export function createController(
                 description: 'Giữ ở bước lập kế hoạch; gửi góp ý để Lead điều chỉnh lại.',
               },
             ],
-            intent: { kind: 'plan-review', approve: APPROVE_LABEL, callId: exec?.callId },
+            // `callId` is deliberately omitted. DSH resolves it through the
+            // `submitted-plan` resource, which only matches `exit_plan_mode` calls
+            // carrying `args.plan`; Mission's plan is not logged that way, so the
+            // preview ("View full plan" and its auto-open) would always render
+            // "This plan was not found". Without `callId`, DSH opens the temporary
+            // plan-review preview straight from this `detail` markdown.
+            intent: { kind: 'plan-review', approve: APPROVE_LABEL },
           }],
           agent,
-          signal: exec?.signal,
+          signal: reviewSignal,
         })
       } catch (cause) {
         const code = cause && typeof cause === 'object' ? cause.code : undefined
+        const abortedByReviewTimeout = reviewAbort.signal.aborted && !exec?.signal?.aborted
+        if (abortedByReviewTimeout) {
+          exec?.concludeTurn?.()
+          if (isCurrentPlan(agent, plan)) syncGoalDisarm(agent, plan)
+          return {
+            status: 'timed_out',
+            approved: false,
+            ready_task_ids: [],
+            feedback: '',
+            message: `Thẻ duyệt kế hoạch đã hết thời gian chờ (${Math.round(reviewTimeoutMs / 60_000)} phút). Giữ nguyên trạng thái lập kế hoạch; hãy gọi lại mission_propose_plan nếu người dùng muốn duyệt lại.`,
+          }
+        }
         if (code === 'ASK_CANCELLED') {
           exec?.concludeTurn?.()
           if (isCurrentPlan(agent, plan)) syncGoalDisarm(agent, plan)
@@ -1926,6 +1980,8 @@ export function createController(
           throw new Error('Thẻ duyệt kế hoạch đã bị hủy giữa chừng (ASK_ABORTED); giữ nguyên trạng thái lập kế hoạch.')
         }
         throw cause
+      } finally {
+        if (reviewTimer) clearTimeout(reviewTimer)
       }
 
       if (closed || !rootIsLive(agent) || !isCurrentPlan(agent, plan) || plan.generation !== startGen) {
@@ -1951,38 +2007,8 @@ export function createController(
         }
       }
 
-      // Populate Agent Teams Shared Task Board automatically.
-      const teams = await ensureTeamsEnabled(agent, exec?.signal, { autoEnableTeams: live.autoEnableTeams })
-      if (typeof teams?.createTask === 'function') {
-        const idMap = new Map()
-        for (const t of tasks) {
-          if (!usable(agent, plan, exec?.signal) || plan.generation !== startGen || plan.epoch !== startEpoch) {
-            throw new Error('Mission đã thay đổi hoặc bị xóa trong lúc khởi tạo bảng Shared Tasks.')
-          }
-          const created = await teams.createTask(agent, {
-            subject: `[${t.id}] ${t.subject}`.slice(0, 200),
-            description: t.description.slice(0, 16_000),
-            writeScopes: t.writeScopes,
-          }, exec?.signal)
-          t.teamTaskId = created.id
-          idMap.set(t.id, created.id)
-        }
-        if (typeof teams.updateTask === 'function') {
-          for (const t of tasks) {
-            if (!t.blockedBy.length || !t.teamTaskId) continue
-            const mappedBlockers = t.blockedBy.map(dep => idMap.get(dep)).filter(Boolean)
-            if (!mappedBlockers.length) continue
-            const latest = teams.getTask ? teams.getTask(agent, t.teamTaskId) : { revision: 1 }
-            await teams.updateTask(agent, {
-              taskId: t.teamTaskId,
-              expectedRevision: latest.revision,
-              action: 'set_dependencies',
-              blockedBy: mappedBlockers,
-            }, exec?.signal)
-          }
-        }
-      }
-
+      // Record the human's decision first: the Agent Teams board is a best-effort
+      // mirror and must never be able to discard an approval the user already made.
       await withPlanLock(sessionId, async () => {
         if (closed || !rootIsLive(agent) || !isCurrentPlan(agent, plan) || plan.generation !== startGen
           || plan.paused || plan.approved || plan.phase === 'completed' || plan.epoch !== startEpoch) {
@@ -1996,18 +2022,64 @@ export function createController(
         plan.validationCycle++
         persist(agent, plan)
       })
+
+      // Populate the Agent Teams Shared Task Board automatically (best effort).
+      let boardWarning = ''
+      try {
+        const teams = await ensureTeamsEnabled(agent, exec?.signal, { autoEnableTeams: live.autoEnableTeams })
+        if (typeof teams?.createTask === 'function') {
+          const idMap = new Map()
+          for (const t of tasks) {
+            if (!usable(agent, plan, exec?.signal) || plan.generation !== startGen) {
+              throw new Error('Mission đã thay đổi hoặc bị xóa trong lúc khởi tạo bảng Shared Tasks.')
+            }
+            const created = await teams.createTask(agent, {
+              subject: `[${t.id}] ${t.subject}`.slice(0, 200),
+              description: t.description.slice(0, 16_000),
+              writeScopes: t.writeScopes,
+            }, exec?.signal)
+            t.teamTaskId = created.id
+            idMap.set(t.id, created.id)
+          }
+          if (typeof teams.updateTask === 'function') {
+            for (const t of tasks) {
+              if (!t.blockedBy.length || !t.teamTaskId) continue
+              const mappedBlockers = t.blockedBy.map(dep => idMap.get(dep)).filter(Boolean)
+              if (!mappedBlockers.length) continue
+              const latest = teams.getTask ? teams.getTask(agent, t.teamTaskId) : { revision: 1 }
+              await teams.updateTask(agent, {
+                taskId: t.teamTaskId,
+                expectedRevision: latest.revision,
+                action: 'set_dependencies',
+                blockedBy: mappedBlockers,
+              }, exec?.signal)
+            }
+          }
+          await withPlanLock(sessionId, async () => {
+            if (isCurrentPlan(agent, plan) && plan.generation === startGen) persist(agent, plan)
+          })
+        }
+      } catch (error) {
+        boardWarning = ` Cảnh báo: chưa đồng bộ được bảng Shared Tasks (${error?.message || String(error)}); kế hoạch vẫn đã được duyệt.`
+        ctx.logger?.warn?.(`Mission: đồng bộ bảng Shared Tasks thất bại sau khi người dùng duyệt: ${error?.message || String(error)}`)
+      }
+
       syncGoalOnApprove(agent, plan)
 
       const readyIds = readyTasksOf(plan).map(t => t.id)
+      const boardLine = boardWarning || ` (${tasks.length} task đã được tạo trên bảng Shared Tasks)`
       return {
         status: 'approved',
         approved: true,
         ready_task_ids: readyIds,
         feedback: '',
-        message: `Người dùng đã DUYỆT kế hoạch Mission (${tasks.length} task đã được tạo trên bảng Shared Tasks). Các task sẵn sàng chạy ngay: ${readyIds.join(', ')}. Hãy gọi mission_dispatch ngay ở bước tiếp theo!`,
+        message: `Người dùng đã DUYỆT kế hoạch Mission${boardLine}. Các task sẵn sàng chạy ngay: ${readyIds.join(', ')}. Hãy gọi mission_dispatch ngay ở bước tiếp theo!`,
       }
     } finally {
-      if (plan) plan.inFlightReview = false
+      if (plan) {
+        plan.inFlightReview = false
+        plan.reviewStartedAt = null
+      }
     }
   }
 

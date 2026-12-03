@@ -63,6 +63,8 @@ async function setupHarness({ repoDir, stateDir, config, wakeBatchMs = 0 }) {
   const dispatchedSpecs = []
   const liveAgents = new Map()
   let descendantsList = []
+  let createTaskFailure = null
+  let resolveFailure = null
 
   const agent = {
     id: 'session-e2e-1',
@@ -90,7 +92,11 @@ async function setupHarness({ repoDir, stateDir, config, wakeBatchMs = 0 }) {
     },
     workingDirectory: { get: () => repoDir },
     llm: {
-      resolveCallConfig: async route => ({ ...route }),
+      resolveCallConfig: async route => {
+        const failure = resolveFailure ? resolveFailure(route) : undefined
+        if (failure) throw new Error(failure)
+        return { ...route }
+      },
       listModels: async provider => [
         { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash 1017' },
         { id: 'hy4-flash', name: 'HY4 Flash' },
@@ -107,6 +113,7 @@ async function setupHarness({ repoDir, stateDir, config, wakeBatchMs = 0 }) {
         return { ...found }
       },
       createTask: async (_agent, req) => {
+        if (createTaskFailure) throw createTaskFailure
         const created = {
           id: `task-${nextTaskSeq++}`,
           revision: 1,
@@ -209,6 +216,8 @@ async function setupHarness({ repoDir, stateDir, config, wakeBatchMs = 0 }) {
     pendingActivations,
     callTool,
     getTeamEnabled: () => teamEnabled,
+    setCreateTaskFailure: failure => { createTaskFailure = failure },
+    setResolveFailure: fn => { resolveFailure = fn },
     dispose: async () => {
       disposeTools()
       await control.dispose()
@@ -312,6 +321,18 @@ test('End-to-end WebUI Mission flow: PlanReviewPanel contract, dynamic limit, re
     const reviewDetail = h.questionRequests[0].questions[0].detail
     assert.match(reviewDetail, /Dự kiến chạy đợt đầu:\*\* 2 \/ trần tối đa 4 worker/)
     assert.match(reviewDetail, /Đánh giá kiến trúc abcd \\\| phần 1/)
+
+    // Real DSH contract: the plan-review intent must NOT carry `callId`. DSH resolves
+    // `callId` through the `exit_plan_mode` submitted-plan resource, so Mission's plan
+    // (mission_propose_plan) would always preview as "plan/not-found".
+    const reviewQuestion = h.questionRequests[0].questions[0]
+    assert.deepEqual(reviewQuestion.intent, { kind: 'plan-review', approve: 'Duyệt & Chạy Mission' })
+    assert.equal(reviewQuestion.intent.callId, undefined)
+    assert.equal(reviewQuestion.id, 'mission-plan-review')
+    assert.equal(reviewQuestion.multiSelect, undefined)
+    assert.equal(reviewQuestion.options.length, 2)
+    assert.equal(reviewQuestion.options[0].label, 'Duyệt & Chạy Mission')
+    assert.match(reviewDetail, /^# /)
 
     // 3b. ASK_TIMED_OUT handled cleanly without throwing.
     h.nextAnswers.push(() => {
@@ -597,6 +618,135 @@ test('OPT-01 + OPT-05: coalesced Lead wake micro-batch and HMR surviving child r
     assert.equal(reloaded.checkToolGuard({ name: 'write', agent: survivingAgent }), undefined)
 
     await reloaded.dispose()
+  } finally {
+    await h.dispose()
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('Plan review hardening: bounded wait and stale inFlightReview self-heal', async t => {
+  const { base, main, stateDir } = makeGitRepo()
+  const config = { lead: leadRoute, worker: workerRoute, validator: validatorRoute, maxWorkers: 2, reviewTimeoutMs: 60_000 }
+  const h = await setupHarness({ repoDir: main, stateDir, config })
+  const planArgs = {
+    title: 'Bounded review',
+    summary: 'Một task readonly để kiểm tra thời hạn chờ duyệt.',
+    tasks: [{ id: 't1', subject: 'T1', description: 'D1', mode: 'readonly' }],
+  }
+  try {
+    const started = await h.control.handler({
+      agent: h.agent,
+      rawInput: 'Bounded review test',
+      attachments: [],
+      signal: new AbortController().signal,
+      commandId: 'c1',
+    })
+    assert.equal(started.kind, 'success')
+
+    // A client that never answers: the tool must give up at reviewTimeoutMs instead of
+    // hanging the Lead turn and keeping inFlightReview set forever.
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    try {
+      h.nextAnswers.push(payload => new Promise((_resolve, reject) => {
+        const fail = () => {
+          const error = new Error('aborted by the review deadline')
+          error.code = 'ASK_ABORTED'
+          reject(error)
+        }
+        if (payload.signal?.aborted) fail()
+        else payload.signal?.addEventListener('abort', fail, { once: true })
+      }))
+      const before = h.questionRequests.length
+      const pending = h.callTool('mission_propose_plan', planArgs)
+      while (h.questionRequests.length === before) await Promise.resolve()
+      t.mock.timers.tick(60_000)
+      const timedOut = await pending
+      assert.equal(timedOut.entry.isError, false)
+      assert.equal(timedOut.entry.value.status, 'timed_out')
+      assert.equal(timedOut.entry.value.approved, false)
+      assert.equal(timedOut.batch.concluded, true)
+      assert.equal(h.control.getPlan(h.agent).inFlightReview, false)
+      assert.equal(h.control.getPlan(h.agent).phase, 'planning')
+    } finally {
+      t.mock.timers.reset()
+    }
+
+    // A live review must still block a second proposal.
+    const plan = h.control.getPlan(h.agent)
+    plan.inFlightReview = true
+    plan.reviewStartedAt = Date.now()
+    const blocked = await h.callTool('mission_propose_plan', planArgs)
+    assert.equal(blocked.entry.isError, true)
+    assert.match(blocked.entry.content[0].text, /Thẻ Duyệt Kế Hoạch đang mở/)
+
+    // A flag left behind by a request that never settled must not lock the plan forever.
+    plan.inFlightReview = true
+    plan.reviewStartedAt = 0
+    h.nextAnswers.push({ answers: [{ id: 'mission-plan-review', selected: ['Chỉnh sửa kế hoạch'] }] })
+    const healed = await h.callTool('mission_propose_plan', planArgs)
+    assert.equal(healed.entry.isError, false)
+    assert.equal(healed.entry.value.status, 'revise')
+    assert.equal(h.control.getPlan(h.agent).inFlightReview, false)
+    assert.equal(h.control.getPlan(h.agent).phase, 'planning')
+  } finally {
+    await h.dispose()
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('Plan approval hardening: durable approval despite board failure and actionable route preflight', async () => {
+  const { base, main, stateDir } = makeGitRepo()
+  const config = { lead: leadRoute, worker: workerRoute, validator: validatorRoute, maxWorkers: 2 }
+  const h = await setupHarness({ repoDir: main, stateDir, config })
+  const planArgs = {
+    title: 'Durable approval',
+    summary: 'Một task readonly để kiểm tra ghi nhận duyệt bền vững.',
+    tasks: [{ id: 't1', subject: 'T1', description: 'D1', mode: 'readonly' }],
+  }
+  try {
+    const started = await h.control.handler({
+      agent: h.agent,
+      rawInput: 'Durable approval test',
+      attachments: [],
+      signal: new AbortController().signal,
+      commandId: 'c1',
+    })
+    assert.equal(started.kind, 'success')
+
+    // A stale Worker route must produce an actionable error (role + route + remedy)
+    // instead of silently failing before the card is created.
+    h.setResolveFailure(route => (route.model === workerRoute.model ? 'adapter offline' : undefined))
+    const preflight = await h.callTool('mission_propose_plan', planArgs)
+    assert.equal(preflight.entry.isError, true)
+    const preflightText = preflight.entry.content.map(block => block.text ?? '').join('\n')
+    assert.match(preflightText, /Worker route/)
+    assert.match(preflightText, /adapter offline/)
+    assert.match(preflightText, /\/mission models/)
+    assert.equal(h.control.getPlan(h.agent).inFlightReview, false)
+    assert.equal(h.control.getPlan(h.agent).phase, 'planning')
+    h.setResolveFailure(null)
+
+    // The user's approval is recorded before the Agent Teams mirror, so a board
+    // failure can no longer discard a decision the human already made.
+    h.setCreateTaskFailure(new Error('teams board unavailable'))
+    h.nextAnswers.push({ answers: [{ id: 'mission-plan-review', selected: ['Duyệt & Chạy Mission'] }] })
+    const approved = await h.callTool('mission_propose_plan', planArgs)
+    assert.equal(approved.entry.isError, false)
+    assert.equal(approved.entry.value.status, 'approved')
+    assert.equal(approved.entry.value.approved, true)
+    assert.deepEqual(approved.entry.value.ready_task_ids, ['t1'])
+    assert.match(approved.entry.value.message, /Cảnh báo/)
+    const plan = h.control.getPlan(h.agent)
+    assert.equal(plan.approved, true)
+    assert.equal(plan.phase, 'executing')
+    assert.equal(plan.inFlightReview, false)
+    assert.equal(h.teamTasks.length, 0)
+
+    // The durable approval is what dispatch gates on, even with no board mirror.
+    const disp = await h.callTool('mission_dispatch', {})
+    assert.equal(disp.entry.isError, false)
+    assert.equal(disp.entry.value.started.length, 1)
+    assert.equal(disp.entry.value.started[0].task_id, 't1')
   } finally {
     await h.dispose()
     rmSync(base, { recursive: true, force: true })

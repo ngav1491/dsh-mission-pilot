@@ -221,7 +221,12 @@ test('T-03: tools.js presentCall and presentResult render safely for all 4 Missi
   })
   assert.equal(proposeCall.card, 'generic')
   assert.match(proposeCall.title, /Kiểm toán API/)
-  assert.match(proposeCall.content[0].text, /t1 \[readonly\], t2 \[worktree\]/)
+  // The call card must carry the full plan (mirrors DSH's `exit_plan_mode`), so the
+  // user can read it even when the sidebar plan preview is unavailable.
+  assert.match(proposeCall.content[0].text, /^\| `t1` \| S1 \| readonly \|/m)
+  assert.match(proposeCall.content[0].text, /^\| `t2` \| S2 \| worktree \|/m)
+  assert.match(proposeCall.content[0].text, /#### `t1` — S1/)
+  assert.match(proposeCall.content[0].text, /#### `t2` — S2/)
 
   // defineTool safely returns undefined (fallback to generic UI card) when args fail schema validation.
   assert.equal(propose.presentCall({}), undefined)

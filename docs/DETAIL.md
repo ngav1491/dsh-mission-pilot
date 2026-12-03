@@ -16,8 +16,9 @@
 3. **Inspection & Native Plan Review Card (`PlanReviewPanel`)**:
    - Lead inspects the relevant scope using read-only tools and calls `mission_propose_plan` to present DSH's native **Plan Review Card** (`userQuestions` with `plan-review` intent) displaying the task breakdown, dependencies, modes, and active `Lead / Worker / Validator` routes.
    - The native `PlanReviewPanel` provides two buttons:
-     - **Approve** — approves the plan, populates the Agent Teams Shared Tasks board, and unlocks execution.
+     - **Approve** — records your approval durably and unlocks execution. The Agent Teams Shared Tasks board is populated best-effort afterwards, so a board error can never discard an approval you already made.
      - **Request changes** — dismisses the review card so you can type your requested adjustments directly in the regular chat composer (there is no inline feedback text box inside the card itself). Lead then revises the plan and presents a fresh review card.
+   - **Reading the full plan**: the card summarises the plan (title + objective); **View full plan** opens DSH's temporary plan-review preview, rendered from the same markdown Mission sends. Mission intentionally omits `intent.callId`, because DSH only resolves a `callId` through `exit_plan_mode` submitted plans — anything else would show "This plan was not found". The complete task table is also embedded in the `mission_propose_plan` tool card in the transcript.
 4. **Dynamic Parallel Workers (`1..maxWorkers`) & Read-Only Guard**:
    - Lead dispatches ready tasks via `mission_dispatch`. `maxWorkers` (`1–8`, default `2`) is an **upper ceiling** — Lead dynamically chooses how many Workers (`1..maxWorkers`) to run based on task complexity and dependencies, and can also pass an explicit `limit` option (`1..maxWorkers`) on `mission_dispatch` to throttle a wave.
    - **Read-only tasks (`mode: "readonly"`)** run directly in the workspace without creating a Git worktree and are mechanically enforced as read-only at runtime via DSH **`ToolsService.guard`** (preventing mutating file writes).
@@ -72,6 +73,7 @@ Model dropdowns are populated live from `remote.session.modelCatalog()` and stay
 |---|---|---|
 | `workerTimeoutMs` | `1,200,000` (20 min) | `60,000–7,200,000` ms, or `0` to disable |
 | `validatorTimeoutMs` | `600,000` (10 min) | `60,000–7,200,000` ms, or `0` to disable |
+| `reviewTimeoutMs` | `1,800,000` (30 min) | `60,000–86,400,000` ms; how long the plan approval card waits (`0` = wait forever). On expiry the plan stays in planning and can be proposed again |
 | `disposeGraceMs` | `15,000` (15 s) | `5,000–120,000` ms graceful shutdown window on unload/reload |
 | `autoEnableTeams` | `true` | Automatically enable Agent Teams on the Lead session |
 | `stateTtlDays` | `14` | `0–365` days to retain completed Mission state files (`0` disables auto-cleanup) |

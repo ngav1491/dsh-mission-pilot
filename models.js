@@ -10,6 +10,7 @@ const CONFIG_FIELDS = [
   'maxWorkers',
   'workerTimeoutMs',
   'validatorTimeoutMs',
+  'reviewTimeoutMs',
   'disposeGraceMs',
   'autoEnableTeams',
   'stateTtlDays',
@@ -18,12 +19,16 @@ const CONFIG_FIELDS = [
 export const DEFAULT_WORKERS = 2
 export const DEFAULT_WORKER_TIMEOUT_MS = 1_200_000
 export const DEFAULT_VALIDATOR_TIMEOUT_MS = 600_000
+export const DEFAULT_REVIEW_TIMEOUT_MS = 1_800_000
 export const DEFAULT_DISPOSE_GRACE_MS = 15_000
 export const DEFAULT_AUTO_ENABLE_TEAMS = true
 export const DEFAULT_STATE_TTL_DAYS = 14
 
 const MIN_TIMEOUT_MS = 60_000
 const MAX_TIMEOUT_MS = 7_200_000
+const MIN_REVIEW_TIMEOUT_MS = 60_000
+// A plan review is a human decision: allow up to 24 hours before the card is abandoned.
+const MAX_REVIEW_TIMEOUT_MS = 86_400_000
 const MIN_DISPOSE_GRACE_MS = 5_000
 const MAX_DISPOSE_GRACE_MS = 120_000
 const MAX_STATE_TTL_DAYS = 365
@@ -58,6 +63,12 @@ export const Config = z.object({
     DEFAULT_VALIDATOR_TIMEOUT_MS,
     'Thời gian chờ tối đa (ms) cho mỗi lượt Validator (60.000–7.200.000 ms, mặc định 600.000 ms = 10 phút; đặt 0 để tắt).',
   ),
+  reviewTimeoutMs: z.union([
+    z.const(0),
+    z.natural().min(MIN_REVIEW_TIMEOUT_MS).max(MAX_REVIEW_TIMEOUT_MS),
+  ]).default(DEFAULT_REVIEW_TIMEOUT_MS).description(
+    'Thời gian chờ tối đa (ms) cho Thẻ Duyệt Kế Hoạch trên WebUI (60.000–86.400.000 ms, mặc định 1.800.000 ms = 30 phút; đặt 0 để chờ không giới hạn).',
+  ).volatile(),
   disposeGraceMs: z.natural().min(MIN_DISPOSE_GRACE_MS).max(MAX_DISPOSE_GRACE_MS).default(DEFAULT_DISPOSE_GRACE_MS)
     .description('Thời gian chờ tối đa (ms) để dừng các activation khi đóng/reload plugin (5.000–120.000 ms, mặc định 15.000 ms).').volatile(),
   autoEnableTeams: z.boolean().default(DEFAULT_AUTO_ENABLE_TEAMS)
@@ -104,6 +115,14 @@ function readTimeoutMs(raw, fallback, label) {
   return n
 }
 
+function readReviewTimeoutMs(raw) {
+  const n = raw === undefined ? DEFAULT_REVIEW_TIMEOUT_MS : raw
+  if (!Number.isSafeInteger(n) || (n !== 0 && (n < MIN_REVIEW_TIMEOUT_MS || n > MAX_REVIEW_TIMEOUT_MS))) {
+    throw new Error(`reviewTimeoutMs must be 0 or an integer from ${MIN_REVIEW_TIMEOUT_MS} to ${MAX_REVIEW_TIMEOUT_MS}`)
+  }
+  return n
+}
+
 function readBoolean(raw, fallback, label) {
   const b = raw === undefined ? fallback : raw
   if (typeof b !== 'boolean') {
@@ -135,6 +154,7 @@ export function inspectConfig(config = {}) {
   const maxWorkers = readIntegerRange(unwrap(config.maxWorkers), DEFAULT_WORKERS, 1, 8, 'maxWorkers')
   const workerTimeoutMs = readTimeoutMs(unwrap(config.workerTimeoutMs), DEFAULT_WORKER_TIMEOUT_MS, 'workerTimeoutMs')
   const validatorTimeoutMs = readTimeoutMs(unwrap(config.validatorTimeoutMs), DEFAULT_VALIDATOR_TIMEOUT_MS, 'validatorTimeoutMs')
+  const reviewTimeoutMs = readReviewTimeoutMs(unwrap(config.reviewTimeoutMs))
   const disposeGraceMs = readIntegerRange(
     unwrap(config.disposeGraceMs),
     DEFAULT_DISPOSE_GRACE_MS,
@@ -149,6 +169,7 @@ export function inspectConfig(config = {}) {
     maxWorkers,
     workerTimeoutMs,
     validatorTimeoutMs,
+    reviewTimeoutMs,
     disposeGraceMs,
     autoEnableTeams,
     stateTtlDays,
@@ -164,6 +185,7 @@ export function normalizeConfig(config = {}) {
     maxWorkers,
     workerTimeoutMs,
     validatorTimeoutMs,
+    reviewTimeoutMs,
     disposeGraceMs,
     autoEnableTeams,
     stateTtlDays,
@@ -175,6 +197,7 @@ export function normalizeConfig(config = {}) {
     maxWorkers,
     workerTimeoutMs,
     validatorTimeoutMs,
+    reviewTimeoutMs,
     disposeGraceMs,
     autoEnableTeams,
     stateTtlDays,
@@ -282,15 +305,27 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     maxWorkers,
     workerTimeoutMs,
     validatorTimeoutMs,
+    reviewTimeoutMs,
     disposeGraceMs,
     autoEnableTeams,
     stateTtlDays,
   } = normalizeConfig(config)
   const sessionRoute = currentSessionRoute(agent)
   const targetLead = configuredLead ?? sessionRoute
-  const lead = await resolveRoute(ctx, targetLead, signal)
-  const worker = configuredWorker ? await resolveRoute(ctx, configuredWorker, signal) : { ...lead }
-  const validator = configuredValidator ? await resolveRoute(ctx, configuredValidator, signal) : { ...lead }
+  // Name the failing role in every preflight error: a stale route in Settings
+  // otherwise surfaces as a bare adapter message and blocks the plan card with
+  // no hint about which of Lead/Worker/Validator to fix.
+  const resolveRole = async (roleName, route) => {
+    try {
+      return await resolveRoute(ctx, route, signal)
+    } catch (error) {
+      const detail = error?.message || String(error)
+      throw new Error(`${roleName} route ${formatRoute(route)} không hợp lệ: ${detail}`, { cause: error })
+    }
+  }
+  const lead = await resolveRole('Lead', targetLead)
+  const worker = configuredWorker ? await resolveRole('Worker', configuredWorker) : { ...lead }
+  const validator = configuredValidator ? await resolveRole('Validator', configuredValidator) : { ...lead }
   const leadNeedsSwitch = Boolean(configuredLead) && !sameFullRoute(sessionRoute, lead)
   return {
     lead,
@@ -299,6 +334,7 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     maxWorkers,
     workerTimeoutMs,
     validatorTimeoutMs,
+    reviewTimeoutMs,
     disposeGraceMs,
     autoEnableTeams,
     stateTtlDays,

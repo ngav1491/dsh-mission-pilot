@@ -16,8 +16,9 @@
 3. **Khảo sát & Thẻ Duyệt Kế Hoạch gốc (`PlanReviewPanel`)**:
    - Lead khảo sát phạm vi liên quan bằng các công cụ đọc rồi gọi `mission_propose_plan` để hiển thị **Thẻ Duyệt Kế Hoạch** gốc của DSH (`userQuestions` với intent `plan-review`) kèm danh sách task, phụ thuộc, chế độ chạy và cấu hình 3 model `Lead / Worker / Validator`.
    - Thẻ `PlanReviewPanel` gốc của DSH có đúng hai nút:
-     - **Approve / Đồng ý thực thi** — duyệt kế hoạch, tự động khởi tạo bảng Shared Tasks của Agent Teams và mở khóa thực thi.
+     - **Approve / Đồng ý thực thi** — ghi nhận quyết định duyệt của bạn một cách bền vững rồi mở khóa thực thi. Bảng Shared Tasks của Agent Teams được đồng bộ best-effort sau đó, nên lỗi bảng không thể xóa mất quyết định duyệt bạn đã bấm.
      - **Request changes / Yêu cầu chỉnh sửa** — đóng thẻ duyệt để bạn gõ trực tiếp góp ý điều chỉnh trong ô chat thông thường (trên bản thân thẻ duyệt **không có** ô nhập góp ý nội tuyến). Lead sẽ cập nhật kế hoạch và gửi lại thẻ duyệt mới.
+   - **Xem toàn bộ kế hoạch**: thẻ duyệt chỉ tóm tắt (tiêu đề + mục tiêu); nút **View full plan** mở bản xem trước tạm thời của DSH, dựng từ chính markdown Mission gửi. Mission cố ý **không** gửi `intent.callId`, vì DSH chỉ tra `callId` cho kế hoạch nộp qua `exit_plan_mode` — trường hợp khác sẽ hiện "This plan was not found". Bảng task đầy đủ cũng được nhúng trong thẻ tool `mission_propose_plan` ở transcript.
 4. **Dàn Worker song song co giãn động (`1..maxWorkers`) & Bảo vệ chỉ đọc**:
    - Lead điều phối các task sẵn sàng qua `mission_dispatch`. `maxWorkers` (`1–8`, mặc định `2`) là **giới hạn trần** — Lead tự quyết định chạy từ `1` đến `maxWorkers` Worker dựa trên độ phức tạp và đồ thị phụ thuộc, đồng thời có thể truyền tham số `limit` (`1..maxWorkers`) trên `mission_dispatch` để giới hạn số Worker cho từng đợt.
    - **Task chỉ đọc (`mode: "readonly"`)** chạy trực tiếp trong workspace mà không cần tạo Git worktree và được ép chỉ đọc ở tầng runtime thông qua **`ToolsService.guard`** của DSH (chặn các công cụ ghi/sửa tệp).
@@ -72,6 +73,7 @@ Danh sách provider, model và mức suy luận được nạp trực tiếp t�
 |---|---|---|
 | `workerTimeoutMs` | `1.200.000` (20 phút) | `60.000–7.200.000` ms, hoặc đặt `0` để tắt |
 | `validatorTimeoutMs` | `600.000` (10 phút) | `60.000–7.200.000` ms, hoặc đặt `0` để tắt |
+| `reviewTimeoutMs` | `1.800.000` (30 phút) | `60.000–86.400.000` ms; thời gian Thẻ Duyệt Kế Hoạch chờ bạn phản hồi (`0` = chờ không giới hạn). Hết hạn thì kế hoạch giữ nguyên trạng thái lập kế hoạch và có thể đề xuất lại |
 | `disposeGraceMs` | `15.000` (15 giây) | `5.000–120.000` ms thời gian dừng êm khi đóng/reload plugin |
 | `autoEnableTeams` | `true` | Tự động bật Agent Teams trên phiên Lead |
 | `stateTtlDays` | `14` | `0–365` ngày giữ tệp trạng thái Mission đã hoàn tất (`0` tắt tự dọn) |

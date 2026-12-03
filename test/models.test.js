@@ -5,6 +5,7 @@ import {
   Config,
   DEFAULT_AUTO_ENABLE_TEAMS,
   DEFAULT_DISPOSE_GRACE_MS,
+  DEFAULT_REVIEW_TIMEOUT_MS,
   DEFAULT_STATE_TTL_DAYS,
   DEFAULT_VALIDATOR_TIMEOUT_MS,
   DEFAULT_WORKERS,
@@ -28,6 +29,7 @@ const agent = { options: {}, session: { requestHeader: () => ({ config: root }) 
 const DEFAULT_EXTRAS = {
   workerTimeoutMs: DEFAULT_WORKER_TIMEOUT_MS,
   validatorTimeoutMs: DEFAULT_VALIDATOR_TIMEOUT_MS,
+  reviewTimeoutMs: DEFAULT_REVIEW_TIMEOUT_MS,
   disposeGraceMs: DEFAULT_DISPOSE_GRACE_MS,
   autoEnableTeams: DEFAULT_AUTO_ENABLE_TEAMS,
   stateTtlDays: DEFAULT_STATE_TTL_DAYS,
@@ -64,12 +66,13 @@ test('actual DSH schema exposes editable volatile fields with safe defaults and 
     assert.deepEqual(Object.keys(Config.dict[key].dict), ['provider', 'model', 'reasoningEffort'])
     assert.deepEqual(value[key].get(), {})
   }
-  for (const key of ['maxWorkers', 'workerTimeoutMs', 'validatorTimeoutMs', 'disposeGraceMs', 'autoEnableTeams', 'stateTtlDays']) {
+  for (const key of ['maxWorkers', 'workerTimeoutMs', 'validatorTimeoutMs', 'reviewTimeoutMs', 'disposeGraceMs', 'autoEnableTeams', 'stateTtlDays']) {
     assert.equal(Config.dict[key].meta.volatile, true)
   }
   assert.equal(DEFAULT_WORKERS, 2)
   assert.equal(DEFAULT_WORKER_TIMEOUT_MS, 1_200_000)
   assert.equal(DEFAULT_VALIDATOR_TIMEOUT_MS, 600_000)
+  assert.equal(DEFAULT_REVIEW_TIMEOUT_MS, 1_800_000)
   assert.equal(DEFAULT_DISPOSE_GRACE_MS, 15_000)
   assert.equal(DEFAULT_AUTO_ENABLE_TEAMS, true)
   assert.equal(DEFAULT_STATE_TTL_DAYS, 14)
@@ -94,6 +97,7 @@ test('new runtime config fields validate defaults and bounds cleanly in both sch
     ...config,
     workerTimeoutMs: 0,
     validatorTimeoutMs: 60_000,
+    reviewTimeoutMs: 0,
     disposeGraceMs: 120_000,
     autoEnableTeams: false,
     stateTtlDays: 0,
@@ -101,6 +105,7 @@ test('new runtime config fields validate defaults and bounds cleanly in both sch
   const normalized = normalizeConfig(Config(custom))
   assert.equal(normalized.workerTimeoutMs, 0)
   assert.equal(normalized.validatorTimeoutMs, 60_000)
+  assert.equal(normalized.reviewTimeoutMs, 0)
   assert.equal(normalized.disposeGraceMs, 120_000)
   assert.equal(normalized.autoEnableTeams, false)
   assert.equal(normalized.stateTtlDays, 0)
@@ -108,12 +113,14 @@ test('new runtime config fields validate defaults and bounds cleanly in both sch
   const upper = normalizeConfig(Config({
     workerTimeoutMs: 7_200_000,
     validatorTimeoutMs: 7_200_000,
+    reviewTimeoutMs: 86_400_000,
     disposeGraceMs: 5_000,
     autoEnableTeams: true,
     stateTtlDays: 365,
   }))
   assert.equal(upper.workerTimeoutMs, 7_200_000)
   assert.equal(upper.validatorTimeoutMs, 7_200_000)
+  assert.equal(upper.reviewTimeoutMs, 86_400_000)
   assert.equal(upper.disposeGraceMs, 5_000)
   assert.equal(upper.autoEnableTeams, true)
   assert.equal(upper.stateTtlDays, 365)
@@ -126,6 +133,13 @@ test('new runtime config fields validate defaults and bounds cleanly in both sch
   }
   assert.throws(() => normalizeConfig({ workerTimeoutMs: null }), /workerTimeoutMs/)
   assert.throws(() => normalizeConfig({ validatorTimeoutMs: null }), /validatorTimeoutMs/)
+
+  // The plan-review wait has its own wider ceiling (24h) but keeps the 60s floor.
+  for (const bad of [-1, 1, 59_999, 86_400_001, 60_000.5, '60000', NaN, Infinity]) {
+    assert.throws(() => Config({ reviewTimeoutMs: bad }))
+    assert.throws(() => normalizeConfig({ reviewTimeoutMs: bad }), /reviewTimeoutMs/)
+  }
+  assert.throws(() => normalizeConfig({ reviewTimeoutMs: null }), /reviewTimeoutMs/)
 
   for (const bad of [0, -1, 4_999, 120_001, 5_000.5, '15000', NaN, Infinity]) {
     assert.throws(() => Config({ disposeGraceMs: bad }))
@@ -199,6 +213,7 @@ test('validateLiveConfig inherits omitted worker/validator from lead or current 
   assert.equal(inherited.leadNeedsSwitch, false)
   assert.equal(inherited.workerTimeoutMs, DEFAULT_WORKER_TIMEOUT_MS)
   assert.equal(inherited.validatorTimeoutMs, DEFAULT_VALIDATOR_TIMEOUT_MS)
+  assert.equal(inherited.reviewTimeoutMs, DEFAULT_REVIEW_TIMEOUT_MS)
   assert.equal(inherited.disposeGraceMs, DEFAULT_DISPOSE_GRACE_MS)
   assert.equal(inherited.autoEnableTeams, DEFAULT_AUTO_ENABLE_TEAMS)
   assert.equal(inherited.stateTtlDays, DEFAULT_STATE_TTL_DAYS)

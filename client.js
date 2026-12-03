@@ -16,6 +16,7 @@ window.__ModuleLoader__.load({
       maxWorkers: 2,
       workerTimeoutMs: 1_200_000,
       validatorTimeoutMs: 600_000,
+      reviewTimeoutMs: 1_800_000,
       disposeGraceMs: 15_000,
       autoEnableTeams: true,
       stateTtlDays: 14,
@@ -23,6 +24,8 @@ window.__ModuleLoader__.load({
 
     const MIN_TIMEOUT_MS = 60_000
     const MAX_TIMEOUT_MS = 7_200_000
+    const MIN_REVIEW_TIMEOUT_MS = 60_000
+    const MAX_REVIEW_TIMEOUT_MS = 86_400_000
     const MIN_DISPOSE_GRACE_MS = 5_000
     const MAX_DISPOSE_GRACE_MS = 120_000
     const MAX_STATE_TTL_DAYS = 365
@@ -71,6 +74,8 @@ window.__ModuleLoader__.load({
       'advanced.workerTimeoutMs.hint': 'Per-Worker timeout in milliseconds (60,000–7,200,000; default 1,200,000 = 20m; 0 disables).',
       'advanced.validatorTimeoutMs.label': 'Validator timeout (ms)',
       'advanced.validatorTimeoutMs.hint': 'Per-Validator timeout in milliseconds (60,000–7,200,000; default 600,000 = 10m; 0 disables).',
+      'advanced.reviewTimeoutMs.label': 'Plan review timeout (ms)',
+      'advanced.reviewTimeoutMs.hint': 'How long the plan approval card may wait for the user in milliseconds (60,000–86,400,000; default 1,800,000 = 30m; 0 waits forever).',
       'advanced.disposeGraceMs.label': 'Dispose grace (ms)',
       'advanced.disposeGraceMs.hint': 'Grace period in milliseconds for stopping child activations on unload/reload (5,000–120,000; default 15,000).',
       'advanced.autoEnableTeams.label': 'Auto-enable Agent Teams',
@@ -92,6 +97,7 @@ window.__ModuleLoader__.load({
       'error.maxWorkers': 'maxWorkers must be an integer from 1 to 8.',
       'error.workerTimeoutMs': 'workerTimeoutMs must be 0 or an integer from 60,000 to 7,200,000.',
       'error.validatorTimeoutMs': 'validatorTimeoutMs must be 0 or an integer from 60,000 to 7,200,000.',
+      'error.reviewTimeoutMs': 'reviewTimeoutMs must be 0 or an integer from 60,000 to 86,400,000.',
       'error.disposeGraceMs': 'disposeGraceMs must be an integer from 5,000 to 120,000.',
       'error.autoEnableTeams': 'autoEnableTeams must be a boolean.',
       'error.stateTtlDays': 'stateTtlDays must be an integer from 0 to 365.',
@@ -200,6 +206,8 @@ window.__ModuleLoader__.load({
       'advanced.workerTimeoutMs.hint': 'Thời gian chờ tối đa mỗi lượt Worker (60.000–7.200.000 ms; mặc định 1.200.000 = 20 phút; 0 để tắt).',
       'advanced.validatorTimeoutMs.label': 'Timeout Validator (ms)',
       'advanced.validatorTimeoutMs.hint': 'Thời gian chờ tối đa mỗi lượt Validator (60.000–7.200.000 ms; mặc định 600.000 = 10 phút; 0 để tắt).',
+      'advanced.reviewTimeoutMs.label': 'Timeout duyệt kế hoạch (ms)',
+      'advanced.reviewTimeoutMs.hint': 'Thời gian Thẻ Duyệt Kế Hoạch chờ người dùng (60.000–86.400.000 ms; mặc định 1.800.000 = 30 phút; 0 để chờ không giới hạn).',
       'advanced.disposeGraceMs.label': 'Thời gian dừng êm (ms)',
       'advanced.disposeGraceMs.hint': 'Thời gian chờ tối đa để dừng các subagent khi đóng/reload plugin (5.000–120.000 ms; mặc định 15.000).',
       'advanced.autoEnableTeams.label': 'Tự bật Agent Teams',
@@ -221,6 +229,7 @@ window.__ModuleLoader__.load({
       'error.maxWorkers': 'maxWorkers phải là số nguyên từ 1 đến 8.',
       'error.workerTimeoutMs': 'workerTimeoutMs phải là 0 hoặc số nguyên từ 60.000 đến 7.200.000.',
       'error.validatorTimeoutMs': 'validatorTimeoutMs phải là 0 hoặc số nguyên từ 60.000 đến 7.200.000.',
+      'error.reviewTimeoutMs': 'reviewTimeoutMs phải là 0 hoặc số nguyên từ 60.000 đến 86.400.000.',
       'error.disposeGraceMs': 'disposeGraceMs phải là số nguyên từ 5.000 đến 120.000.',
       'error.autoEnableTeams': 'autoEnableTeams phải là kiểu boolean.',
       'error.stateTtlDays': 'stateTtlDays phải là số nguyên từ 0 đến 365.',
@@ -475,6 +484,7 @@ window.__ModuleLoader__.load({
       draft.maxWorkers = String(readInt(value, 'maxWorkers', DEFAULTS.maxWorkers))
       draft.workerTimeoutMs = String(readInt(value, 'workerTimeoutMs', DEFAULTS.workerTimeoutMs))
       draft.validatorTimeoutMs = String(readInt(value, 'validatorTimeoutMs', DEFAULTS.validatorTimeoutMs))
+      draft.reviewTimeoutMs = String(readInt(value, 'reviewTimeoutMs', DEFAULTS.reviewTimeoutMs))
       draft.disposeGraceMs = String(readInt(value, 'disposeGraceMs', DEFAULTS.disposeGraceMs))
       draft.autoEnableTeams = readBool(value, 'autoEnableTeams', DEFAULTS.autoEnableTeams)
       draft.stateTtlDays = String(readInt(value, 'stateTtlDays', DEFAULTS.stateTtlDays))
@@ -586,6 +596,17 @@ window.__ModuleLoader__.load({
       }
       if (baseDraft ? String(draft.validatorTimeoutMs) !== String(baseDraft.validatorTimeoutMs) : validatorTimeoutMs !== DEFAULTS.validatorTimeoutMs) {
         ops.push({ op: 'set', path: ['validatorTimeoutMs'], value: validatorTimeoutMs })
+      }
+
+      const reviewTimeoutMs = draft.reviewTimeoutMs === undefined
+        ? DEFAULTS.reviewTimeoutMs
+        : parseStrictInt(draft.reviewTimeoutMs)
+      if (!Number.isSafeInteger(reviewTimeoutMs)
+        || (reviewTimeoutMs !== 0 && (reviewTimeoutMs < MIN_REVIEW_TIMEOUT_MS || reviewTimeoutMs > MAX_REVIEW_TIMEOUT_MS))) {
+        throw new Error(t('error.reviewTimeoutMs'))
+      }
+      if (baseDraft ? String(draft.reviewTimeoutMs) !== String(baseDraft.reviewTimeoutMs) : reviewTimeoutMs !== DEFAULTS.reviewTimeoutMs) {
+        ops.push({ op: 'set', path: ['reviewTimeoutMs'], value: reviewTimeoutMs })
       }
 
       const disposeGraceMs = draft.disposeGraceMs === undefined
@@ -1004,6 +1025,17 @@ window.__ModuleLoader__.load({
               step: 1000,
               disabled: readonly,
               onChange: value => stageEdit(current => ({ ...current, validatorTimeoutMs: value })),
+            }),
+            h(NumberField, {
+              id: 'mp-review-timeout-ms',
+              label: t('advanced.reviewTimeoutMs.label'),
+              hint: t('advanced.reviewTimeoutMs.hint'),
+              value: draft.reviewTimeoutMs,
+              min: 0,
+              max: MAX_REVIEW_TIMEOUT_MS,
+              step: 1000,
+              disabled: readonly,
+              onChange: value => stageEdit(current => ({ ...current, reviewTimeoutMs: value })),
             }),
             h(NumberField, {
               id: 'mp-dispose-grace-ms',

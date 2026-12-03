@@ -46,6 +46,61 @@ Quy trình điều phối bắt buộc trên WebUI:
    - Thanh Goal trên DSH WebUI được Mission Pilot tự động tạo, tạm dừng/tiếp tục và đóng khi gọi \`mission_complete\`.
    - TUYỆT ĐỐI KHÔNG tự gọi \`create_goal\` hoặc \`update_goal\` thủ công trong khi Mission đang mở.`
 
+/** Hard ceiling for the plan text carried by the tool-call transcript card. */
+const MAX_CALL_PLAN_CHARS = 24_000
+
+function escapePlanCell(value) {
+  return String(value ?? '').replace(/\r?\n/gu, ' ').replace(/\|/gu, '\\|').trim()
+}
+
+function planTaskMode(task) {
+  if (task?.mode === 'readonly' || task?.mode === 'worktree') return task.mode
+  return Array.isArray(task?.write_scopes) && task.write_scopes.length > 0 ? 'worktree' : 'readonly'
+}
+
+/**
+ * Deterministic markdown for the `mission_propose_plan` tool-call card.
+ *
+ * `presentCall` is replayed for historical arguments, so it must be pure: no live
+ * model routes or display names. DSH's own `exit_plan_mode` renders the full plan
+ * in its call card; Mission mirrors that so the user can read what they approve
+ * even when the sidebar plan preview is unavailable.
+ * @param {object} args Raw tool arguments.
+ * @returns {string} Plan markdown capped at {@link MAX_CALL_PLAN_CHARS}.
+ */
+export function buildPlanCallMarkdown(args) {
+  const title = typeof args?.title === 'string' && args.title.trim() ? args.title.trim() : 'Mission'
+  const summary = typeof args?.summary === 'string' ? args.summary.trim() : ''
+  const tasks = Array.isArray(args?.tasks) ? args.tasks : []
+  const lines = [`# Kế hoạch Mission: ${title}`, '']
+  if (summary) lines.push(summary, '')
+  lines.push(`**Số lượng task:** ${tasks.length}`, '')
+  if (tasks.length > 0) {
+    lines.push('| ID | Công việc | Chế độ | Phụ thuộc | Phạm vi sửa file |', '|---|---|---|---|---|')
+    for (const task of tasks) {
+      const deps = Array.isArray(task?.blocked_by) && task.blocked_by.length > 0
+        ? task.blocked_by.map(dep => `\`${escapePlanCell(dep)}\``).join(', ')
+        : '—'
+      const scopes = Array.isArray(task?.write_scopes) && task.write_scopes.length > 0
+        ? task.write_scopes.map(scope => `\`${escapePlanCell(scope)}\``).join(', ')
+        : '—'
+      lines.push(
+        `| \`${escapePlanCell(task?.id ?? '?')}\` | ${escapePlanCell(task?.subject ?? '')} | `
+        + `${planTaskMode(task)} | ${deps} | ${scopes} |`,
+      )
+    }
+    lines.push('')
+    for (const task of tasks) {
+      const description = String(task?.description ?? '').trim()
+      if (!description) continue
+      lines.push(`#### \`${escapePlanCell(task?.id ?? '?')}\` — ${escapePlanCell(task?.subject ?? '')}`, '', description, '')
+    }
+  }
+  const markdown = lines.join('\n').trim()
+  if (markdown.length <= MAX_CALL_PLAN_CHARS) return markdown
+  return `${markdown.slice(0, MAX_CALL_PLAN_CHARS).trimEnd()}\n\n… (kế hoạch đã được rút gọn trong thẻ tool call; xem đầy đủ ở Thẻ Duyệt Kế Hoạch)`
+}
+
 /**
  * Synchronously register Mission prompt guidance, live state context, Lead orchestration tools,
  * and monotonic runtime tool guards (Goal authority + read-only Worker/Validator enforcement).
@@ -149,23 +204,12 @@ export function registerMissionTools(toolCtx, control) {
       },
       render: (_args, value) => [{ type: 'text', text: value.message }],
     },
-    presentCall: args => {
-      const title = typeof args?.title === 'string' && args.title.trim() ? args.title.trim() : 'Mission'
-      const summary = typeof args?.summary === 'string' ? args.summary : ''
-      const tasks = Array.isArray(args?.tasks) ? args.tasks : []
-      const taskSummary = tasks
-        .map(t => `${t?.id ?? '?'} [${t?.mode || (t?.write_scopes?.length ? 'worktree' : 'readonly')}]`)
-        .join(', ')
-      return {
-        card: 'generic',
-        title: `Kế hoạch Mission: ${title}`,
-        kind: 'other',
-        content: [{
-          type: 'text',
-          text: `${summary}\n\nSố lượng task: ${tasks.length}${taskSummary ? ` (${taskSummary})` : ''}`,
-        }],
-      }
-    },
+    presentCall: args => ({
+      card: 'generic',
+      title: `Kế hoạch Mission: ${typeof args?.title === 'string' && args.title.trim() ? args.title.trim() : 'Mission'}`,
+      kind: 'other',
+      content: [{ type: 'text', text: buildPlanCallMarkdown(args) }],
+    }),
     presentResult: (_args, result) => ({
       card: 'generic',
       title: result?.isError ? 'Lỗi duyệt kế hoạch Mission' : 'Duyệt kế hoạch Mission',

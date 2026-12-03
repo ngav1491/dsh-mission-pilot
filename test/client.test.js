@@ -390,6 +390,7 @@ test('toDraft & operations handle defaults, validation, and minimal changed-fiel
   assert.equal(base.maxWorkers, String(DEFAULTS.maxWorkers))
   assert.equal(base.workerTimeoutMs, String(DEFAULTS.workerTimeoutMs))
   assert.equal(base.validatorTimeoutMs, String(DEFAULTS.validatorTimeoutMs))
+  assert.equal(base.reviewTimeoutMs, String(DEFAULTS.reviewTimeoutMs))
   assert.equal(base.disposeGraceMs, String(DEFAULTS.disposeGraceMs))
   assert.equal(base.autoEnableTeams, DEFAULTS.autoEnableTeams)
   assert.equal(base.stateTtlDays, String(DEFAULTS.stateTtlDays))
@@ -403,6 +404,7 @@ test('toDraft & operations handle defaults, validation, and minimal changed-fiel
     ...base,
     workerTimeoutMs: '0',
     validatorTimeoutMs: '300000',
+    reviewTimeoutMs: '0',
     disposeGraceMs: '20000',
     autoEnableTeams: false,
     stateTtlDays: '30',
@@ -410,6 +412,7 @@ test('toDraft & operations handle defaults, validation, and minimal changed-fiel
   assert.deepEqual(plain(advOps), [
     { op: 'set', path: ['workerTimeoutMs'], value: 0 },
     { op: 'set', path: ['validatorTimeoutMs'], value: 300000 },
+    { op: 'set', path: ['reviewTimeoutMs'], value: 0 },
     { op: 'set', path: ['disposeGraceMs'], value: 20000 },
     { op: 'set', path: ['autoEnableTeams'], value: false },
     { op: 'set', path: ['stateTtlDays'], value: 30 },
@@ -419,6 +422,7 @@ test('toDraft & operations handle defaults, validation, and minimal changed-fiel
   assert.throws(() => operations({ ...base, maxWorkers: '9' }, base), /1 to 8/)
   assert.throws(() => operations({ ...base, workerTimeoutMs: '1000' }, base), /60,000/)
   assert.throws(() => operations({ ...base, validatorTimeoutMs: '9000000' }, base), /7,200,000/)
+  assert.throws(() => operations({ ...base, reviewTimeoutMs: '90000000' }, base), /86,400,000/)
   assert.throws(() => operations({ ...base, disposeGraceMs: '1000' }, base), /5,000/)
   assert.throws(() => operations({ ...base, stateTtlDays: '400' }, base), /365/)
   assert.throws(() => operations({ ...base, lead: { provider: 'deepseek', model: '', reasoningEffort: '' } }, base), /provider and model/)
