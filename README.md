@@ -13,18 +13,22 @@ For full localized guides, see [docs/DETAIL.md](docs/DETAIL.md) (English) and [d
    *(Or `/mission plan <objective>` when the objective starts with a reserved subcommand name.)*
 2. Mission Pilot automatically enables **Agent Teams** (when `autoEnableTeams` is `true`), switches the Lead session to the configured `lead` route (if set), attaches a synchronized **Goal UI** bar (without overwriting any existing user Goal), and starts Lead inspection.
 3. Lead inspects the scope and calls `mission_propose_plan`, presenting DSH's native **Plan Review Card** (`PlanReviewPanel` via `userQuestions` `plan-review` intent):
-   - Click **Approve** to record your approval durably and start execution. The **Agent Teams** Shared Tasks board is populated best-effort afterwards, so a board error cannot discard an approval you already made.
+   - Click **Approve** to record an immutable approval binding (`planHash` SHA-256, `approvedAt`, monotonic `planVersion`) and start execution. The **Agent Teams** Shared Tasks board is populated best-effort afterwards, so a board error cannot discard an approval you already made.
    - Click **Request changes** to dismiss the card and reply with requested edits directly in the regular chat composer *(DSH's `PlanReviewPanel` has no inline feedback box on the card itself)*.
+   - While the plan is still in `planning`, the Lead is guard-blocked from mutating files, running shell commands, or delegating. Legacy `/mission start` and `/mission confirm` admission is retired: Workers can only start from an approved plan via `mission_dispatch`.
+   - Editing the Mission objective through the **Goal UI** after approval revokes that approval (`approved=false`, `phase=planning`, `pendingReapproval=true`) while preserving worktrees/evidence; the Lead must re-propose and you must approve again before any dispatch or seal.
 4. Lead dispatches ready tasks via `mission_dispatch`:
    - `maxWorkers` (`1–8`, default `2`) is an **upper ceiling** — Lead dynamically scales between `1..maxWorkers` based on task complexity and can also pass `limit` (`1..maxWorkers`) on `mission_dispatch` to cap an individual wave.
    - When a **Worker Pool** is configured, each dispatched Worker is assigned to one of its prioritized model tiers (`weighted` share or `priority` quota). A tier rejected by the provider is marked degraded for the Mission and the task fails over to the next healthy tier; worktree/abort errors never trigger failover.
-   - Read-only tasks (`mode: "readonly"`) run directly in the workspace without Git worktrees and are enforced read-only at runtime via DSH **`ToolsService.guard`**.
+   - Read-only tasks (`mode: "readonly"`) run directly in the workspace without Git worktrees and are enforced with a strict **`ToolsService.guard`** allowlist: only read-only inspection tools are permitted; every mutation, shell/terminal/Execute, delegation, MCP, and unknown tool is denied by default, and path arguments must stay inside the workspace without symlinks. If the host lacks `tools.guard`, Mission **fails closed** and refuses to spawn the read-only child.
    - Code-editing tasks (`mode: "worktree"`) automatically receive isolated linked Git worktrees managed outside your checkout so `git status` stays clean.
 5. Once all Workers finish, Lead calls `mission_validate` to run an independent **Validator** on the `validator` route (also guarded read-only via `ToolsService.guard`):
+   - `candidate_report` can be inline (bounded) or a `report_path` resolved into an immutable snapshot. `report_path` must be absolute, inside the Lead workspace or Mission reports directory, use `.md`/`.txt`/`.json`/`.log`, contain no sensitive component (`/etc/passwd`, `~/.ssh`, `.env`, credentials/keys), and contain no symlink; arbitrary host reads are rejected.
    - Validator returns structured JSON output via DSH **`outputSchema`** with verdict `PASS`, `PASS_WITH_NOTES`, or `RETRY`.
    - `PASS` and `PASS_WITH_NOTES` allow sealing without unnecessary retry loops; `RETRY` triggers targeted follow-up fixes.
-   - Validation is capped at **3 rounds** by default; hitting the cap triggers an interactive escalation card on `mission_complete` to either **seal with warning** or **grant 1 extra validation round**.
-6. `mission_complete` seals the Mission, removes clean/merged temporary worktrees (preserving any with unmerged changes), completes the synced Goal UI item, and delivers the final verified report.
+   - Validation has an **attempt budget** (`maxValidationRounds`, default `3`). Each attempt is reserved and persisted **before** spawn, so `ERROR` and timeout verdicts consume the same budget as completed rounds and cannot loop forever. Hitting the cap triggers an interactive escalation card on `mission_complete` to either **seal with warning** or **grant 1 extra validation round**.
+   - A diagnostic validation with `allow_unmerged: true` is recorded and can never authorize an ordinary seal; integrate cleanly and pass a normal validation first, or explicitly confirm the warning seal at the escalation card.
+6. `mission_complete` seals the Mission, removes clean/merged temporary worktrees (preserving any with unmerged changes), completes the synced Goal UI item, and delivers the final verified report. Terminal job settlement is single-shot: a late Worker/Validator result arriving after timeout or abort cannot overwrite the settled state.
 
 ## WebUI Surfaces
 
@@ -48,6 +52,8 @@ For full localized guides, see [docs/DETAIL.md](docs/DETAIL.md) (English) and [d
 | `/mission gc --prune-kept` | Garbage-collect stale managed worktrees (`--prune-kept` also removes preserved unmerged worktrees) |
 | `/mission clear` | Clear current Mission state and remove clean temporary worktrees |
 | `/mission clear --force` | Force-clear current Mission state even when active or stopping jobs must be aborted |
+
+> `/mission start` and `/mission confirm` are **retired**. They no longer dispatch anything; Workers/Validators can only be admitted from an approved plan through `mission_dispatch` / `mission_validate`.
 
 ## Configuration (`Plugins → Mission pilot → Configure`)
 

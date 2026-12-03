@@ -16,21 +16,26 @@
 3. **Inspection & Native Plan Review Card (`PlanReviewPanel`)**:
    - Lead inspects the relevant scope using read-only tools and calls `mission_propose_plan` to present DSH's native **Plan Review Card** (`userQuestions` with `plan-review` intent) displaying the task breakdown, dependencies, modes, and active `Lead / Worker / Validator` routes.
    - The native `PlanReviewPanel` provides two buttons:
-     - **Approve** — records your approval durably and unlocks execution. The Agent Teams Shared Tasks board is populated best-effort afterwards, so a board error can never discard an approval you already made.
+     - **Approve** — records an immutable approval binding (`planHash` SHA-256 over the reviewed objective/tasks, `approvedAt`, monotonic `planVersion`) and unlocks execution. The Agent Teams Shared Tasks board is populated best-effort afterwards, so a board error can never discard an approval you already made.
      - **Request changes** — dismisses the review card so you can type your requested adjustments directly in the regular chat composer (there is no inline feedback text box inside the card itself). Lead then revises the plan and presents a fresh review card.
+   - **Planning guard & no bypass**: while `phase=planning` and the plan is not approved, the Lead is blocked from mutating files, running shell/terminal/Execute tools, delegating, or dispatching. Legacy `/mission start` and `/mission confirm` admission is retired; Workers can only be admitted from an approved plan through `mission_dispatch`.
+   - **Re-approval on scope change**: editing the Mission objective through the Goal UI after approval revokes the approval (`approved=false`, `phase=planning`, `pendingReapproval=true`, cleared `planHash`) while preserving worktrees/evidence, and notifies the Lead to re-propose. Dispatch, validation, and seal stay blocked until you approve the new revision.
    - **Reading the full plan**: the card summarises the plan (title + objective); **View full plan** opens DSH's temporary plan-review preview, rendered from the same markdown Mission sends. Mission intentionally omits `intent.callId`, because DSH only resolves a `callId` through `exit_plan_mode` submitted plans — anything else would show "This plan was not found". The complete task table is also embedded in the `mission_propose_plan` tool card in the transcript.
 4. **Dynamic Parallel Workers (`1..maxWorkers`) & Read-Only Guard**:
    - Lead dispatches ready tasks via `mission_dispatch`. `maxWorkers` (`1–8`, default `2`) is an **upper ceiling** — Lead dynamically chooses how many Workers (`1..maxWorkers`) to run based on task complexity and dependencies, and can also pass an explicit `limit` option (`1..maxWorkers`) on `mission_dispatch` to throttle a wave.
    - **Worker Pool (prioritized multi-model)**: when `workerPool` has entries, each dispatched Worker is assigned to a tier by array priority and the configured `weighted`/`priority` allocation (`#1 opencode/hy4-flash ×3 · #2 qwencode/deepseek ×2 · #3 gpt/gpt-6.1-terra ×2` for an 8-worker wave). A route/model/provider rejection marks that tier degraded for the Mission and retries the task on the next healthy tier; user aborts and worktree errors never fail over. Each task stores its assigned route, shown in the Board and projection.
-   - **Read-only tasks (`mode: "readonly"`)** run directly in the workspace without creating a Git worktree and are mechanically enforced as read-only at runtime via DSH **`ToolsService.guard`** (preventing mutating file writes).
+   - **Read-only tasks (`mode: "readonly"`)** run directly in the workspace without creating a Git worktree and are enforced by a **strict capability allowlist** in DSH `ToolsService.guard`. Only explicitly allowlisted read-only tools (`read`, `read_image`, `glob`, `grep`, `web_*`, session/job/Cordis inspection, …) are permitted. Every mutating file tool, shell/terminal/Execute command, subagent/delegation tool, MCP tool, unknown tool, and `todo_write` is denied by default. Path arguments must stay inside the Worker's workspace and may not traverse symlinks. If the host does not expose `tools.guard`, Mission **fails closed** and refuses to spawn the read-only child.
    - **Code-editing tasks (`mode: "worktree"`)** automatically receive isolated linked Git worktrees managed outside your main checkout so parallel Workers never clobber each other or dirty your main `git status`.
-5. **Independent Validator Gate (`outputSchema`, `PASS_WITH_NOTES`, 3-Round Cap)**:
+5. **Independent Validator Gate (`outputSchema`, `PASS_WITH_NOTES`, Attempt Budget)**:
    - Once all Workers complete, Lead calls `mission_validate` (inline `candidate_report` or immutable snapshot from `report_path`) to run an independent **Validator** on the `validator` model route (also protected by `ToolsService.guard` as read-only).
+   - **`report_path` containment**: the path must be absolute, inside the Lead workspace or Mission reports directory, use `.md`/`.txt`/`.json`/`.log`, contain no sensitive component (`/etc/passwd`, `~/.ssh`, `.env`, `credentials`, keys), and contain no symlink. Arbitrary host reads are rejected before any snapshot or child spawn.
    - Validator emits structured verification output via DSH **`outputSchema`** with verdict:
      - **`PASS`** — all acceptance criteria verified with evidence; ready to seal.
      - **`PASS_WITH_NOTES`** — core criteria verified with only minor non-blocking notes; Lead incorporates notes and seals without opening an unnecessary retry loop.
      - **`RETRY`** — concrete blockers remain; Lead dispatches targeted fixes and re-validates.
-   - **3-Round Cap & Escalation**: Validation is capped at **3 rounds** by default. If a Mission hits the cap without passing, calling `mission_complete` opens an interactive escalation prompt letting you choose to **accept & seal with warning** or **grant 1 extra validation round**.
+   - **Attempt budget & escalation**: `maxValidationRounds` (default `3`) bounds validation **attempts**, not just completed rounds. Each attempt is reserved and persisted before the Validator spawns, so `ERROR`, timeout, abort, and crash/HMR attempts all consume the budget and cannot loop forever. At the cap, `mission_complete` opens an interactive escalation prompt to **accept & seal with warning** or **grant 1 extra validation round**.
+   - **Diagnostic validation cannot seal**: `allow_unmerged: true` is recorded as a diagnostic run and never authorizes an ordinary seal. Integrate cleanly and pass a normal validation, or explicitly confirm the warning seal at the escalation prompt.
+   - **Single-shot settlement**: once a Worker/Validator settles by completion, timeout, or abort, a late result callback is ignored and cannot overwrite the settled state or reset `phase`/`attemptsRun`.
 6. **Seal & Worktree Cleanup**:
    - `mission_complete` seals the Mission, removes clean/merged temporary worktrees (automatically preserving any worktree with unmerged changes), completes the synced Goal UI item, and outputs the final report.
 
@@ -56,6 +61,8 @@
 | `/mission gc --prune-kept` | Garbage-collect stale managed worktrees (`--prune-kept` also removes preserved worktrees with unmerged changes) |
 | `/mission clear` | Clear the current Mission state and remove clean temporary worktrees |
 | `/mission clear --force` | Force-clear the current Mission even if active or unconfirmed stopping jobs must be aborted |
+
+> `/mission start` and `/mission confirm` are retired and always return an explanatory error. Workers/Validators can only be admitted from an approved plan via `mission_dispatch` / `mission_validate`.
 
 ## Configuration (`Plugins → Mission pilot → Configure`)
 

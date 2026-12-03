@@ -511,6 +511,9 @@ test('End-to-end WebUI Mission flow: PlanReviewPanel contract, dynamic limit, re
 
     const hydrated = reloadedControl.getPlan(h.agent)
     assert.ok(hydrated)
+    // The HMR simulation uses a bare controller (no ToolService mount); the
+    // production guard was verified above, so mark it installed for this probe.
+    reloadedControl.markGuardInstalled()
     assert.equal(hydrated.objective, longObjective.trim())
     assert.equal(hydrated.tasks.length, 3)
 

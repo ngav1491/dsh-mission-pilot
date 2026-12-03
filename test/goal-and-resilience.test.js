@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -391,8 +391,8 @@ test('P0 + P2 + FEAT-03: huge task descriptions, report_path immutable snapshot,
       for (const j of jobs) h.pendingActivations.get(j.name).resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'OK' }] })
     })
 
-    // Write 48 KB report file and pass via report_path.
-    const reportPath = join(base, 'candidate-v1.md')
+    // Write 48 KB report file inside the Lead workspace and pass via report_path.
+    const reportPath = join(main, 'candidate-v1.md')
     const originalContent = `# Báo cáo tổng hợp v1\n\n${'Dữ liệu chi tiết và bằng chứng mã nguồn.\n'.repeat(1200)}`
     writeFileSync(reportPath, originalContent, 'utf8')
 
@@ -468,7 +468,7 @@ test('BUG-P0-02: snapshot write failure (stateDir=null) throws & aborts runValid
       h.pendingActivations.get(jobs[0].name).resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'OK' }] })
     })
 
-    const reportPath = join(base, 'mutable-report.md')
+    const reportPath = join(main, 'mutable-report.md')
     writeFileSync(reportPath, '# Mutable draft\n', 'utf8')
     const res = await h.callTool('mission_validate', { report_path: reportPath })
     assert.equal(res.entry.isError, true)
@@ -574,6 +574,13 @@ test('Goal UI sync + BUG-P1-05 + BUG-P1-06: Goal guard, edit invalidates PASS wi
       summary: '1 bước',
       tasks: [{ id: 'sql-1', subject: 'Audit index', description: 'Đọc query plan' }],
     })
+    // Immutable approval binding: canonical SHA-256 + timestamp + monotonic version.
+    const { computePlanHash } = await import('../index.js')
+    assert.match(plan.planHash, /^[a-f0-9]{64}$/)
+    assert.equal(plan.planHash, computePlanHash(plan))
+    assert.ok(Date.parse(plan.approvedAt))
+    assert.equal(plan.planVersion, 1)
+    assert.equal(plan.pendingReapproval, false)
     await h.callTool('mission_dispatch', {})
     await settleJobs(plan, jobs => {
       h.pendingActivations.get(jobs[0].name).resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'OK' }] })
@@ -587,15 +594,49 @@ test('Goal UI sync + BUG-P1-05 + BUG-P1-06: Goal guard, edit invalidates PASS wi
     })
     assert.equal(plan.validatedCycle, plan.validationCycle)
 
-    // BUG-P1-05: Goal edit updates objective, preserves title, increments validationCycle & clears stale PASS!
+    // P0-3: Goal edit revokes the previous approval and requires re-approval while
+    // preserving worktrees/evidence (BUG-P1-05 title preservation still holds).
     const cycleBeforeEdit = plan.validationCycle
+    const versionBeforeEdit = plan.planVersion
     const gCurr = h.goals.get(h.agent)
     h.goals.edit(h.agent, { id: gCurr.id, revision: gCurr.revision }, { objective: '[Mission] Tối ưu SQL + Redis cache' })
     assert.equal(plan.objective, 'Tối ưu SQL + Redis cache')
     assert.equal(plan.title, 'Tối ưu SQL toàn diện') // NOT overwritten!
+    assert.equal(plan.approved, false)
+    assert.equal(plan.phase, 'planning')
+    assert.equal(plan.pendingReapproval, true)
+    assert.equal(plan.planHash, null)
+    assert.equal(plan.planVersion, versionBeforeEdit)
     assert.equal(plan.validationCycle, cycleBeforeEdit + 1)
     assert.equal(plan.validatedCycle, -1)
     assert.equal(plan.lastValidation, null)
+    // Lead is notified to re-propose rather than continuing with a stale approval.
+    assert.ok(h.sentFollowups.some(m => /duyệt lại kế hoạch|mission_propose_plan/i.test(m.content?.[0]?.text ?? '')))
+
+    // Dispatching or validating under the revoked approval must fail.
+    const blockedDispatch = await h.callTool('mission_dispatch', {})
+    assert.equal(blockedDispatch.entry.isError, true)
+    assert.match(blockedDispatch.entry.content[0].text, /chưa được duyệt|mission_propose_plan/i)
+    const blockedValidate = await h.callTool('mission_validate', { candidate_report: 'stale approval' })
+    assert.equal(blockedValidate.entry.isError, true)
+
+    // Re-propose (new objective) and approve a new immutable revision.
+    h.nextAnswers.push({ answers: [{ id: 'mission-plan-review', selected: ['Duyệt & Chạy Mission'] }] })
+    const reapproved = await h.callTool('mission_propose_plan', {
+      title: 'Tối ưu SQL toàn diện',
+      summary: 'Kế hoạch chỉnh theo phạm vi Redis',
+      tasks: [{ id: 'sql-1', subject: 'Audit index + Redis', description: 'Đọc query plan' }],
+    })
+    assert.equal(reapproved.entry.value.approved, true)
+    assert.equal(plan.pendingReapproval, false)
+    assert.equal(plan.planVersion, versionBeforeEdit + 1)
+    assert.match(plan.planHash, /^[a-f0-9]{64}$/)
+    assert.ok(Date.parse(plan.approvedAt))
+    // Freshly proposed task is pending again after re-approval.
+    await h.callTool('mission_dispatch', {})
+    await settleJobs(plan, jobs => {
+      h.pendingActivations.get(jobs[0].name).resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'OK' }] })
+    })
 
     // BUG-P1-05: Goal block syncs paused=true + blockedReason!
     const gAfterEdit = h.goals.get(h.agent)
@@ -631,7 +672,10 @@ test('Goal UI sync + BUG-P1-05 + BUG-P1-06: Goal guard, edit invalidates PASS wi
     await h.cmd('Mission mới không đè Goal thủ công')
     assert.equal(h.control.getPlan(h.agent).goalId, null)
     assert.equal(h.goals.get(h.agent).id, manual.id)
-    assert.equal(h.root.tools.checkGuards({ name: 'update_goal', agent: h.agent }), undefined)
+    // The Goal guard itself does NOT apply (goalId is null); only the planning
+    // guard blocks mutation while the new plan is still being drafted.
+    const manualGoalDenial = h.root.tools.checkGuards({ name: 'update_goal', agent: h.agent })
+    assert.notEqual(manualGoalDenial?.info?.code, 'MISSION_GOAL_MANAGED')
   } finally {
     await h.dispose()
     rmSync(base, { recursive: true, force: true })
@@ -1082,7 +1126,13 @@ test('Validator timeout, HMR validator survival + stopJob interrupt, worker/vali
     assert.equal(wireView.lastValidation.summary, 'Kiểm định hoàn hảo')
 
     // Complete mission with unmerged worktree -> kept_worktrees === 1 & recorded to store!
+    // Diagnostic PASS with allow_unmerged consumes the last attempt and cannot
+    // authorize an ordinary seal; the user must explicitly confirm a warning seal.
+    h.nextAnswers.push({
+      answers: [{ id: 'mission-validation-escalation', selected: ['Chấp nhận & Đóng Mission (kèm cảnh báo)'] }],
+    })
     const sealed = await h.callTool('mission_complete', { summary: 'Done with kept wt' })
+    assert.equal(sealed.entry.isError, false)
     assert.equal(sealed.entry.value.status, 'completed')
     assert.equal(sealed.entry.value.kept_worktrees, 1)
 
@@ -1183,40 +1233,42 @@ test('readReportFileSingleFd validation errors, stopJob hanging start timeout, a
     const plan = h.control.getPlan(h.agent)
     await settleJobs(plan, () => {})
 
-    // 1. report_path error branches: missing, directory, empty, whitespace-only, >512KB.
-    const missing = await h.callTool('mission_validate', { report_path: join(base, 'nope.md') })
+    // 1. report_path error branches inside the workspace: missing, directory, empty, whitespace-only, >512KB.
+    const missing = await h.callTool('mission_validate', { report_path: join(main, 'nope.md') })
     assert.equal(missing.entry.isError, true)
     assert.match(missing.entry.content[0].text, /Không tìm thấy/)
 
-    const isDir = await h.callTool('mission_validate', { report_path: base })
+    const dirPath = join(main, 'dir.md')
+    mkdirSync(dirPath)
+    const isDir = await h.callTool('mission_validate', { report_path: dirPath })
     assert.equal(isDir.entry.isError, true)
     assert.match(isDir.entry.content[0].text, /không phải tệp thường/)
 
-    const emptyPath = join(base, 'empty.md')
+    const emptyPath = join(main, 'empty.md')
     writeFileSync(emptyPath, '', 'utf8')
     const emptyRes = await h.callTool('mission_validate', { report_path: emptyPath })
     assert.equal(emptyRes.entry.isError, true)
     assert.match(emptyRes.entry.content[0].text, /đang rỗng/)
 
-    const wsPath = join(base, 'ws.md')
+    const wsPath = join(main, 'ws.md')
     writeFileSync(wsPath, '   \n\t  ', 'utf8')
     const wsRes = await h.callTool('mission_validate', { report_path: wsPath })
     assert.equal(wsRes.entry.isError, true)
     assert.match(wsRes.entry.content[0].text, /khoảng trắng/)
 
-    const bigPath = join(base, 'big.md')
+    const bigPath = join(main, 'big.md')
     writeFileSync(bigPath, 'x'.repeat(513 * 1024), 'utf8')
     const bigRes = await h.callTool('mission_validate', { report_path: bigPath })
     assert.equal(bigRes.entry.isError, true)
     assert.match(bigRes.entry.content[0].text, /vượt quá giới hạn/)
 
-    // 2. Manual confirm with rejecting activation.result settles cleanly.
+    // 2. Retirement: manual start/confirm are rejected without dispatching.
     rejectManual = true
-    const prev = await h.cmd(`start validator ${main} :: check`)
-    const nonce = /confirm ([0-9a-f]+)/.exec(prev.text)[1]
-    const conf = await h.cmd(`confirm ${nonce}`)
-    assert.equal(conf.kind, 'success')
-    await settleJobs(plan, () => {})
+    const retiredStart = await h.cmd(`start validator ${main} :: check`)
+    assert.equal(retiredStart.kind, 'error')
+    assert.match(retiredStart.text, /đã bị gỡ bỏ/)
+    const retiredConfirm = await h.cmd('confirm abcdef')
+    assert.equal(retiredConfirm.kind, 'error')
     rejectManual = false
 
     // 3. `/mission gc --prune-kept` with a stale real worktree on disk (clean -> removed; dirty -> kept).
@@ -1251,6 +1303,184 @@ test('readReportFileSingleFd validation errors, stopJob hanging start timeout, a
     // Verify warning was logged for hanging start stopJob timeout.
     assert.ok(h.warnings.some(w => /stopping-unconfirmed|quá thời gian/.test(w)))
     void git
+  } finally {
+    t.mock.timers.reset()
+    await h.dispose()
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('P0-4: mission_validate report_path containment blocks host files, traversal, dotfiles and symlink escapes before spawning', async () => {
+  const { base, main, stateDir } = makeGitRepo()
+  const h = await setupHarness({ repoDir: main, stateDir })
+  try {
+    await h.cmd('Report containment')
+    h.nextAnswers.push({ answers: [{ id: 'mission-plan-review', selected: ['Duyệt & Chạy Mission'] }] })
+    await h.callTool('mission_propose_plan', {
+      title: 'Containment',
+      summary: '1 task',
+      tasks: [{ id: 't1', subject: 'T1', description: 'D1', mode: 'readonly' }],
+    })
+    await h.callTool('mission_dispatch', {})
+    const plan = h.control.getPlan(h.agent)
+    await settleJobs(plan, jobs => {
+      h.pendingActivations.get(jobs[0].name).resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'OK' }] })
+    })
+
+    const outside = join(base, 'outside.md')
+    writeFileSync(outside, '# outside secret\n', 'utf8')
+    const link = join(main, 'leak.md')
+    symlinkSync(outside, link)
+
+    const cases = [
+      ['/etc/passwd', /tệp văn bản/],
+      ['/root/.ssh/id_rsa', /tệp văn bản/],
+      [join(main, '..', 'outside.md'), /ngoài workspace/],
+      [link, /symlink/],
+      [join(main, '.env.md'), /nhạy cảm/],
+    ]
+    for (const [path, pattern] of cases) {
+      if (path.endsWith('.env.md')) writeFileSync(path, 'TOKEN=x\n', 'utf8')
+      const res = await h.callTool('mission_validate', { report_path: path })
+      assert.equal(res.entry.isError, true, `expected "${path}" to be rejected`)
+      assert.match(res.entry.content[0].text, pattern)
+    }
+    // Containment failures happen before attempt reservation or spawn.
+    assert.equal(plan.attemptsRun, 0)
+    assert.equal(h.dispatchedSpecs.filter(spec => spec.role === 'validator').length, 0)
+    assert.equal(plan.jobs.size, 0)
+    assert.equal(plan.phase, 'executing')
+
+    // A valid in-workspace markdown report is accepted and snapshotted.
+    const valid = join(main, 'candidate.md')
+    writeFileSync(valid, '# Báo cáo\n\nMISSION_VERDICT: PASS\n', 'utf8')
+    const ok = await h.callTool('mission_validate', { report_path: valid })
+    assert.equal(ok.entry.isError, false)
+    assert.ok(ok.entry.value.snapshot_path)
+    assert.equal(plan.attemptsRun, 1)
+  } finally {
+    await h.dispose()
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('P0-5: three ERROR attempts consume the validator budget, cap further runs, trigger escalation, and +1 extends it', async () => {
+  const { base, main, stateDir } = makeGitRepo()
+  const h = await setupHarness({ repoDir: main, stateDir, maxValidationRounds: 3 })
+  try {
+    await h.cmd('Attempt budget')
+    h.nextAnswers.push({ answers: [{ id: 'mission-plan-review', selected: ['Duyệt & Chạy Mission'] }] })
+    await h.callTool('mission_propose_plan', {
+      title: 'Budget',
+      summary: '1 task',
+      tasks: [{ id: 't1', subject: 'T1', description: 'D1', mode: 'readonly' }],
+    })
+    await h.callTool('mission_dispatch', {})
+    const plan = h.control.getPlan(h.agent)
+    await settleJobs(plan, jobs => {
+      h.pendingActivations.get(jobs[0].name).resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'OK' }] })
+    })
+
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const res = await h.callTool('mission_validate', { candidate_report: `R${attempt}` })
+      assert.equal(res.entry.isError, false, `attempt ${attempt} should start`)
+      await settleJobs(plan, jobs => {
+        h.pendingActivations.get(jobs[0].name).resolve({ stopReason: 'error', output: [{ type: 'text', text: 'boom' }] })
+      })
+      assert.equal(plan.attemptsRun, attempt)
+      assert.equal(plan.roundsUsed, 0)
+      assert.equal(plan.lastValidation.verdict, 'ERROR')
+    }
+
+    const capped = await h.callTool('mission_validate', { candidate_report: 'R4' })
+    assert.equal(capped.entry.isError, true)
+    assert.match(capped.entry.content[0].text, /ngân sách|trần|lượt/)
+    assert.equal(plan.attemptsRun, 3)
+
+    // Escalation card opens instead of looping; invalid answers do not extend the cap.
+    h.nextAnswers.push({ answers: [{ id: 'mission-validation-escalation', selected: [] }] })
+    const escalate = await h.callTool('mission_complete', { summary: 'S' })
+    assert.equal(escalate.entry.isError, false)
+    assert.equal(escalate.entry.value.status, 'invalid_answer')
+    assert.equal(plan.maxValidationRounds, 3)
+
+    // Explicit +1 grant allows exactly one more attempt.
+    h.nextAnswers.push({
+      answers: [{ id: 'mission-validation-escalation', selected: ['Chạy thêm 1 vòng kiểm định'] }],
+    })
+    const extended = await h.callTool('mission_complete', { summary: 'S' })
+    assert.equal(extended.entry.value.status, 'continue')
+    assert.equal(plan.maxValidationRounds, 4)
+    const fourth = await h.callTool('mission_validate', { candidate_report: 'R5' })
+    assert.equal(fourth.entry.isError, false)
+    assert.equal(plan.attemptsRun, 4)
+  } finally {
+    await h.dispose()
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('P0-5: attempt is persisted before spawn (HMR cannot refund) and a late result cannot overwrite a timeout settlement', async t => {
+  const { base, main, stateDir } = makeGitRepo()
+  const h = await setupHarness({
+    repoDir: main,
+    stateDir,
+    configOverrides: { validatorTimeoutMs: 60_000, disposeGraceMs: 5_000 },
+  })
+  try {
+    const startedCmd = await h.cmd('Reservation and settlement')
+    assert.equal(startedCmd.kind, 'success', startedCmd.text)
+    h.nextAnswers.push({ answers: [{ id: 'mission-plan-review', selected: ['Duyệt & Chạy Mission'] }] })
+    const proposed = await h.callTool('mission_propose_plan', {
+      title: 'Settlement',
+      summary: '1 task',
+      tasks: [{ id: 't1', subject: 'T1', description: 'D1', mode: 'readonly' }],
+    })
+    assert.equal(proposed.entry.isError, false, JSON.stringify(proposed.entry.content))
+    const disp = await h.callTool('mission_dispatch', {})
+    assert.equal(disp.entry.isError, false, JSON.stringify(disp.entry.content))
+    const plan = h.control.getPlan(h.agent)
+    assert.ok(plan)
+    await settleJobs(plan, jobs => {
+      h.pendingActivations.get(jobs[0].name).resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'OK' }] })
+    })
+
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const started = await h.callTool('mission_validate', { candidate_report: 'R1' })
+    assert.equal(started.entry.isError, false)
+    assert.equal(plan.attemptsRun, 1)
+
+    // Durability: the reserved attempt is already on disk before the child settles.
+    await h.control.flushStore(h.agent.session.id)
+    const persistedPath = join(stateDir, 'sessions', `${sanitizeFileKey('session-res-1')}.json`)
+    const persisted = JSON.parse(readFileSync(persistedPath, 'utf8'))
+    assert.equal(persisted.attemptsRun, 1)
+    assert.equal(persisted.phase, 'validating')
+
+    const job = [...plan.jobs][0]
+    const pending = h.pendingActivations.get(job.name)
+    t.mock.timers.tick(60_000)
+    await job.stopping
+    await Promise.resolve()
+    await Promise.resolve()
+    t.mock.timers.reset()
+    assert.equal(plan.lastValidation.verdict, 'ERROR')
+    assert.match(plan.lastValidation.summary, /vượt quá giới hạn thời gian/)
+    assert.equal(plan.attemptsRun, 1)
+    assert.equal(plan.phase, 'executing')
+
+    // Late PASS from the timed-out child must be ignored entirely.
+    pending.resolve({
+      stopReason: 'completed',
+      output: [{ type: 'text', text: 'Too late\nMISSION_VERDICT: PASS' }],
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(plan.lastValidation.verdict, 'ERROR')
+    assert.match(plan.lastValidation.summary, /vượt quá giới hạn thời gian/)
+    assert.equal(plan.attemptsRun, 1)
+    assert.equal(plan.validatedCycle, -1)
+    assert.equal(plan.phase, 'executing')
   } finally {
     t.mock.timers.reset()
     await h.dispose()

@@ -16,21 +16,26 @@
 3. **Khảo sát & Thẻ Duyệt Kế Hoạch gốc (`PlanReviewPanel`)**:
    - Lead khảo sát phạm vi liên quan bằng các công cụ đọc rồi gọi `mission_propose_plan` để hiển thị **Thẻ Duyệt Kế Hoạch** gốc của DSH (`userQuestions` với intent `plan-review`) kèm danh sách task, phụ thuộc, chế độ chạy và cấu hình 3 model `Lead / Worker / Validator`.
    - Thẻ `PlanReviewPanel` gốc của DSH có đúng hai nút:
-     - **Approve / Đồng ý thực thi** — ghi nhận quyết định duyệt của bạn một cách bền vững rồi mở khóa thực thi. Bảng Shared Tasks của Agent Teams được đồng bộ best-effort sau đó, nên lỗi bảng không thể xóa mất quyết định duyệt bạn đã bấm.
+     - **Approve / Đồng ý thực thi** — ghi nhận một ràng buộc duyệt bất biến (`planHash` SHA-256 trên mục tiêu/task đã duyệt, `approvedAt`, `planVersion` tăng đơn điệu) rồi mở khóa thực thi. Bảng Shared Tasks của Agent Teams được đồng bộ best-effort sau đó, nên lỗi bảng không thể xóa mất quyết định duyệt bạn đã bấm.
      - **Request changes / Yêu cầu chỉnh sửa** — đóng thẻ duyệt để bạn gõ trực tiếp góp ý điều chỉnh trong ô chat thông thường (trên bản thân thẻ duyệt **không có** ô nhập góp ý nội tuyến). Lead sẽ cập nhật kế hoạch và gửi lại thẻ duyệt mới.
+   - **Guard lập kế hoạch & không còn bypass**: khi `phase=planning` và kế hoạch chưa được duyệt, Lead bị chặn ghi/sửa tệp, chạy shell/terminal/Execute, delegation và dispatch. Lệnh `/mission start` và `/mission confirm` đã bị gỡ bỏ; Worker chỉ được cấp việc từ kế hoạch đã duyệt qua `mission_dispatch`.
+   - **Duyệt lại khi đổi phạm vi**: sửa mục tiêu Mission trên Goal UI sau khi đã duyệt sẽ thu hồi phê duyệt (`approved=false`, `phase=planning`, `pendingReapproval=true`, xóa `planHash`) nhưng giữ nguyên worktree/bằng chứng, đồng thời báo Lead đề xuất lại. Dispatch, kiểm định và seal đều bị chặn cho đến khi bạn duyệt bản mới.
    - **Xem toàn bộ kế hoạch**: thẻ duyệt chỉ tóm tắt (tiêu đề + mục tiêu); nút **View full plan** mở bản xem trước tạm thời của DSH, dựng từ chính markdown Mission gửi. Mission cố ý **không** gửi `intent.callId`, vì DSH chỉ tra `callId` cho kế hoạch nộp qua `exit_plan_mode` — trường hợp khác sẽ hiện "This plan was not found". Bảng task đầy đủ cũng được nhúng trong thẻ tool `mission_propose_plan` ở transcript.
 4. **Dàn Worker song song co giãn động (`1..maxWorkers`) & Bảo vệ chỉ đọc**:
    - Lead điều phối các task sẵn sàng qua `mission_dispatch`. `maxWorkers` (`1–8`, mặc định `2`) là **giới hạn trần** — Lead tự quyết định chạy từ `1` đến `maxWorkers` Worker dựa trên độ phức tạp và đồ thị phụ thuộc, đồng thời có thể truyền tham số `limit` (`1..maxWorkers`) trên `mission_dispatch` để giới hạn số Worker cho từng đợt.
    - **Worker Pool (đa model theo ưu tiên)**: khi `workerPool` có bậc, mỗi Worker được cấp phát vào một bậc theo thứ tự ưu tiên và cách chia `weighted`/`priority` đã cấu hình (ví dụ đợt 8 worker: `#1 opencode/hy4-flash ×3 · #2 qwencode/deepseek ×3 · #3 gpt/gpt-6.1-terra ×2`). Nếu route/model/provider bị từ chối, bậc đó bị đánh dấu degraded cho Mission và task tự chuyển sang bậc kế tiếp còn khỏe; lỗi worktree hoặc người dùng hủy **không** kích hoạt failover. Mỗi task lưu route đã nhận và hiển thị trên Bảng Mission cùng projection.
-   - **Task chỉ đọc (`mode: "readonly"`)** chạy trực tiếp trong workspace mà không cần tạo Git worktree và được ép chỉ đọc ở tầng runtime thông qua **`ToolsService.guard`** của DSH (chặn các công cụ ghi/sửa tệp).
+   - **Task chỉ đọc (`mode: "readonly"`)** chạy trực tiếp trong workspace mà không cần tạo Git worktree và được cưỡng chế bằng **allowlist năng lực nghiêm ngặt** trong `ToolsService.guard` của DSH. Chỉ các công cụ đọc đã allowlist (`read`, `read_image`, `glob`, `grep`, `web_*`, soi session/job/Cordis, …) mới được chạy; mọi công cụ ghi/sửa tệp, shell/terminal/Execute, subagent/delegation, MCP, công cụ lạ và `todo_write` đều bị chặn mặc định. Tham số đường dẫn phải nằm trong workspace của Worker và không được đi theo symlink. Nếu host không có `tools.guard`, Mission **fail closed** và từ chối spawn tác vụ chỉ đọc.
    - **Task sửa mã nguồn (`mode: "worktree"`)** được tự động cấp phát **Git worktree liên kết cô lập** nằm ngoài thư mục checkout chính để các Worker chạy song song không ghi đè nhau và giữ `git status` luôn sạch.
-5. **Cổng kiểm định Validator độc lập (`outputSchema`, `PASS_WITH_NOTES`, trần 3 vòng)**:
+5. **Cổng kiểm định Validator độc lập (`outputSchema`, `PASS_WITH_NOTES`, ngân sách lượt)**:
    - Khi mọi Worker hoàn tất, Lead gọi `mission_validate` (truyền `candidate_report` trực tiếp hoặc `report_path` để tạo bản chụp snapshot bất biến) nhằm khởi chạy **Validator** độc lập trên route `validator` (cũng được **`ToolsService.guard`** bảo vệ chỉ đọc).
+   - **Containment `report_path`**: đường dẫn phải tuyệt đối, nằm trong workspace của Lead hoặc thư mục báo cáo Mission, dùng `.md`/`.txt`/`.json`/`.log`, không chứa thành phần nhạy cảm (`/etc/passwd`, `~/.ssh`, `.env`, credentials, khóa bí mật) và không chứa symlink. Mọi nỗ lực đọc tệp host tùy ý bị từ chối trước khi tạo snapshot hoặc spawn.
    - Validator trả về kết quả kiểm định có cấu trúc qua **`outputSchema`** của DSH với một trong ba kết luận:
      - **`PASS`** — đạt toàn bộ tiêu chí nghiệm thu kèm bằng chứng xác thực; sẵn sàng đóng Mission.
      - **`PASS_WITH_NOTES`** — đã đạt toàn bộ tiêu chí cốt lõi, chỉ còn lưu ý diễn đạt/chỉnh nhỏ không chặn nghiệm thu; Lead cập nhật lưu ý rồi đóng ngay mà không mở thêm vòng lặp thừa.
      - **`RETRY`** — còn lỗi nghiêm trọng (blocker); Lead điều phối sửa đúng trọng tâm rồi kiểm định lại.
-   - **Trần 3 vòng kiểm định & Leo thang quyết định**: Mặc định giới hạn tối đa **3 vòng kiểm định**. Nếu chạm trần mà chưa đạt `PASS`, lệnh `mission_complete` sẽ mở thẻ tương tác để bạn chọn **chấp nhận & đóng Mission kèm cảnh báo** hoặc **cấp thêm 1 vòng kiểm định**.
+   - **Ngân sách lượt kiểm định & leo thang**: `maxValidationRounds` (mặc định `3`) giới hạn **số lượt chạy**, không chỉ số vòng có verdict. Mỗi lượt được đặt trước và lưu bền vững trước khi spawn, nên `ERROR`, timeout, abort và crash/HMR đều tiêu tốn ngân sách và không thể lặp vô hạn. Chạm trần, `mission_complete` mở thẻ tương tác để bạn chọn **chấp nhận & đóng kèm cảnh báo** hoặc **cấp thêm 1 vòng**.
+   - **Kiểm định chẩn đoán không thể seal**: `allow_unmerged: true` được ghi nhận là lượt chẩn đoán và không bao giờ cho phép seal thường. Hãy tích hợp sạch và kiểm định lại bình thường, hoặc xác nhận rõ ràng việc đóng kèm cảnh báo tại thẻ leo thang.
+   - **Kết toán một lần**: sau khi Worker/Validator kết thúc bởi hoàn tất, timeout hoặc abort, mọi callback kết quả đến muộn đều bị bỏ qua và không thể ghi đè trạng thái đã kết toán hay làm sai `phase`/`attemptsRun`.
 6. **Nghiệm thu (Seal) & Dọn dẹp Worktree**:
    - `mission_complete` đóng Mission, tự động xóa các worktree tạm sạch/đã gộp (giữ nguyên mọi worktree còn thay đổi chưa gộp), hoàn tất mục Goal UI đã đồng bộ và xuất báo cáo tổng hợp cuối cùng.
 
@@ -56,6 +61,8 @@
 | `/mission gc --prune-kept` | Dọn rác các worktree cũ/mồ côi (`--prune-kept` xóa cả worktree từng giữ lại do chưa gộp) |
 | `/mission clear` | Xóa trạng thái Mission hiện tại và dọn các worktree tạm sạch |
 | `/mission clear --force` | Ép xóa Mission hiện tại kể cả khi cần hủy các tác vụ đang chạy hoặc đang dừng chưa xác nhận |
+
+> `/mission start` và `/mission confirm` đã bị gỡ bỏ và luôn trả lỗi giải thích. Worker/Validator chỉ được cấp việc từ kế hoạch đã duyệt qua `mission_dispatch` / `mission_validate`.
 
 ## Cấu hình (`Plugins → Mission pilot → Configure`)
 

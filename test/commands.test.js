@@ -77,7 +77,6 @@ function harness(overrides = {}) {
   }
 }
 
-const nonceOf = text => /confirm ([0-9a-f]+)/.exec(text)?.[1]
 
 test('empty /mission shows combined status, configured routes and WebUI usage hints', async () => {
   const { control, invoke } = harness()
@@ -153,54 +152,29 @@ test('explicit plan form starts planning, refuses concurrent second mission unti
   await control.dispose()
 })
 
-test('manual start/confirm preserves exact worktree error messages, single-use nonce, and caller delivery with Lead wakeup', async () => {
-  const { control, invoke, dispatched, sent, agent } = harness({
-    worktree: async (_root, candidate) => {
-      if (candidate === '/wt/bad') {
-        throw new Error('Worktree phải ở trạng thái gắn với một nhánh, không phải detached HEAD.')
-      }
-      return candidate
-    },
-  })
-  await control.handler(invoke('plan Mục tiêu'))
+test('P0-3: /mission start and /mission confirm are retired and can never dispatch before plan approval', async () => {
+  const { control, invoke, dispatched } = harness()
+  await control.handler(invoke('plan Mục tiêu chưa duyệt'))
 
-  // Exact worktree error message MUST be preserved to user.
-  const badPreview = await control.handler(invoke('start worker /wt/bad :: việc hỏng'))
-  assert.equal(badPreview.kind, 'error')
-  assert.match(badPreview.text, /detached HEAD/)
-
-  const preview = await control.handler(invoke('start worker /wt/a :: việc A'))
-  assert.equal(preview.kind, 'success')
-  assert.match(preview.text, /CHỈ XEM TRƯỚC/)
+  const start = await control.handler(invoke('start worker /wt/a :: việc A'))
+  assert.equal(start.kind, 'error')
+  assert.match(start.text, /đã bị gỡ bỏ|mission_propose_plan|duyệt/i)
   assert.equal(dispatched.length, 0)
-  const nonce = nonceOf(preview.text)
-  assert.ok(nonce)
-  const confirmed = await control.handler(invoke(`confirm ${nonce}`))
-  assert.equal(confirmed.kind, 'success')
-  assert.equal(dispatched.length, 1)
-  assert.equal(dispatched[0].role, 'worker')
-  assert.equal(dispatched[0].delivery, 'caller')
-  assert.equal(dispatched[0].cwd, '/wt/a')
 
-  // Wait deterministically for job settlement and verify Lead wake via non-human followup.
-  const jobs = [...control.getPlan(agent).jobs]
-  await Promise.all(jobs.map(j => j.settled))
-  assert.equal(sent.length, 2) // 1 kickoff + 1 worker settlement wake
-  assert.equal(sent[1].source?.kind, 'mission-pilot')
-  assert.match(sent[1].content[0].text, /handoff/)
+  const confirm = await control.handler(invoke('confirm deadbeefdeadbeef'))
+  assert.equal(confirm.kind, 'error')
+  assert.match(confirm.text, /đã bị gỡ bỏ|mission_dispatch|duyệt/i)
+  assert.equal(dispatched.length, 0)
 
-  const again = await control.handler(invoke(`confirm ${nonce}`))
-  assert.equal(again.kind, 'error')
-  assert.equal(dispatched.length, 1)
   await control.dispose()
 })
 
-test('pause closes admission and resume reopens without dispatching', async () => {
+test('pause closes admission and resume reopens without dispatching; manual admission stays retired', async () => {
   const { control, invoke, dispatched } = harness()
   await control.handler(invoke('plan Mục tiêu'))
-  await control.handler(invoke('start worker /wt/a :: việc A'))
   assert.match((await control.handler(invoke('pause'))).text, /tạm dừng/)
-  assert.match((await control.handler(invoke('start worker /wt/b :: việc B'))).text, /tạm dừng/)
+  const pooled = await control.handler(invoke('start worker /wt/b :: việc B'))
+  assert.equal(pooled.kind, 'error')
   const resumed = await control.handler(invoke('resume'))
   assert.match(resumed.text, /Không tự động/)
   assert.equal(dispatched.length, 0)
@@ -218,20 +192,6 @@ test('BUG-P1-05: completed mission refuses pause, resume, start, and confirm', a
     assert.equal(res.kind, 'error', `expected error for "${cmd}" on completed mission`)
     assert.match(res.text, /đã nghiệm thu và đóng/i)
   }
-  await control.dispose()
-})
-
-test('an expired or replaced preview cannot be confirmed', async () => {
-  const { control, invoke, dispatched, tick } = harness()
-  await control.handler(invoke('plan Mục tiêu'))
-  const first = nonceOf((await control.handler(invoke('start worker /wt/a :: A'))).text)
-  await control.handler(invoke('start worker /wt/b :: B'))
-  assert.equal((await control.handler(invoke(`confirm ${first}`))).kind, 'error')
-  assert.equal(dispatched.length, 0)
-  const second = nonceOf((await control.handler(invoke('start worker /wt/a :: A'))).text)
-  tick(5 * 60_000 + 1)
-  assert.equal((await control.handler(invoke(`confirm ${second}`))).kind, 'error')
-  assert.equal(dispatched.length, 0)
   await control.dispose()
 })
 
@@ -259,15 +219,19 @@ test('BUG-P1-12: board uses task.ready and incomplete blocker count accurately',
   await control.dispose()
 })
 
-test('the same worktree cannot hold two in-flight manual assignments', async () => {
+test('retired manual admission never dispatches even for repeated/unknown commands', async () => {
   const { control, invoke, dispatched } = harness({ hold: true })
   await control.handler(invoke('plan Mục tiêu'))
-  const a = nonceOf((await control.handler(invoke('start worker /wt/a :: A'))).text)
-  assert.equal((await control.handler(invoke(`confirm ${a}`))).kind, 'success')
-  const b = await control.handler(invoke('start worker /wt/a :: B'))
-  assert.equal(b.kind, 'error')
-  assert.match(b.text, /Worktree đã bận/)
-  assert.equal(dispatched.length, 1)
+  for (const cmd of [
+    'start worker /wt/a :: A',
+    'start validator /wt/a :: V',
+    'confirm abcdef',
+    'confirm 1234567890abcdef',
+  ]) {
+    const res = await control.handler(invoke(cmd))
+    assert.equal(res.kind, 'error', `expected retired command "${cmd}" to be rejected`)
+  }
+  assert.equal(dispatched.length, 0)
   await control.dispose()
 })
 
@@ -369,7 +333,7 @@ test('/mission models shows the prioritized Worker Pool, warnings, and projected
   await control.dispose()
 })
 
-test('commands edge paths: rescue when idle, models/preflight error, attachments guard, invalid confirm rejection, onAgentDisposed, and handler error logging', async () => {
+test('commands edge paths: rescue when idle, models/preflight error, attachments guard, retired admission rejection, onAgentDisposed, and handler error logging', async () => {
   const { control, invoke, agent, warnings } = harness({
     config: { maxWorkers: 2 },
   })
@@ -397,16 +361,15 @@ test('commands edge paths: rescue when idle, models/preflight error, attachments
   assert.equal(idleRescue.kind, 'success')
   assert.match(idleRescue.text, /Không có Worker\/Validator/)
 
-  // Manual confirm with rejecting activation.result settles cleanly and wakes Lead.
-  const h2 = harness({
-    worktree: async (_r, c) => c,
-  })
+  // Retired manual admission still rejects cleanly (no nonce/dispatch path left).
+  const h2 = harness()
   await h2.control.handler(h2.invoke('plan Manual reject'))
-  const prev = await h2.control.handler(h2.invoke('start worker /wt/a :: việc lỗi'))
-  const n = nonceOf(prev.text)
-  assert.ok(n)
-  const conf = await h2.control.handler(h2.invoke(`confirm ${n}`))
-  assert.equal(conf.kind, 'success')
+  const retiredStart = await h2.control.handler(h2.invoke('start worker /wt/a :: việc lỗi'))
+  assert.equal(retiredStart.kind, 'error')
+  assert.match(retiredStart.text, /đã bị gỡ bỏ/)
+  const retiredConfirm = await h2.control.handler(h2.invoke('confirm abcdef'))
+  assert.equal(retiredConfirm.kind, 'error')
+  assert.equal(h2.dispatched.length, 0)
 
   // onAgentDisposed cleans session state & caches cleanly.
   await h2.control.onAgentDisposed(h2.agent)

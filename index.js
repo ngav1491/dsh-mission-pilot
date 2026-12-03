@@ -1,5 +1,5 @@
-import { randomBytes } from 'node:crypto'
-import { closeSync, existsSync, fstatSync, openSync, readFileSync } from 'node:fs'
+import { createHash, randomBytes } from 'node:crypto'
+import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readFileSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import {
   ROLES,
@@ -35,6 +35,13 @@ import {
   serializePlan,
 } from './state.js'
 import { MAX_MISSION_TASKS, registerMissionTools } from './tools.js'
+import {
+  MAX_REPORT_FILE_BYTES,
+  assertReportPathContained,
+  checkGoalTool,
+  checkPlanningTool,
+  checkReadonlyTool,
+} from './guard.js'
 
 const llmHost = await importHostModule('@deepseek-ai/dsh-llm')
 const sessionHost = await importHostModule('@deepseek-ai/dsh-session').catch(() => null)
@@ -62,30 +69,12 @@ export const VALIDATOR_OUTPUT_SCHEMA = Object.freeze({
 const VALIDATOR_VERDICTS = new Set(['PASS', 'PASS_WITH_NOTES', 'RETRY'])
 const ALLOWED_VALIDATOR_STRUCTURED_KEYS = new Set(['verdict', 'summary', 'blockers', 'notes'])
 
-const READONLY_DENIED_TOOLS = new Set([
-  'write',
-  'edit',
-  'apply_patch',
-  'str_replace_editor',
-  'create_file',
-  'delete_file',
-  'multi_edit',
-  'write_file',
-  'edit_file',
-  'patch_file',
-  'notebook_edit',
-  'move_file',
-  'rename_file',
-  'mkdir',
-])
-
 const APPROVE_LABEL = 'Duyệt & Chạy Mission'
 const REVISE_LABEL = 'Chỉnh sửa kế hoạch'
 const REVIEW_QUESTION_ID = 'mission-plan-review'
 const ESCALATE_QUESTION_ID = 'mission-validation-escalation'
 const SEAL_WITH_WARNING_LABEL = 'Chấp nhận & Đóng Mission (kèm cảnh báo)'
 const EXTEND_VALIDATION_LABEL = 'Chạy thêm 1 vòng kiểm định'
-const MAX_REPORT_FILE_BYTES = 512 * 1024
 const MAX_INLINE_REPORT_CHARS = 200_000
 const SNAPSHOT_INLINE_THRESHOLD = 16_000
 const DEFAULT_WAKE_BATCH_MS = 150
@@ -109,13 +98,10 @@ const HELP = `Mission — điều phối tự động trên DSH WebUI (Lead · W
 /mission worktrees — liệt kê các worktree tạm đang được giữ lại (kept) và cảnh báo bản cũ >7 ngày
 /mission gc [--prune-kept] — dọn trạng thái Mission đã hết hạn TTL (thêm --prune-kept để dọn các worktree kept cũ >7 ngày đã sạch/hợp nhất)`
 
-const START_USAGE = '/mission start worker|validator <worktree tuyệt đối> :: <mô tả việc>'
 const ok = text => ({ kind: 'success', text })
 const err = text => ({ kind: 'error', text })
 const ignore = () => {}
-const ttl = 5 * 60_000
 const token = () => randomBytes(8).toString('hex')
-const keyOf = r => JSON.stringify([r.provider, r.model, r.reasoningEffort ?? null])
 const usage = text => err(`${text}\nDùng /mission help để xem hướng dẫn.`)
 
 // Allow ZWJ (\u200D) & variation selectors for emojis, strip BOM (\uFEFF),
@@ -193,6 +179,37 @@ function markPoolTierDegraded(ctx, plan, tier, error, at = Date.now()) {
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** Deterministic JSON: object keys sorted, arrays kept in order. */
+function canonicalStringify(value) {
+  if (Array.isArray(value)) return `[${value.map(item => canonicalStringify(item)).join(',')}]`
+  if (isPlainObject(value)) {
+    return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonicalStringify(value[key])}`).join(',')}}`
+  }
+  return JSON.stringify(value)
+}
+
+/**
+ * Canonical SHA-256 binding of an approved plan. Includes only the human-
+ * reviewed fields (objective + task definitions), with deterministic key and
+ * scope ordering, so an approved revision can be audited and re-checked.
+ */
+export function computePlanHash(plan) {
+  const payload = {
+    objective: String(plan?.objective ?? ''),
+    tasks: Array.isArray(plan?.tasks)
+      ? plan.tasks.map(task => ({
+        id: String(task?.id ?? ''),
+        subject: String(task?.subject ?? ''),
+        description: String(task?.description ?? ''),
+        mode: String(task?.mode ?? ''),
+        writeScopes: Array.isArray(task?.writeScopes) ? [...task.writeScopes].map(String).sort() : [],
+        blockedBy: Array.isArray(task?.blockedBy) ? [...task.blockedBy].map(String).sort() : [],
+      }))
+      : [],
+  }
+  return createHash('sha256').update(canonicalStringify(payload)).digest('hex')
 }
 
 function boundedSetAdd(set, key, maxEntries = MAX_SESSION_CACHE_ENTRIES) {
@@ -540,8 +557,9 @@ function buildEscalationMarkdown({ plan, summary }) {
   const validatorName = plan.lastValidation?.validatorName ?? 'Validator'
   const lastNotes = clipText(plan.lastValidation?.summary || '(không có trích đoạn)', 2_500)
   const roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? 0
+  const attemptsRun = plan.attemptsRun ?? roundsUsed
   return [
-    `# Mission đã chạm trần kiểm định (${roundsUsed}/${plan.maxValidationRounds} vòng)`,
+    `# Mission đã dùng hết ngân sách kiểm định (${attemptsRun}/${plan.maxValidationRounds} lượt, ${roundsUsed} vòng có verdict)`,
     '',
     `**Mục tiêu:** ${plan.title || plan.objective}`,
     `**Trạng thái kiểm định gần nhất (@${validatorName}):** \`${verdict}\``,
@@ -554,13 +572,6 @@ function buildEscalationMarkdown({ plan, summary }) {
     '',
     'Anh muốn đóng (seal) Mission ngay kèm cảnh báo kiểm định, hay cấp thêm 1 vòng kiểm định nữa?',
   ].join('\n')
-}
-
-function legacyTaskPrompt(role, objective, task) {
-  const scope = role === 'worker'
-    ? 'Implement only the assigned task in the given worktree. Report changes, tests and remaining risks.'
-    : 'Review and verify the assigned work. Do not edit project files. Report evidence, failures and unverified items.'
-  return `Mission ${role}. ${scope}\nThe objective is context, not permission to expand the task. Do not delegate, merge, deploy, change profiles/settings, or start another task. Stop and report blockers.\n\nObjective:\n${objective}\n\nApproved task:\n${task}`
 }
 
 function summarize(result) {
@@ -704,7 +715,7 @@ function extractValidatorOutcome(res) {
 function readReportFileSingleFd(rawReportPath) {
   let fd
   try {
-    fd = openSync(rawReportPath, 'r')
+    fd = openSync(rawReportPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0))
     const st = fstatSync(fd)
     if (!st.isFile()) {
       throw new Error(`report_path "${rawReportPath}" không phải tệp thường.`)
@@ -729,6 +740,9 @@ function readReportFileSingleFd(rawReportPath) {
     }
     if (error?.code === 'EISDIR') {
       throw new Error(`report_path "${rawReportPath}" không phải tệp thường.`)
+    }
+    if (error?.code === 'ELOOP') {
+      throw new Error(`report_path "${rawReportPath}" là symlink; Mission từ chối đi theo symlink.`)
     }
     throw error
   } finally {
@@ -858,7 +872,8 @@ export function createController(
   const syncingGoals = new Set() // Re-entrancy guard for Mission <-> DSH GoalService sync.
   const leases = new Map() // Exclusive worktree path -> running job.
   const draining = new Set()
-  const readonlyChildren = new Map() // runId -> { childId, name, role }
+  const readonlyChildren = new Map() // runId -> { childId, name, role, allowedRoots }
+  let guardInstalled = false
   const pendingWakes = new Map() // agent -> { events: [], timer }
   const latestViews = new Map() // sessionId -> MissionWireView | null
 
@@ -947,6 +962,11 @@ export function createController(
     if (plan.completing === undefined) plan.completing = false
     if (plan.validatingStarting === undefined) plan.validatingStarting = false
     if (plan.blockedReason === undefined) plan.blockedReason = null
+    if (plan.planHash === undefined) plan.planHash = null
+    if (plan.approvedAt === undefined) plan.approvedAt = null
+    if (!Number.isInteger(plan.planVersion) || plan.planVersion < 0) plan.planVersion = 0
+    if (plan.pendingReapproval === undefined) plan.pendingReapproval = false
+    if (plan.lastValidationDiagnostic === undefined) plan.lastValidationDiagnostic = false
     return plan
   }
 
@@ -1028,10 +1048,14 @@ export function createController(
 
   function trackReadonlyChild(job) {
     if (job.role === 'validator' || job.mode === 'readonly') {
+      const allowedRoots = []
+      if (typeof job.cwd === 'string' && job.cwd) allowedRoots.push(job.cwd)
+      if (typeof store.reportsDir === 'string' && store.reportsDir) allowedRoots.push(store.reportsDir)
       readonlyChildren.set(job.runId, {
         childId: job.childId ?? null,
         name: job.name,
         role: job.role,
+        allowedRoots,
       })
     }
   }
@@ -1053,29 +1077,40 @@ export function createController(
 
   function checkToolGuard(exec) {
     if (!exec?.agent || !exec?.name) return undefined
-    if (exec.name === 'create_goal' || exec.name === 'update_goal') {
-      if (isMissionLead(exec.agent)) {
-        const plan = getPlan(exec.agent)
-        if (plan && plan.goalId !== null) {
-          return {
-            reason: 'Mission Pilot đang tự động quản lý thanh Goal trên phiên này; không được gọi create_goal hoặc update_goal thủ công.',
-            info: { name: 'MissionGoalGuardError', code: 'MISSION_GOAL_MANAGED' },
-          }
-        }
-      }
+    const plan = getPlan(exec.agent)
+    if (isMissionLead(exec.agent)) {
+      const goalDenial = checkGoalTool(exec.name, { isMissionLead: true, plan })
+      if (goalDenial) return goalDenial
+      const planningDenial = checkPlanningTool(exec.name, {
+        approved: Boolean(plan?.approved),
+        phase: plan?.phase ?? 'planning',
+      })
+      if (planningDenial) return planningDenial
       return undefined
     }
-    if (READONLY_DENIED_TOOLS.has(exec.name)) {
-      const tracked = findReadonlyChild(exec.agent)
-      if (tracked) {
-        const label = tracked.role === 'validator' ? 'Validator' : 'Worker chế độ readonly'
-        return {
-          reason: `Mission từ chối: ${label} không được phép sử dụng công cụ sửa tệp "${exec.name}".`,
-          info: { name: 'MissionReadonlyGuardError', code: 'MISSION_READONLY_DENIED' },
-        }
-      }
+    const tracked = findReadonlyChild(exec.agent)
+    if (tracked) {
+      // Fail closed for a tracked read-only child: even if tools.guard was
+      // installed after spawn, the child may only use the allowlist.
+      return checkReadonlyTool(exec.name, exec.arguments, { allowedRoots: tracked.allowedRoots })
     }
     return undefined
+  }
+
+  function markGuardInstalled() {
+    guardInstalled = true
+  }
+
+  function isGuardInstalled() {
+    return guardInstalled
+  }
+
+  function requireGuardForReadonly(roleLabel) {
+    if (guardInstalled) return
+    throw new Error(
+      `Không thể khởi chạy ${roleLabel} ở chế độ chỉ đọc vì host chưa cài đặt tools.guard (không thể cưỡng chế read-only). `
+      + 'Mission từ chối chạy không có guard bảo vệ; hãy cập nhật DSH hoặc tắt các task chỉ đọc.',
+    )
   }
 
   function getProtectedPaths(plan) {
@@ -1213,6 +1248,7 @@ export function createController(
 
         // Force-settle even if job.finished was previously set during stopping-unconfirmed.
         job.finished = false
+        job.terminalSettled = false
         finish(agent, plan, job, sum, { terminalState: 'settled' })
         if (job.survivedHmr && rootIsLive(agent)) {
           enqueueLeadWake(agent, plan, {
@@ -1407,7 +1443,6 @@ export function createController(
     if (change.operation === 'pause') {
       plan.paused = true
       plan.epoch++
-      plan.pending = null
       for (const job of plan.jobs) if (!job.activation) stopJob(job, 'paused').catch(ignore)
       persist(agent, plan)
       return
@@ -1416,7 +1451,6 @@ export function createController(
       plan.paused = true
       plan.blockedReason = change.goal?.blockedReason ?? null
       plan.epoch++
-      plan.pending = null
       for (const job of plan.jobs) if (!job.activation) stopJob(job, 'blocked').catch(ignore)
       persist(agent, plan)
       return
@@ -1430,13 +1464,39 @@ export function createController(
     }
     if (change.operation === 'edit' && typeof change.goal?.objective === 'string') {
       const edited = stripGoalPrefix(change.goal.objective)
-      if (edited && edited !== plan.objective) {
+      // Ignore edits that are just Mission re-rendering its own title as the
+      // goal objective; only a real scope change revokes approval.
+      if (edited && edited !== plan.objective && edited !== plan.title) {
+        const wasApproved = plan.approved
         plan.objective = edited
+        if (wasApproved) {
+          plan.approved = false
+          plan.phase = 'planning'
+          plan.pendingReapproval = true
+          plan.planHash = null
+          plan.approvedAt = null
+          plan.planVersion = Number.isInteger(plan.planVersion) ? plan.planVersion : 0
+        }
         // Do NOT overwrite plan.title; invalidate prior validation pass so re-validation is required.
         plan.validationCycle++
         plan.validatedCycle = -1
         plan.lastValidation = null
+        plan.lastValidationDiagnostic = false
         persist(agent, plan)
+        if (wasApproved) {
+          syncGoalDisarm(agent, plan)
+          try {
+            agent.followup(createMissionMessage(
+              '[DSH Mission] Mục tiêu của Mission vừa bị sửa trên Goal UI sau khi kế hoạch đã được duyệt. '
+              + `Phê duyệt cũ đã bị thu hồi (planVersion=${plan.planVersion}). Kế hoạch hiện ở trạng thái planning, `
+              + 'các worktree/bằng chứng cũ vẫn được giữ nguyên. Hãy khảo sát lại phạm vi và gọi mission_propose_plan '
+              + 'để người dùng duyệt lại trước khi dispatch hoặc seal Mission.',
+              'Mission cần duyệt lại kế hoạch',
+            ))
+          } catch (error) {
+            ctx.logger?.warn?.(`Mission: không thể thông báo re-approval cho Lead: ${error?.message || String(error)}`)
+          }
+        }
       }
       return
     }
@@ -1469,13 +1529,6 @@ export function createController(
       }
     }
     return teams
-  }
-
-  function room(plan, role, cwd, maxWorkers, mode = 'worktree') {
-    if (mode === 'worktree' && leases.has(cwd)) return false
-    if (role === 'validator') return plan.jobs.size === 0 && plan.dispatchingTasks.size === 0
-    return (plan.jobs.size + plan.dispatchingTasks.size) < maxWorkers
-      && [...plan.jobs].every(job => job.role === 'worker' && job.state === 'running')
   }
 
   function isCasMismatchError(error) {
@@ -1619,8 +1672,15 @@ export function createController(
     }
   }
 
+  function claimTerminalSettlement(job) {
+    if (job.finished || job.terminalSettled) return false
+    job.terminalSettled = true
+    return true
+  }
+
   function finish(agent, plan, job, summary, { terminalState = 'settled' } = {}) {
     if (job.finished) return false
+    job.terminalSettled = true
     job.finished = true
     if (job.timer) {
       clearTimeout(job.timer)
@@ -1667,6 +1727,11 @@ export function createController(
   }
 
   function stopJob(job, reason = 'stopped', graceMs = safeConfigSnapshot().disposeGraceMs) {
+    if (job.stopping) return job.stopping
+    if (job.finished) return Promise.resolve({ outcome: job.state, reason })
+    // Claim the terminal slot synchronously so a late child result can never
+    // overwrite a timeout/abort settlement.
+    job.terminalSettled = true
     if (job.timer) {
       clearTimeout(job.timer)
       job.timer = null
@@ -1728,6 +1793,7 @@ export function createController(
     job.timer = setTimeout(() => {
       job.timer = null
       if (job.finished || job.state !== 'running') return
+      if (!claimTerminalSettlement(job)) return
       job.timedOut = true
       const timeoutMsg = `Tác vụ @${job.name} vượt quá giới hạn thời gian (${Math.round(timeoutMs / 1000)}s).`
       void stopJob(job, 'timeout', graceMs).then(async stopRes => {
@@ -1786,7 +1852,6 @@ export function createController(
     }
     if (!plan) return Promise.resolve()
     plans.delete(agent)
-    plan.pending = null
     plan.epoch++
     const jobsToStop = [...plan.jobs]
     for (const job of jobsToStop) {
@@ -1887,12 +1952,14 @@ export function createController(
     const roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? 0
     const attemptsRun = plan.attemptsRun ?? roundsUsed
     const maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
-    const passedCurrent = plan.validatedCycle === plan.validationCycle && isPassingVerdict(plan.lastValidation?.verdict)
+    const passedCurrent = plan.validatedCycle === plan.validationCycle
+      && isPassingVerdict(plan.lastValidation?.verdict)
+      && !plan.lastValidationDiagnostic
     const validationLine = plan.lastValidation
-      ? `Validator gần nhất (${plan.lastValidation.validatorName}): verdict=${plan.lastValidation.verdict} (vòng ${roundsUsed}/${maxRounds}, lượt chạy ${attemptsRun}, cycle=${plan.lastValidation.cycle}/${plan.validationCycle})`
+      ? `Validator gần nhất (${plan.lastValidation.validatorName}): verdict=${plan.lastValidation.verdict}${plan.lastValidationDiagnostic ? ' [allow_unmerged diagnostic — không thể seal thường]' : ''} (vòng ${roundsUsed}/${maxRounds}, lượt chạy ${attemptsRun}, cycle=${plan.lastValidation.cycle}/${plan.validationCycle})`
       : `Validator: chưa chạy cho chu kỳ hiện tại (vòng ${roundsUsed}/${maxRounds}, lượt chạy ${attemptsRun})`
-    const limitAlert = !passedCurrent && roundsUsed >= maxRounds && plan.jobs.size === 0
-      ? `⚠️ ĐÃ CHẠM TRẦN KIỂM ĐỊNH (${roundsUsed}/${maxRounds}): hãy gọi mission_complete ngay để mở thẻ xin quyết định của người dùng (không gọi mission_validate thêm).`
+    const limitAlert = !passedCurrent && (attemptsRun >= maxRounds || roundsUsed >= maxRounds) && plan.jobs.size === 0
+      ? `⚠️ ĐÃ DÙNG HẾT NGÂN SÁCH KIỂM ĐỊNH (${Math.max(attemptsRun, roundsUsed)}/${maxRounds} lượt): hãy gọi mission_complete ngay để mở thẻ xin quyết định của người dùng (không gọi mission_validate thêm).`
       : null
     const objectiveLine = plan.phase === 'planning' ? plan.objective : clipText(plan.objective, 200)
     return [
@@ -2103,6 +2170,10 @@ export function createController(
         plan.title = title
         plan.summary = summary
         plan.tasks = tasks
+        plan.planHash = computePlanHash({ objective: plan.objective, tasks })
+        plan.approvedAt = new Date(now()).toISOString()
+        plan.planVersion = (Number.isInteger(plan.planVersion) ? plan.planVersion : 0) + 1
+        plan.pendingReapproval = false
         plan.approved = true
         plan.phase = 'executing'
         plan.validationCycle++
@@ -2344,6 +2415,7 @@ export function createController(
         if (!usable(agent, plan, signal) || plan.generation !== startGen) {
           throw new Error('Cổng nhận việc của Mission đã đóng hoặc tạm dừng.')
         }
+        if (task.mode === 'readonly') requireGuardForReadonly('Worker chế độ readonly')
 
         if (task.mode === 'worktree') {
           wtInfo = await ensureWorktree(rootCwd, {
@@ -2508,6 +2580,7 @@ export function createController(
 
         job.settled = activation.result.then(
           async res => {
+            if (job.finished || job.terminalSettled) return
             let sum = { reason: 'error', text: '' }
             let okRun = false
             try {
@@ -2516,6 +2589,7 @@ export function createController(
               if (task.mode === 'worktree' && wtInfo?.worktreeTop) {
                 task.gitSummary = await summarizeWorktreeState(wtInfo.worktreeTop, wtInfo.baseHead).catch(() => null)
               }
+              if (job.finished || job.terminalSettled) return
               task.status = okRun ? 'completed' : 'failed'
               task.lastSummary = sum.text
               await syncTeamTaskOnFinish(agent, task, okRun)
@@ -2541,6 +2615,7 @@ export function createController(
             }
           },
           async errReason => {
+            if (job.finished || job.terminalSettled) return
             const msg = errReason?.message ? String(errReason.message) : ''
             try {
               if (!job.finished) {
@@ -2645,10 +2720,11 @@ export function createController(
 
       roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? 0
       maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
-      if (roundsUsed >= maxRounds) {
+      const attemptsRun = plan.attemptsRun ?? roundsUsed
+      if (attemptsRun >= maxRounds || roundsUsed >= maxRounds) {
         throw new Error(
-          `Đã chạm trần ${roundsUsed}/${maxRounds} vòng kiểm định Validator. `
-          + 'Hãy gọi mission_complete ngay để hiển thị thẻ quyết định cho người dùng chọn "Chấp nhận & Đóng Mission (kèm cảnh báo)" hoặc "Chạy thêm 1 vòng kiểm định".',
+          `Đã dùng hết ngân sách kiểm định ${Math.max(attemptsRun, roundsUsed)}/${maxRounds} lượt (roundsUsed=${roundsUsed}, attemptsRun=${attemptsRun}). `
+          + 'Mọi verdict ERROR/timeout đều tính vào trần này. Hãy gọi mission_complete ngay để hiển thị thẻ quyết định cho người dùng chọn "Chấp nhận & Đóng Mission (kèm cảnh báo)" hoặc "Chạy thêm 1 vòng kiểm định".',
         )
       }
       plan.validatingStarting = true
@@ -2656,6 +2732,7 @@ export function createController(
     })
 
     let job = null
+    let attemptAtStart = null
     try {
       const inlineReport = typeof candidateReport === 'string' ? candidateReport.trim() : ''
       const rawReportPath = typeof reportPath === 'string' ? reportPath.trim() : ''
@@ -2667,11 +2744,15 @@ export function createController(
       }
 
       let fileContent = ''
+      let safeReportPath = ''
       if (rawReportPath) {
-        if (!isAbsolute(rawReportPath)) {
-          throw new Error('report_path phải là đường dẫn tuyệt đối tới tệp báo cáo ứng viên.')
-        }
-        fileContent = readReportFileSingleFd(rawReportPath)
+        const rootCwd = cwdOf(agent)
+        safeReportPath = assertReportPathContained(rawReportPath, {
+          rootCwd,
+          reportsDir: store.reportsDir,
+          maxBytes: MAX_REPORT_FILE_BYTES,
+        })
+        fileContent = readReportFileSingleFd(safeReportPath)
         if (!fileContent.trim()) {
           throw new Error(`Tệp báo cáo tại "${rawReportPath}" chỉ chứa khoảng trắng.`)
         }
@@ -2688,6 +2769,7 @@ export function createController(
       }
       const rootCwd = cwdOf(agent)
       if (!isAbsolute(rootCwd ?? '')) throw new Error('Không xác định được thư mục làm việc của Lead.')
+      requireGuardForReadonly('Validator chế độ chỉ đọc')
 
       // FEAT-04: Pre-validation unmerged worktree guard.
       let unmergedWorktrees = []
@@ -2710,6 +2792,29 @@ export function createController(
         }
       }
 
+      // P0-5: reserve the attempt durably BEFORE spawning. A crash/HMR during
+      // validation can never refund it, and ERROR/timeout verdicts consume the
+      // same budget as completed rounds.
+      await withPlanLock(sessionId, async () => {
+        if (closed || !rootIsLive(agent) || !isCurrentPlan(agent, plan) || plan.generation !== startGen
+          || plan.phase === 'completed' || plan.paused) {
+          throw new Error('Mission đã đóng hoặc tạm dừng trước khi đặt trước lượt kiểm định.')
+        }
+        const currentRounds = plan.roundsUsed ?? plan.validationAttempts ?? 0
+        const currentAttempts = plan.attemptsRun ?? currentRounds
+        if (currentAttempts >= maxRounds || currentRounds >= maxRounds) {
+          throw new Error(
+            `Đã dùng hết ngân sách kiểm định ${Math.max(currentAttempts, currentRounds)}/${maxRounds} lượt; không thể khởi chạy thêm Validator. `
+            + 'Hãy gọi mission_complete để mở thẻ quyết định của người dùng.',
+          )
+        }
+        plan.attemptsRun = currentAttempts + 1
+        attemptAtStart = plan.attemptsRun
+        // Diagnostic runs (allow_unmerged) can never authorize an ordinary seal.
+        plan.lastValidationDiagnostic = Boolean(allowUnmerged)
+        await persist(agent, plan)
+      })
+      roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? roundsUsed
       const nextRound = roundsUsed + 1
       const runId = `val-${token()}`
       let snapshotPath = null
@@ -2719,7 +2824,7 @@ export function createController(
         const snap = store.writeReportSnapshot(sessionId, {
           runId,
           round: nextRound,
-          sourcePath: rawReportPath,
+          sourcePath: safeReportPath,
         }, fileContent)
         snapshotPath = snap.path
         snapshotSha256 = snap.sha256
@@ -2740,7 +2845,7 @@ export function createController(
             ? clipText(inlineReport, 6_000)
             : inlineReport,
           snapshotPath,
-          sourceReportPath: rawReportPath,
+          sourceReportPath: safeReportPath,
           fileExcerpt: !inlineReport && fileContent ? clipText(fileContent, 6_000) : '',
           unmergedWorktrees,
         },
@@ -2815,13 +2920,12 @@ export function createController(
       }
 
       trackReadonlyChild(job)
-      plan.attemptsRun = (plan.attemptsRun ?? 0) + 1
-      const attemptAtStart = plan.attemptsRun
       armJobDeadline(agent, plan, job, live.validatorTimeoutMs, live.disposeGraceMs)
       persist(agent, plan)
 
       job.settled = activation.result.then(
         res => {
+          if (job.finished || job.terminalSettled) return
           let outcome = { sum: { reason: 'error', text: '' }, verdict: 'ERROR', summaryText: '', blockers: [], notes: [] }
           try {
             outcome = extractValidatorOutcome(res)
@@ -2880,6 +2984,7 @@ export function createController(
           }
         },
         errReason => {
+          if (job.finished || job.terminalSettled) return
           const msg = errReason?.message ? String(errReason.message) : ''
           try {
             if (!job.finished) {
@@ -2966,18 +3071,24 @@ export function createController(
     })
 
     try {
-      const passed = plan.validatedCycle === plan.validationCycle && isPassingVerdict(plan.lastValidation?.verdict)
+      const passed = plan.validatedCycle === plan.validationCycle
+        && isPassingVerdict(plan.lastValidation?.verdict)
+        && !plan.lastValidationDiagnostic
       let sealedWithWarning = false
       let finalVerdict = plan.lastValidation?.verdict ?? 'PASS'
       let warningNote = ''
 
       if (!passed) {
         const roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? 0
+        const attemptsRun = plan.attemptsRun ?? roundsUsed
         const maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
-        if (roundsUsed < maxRounds) {
+        if (roundsUsed < maxRounds && attemptsRun < maxRounds) {
           const currentVerdict = plan.lastValidation?.verdict ?? 'CHƯA KIỂM ĐỊNH'
+          const diagnosticNote = plan.lastValidationDiagnostic
+            ? ' Lần kiểm định gần nhất dùng allow_unmerged (chẩn đoán trên nhánh chưa gộp) nên KHÔNG thể dùng để đóng Mission; hãy tích hợp sạch vào HEAD rồi chạy mission_validate lại.'
+            : ''
           throw new Error(
-            `Chưa qua cổng kiểm định Validator cho chu kỳ hiện tại (trạng thái: ${currentVerdict}, vòng ${roundsUsed}/${maxRounds}). `
+            `Chưa qua cổng kiểm định Validator cho chu kỳ hiện tại (trạng thái: ${currentVerdict}, vòng ${roundsUsed}/${maxRounds}, lượt chạy ${attemptsRun}/${maxRounds}).${diagnosticNote} `
             + 'Bắt buộc gọi mission_validate và đạt PASS hoặc PASS_WITH_NOTES trước khi gọi mission_complete.',
           )
         }
@@ -2985,7 +3096,7 @@ export function createController(
         const interaction = ctx.get('userQuestions')
         if (typeof interaction?.ask !== 'function') {
           throw new Error(
-            `Đã chạm trần ${roundsUsed}/${maxRounds} vòng kiểm định (trạng thái gần nhất: ${plan.lastValidation?.verdict ?? 'RETRY'}) `
+            `Đã dùng hết ngân sách ${attemptsRun}/${maxRounds} lượt kiểm định (trạng thái gần nhất: ${plan.lastValidation?.verdict ?? 'RETRY'}) `
             + 'nhưng không có thẻ tương tác WebUI (userQuestions) để xin quyết định người dùng. Dùng /mission clear nếu muốn đóng thủ công.',
           )
         }
@@ -2996,7 +3107,7 @@ export function createController(
             questions: [{
               id: ESCALATE_QUESTION_ID,
               header: 'Quyết định cổng kiểm định Mission',
-              question: `Mission đã chạm trần ${roundsUsed}/${maxRounds} vòng kiểm định mà Validator chưa trả PASS. Anh muốn xử lý thế nào?`,
+              question: `Mission đã dùng hết ${attemptsRun}/${maxRounds} lượt kiểm định (${roundsUsed} vòng có verdict) mà Validator chưa trả PASS. Anh muốn xử lý thế nào?`,
               detail: buildEscalationMarkdown({ plan, summary }),
               options: [
                 {
@@ -3093,7 +3204,7 @@ export function createController(
             validator_verdict: plan.lastValidation?.verdict ?? 'RETRY',
             removed_worktrees: 0,
             kept_worktrees: 0,
-            message: `Người dùng chọn cấp thêm 1 vòng kiểm định (trần mới: ${plan.roundsUsed}/${plan.maxValidationRounds}).${noteSuffix} Hãy khắc phục đúng các blocker rồi gọi lại mission_validate.`,
+            message: `Người dùng chọn cấp thêm 1 vòng kiểm định (trần mới: ${plan.attemptsRun}/${plan.maxValidationRounds} lượt).${noteSuffix} Hãy khắc phục đúng các blocker rồi gọi lại mission_validate.`,
           }
         }
 
@@ -3210,7 +3321,6 @@ export function createController(
     if (!plan) {
       return 'Chưa có Mission đang mở. Gõ `/mission <mục tiêu>` trên khung chat WebUI để bắt đầu.'
     }
-    if (plan.pending && plan.pending.until <= now()) plan.pending = null
     const counts = { pending: 0, in_progress: 0, completed: 0, failed: 0 }
     for (const t of plan.tasks ?? []) counts[t.status] = (counts[t.status] ?? 0) + 1
     const taskProgress = plan.tasks?.length
@@ -3254,37 +3364,9 @@ export function createController(
       ...(plan.lastValidation || roundsUsed > 0 || attemptsRun > 0
         ? [`Kiểm định (${roundsUsed}/${maxRounds} vòng · ${attemptsRun} lượt chạy)${plan.lastValidation ? ` — gần nhất (@${plan.lastValidation.validatorName}): ${plan.lastValidation.verdict}` : ''}`]
         : []),
-      ...(plan.pending
-        ? [`Bản xem trước thủ công đang chờ xác nhận: ${plan.pending.role} — ${plan.pending.cwd}`]
-        : []),
       ...plan.history.slice(-4).map(h =>
         `Kết quả @${h.name}: ${h.reason}${h.text ? '\n' + h.text.slice(0, 600) : ''}`),
     ].join('\n')
-  }
-
-  async function preflightManual(inv, role, candidate) {
-    const cfg = safeConfigSnapshot()
-    await ensureTeamsEnabled(inv.agent, inv.signal, { autoEnableTeams: cfg.autoEnableTeams })
-    const rootCwd = cwdOf(inv.agent)
-    if (!isAbsolute(rootCwd ?? '') || !isAbsolute(candidate)) {
-      throw new Error('Đường dẫn thư mục của Lead và worktree phải là đường dẫn tuyệt đối.')
-    }
-    const mode = role === 'validator' && candidate === rootCwd ? 'readonly' : 'worktree'
-    const cwd = mode === 'worktree' ? await worktree(rootCwd, candidate) : candidate
-    const live = await validateLiveConfig(ctx, config, inv.agent, inv.signal)
-    if (!isAbsolute(cwd) || rootCwd !== cwdOf(inv.agent)) {
-      throw new Error('Thư mục làm việc của phiên Lead đã thay đổi trong lúc kiểm tra.')
-    }
-    return {
-      cwd,
-      rootCwd,
-      mode,
-      route: live[role],
-      maxWorkers: live.maxWorkers,
-      autoEnableTeams: live.autoEnableTeams,
-      timeoutMs: role === 'validator' ? live.validatorTimeoutMs : live.workerTimeoutMs,
-      disposeGraceMs: live.disposeGraceMs,
-    }
   }
 
   async function beginPlanning(inv, objective) {
@@ -3343,6 +3425,11 @@ export function createController(
           paused: false,
           blockedReason: null,
           approved: false,
+          planHash: null,
+          approvedAt: null,
+          planVersion: 0,
+          pendingReapproval: false,
+          lastValidationDiagnostic: false,
           epoch: 0,
           validationCycle: 0,
           validatedCycle: -1,
@@ -3743,7 +3830,6 @@ export function createController(
     if (line === 'pause') {
       plan.paused = true
       plan.epoch++
-      plan.pending = null
       for (const job of plan.jobs) if (!job.activation) stopJob(job, 'paused').catch(ignore)
       persist(agent, plan)
       syncGoalPause(agent, plan)
@@ -3760,159 +3846,14 @@ export function createController(
 
     if (plan.paused) return err('Mission đang tạm dừng. Dùng `/mission resume` để mở lại.')
 
-    // Optional manual per-task preview/confirm override preserved with transparent error reporting.
-    if (/^start(?:\s|$)/u.test(line)) {
-      const match = /^start\s+(worker|validator)\s+([^\r\n]+?)\s+::\s+([\s\S]+)$/u.exec(line)
-      if (!match || !isAbsolute(match[2].trim()) || match[3].trim().length > 6000) return usage(START_USAGE)
-      const [, role, path, task] = match
-      const epoch = ++plan.epoch
-      plan.pending = null
-      let checked
-      try {
-        checked = await preflightManual(inv, role, path.trim())
-      } catch (error) {
-        return err(`Không thể xem trước: ${error?.message || 'kiểm tra worktree và cấu hình model.'}`)
-      }
-      if (!usable(agent, plan, signal) || plan.epoch !== epoch) return err('Bản xem trước đã hết hiệu lực.')
-      if (!room(plan, role, checked.cwd, checked.maxWorkers, checked.mode)) {
-        return err('Worktree đã bận, đã đạt trần maxWorkers, hoặc Validator cần chạy riêng khi không còn Worker.')
-      }
-      const nonce = token()
-      const prompt = legacyTaskPrompt(role, plan.objective, task.trim())
-      plan.pending = { ...checked, role, prompt, nonce, until: now() + ttl }
-      return ok(
-        `CHỈ XEM TRƯỚC — chưa chạy.\nVai trò: ${role}\nModel: ${formatRoute(checked.route)}\nThư mục: ${checked.cwd}\nPrompt:\n${prompt}\n\nNếu đồng ý giao việc này, dùng /mission confirm ${nonce} trong 5 phút.`,
+    // Legacy manual admission is retired (P0-3). Workers/Validators may only be
+    // dispatched from an approved plan through mission_dispatch / mission_validate.
+    if (/^start(?:\s|$)/u.test(line) || /^confirm(?:\s|$)/u.test(line)) {
+      return err(
+        'Lệnh `/mission start` và `/mission confirm` đã bị gỡ bỏ vì có thể cấp việc trước khi kế hoạch được duyệt. '
+        + 'Hãy dùng `/mission <mục tiêu>`, để Lead gọi mission_propose_plan và người dùng duyệt trên Thẻ Duyệt Kế Hoạch; '
+        + 'sau đó Lead chỉ được cấp việc bằng mission_dispatch (và kiểm định bằng mission_validate).',
       )
-    }
-
-    if (/^confirm(?:\s|$)/u.test(line)) {
-      const p = plan.pending
-      if (!p || line !== `confirm ${p.nonce}` || p.until <= now()) {
-        return err('Mã xác nhận không khớp hoặc đã hết hạn 5 phút. Xem trước lại bằng `/mission start`.')
-      }
-      plan.pending = null
-      const epoch = ++plan.epoch
-      const startGen = plan.generation
-      let ck
-      try {
-        ck = await preflightManual(inv, p.role, p.cwd)
-      } catch (error) {
-        return err(`Không thể xác nhận: ${error?.message || 'worktree hoặc cấu hình model đã thay đổi.'}`)
-      }
-      if (!usable(agent, plan, signal) || plan.generation !== startGen || plan.epoch !== epoch || now() >= p.until
-          || ck.cwd !== p.cwd || ck.rootCwd !== p.rootCwd || keyOf(ck.route) !== keyOf(p.route)) {
-        return err('Ngữ cảnh thư mục hoặc route model đã thay đổi; cần xem trước lại.')
-      }
-      if (!room(plan, p.role, ck.cwd, ck.maxWorkers, ck.mode)) {
-        return err('Hết slot hoặc worktree đã bận. Cần xem trước lại.')
-      }
-      const runId = `mn-${token()}`
-      const subName = makeSubagentName(p.role, 'manual')
-      const leaseKey = ck.mode === 'worktree' ? ck.cwd : null
-      let lockAcquired = false
-      const wtRoot = resolveWorktreeRoot(agent)
-      if (ck.mode === 'worktree' && existsSync(ck.cwd)) {
-        try {
-          await acquireLock(ck.cwd, { worktreeRoot: wtRoot, runId, missionId: plan.id })
-          lockAcquired = true
-        } catch (error) {
-          return err(`Không thể khóa worktree: ${error?.message || String(error)}`)
-        }
-      }
-
-      const job = {
-        runId,
-        name: subName,
-        role: p.role,
-        mode: ck.mode,
-        taskId: null,
-        route: ck.route,
-        cwd: ck.cwd,
-        worktreeTop: ck.mode === 'worktree' ? ck.cwd : null,
-        leaseKey,
-        lockAcquired,
-        state: 'running',
-        childId: null,
-        startedAt: now(),
-        deadlineMs: ck.timeoutMs,
-        timer: null,
-        ctrl: new AbortController(),
-        start: null,
-        activation: null,
-        stopping: null,
-        settled: null,
-        finished: false,
-      }
-      plan.jobs.add(job)
-      if (leaseKey) leases.set(leaseKey, job)
-      const startSignal = AbortSignal.any([signal, job.ctrl.signal].filter(Boolean))
-      job.start = Promise.resolve().then(() => {
-        startSignal.throwIfAborted()
-        if (!usable(agent, plan, startSignal) || plan.generation !== startGen) throw new Error('gate closed')
-        return dispatch(ctx, inv, {
-          name: job.name,
-          role: job.role,
-          mode: ck.mode,
-          cwd: job.cwd,
-          route: ck.route,
-          prompt: p.prompt,
-          delivery: 'caller',
-          autoEnableTeams: ck.autoEnableTeams,
-          signal: startSignal,
-        })
-      })
-      try {
-        const activation = await job.start
-        if (!activation || typeof activation.dispose !== 'function' || typeof activation.result?.then !== 'function') {
-          throw new Error('Activation không hợp lệ.')
-        }
-        job.activation = activation
-        job.childId = activation.childId ?? null
-        job.name = activation.name || subName
-        if (!usable(agent, plan, startSignal) || job.stopping || plan.generation !== startGen) {
-          const stopRes = await stopJob(job, 'gate-closed', ck.disposeGraceMs)
-          finish(agent, plan, job, { reason: 'aborted', text: '' }, {
-            terminalState: stopRes?.outcome === 'stopping-unconfirmed' ? 'stopping-unconfirmed' : 'stopped',
-          })
-          return err('Cổng nhận việc đã đóng trong lúc khởi tạo; đã dừng activation.')
-        }
-        trackReadonlyChild(job)
-        armJobDeadline(agent, plan, job, ck.timeoutMs, ck.disposeGraceMs)
-        persist(agent, plan)
-        job.settled = activation.result.then(
-          r => {
-            const sum = summarize(r)
-            const didFinish = finish(agent, plan, job, sum, { terminalState: 'settled' })
-            if (didFinish) {
-              enqueueLeadWake(agent, plan, {
-                role: job.role,
-                name: job.name,
-                taskId: null,
-                stopReason: sum.reason,
-                summary: sum.text,
-              }, { immediate: job.role === 'validator' || plan.jobs.size === 0 })
-            }
-          },
-          () => {
-            const didFinish = finish(agent, plan, job, { reason: 'error', text: '' }, { terminalState: 'settled' })
-            if (didFinish) {
-              enqueueLeadWake(agent, plan, {
-                role: job.role,
-                name: job.name,
-                taskId: null,
-                stopReason: 'error',
-                summary: '',
-              }, { immediate: job.role === 'validator' || plan.jobs.size === 0 })
-            }
-          },
-        ).catch(unhandled => {
-          ctx.logger?.warn?.(`Mission: lỗi cuối trên tác vụ thủ công @${job.name}: ${unhandled?.message || String(unhandled)}`)
-        })
-        return ok(`Đã khởi chạy @${job.name}. Kết quả sẽ tự động gửi về đánh thức phiên Lead khi hoàn tất.`)
-      } catch (error) {
-        if (!job.finished) finish(agent, plan, job, { reason: 'error', text: '' }, { terminalState: 'stopped' })
-        return err(`Không thể khởi chạy activation: ${error?.message || 'kiểm tra dịch vụ subagent, worktree và model.'}`)
-      }
     }
 
     return usage('Cú pháp lệnh `/mission` không hợp lệ.')
@@ -3925,6 +3866,8 @@ export function createController(
     }),
     isMissionLead,
     checkToolGuard,
+    markGuardInstalled,
+    isGuardInstalled,
     renderPromptContext,
     proposePlan,
     dispatchTasks,

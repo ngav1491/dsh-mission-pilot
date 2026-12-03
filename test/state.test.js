@@ -1005,3 +1005,58 @@ test('fallbackAtomicWrite.withFileLock takes over a lock left by a dead PID', as
   }
 })
 
+
+test('P0-3: plan approval binding fields persist durably and legacy v3 snapshots still load', () => {
+  const approvedAt = '2026-12-03T10:00:00.000Z'
+  const plan = makePlan({
+    planHash: 'a'.repeat(64),
+    approvedAt,
+    planVersion: 2,
+    pendingReapproval: true,
+    lastValidationDiagnostic: true,
+  })
+  const snapshot = serializePlan(plan, { now: () => 1_700_000_000_000 })
+  assert.equal(snapshot.planHash, 'a'.repeat(64))
+  assert.equal(snapshot.approvedAt, approvedAt)
+  assert.equal(snapshot.planVersion, 2)
+  assert.equal(snapshot.pendingReapproval, true)
+  assert.equal(snapshot.lastValidationDiagnostic, true)
+
+  const hydrated = hydratePlan(snapshot, { now: () => 1_700_000_000_000 })
+  assert.equal(hydrated.planHash, 'a'.repeat(64))
+  assert.equal(hydrated.approvedAt, approvedAt)
+  assert.equal(hydrated.planVersion, 2)
+  assert.equal(hydrated.pendingReapproval, true)
+  assert.equal(hydrated.lastValidationDiagnostic, true)
+
+  // A legacy v3 snapshot without the new optional fields loads with safe defaults.
+  const legacy = serializePlan(makePlan(), { now: () => 1_700_000_000_000 })
+  delete legacy.planHash
+  delete legacy.approvedAt
+  delete legacy.planVersion
+  delete legacy.pendingReapproval
+  delete legacy.lastValidationDiagnostic
+  const legacyHydrated = hydratePlan(legacy, { now: () => 1_700_000_000_000 })
+  assert.ok(legacyHydrated)
+  assert.equal(legacyHydrated.planHash, null)
+  assert.equal(legacyHydrated.approvedAt, null)
+  assert.equal(legacyHydrated.planVersion, 0)
+  assert.equal(legacyHydrated.pendingReapproval, false)
+  assert.equal(legacyHydrated.lastValidationDiagnostic, false)
+
+  // Malformed values are sanitized rather than rejecting the snapshot.
+  const malformed = {
+    ...serializePlan(makePlan(), { now: () => 1_700_000_000_000 }),
+    planHash: 'not-a-hash',
+    approvedAt: 'not-a-date',
+    planVersion: -4,
+    pendingReapproval: 'yes',
+    lastValidationDiagnostic: 'yes',
+  }
+  const sanitized = hydratePlan(malformed, { now: () => 1_700_000_000_000 })
+  assert.equal(sanitized.planHash, null)
+  assert.equal(sanitized.approvedAt, null)
+  assert.equal(sanitized.planVersion, 0)
+  assert.equal(sanitized.pendingReapproval, true)
+  assert.equal(sanitized.lastValidationDiagnostic, true)
+})

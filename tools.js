@@ -16,7 +16,7 @@ export const MISSION_POLICY = `Chế độ DSH Mission đang hoạt động trê
 
 Quy trình điều phối bắt buộc trên WebUI:
 1. LẬP KẾ HOẠCH (phase = planning):
-   - Khảo sát nhanh phạm vi liên quan bằng các công cụ đọc (glob, grep, read). Không tự sửa file dự án trước khi kế hoạch được duyệt.
+   - Khảo sát nhanh phạm vi liên quan bằng các công cụ đọc (glob, grep, read). Không tự sửa file dự án trước khi kế hoạch được duyệt — trong phase planning, mọi công cụ ghi file/chạy shell/delegation đều bị guard chặn tự động.
    - Chia mục tiêu thành 1–${MAX_MISSION_TASKS} task rõ ràng, độc lập (ưu tiên 1–8 task gọn, thực chất; tối đa ${MAX_MISSION_TASKS} task):
      * Dùng mode = "readonly" cho mọi task phân tích, đánh giá, rà soát, kiểm tra mà không sửa tệp dự án (có thể bỏ qua mode nếu không có write_scopes, hệ thống sẽ tự mặc định "readonly").
      * Dùng mode = "worktree" cho các task cần tạo/sửa tệp mã nguồn trong Git repository, kèm write_scopes tách biệt và blocked_by (nếu có phụ thuộc thứ tự).
@@ -35,12 +35,12 @@ Quy trình điều phối bắt buộc trên WebUI:
      * Nếu có task mode = "worktree" tạo commit/thay đổi, hãy kiểm tra \`git diff\` / test và tích hợp sạch vào nhánh làm việc của Lead trước khi gọi \`mission_validate\` (mặc định hệ thống sẽ chặn kiểm định nếu còn worktree chưa gộp/còn file bẩn, trừ khi bạn chủ động truyền \`allow_unmerged: true\`).
 
 3. CỔNG KIỂM ĐỊNH ĐỘC LẬP (Validator Gate) & CHỐNG XUNG ĐỘT:
-   - Khi mọi task đã hoàn thành và runningJobs = 0, BẮT BUỘC gọi \`mission_validate\` kèm \`candidate_report\` (hoặc \`report_path\` tới tệp báo cáo đầy đủ; hệ thống tự tạo bản chụp snapshot bất biến cho Validator), rồi kết thúc lượt chờ Validator trả biên bản.
+   - Khi mọi task đã hoàn thành và runningJobs = 0, BẮT BUỘC gọi \`mission_validate\` kèm \`candidate_report\` (hoặc \`report_path\` trỏ tới tệp .md/.txt/.json/.log nằm trong workspace của Lead; đường dẫn ngoài workspace, symlink và tệp nhạy cảm bị từ chối. Hệ thống tự tạo bản chụp snapshot bất biến cho Validator), rồi kết thúc lượt chờ Validator trả biên bản.
    - Trong lúc Validator đang chạy (phase = validating / runningJobs > 0), nếu có tin nhắn đánh thức giữa chừng: TUYỆT ĐỐI KHÔNG sửa tệp báo cáo ứng viên và KHÔNG gọi \`mission_validate\` hay \`mission_dispatch\` — hãy kết thúc lượt ngay để chờ biên bản kết thúc của Validator.
    - Khi Validator trả kết quả về:
      * Nếu verdict là PASS hoặc PASS_WITH_NOTES: áp dụng nhanh các lưu ý nhỏ (nếu có) vào câu trả lời cuối, gọi \`mission_complete\` để đóng (seal) Mission, rồi trình bày báo cáo tổng hợp cuối cùng rõ ràng cho người dùng.
      * Nếu verdict là RETRY và chưa chạm trần số vòng kiểm định: chỉ sửa/chạy lại đúng các phần có lỗi nghiêm trọng (blocker) rồi gọi \`mission_validate\` lại.
-     * Nếu đã chạm trần số vòng kiểm định (roundsUsed >= maxValidationRounds) mà vẫn chưa PASS: TUYỆT ĐỐI KHÔNG tự ý bỏ cổng đóng và kết thúc lượt — hãy gọi \`mission_complete\` để hệ thống bật thẻ tương tác xin người dùng chọn "Chấp nhận & Đóng Mission (kèm cảnh báo)" hoặc "Chạy thêm 1 vòng kiểm định".
+     * Nếu đã dùng hết ngân sách kiểm định (attemptsRun >= maxValidationRounds, mọi verdict ERROR/timeout đều tính) mà vẫn chưa PASS: TUYỆT ĐỐI KHÔNG tự ý bỏ cổng đóng và kết thúc lượt — hãy gọi \`mission_complete\` để hệ thống bật thẻ tương tác xin người dùng chọn "Chấp nhận & Đóng Mission (kèm cảnh báo)" hoặc "Chạy thêm 1 vòng kiểm định".
 
 4. ĐỒNG BỘ THANH GOAL TRÊN UI:
    - Thanh Goal trên DSH WebUI được Mission Pilot tự động tạo, tạm dừng/tiếp tục và đóng khi gọi \`mission_complete\`.
@@ -318,7 +318,7 @@ export function registerMissionTools(toolCtx, control) {
       },
       report_path: {
         type: 'string',
-        description: 'Tùy chọn: đường dẫn tuyệt đối tới tệp báo cáo ứng viên đầy đủ (hệ thống tự sao chép sang snapshot bất biến riêng của Mission để Validator đối chiếu mà không lo bị ghi đè).',
+        description: 'Tùy chọn: đường dẫn tuyệt đối tới tệp báo cáo trong workspace của Lead (.md/.txt/.json/.log). Hệ thống kiểm tra containment, từ chối symlink/tệp nhạy cảm và tự sao chép sang snapshot bất biến riêng của Mission.',
       },
       focus_areas: {
         type: 'array',
@@ -424,6 +424,7 @@ export function registerMissionTools(toolCtx, control) {
 
   if (typeof toolCtx.tools?.guard === 'function' && typeof control.checkToolGuard === 'function') {
     disposers.push(toolCtx.tools.guard(exec => control.checkToolGuard(exec)))
+    control.markGuardInstalled?.()
   }
 
   return () => {
