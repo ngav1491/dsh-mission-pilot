@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Mission pilot",
-    "description": "Interactive WebUI Mission orchestration for DSH: plan review card, parallel Workers (read-only or auto-managed Git worktrees), and independent Validator gate with per-role model routing.",
+    "description": "Interactive WebUI Mission orchestration for DSH: plan review card, dynamic parallel Workers (read-only or auto-managed Git worktrees), independent Validator gate with structured verdicts, and per-role model routing.",
     "detail": "docs/DETAIL.md"
   }
 }

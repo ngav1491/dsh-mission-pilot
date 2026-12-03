@@ -1,50 +1,83 @@
 # Mission pilot
 
-`Mission pilot` mang luồng điều phối **Lead → Thẻ duyệt WebUI → Worker song song → Validator độc lập → Nghiệm thu (Seal)** trực tiếp lên giao diện **DSH WebUI**. Bạn chỉ cần gõ `/mission <mục tiêu>` một lần và bấm nút duyệt trên thẻ kế hoạch; phần chia task, tạo bảng Shared Tasks, tách Git worktree (khi cần sửa code), chờ kết quả và kiểm định chéo đều do Lead tự động điều phối.
+`Mission pilot` brings an end-to-end **Lead → Plan Review Card → Dynamic Parallel Workers → Independent Validator Gate → Seal & Cleanup** orchestration workflow directly into **DSH WebUI**. Start a mission once with `/mission <objective>`, review and approve the plan card, and let the Lead orchestrate task breakdown, Agent Teams synchronization, isolated Git worktrees, independent validation, and final acceptance.
 
-## Luồng hoạt động trên DSH WebUI
+## Workflow in DSH WebUI
 
-1. Mở một phiên gốc tại thư mục dự án trên DSH WebUI và gõ:
+1. **Start a Mission** in a root session on your workspace directory:
    ```
-   /mission <mục tiêu bất kỳ>
+   /mission <any objective>
    ```
-   *(Ví dụ: `/mission em tiến hành đánh giá toàn bộ repo hiện tại và đề xuất tối ưu`)*
-2. **Tự động chuẩn bị**: Plugin tự bật `Agent Teams` cho phiên, đồng thời chuyển phiên Lead sang model đã chọn trong mục `lead` (nếu có cấu hình).
-3. **Khảo sát & Thẻ Duyệt Kế Hoạch**: Lead khảo sát nhanh phạm vi liên quan rồi gọi `mission_propose_plan` để bật **Thẻ Duyệt Kế Hoạch** ngay trong khung chat WebUI với danh sách task và cấu hình 3 model `Lead / Worker / Validator`.
-   - Bấm **`Duyệt & Chạy Mission`** để đồng ý thực thi.
-   - Bấm **`Chỉnh sửa kế hoạch`** (kèm góp ý nếu muốn) để Lead điều chỉnh lại.
-4. **Bảng Shared Tasks & Chạy dàn Worker song song**:
-   - Ngay khi bấm duyệt, toàn bộ task tự động được tạo lên bảng **Shared Tasks** của Agent Teams.
-   - Tác vụ chỉ đọc/đánh giá (`mode: "readonly"`) chạy thẳng trên thư mục làm việc hiện tại mà không cần tạo Git worktree.
-   - Tác vụ sửa mã nguồn (`mode: "worktree"`) được tự động cấp phát một **Git worktree liên kết sạch** bên ngoài thư mục checkout chính (`~/.dsh/storages/mission-pilot/worktrees/...`) để tránh đè file nhau khi chạy song song (tối đa `maxWorkers`, từ `1` đến `8`).
-   - Worker chạy với cơ chế `delivery: 'parent'`: ngay khi xong việc, báo cáo tự động chảy về đánh thức phiên Lead.
-5. **Cổng kiểm định độc lập (`Validator`) & Đóng Mission (`Seal`)**:
-   - Khi mọi Worker hoàn thành, Lead bắt buộc chạy `mission_validate` để khởi tạo **Validator** độc lập (dùng model `validator`, chỉ đọc/kiểm chứng).
-   - Nếu Validator trả về `MISSION_VERDICT: RETRY`, Lead tự điều phối Worker bổ sung rồi kiểm định lại.
-   - Khi đạt `MISSION_VERDICT: PASS`, Lead gọi `mission_complete` để dọn sạch các worktree tạm đã tích hợp (giữ nguyên worktree còn thay đổi chưa gộp) và xuất báo cáo tổng hợp cuối cùng.
+   *(If your objective begins with a subcommand keyword such as `status` or `clear`, use `/mission plan <objective>`.)*
+2. **Automatic Preparation**:
+   - When `autoEnableTeams` is enabled (default `true`), Mission Pilot enables **Agent Teams** on the root session.
+   - If a `lead` model route is configured, the session automatically switches to that route via `agent.model.select`.
+   - **Goal UI Sync**: Mission Pilot automatically attaches and synchronizes a native DSH Goal entry (pause, resume, edit, complete, and clear stay in sync without overwriting any pre-existing manual Goal on the session).
+3. **Inspection & Native Plan Review Card (`PlanReviewPanel`)**:
+   - Lead inspects the relevant scope using read-only tools and calls `mission_propose_plan` to present DSH's native **Plan Review Card** (`userQuestions` with `plan-review` intent) displaying the task breakdown, dependencies, modes, and active `Lead / Worker / Validator` routes.
+   - The native `PlanReviewPanel` provides two buttons:
+     - **Approve** — approves the plan, populates the Agent Teams Shared Tasks board, and unlocks execution.
+     - **Request changes** — dismisses the review card so you can type your requested adjustments directly in the regular chat composer (there is no inline feedback text box inside the card itself). Lead then revises the plan and presents a fresh review card.
+4. **Dynamic Parallel Workers (`1..maxWorkers`) & Read-Only Guard**:
+   - Lead dispatches ready tasks via `mission_dispatch`. `maxWorkers` (`1–8`, default `2`) is an **upper ceiling** — Lead dynamically chooses how many Workers (`1..maxWorkers`) to run based on task complexity and dependencies, and can also pass an explicit `limit` option (`1..maxWorkers`) on `mission_dispatch` to throttle a wave.
+   - **Read-only tasks (`mode: "readonly"`)** run directly in the workspace without creating a Git worktree and are mechanically enforced as read-only at runtime via DSH **`ToolsService.guard`** (preventing mutating file writes).
+   - **Code-editing tasks (`mode: "worktree"`)** automatically receive isolated linked Git worktrees managed outside your main checkout so parallel Workers never clobber each other or dirty your main `git status`.
+5. **Independent Validator Gate (`outputSchema`, `PASS_WITH_NOTES`, 3-Round Cap)**:
+   - Once all Workers complete, Lead calls `mission_validate` (inline `candidate_report` or immutable snapshot from `report_path`) to run an independent **Validator** on the `validator` model route (also protected by `ToolsService.guard` as read-only).
+   - Validator emits structured verification output via DSH **`outputSchema`** with verdict:
+     - **`PASS`** — all acceptance criteria verified with evidence; ready to seal.
+     - **`PASS_WITH_NOTES`** — core criteria verified with only minor non-blocking notes; Lead incorporates notes and seals without opening an unnecessary retry loop.
+     - **`RETRY`** — concrete blockers remain; Lead dispatches targeted fixes and re-validates.
+   - **3-Round Cap & Escalation**: Validation is capped at **3 rounds** by default. If a Mission hits the cap without passing, calling `mission_complete` opens an interactive escalation prompt letting you choose to **accept & seal with warning** or **grant 1 extra validation round**.
+6. **Seal & Worktree Cleanup**:
+   - `mission_complete` seals the Mission, removes clean/merged temporary worktrees (automatically preserving any worktree with unmerged changes), completes the synced Goal UI item, and outputs the final report.
 
-## Lệnh `/mission` rút gọn trên WebUI
+## WebUI Surfaces
 
-| Lệnh | Tác dụng |
+- **Composer Dock (`MissionDock`)**: compact live strip above the input box showing current phase, task progress (`done/total`), running Workers vs `maxWorkers`, validation rounds (`used/max`), and one-click **Pause / Resume**, **Rescue**, and **Board** actions.
+- **Mission Board (Right Sidebar & Session Header)**: live task list (ID, status, mode, assigned `@worker`, Git branch), last Validator verdict & summary, and kept-worktree notices.
+- **Session Sidebar Badge**: compact status dot on left-sidebar sessions with an active or paused Mission.
+- **`/mission` Command Palette**: typing bare `/mission` opens a searchable action menu (`status`, `models`, `board`, `worktrees`, `pause`, `resume`, `rescue`, and `clear` with built-in confirmation).
+
+## `/mission` Commands
+
+| Command | Behavior |
 |---|---|
-| `/mission <mục tiêu>` | Bắt đầu Mission mới trên WebUI |
-| `/mission` | Xem nhanh tiến độ Mission hiện tại và cấu hình model 3 vai trò |
-| `/mission models` | Kiểm tra chi tiết route + preflight của `lead`, `worker`, `validator` |
-| `/mission board` | Xem bảng Shared tasks của Agent Teams |
-| `/mission pause` / `/mission resume` | Tạm dừng hoặc mở lại việc cấp phát Worker/Validator mới |
-| `/mission clear` | Xóa trạng thái Mission hiện tại (và dọn worktree tạm sạch) |
+| `/mission <objective>` | Start a new Mission in WebUI |
+| `/mission plan <objective>` | Explicitly start a new Mission (useful when the objective begins with a subcommand word) |
+| `/mission` / `/mission status` | Show live phase, task progress, active Workers/Validators, validation rounds, and role routes |
+| `/mission models` | Inspect `lead`, `worker`, `validator` routes, runtime settings, and live LLM preflight checks |
+| `/mission board` | Show the Agent Teams Shared Tasks board |
+| `/mission worktrees` | Inspect managed Git worktrees, branches, and any worktrees preserved with unmerged changes |
+| `/mission pause` / `/mission resume` | Pause or resume dispatching new Workers/Validators |
+| `/mission rescue` | Recover a Mission stuck in an unconfirmed stopping or orphaned state |
+| `/mission gc --prune-kept` | Garbage-collect stale managed worktrees (`--prune-kept` also removes preserved worktrees with unmerged changes) |
+| `/mission clear` | Clear the current Mission state and remove clean temporary worktrees |
+| `/mission clear --force` | Force-clear the current Mission even if active or unconfirmed stopping jobs must be aborted |
 
-## Cấu hình model theo vai trò
+## Configuration (`Plugins → Mission pilot → Configure`)
 
-Mở **Plugins** → **Mission pilot** → **Configure** để chọn trực tiếp từ danh sách model đang hoạt động của DSH (`remote.session.modelCatalog()`):
+Model dropdowns are populated live from `remote.session.modelCatalog()` and stay synchronized across adapter/model updates and connection resets:
 
-| Trường | Ý nghĩa |
+| Field | Description |
 |---|---|
-| `lead` | Tùy chọn. Để trống để giữ nguyên model hiện tại của phiên; nếu chọn, Mission tự động chuyển phiên sang model này khi khởi chạy `/mission <mục tiêu>`. |
-| `worker` | Tùy chọn. Model và mức suy luận dùng cho các Worker song song; để trống sẽ kế thừa từ Lead. |
-| `validator` | Tùy chọn. Model và mức suy luận dùng cho Validator kiểm định độc lập; để trống sẽ kế thừa từ Lead. |
-| `maxWorkers` | Số Worker chạy đồng thời tối đa, từ `1` đến `8` (mặc định `2`). |
+| `lead` | Optional. Leave empty to keep the current session model; when set, `/mission <objective>` switches the Lead session automatically. |
+| `worker` | Optional. Model & reasoning effort for parallel Workers (inherits from `lead` if empty). |
+| `validator` | Optional. Model & reasoning effort for the independent Validator (inherits from `lead` if empty). |
+| `maxWorkers` | Upper concurrency ceiling (`1–8`, default `2`). Lead dynamically chooses `1..maxWorkers` per Mission. |
 
-## Độ bền trạng thái
+### Advanced settings (collapsible section)
 
-- Trạng thái Mission (`objective`, danh sách `tasks`, tiến độ và kết quả kiểm định) được lưu tự động theo từng phiên tại `~/.dsh/storages/mission-pilot/sessions/` nên **không bị mất khi HMR reload plugin** (ví dụ lúc bạn chỉnh cấu hình model trong trang Plugins rồi quay lại chat).
+| Field | Default | Range / Behavior |
+|---|---|---|
+| `workerTimeoutMs` | `1,200,000` (20 min) | `60,000–7,200,000` ms, or `0` to disable |
+| `validatorTimeoutMs` | `600,000` (10 min) | `60,000–7,200,000` ms, or `0` to disable |
+| `disposeGraceMs` | `15,000` (15 s) | `5,000–120,000` ms graceful shutdown window on unload/reload |
+| `autoEnableTeams` | `true` | Automatically enable Agent Teams on the Lead session |
+| `stateTtlDays` | `14` | `0–365` days to retain completed Mission state files (`0` disables auto-cleanup) |
+
+## Storage, Persistence & Requirements
+
+- **Storage path (`DSH_HOME`)**: Session state is persisted under `$DSH_HOME/storages/mission-pilot/sessions/` (default `~/.dsh/storages/mission-pilot/sessions/`) and managed Git worktrees under `$DSH_HOME/storages/mission-pilot/worktrees/`. Active Mission state survives plugin HMR reloads when editing settings mid-mission.
+- **Git ≥ 2.36 requirement**: Tasks using `mode: "worktree"` require **Git ≥ 2.36** and a Git repository with at least one HEAD commit. Pure analysis/review tasks using `mode: "readonly"` do not require Git.
+- **Host-side `git` execution**: Worktree provisioning, inspection, and cleanup invoke `git` directly on the **DSH Host** process (outside child subagent sandboxes) using strict path containment checks.

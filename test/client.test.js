@@ -1,55 +1,1137 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import vm from 'node:vm'
 
-const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
-const React = { createElement: (type, props, ...children) => ({ type, props, children }) }
+const clientSource = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
 
-function load() {
+/**
+ * Lightweight, synchronous React + Hooks test runtime for Node tests.
+ * Supports useState, useRef, useMemo, useCallback, useEffect (with cleanup),
+ * useSyncExternalStore, and recursive tree rendering of functional components.
+ */
+function createReactHarness() {
+  const states = new Map()
+  let currentPath = null
+  let hookIndex = 0
+  let activePaths = new Set()
+  const pendingEffects = []
+
+  function getSlot(path) {
+    let slot = states.get(path)
+    if (!slot) {
+      slot = { hooks: [], cleanups: new Map() }
+      states.set(path, slot)
+    }
+    return slot
+  }
+
+  function depsChanged(prev, next) {
+    if (!prev || !next) return true
+    if (prev.length !== next.length) return true
+    for (let i = 0; i < prev.length; i++) {
+      if (!Object.is(prev[i], next[i])) return true
+    }
+    return false
+  }
+
+  const React = {
+    createElement(type, props, ...children) {
+      const flat = []
+      const push = item => {
+        if (Array.isArray(item)) item.forEach(push)
+        else if (item !== null && item !== undefined && item !== false && item !== true) flat.push(item)
+      }
+      children.forEach(push)
+      return { type, props: props || {}, children: flat }
+    },
+    useState(initial) {
+      const path = currentPath
+      const slot = getSlot(path)
+      const idx = hookIndex++
+      if (idx >= slot.hooks.length) {
+        slot.hooks[idx] = typeof initial === 'function' ? initial() : initial
+      }
+      const setState = next => {
+        const prev = slot.hooks[idx]
+        const value = typeof next === 'function' ? next(prev) : next
+        slot.hooks[idx] = value
+      }
+      return [slot.hooks[idx], setState]
+    },
+    useRef(initial) {
+      const slot = getSlot(currentPath)
+      const idx = hookIndex++
+      if (idx >= slot.hooks.length) slot.hooks[idx] = { current: initial }
+      return slot.hooks[idx]
+    },
+    useMemo(factory, deps) {
+      const slot = getSlot(currentPath)
+      const idx = hookIndex++
+      if (idx >= slot.hooks.length || depsChanged(slot.hooks[idx].deps, deps)) {
+        slot.hooks[idx] = { value: factory(), deps }
+      }
+      return slot.hooks[idx].value
+    },
+    useCallback(fn, deps) {
+      return React.useMemo(() => fn, deps)
+    },
+    useEffect(fn, deps) {
+      const path = currentPath
+      const slot = getSlot(path)
+      const idx = hookIndex++
+      const prev = slot.hooks[idx]
+      if (!prev || depsChanged(prev.deps, deps)) {
+        slot.hooks[idx] = { deps }
+        pendingEffects.push({ path, idx, fn })
+      }
+    },
+    useSyncExternalStore(subscribe, getSnapshot) {
+      const path = currentPath
+      const slot = getSlot(path)
+      const idx = hookIndex++
+      const prev = slot.hooks[idx]
+      if (!prev || prev.subscribe !== subscribe) {
+        if (prev?.unsub) prev.unsub()
+        const unsub = subscribe(() => {})
+        slot.hooks[idx] = { subscribe, unsub }
+        slot.cleanups.set(`uses-${idx}`, () => { try { unsub?.() } catch {} })
+      }
+      return getSnapshot()
+    },
+  }
+
+  function renderNode(node, path) {
+    if (node === null || node === undefined || typeof node !== 'object') return node
+    if (typeof node.type === 'function') {
+      activePaths.add(path)
+      const prevPath = currentPath
+      const prevIdx = hookIndex
+      currentPath = path
+      hookIndex = 0
+      const out = node.type({ ...node.props, children: node.children })
+      currentPath = prevPath
+      hookIndex = prevIdx
+      return renderNode(out, `${path}>0`)
+    }
+    return {
+      ...node,
+      children: node.children.map((child, i) => renderNode(child, `${path}.${child?.props?.key ?? i}`)),
+    }
+  }
+
+  function flushEffects() {
+    while (pendingEffects.length > 0) {
+      const { path, idx, fn } = pendingEffects.shift()
+      const slot = states.get(path)
+      if (!slot) continue
+      const prevCleanup = slot.cleanups.get(idx)
+      if (typeof prevCleanup === 'function') {
+        slot.cleanups.delete(idx)
+        prevCleanup()
+      }
+      const cleanup = fn()
+      if (typeof cleanup === 'function') slot.cleanups.set(idx, cleanup)
+    }
+  }
+
+  let mountId = 0
+
+  function mount(Component, props = {}) {
+    const rootPath = `root#${++mountId}`
+    let currentProps = props
+    let tree = null
+    const render = (nextProps = currentProps) => {
+      currentProps = nextProps
+      activePaths = new Set()
+      tree = renderNode(React.createElement(Component, currentProps), rootPath)
+      const prefix = `${rootPath}`
+      for (const [path, slot] of [...states.entries()]) {
+        if ((path === prefix || path.startsWith(`${prefix}>`) || path.startsWith(`${prefix}.`)) && !activePaths.has(path)) {
+          for (const cleanup of slot.cleanups.values()) cleanup()
+          states.delete(path)
+        }
+      }
+      flushEffects()
+      return tree
+    }
+    const rerender = (nextProps = currentProps) => {
+      render(nextProps)
+      return render(nextProps)
+    }
+    const unmount = () => {
+      const prefix = `${rootPath}`
+      for (const [path, slot] of [...states.entries()]) {
+        if (path === prefix || path.startsWith(`${prefix}>`) || path.startsWith(`${prefix}.`)) {
+          for (const cleanup of slot.cleanups.values()) cleanup()
+          states.delete(path)
+        }
+      }
+    }
+    render(props)
+    // Second pass picks up synchronous effects (e.g., initial draft hydration).
+    render(props)
+    return {
+      get tree() { return tree },
+      render,
+      rerender,
+      unmount,
+    }
+  }
+
+  return { React, mount }
+}
+
+function loadClient(React, globals = {}) {
   let registration
-  const window = { __ModuleLoader__: { load(entry) { registration = entry } } }
-  vm.runInNewContext(source, {
-    window,
+  const windowObj = { __ModuleLoader__: { load(entry) { registration = entry } } }
+  vm.runInNewContext(clientSource, {
+    window: windowObj,
     require: id => {
       if (id === 'react') return React
       throw new Error(`unexpected module ${id}`)
     },
     console,
+    ...globals,
   })
-  return registration
-}
-
-test('the client bundle registers the row configuration slot for this exact bundle', () => {
-  const registration = load()
-  assert.equal(registration.id, '@local/dsh-mission-pilot')
-
-  const module = registration.factory(id => {
+  const mod = registration.factory(id => {
     if (id === 'react') return React
     throw new Error(`unexpected factory module ${id}`)
   })
-  assert.deepEqual([...module.inject], ['slots', 'configForms', 'remote', 'remote.session'])
+  return { registration, mod }
+}
 
-  const registrations = []
-  let slotName
-  module.apply({
-    slots: {
-      inject(name, callback) {
-        slotName = name
-        callback()
+function findAll(node, predicate, out = []) {
+  if (!node || typeof node !== 'object') return out
+  if (predicate(node)) out.push(node)
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) findAll(child, predicate, out)
+  }
+  return out
+}
+
+function plain(value) {
+  return JSON.parse(JSON.stringify(value))
+}
+
+const flush = () => new Promise(resolve => setImmediate(resolve))
+
+function textOf(node) {
+  if (node === null || node === undefined) return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(textOf).join('')
+  if (typeof node === 'object' && Array.isArray(node.children)) return node.children.map(textOf).join('')
+  return ''
+}
+
+function createObservable(initial) {
+  let value = initial
+  const listeners = new Set()
+  return {
+    getSnapshot: () => value,
+    subscribe: fn => {
+      listeners.add(fn)
+      return () => listeners.delete(fn)
+    },
+    set(next) {
+      value = next
+      for (const fn of [...listeners]) fn()
+    },
+  }
+}
+
+function createMockForm(initialValue = {}, initialRevision = 1, { writable = true, mutateImpl } = {}) {
+  let snapshot = { status: 'ready', value: initialValue, revision: initialRevision, writable }
+  const listeners = new Set()
+  const mutateCalls = []
+  return {
+    mutateCalls,
+    getSnapshot: () => snapshot,
+    subscribe: fn => {
+      listeners.add(fn)
+      return () => listeners.delete(fn)
+    },
+    push(next) {
+      snapshot = { ...snapshot, ...next }
+      for (const fn of [...listeners]) fn()
+    },
+    async mutate(ops, revision) {
+      mutateCalls.push({ ops, revision })
+      if (mutateImpl) return await mutateImpl(ops, revision, this)
+      if (revision !== snapshot.revision) return false
+      snapshot = { ...snapshot, revision: snapshot.revision + 1 }
+      for (const fn of [...listeners]) fn()
+      return true
+    },
+  }
+}
+
+function createMockCtx({ form, catalogFn, localeActive = 'en', sessionsMap = new Map() } = {}) {
+  const ctxListeners = new Map()
+  const remoteListeners = new Map()
+  const disposed = []
+  const localeState = createObservable({ active: localeActive, revision: 0 })
+  const localeDicts = new Map()
+  const openedTabs = []
+  const executedCommands = []
+
+  const ctx = {
+    ctxListeners,
+    remoteListeners,
+    disposed,
+    localeState,
+    openedTabs,
+    executedCommands,
+    on(event, fn) {
+      if (!ctxListeners.has(event)) ctxListeners.set(event, new Set())
+      ctxListeners.get(event).add(fn)
+      return () => {
+        ctxListeners.get(event)?.delete(fn)
+        disposed.push(`ctx.on:${event}`)
+      }
+    },
+    emit(event, ...args) {
+      for (const fn of [...(ctxListeners.get(event) ?? [])]) fn(...args)
+    },
+    configForms: {
+      get: () => form,
+    },
+    remote: {
+      $on(event, fn) {
+        if (!remoteListeners.has(event)) remoteListeners.set(event, new Set())
+        remoteListeners.get(event).add(fn)
+        return () => {
+          remoteListeners.get(event)?.delete(fn)
+          disposed.push(`remote.$on:${event}`)
+        }
       },
+      $emit(event, ...args) {
+        for (const fn of [...(remoteListeners.get(event) ?? [])]) fn(...args)
+      },
+      session: {
+        modelCatalog: catalogFn ?? (async () => ({ ok: true, value: { groups: [], failures: [] } })),
+      },
+      commands: {
+        execute: async (sessionId, line, attachments) => {
+          executedCommands.push({ sessionId, line, attachments })
+          return { ok: true, value: { result: { kind: 'success', text: 'ok' } } }
+        },
+      },
+    },
+    locale: {
+      getSnapshot: () => localeState.getSnapshot(),
+      subscribe: fn => localeState.subscribe(fn),
+      register(ns, dicts) {
+        localeDicts.set(ns, dicts)
+        return () => {
+          localeDicts.delete(ns)
+          disposed.push(`locale:${ns}`)
+        }
+      },
+      bind(ns) {
+        return (key, params) => {
+          const active = localeState.getSnapshot().active
+          const dicts = localeDicts.get(ns)
+          const lang = String(active || 'en').toLowerCase().startsWith('vi') ? 'vi' : 'en'
+          const tpl = dicts?.[lang]?.[key] ?? dicts?.en?.[key] ?? key
+          if (!params) return tpl
+          return tpl.replace(/\{(\w+)\}/g, (m, k) => (k in params ? String(params[k]) : m))
+        }
+      },
+      setActive(active) {
+        localeState.set({ active, revision: localeState.getSnapshot().revision + 1 })
+      },
+    },
+    sessions: {
+      binding: id => sessionsMap.get(id),
+      subagentAddress: () => undefined,
+    },
+    sidebarRight: {
+      openTab: (kind, opts) => { openedTabs.push({ kind, opts }) },
+    },
+    get(key) {
+      return this[key]
+    },
+  }
+  return ctx
+}
+
+const SAMPLE_GROUPS = [
+  {
+    id: 'deepseek',
+    name: 'DeepSeek',
+    models: [
+      {
+        id: 'deepseek-reasoner',
+        name: 'DeepSeek Reasoner',
+        reasoning: {
+          defaultEffort: 'medium',
+          efforts: [
+            { id: 'low', name: 'Low' },
+            { id: 'medium', name: 'Medium' },
+            { id: 'high', name: 'High' },
+          ],
+        },
+      },
+      {
+        id: 'deepseek-chat',
+        name: 'DeepSeek Chat',
+      },
+    ],
+  },
+]
+
+test('toDraft & operations handle defaults, validation, and minimal changed-field mutations', () => {
+  const { React } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { toDraft, operations, DEFAULTS } = mod.__internals
+
+  const base = toDraft({})
+  assert.equal(base.maxWorkers, String(DEFAULTS.maxWorkers))
+  assert.equal(base.workerTimeoutMs, String(DEFAULTS.workerTimeoutMs))
+  assert.equal(base.validatorTimeoutMs, String(DEFAULTS.validatorTimeoutMs))
+  assert.equal(base.disposeGraceMs, String(DEFAULTS.disposeGraceMs))
+  assert.equal(base.autoEnableTeams, DEFAULTS.autoEnableTeams)
+  assert.equal(base.stateTtlDays, String(DEFAULTS.stateTtlDays))
+
+  // Minimal diff when baseDraft is supplied: only changed field is emitted.
+  const onlyWorkers = operations({ ...base, maxWorkers: '4' }, base)
+  assert.deepEqual(plain(onlyWorkers), [{ op: 'set', path: ['maxWorkers'], value: 4 }])
+
+  // Changing advanced fields emits exact typed values.
+  const advOps = operations({
+    ...base,
+    workerTimeoutMs: '0',
+    validatorTimeoutMs: '300000',
+    disposeGraceMs: '20000',
+    autoEnableTeams: false,
+    stateTtlDays: '30',
+  }, base)
+  assert.deepEqual(plain(advOps), [
+    { op: 'set', path: ['workerTimeoutMs'], value: 0 },
+    { op: 'set', path: ['validatorTimeoutMs'], value: 300000 },
+    { op: 'set', path: ['disposeGraceMs'], value: 20000 },
+    { op: 'set', path: ['autoEnableTeams'], value: false },
+    { op: 'set', path: ['stateTtlDays'], value: 30 },
+  ])
+
+  // Validation errors for out-of-range inputs and incomplete routes.
+  assert.throws(() => operations({ ...base, maxWorkers: '9' }, base), /1 to 8/)
+  assert.throws(() => operations({ ...base, workerTimeoutMs: '1000' }, base), /60,000/)
+  assert.throws(() => operations({ ...base, validatorTimeoutMs: '9000000' }, base), /7,200,000/)
+  assert.throws(() => operations({ ...base, disposeGraceMs: '1000' }, base), /5,000/)
+  assert.throws(() => operations({ ...base, stateTtlDays: '400' }, base), /365/)
+  assert.throws(() => operations({ ...base, lead: { provider: 'deepseek', model: '', reasoningEffort: '' } }, base), /provider and model/)
+})
+
+test('useCatalog subscribes to ctx.on(connection/reset) & llm/models-updated, handles races, preserves groups on error, and cleans up', async () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { useCatalog } = mod.__internals
+
+  const resolvers = []
+  const ctx = createMockCtx({
+    catalogFn: () => new Promise((resolve, reject) => { resolvers.push({ resolve, reject }) }),
+  })
+
+  let latest
+  function Harness() {
+    latest = useCatalog(ctx)
+    return React.createElement('div', null, latest.status)
+  }
+
+  const view = mount(Harness)
+  assert.equal(ctx.ctxListeners.get('connection/reset')?.size, 1, 'must subscribe via ctx.on("connection/reset")')
+  assert.equal(ctx.remoteListeners.get('connection/reset'), undefined, 'must NOT subscribe to dead ctx.remote.$on("connection/reset")')
+  assert.equal(ctx.remoteListeners.get('llm/models-updated')?.size, 1, 'must subscribe to llm/models-updated')
+  assert.equal(ctx.remoteListeners.get('llm/adapters-updated')?.size, 1)
+  assert.equal(ctx.remoteListeners.get('settings/document-updated')?.size, 1)
+  assert.equal(resolvers.length, 1)
+
+  // Trigger a second load via llm/models-updated before request #1 resolves (out-of-order race).
+  ctx.remote.$emit('llm/models-updated', 'deepseek')
+  assert.equal(resolvers.length, 2)
+
+  // Request #2 resolves FIRST with fresh groups.
+  resolvers[1].resolve({ ok: true, value: { groups: SAMPLE_GROUPS, failures: [] } })
+  await flush()
+  view.render()
+  assert.equal(latest.status, 'ready')
+  assert.deepEqual(plain(latest.groups), SAMPLE_GROUPS)
+
+  // Stale request #1 resolves AFTER request #2 with stale data -> MUST be ignored!
+  resolvers[0].resolve({ ok: true, value: { groups: [{ id: 'stale', models: [] }], failures: [] } })
+  await flush()
+  view.render()
+  assert.equal(latest.status, 'ready')
+  assert.deepEqual(plain(latest.groups), SAMPLE_GROUPS)
+
+  // Trigger reload via ctx.on('connection/reset') and fail -> prior groups MUST be preserved!
+  ctx.emit('connection/reset')
+  assert.equal(resolvers.length, 3)
+  resolvers[2].reject(new Error('network blip'))
+  await flush()
+  view.render()
+  assert.equal(latest.status, 'error')
+  assert.deepEqual(plain(latest.groups), SAMPLE_GROUPS, 'transient reload error must preserve prior groups')
+
+  // Unmount must dispose ALL listeners including connection/reset.
+  view.unmount()
+  assert.equal(ctx.ctxListeners.get('connection/reset')?.size, 0)
+  assert.equal(ctx.remoteListeners.get('llm/models-updated')?.size, 0)
+  assert.ok(ctx.disposed.includes('ctx.on:connection/reset'))
+  assert.ok(ctx.disposed.includes('remote.$on:llm/models-updated'))
+})
+
+test('MissionForm syncs external snapshot when clean, preserves draftRevision when dirty, and detects conflicts cleanly', async () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { MissionForm } = mod.__internals
+
+  const form = createMockForm({ maxWorkers: 2 }, 10)
+  const ctx = createMockCtx({
+    form,
+    catalogFn: async () => ({ ok: true, value: { groups: SAMPLE_GROUPS, failures: [] } }),
+  })
+  mod.apply({ ...ctx, slots: { inject() {}, register() {} } })
+
+  const view = mount(MissionForm, { ctx })
+  await flush()
+  view.rerender()
+
+  const maxSelect = () => findAll(view.tree, n => n.type === 'select' && n.props.id === 'mp-max-workers')[0]
+  assert.equal(maxSelect().props.value, '2')
+
+  // External update while clean -> draft syncs automatically!
+  form.push({ value: { maxWorkers: 5 }, revision: 11 })
+  view.rerender()
+  assert.equal(maxSelect().props.value, '5')
+
+  // User starts editing -> draft becomes dirty with draftRevision=11.
+  maxSelect().props.onChange({ target: { value: '6' } })
+  view.rerender()
+  assert.equal(maxSelect().props.value, '6')
+
+  // External update arrives while dirty (revision 12, maxWorkers 3) -> MUST NOT overwrite user's draft!
+  form.push({ value: { maxWorkers: 3 }, revision: 12 })
+  view.rerender()
+  assert.equal(maxSelect().props.value, '6')
+
+  // Saving passes draftRevision (11), NOT snapshot.revision (12), so Host detects the conflict!
+  const saveBtn = findAll(view.tree, n => n.type === 'button' && textOf(n).includes('Save configuration'))[0]
+  await saveBtn.props.onClick()
+  view.rerender()
+
+  assert.equal(form.mutateCalls.length, 1)
+  assert.equal(form.mutateCalls[0].revision, 11)
+  assert.deepEqual(plain(form.mutateCalls[0].ops), [{ op: 'set', path: ['maxWorkers'], value: 6 }])
+
+  // Conflict notice has role="alert" and form resyncs to Host's accepted value (3).
+  const alerts = findAll(view.tree, n => n.props?.role === 'alert')
+  assert.ok(alerts.some(n => textOf(n).includes('Host rejected')))
+  assert.equal(maxSelect().props.value, '3')
+  view.unmount()
+})
+
+test('RoleSection keeps Reasoning <select> enabled for stale unsupported reasoningEffort so user can clear it', () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { RoleSection, toDraft, createLocalTranslator } = mod.__internals
+
+  const t = createLocalTranslator('en')
+  const staleDraft = toDraft({
+    worker: { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' },
+  })
+  const view = mount(RoleSection, {
+    role: 'worker',
+    draft: staleDraft,
+    catalog: { status: 'ready', groups: SAMPLE_GROUPS, failures: [] },
+    disabled: false,
+    onProvider: () => {},
+    onModel: () => {},
+    onEffort: () => {},
+    t,
+  })
+
+  const reasoningSelect = findAll(view.tree, n => n.type === 'select' && n.props.id === 'mp-worker-reasoning')[0]
+  assert.equal(reasoningSelect.props.disabled, false, 'stale unsupported effort must remain clearable')
+  const optionValues = findAll(reasoningSelect, n => n.type === 'option').map(o => o.props.value)
+  assert.ok(optionValues.includes(''), 'must include default "" option to clear stale effort')
+  assert.ok(optionValues.includes('high'), 'must show stored stale effort option')
+  view.unmount()
+
+  // When model has no efforts and stored effort is empty, Reasoning select IS disabled.
+  const cleanDraft = toDraft({
+    worker: { provider: 'deepseek', model: 'deepseek-chat' },
+  })
+  const view2 = mount(RoleSection, {
+    role: 'worker',
+    draft: cleanDraft,
+    catalog: { status: 'ready', groups: SAMPLE_GROUPS, failures: [] },
+    disabled: false,
+    onProvider: () => {},
+    onModel: () => {},
+    onEffort: () => {},
+    t,
+  })
+  const reasoningSelect2 = findAll(view2.tree, n => n.type === 'select' && n.props.id === 'mp-worker-reasoning')[0]
+  assert.equal(reasoningSelect2.props.disabled, true)
+  view2.unmount()
+})
+
+test('MissionForm blocks Save while catalog is loading, validates reasoningEffort when ready, and warns/confirms on catalog error', async () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { MissionForm } = mod.__internals
+
+  // 1. Catalog loading blocks Save.
+  let resolveCatalog
+  const form1 = createMockForm({ maxWorkers: 2 }, 1)
+  const ctx1 = createMockCtx({
+    form: form1,
+    catalogFn: () => new Promise(resolve => { resolveCatalog = resolve }),
+  })
+  const view1 = mount(MissionForm, { ctx: ctx1 })
+  findAll(view1.tree, n => n.type === 'select' && n.props.id === 'mp-max-workers')[0].props.onChange({ target: { value: '3' } })
+  view1.rerender()
+  const saveBtn1 = findAll(view1.tree, n => n.type === 'button' && textOf(n).includes('Save'))[0]
+  assert.equal(saveBtn1.props.disabled, true, 'Save button must be disabled while catalog is loading')
+  await saveBtn1.props.onClick()
+  assert.equal(form1.mutateCalls.length, 0)
+  resolveCatalog({ ok: true, value: { groups: SAMPLE_GROUPS, failures: [] } })
+  await flush()
+  view1.unmount()
+
+  // 2. Catalog ready validates unsupported reasoningEffort and blocks Save.
+  const form2 = createMockForm({
+    worker: { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' },
+    maxWorkers: 2,
+  }, 1)
+  const ctx2 = createMockCtx({
+    form: form2,
+    catalogFn: async () => ({ ok: true, value: { groups: SAMPLE_GROUPS, failures: [] } }),
+  })
+  const view2 = mount(MissionForm, { ctx: ctx2 })
+  await flush()
+  view2.rerender()
+  findAll(view2.tree, n => n.type === 'select' && n.props.id === 'mp-max-workers')[0].props.onChange({ target: { value: '4' } })
+  view2.rerender()
+  const saveBtn2 = findAll(view2.tree, n => n.type === 'button' && textOf(n).includes('Save'))[0]
+  await saveBtn2.props.onClick()
+  view2.rerender()
+  assert.equal(form2.mutateCalls.length, 0, 'Save must be blocked when reasoningEffort is unsupported')
+  assert.ok(findAll(view2.tree, n => n.props?.role === 'alert').some(n => textOf(n).includes('not supported')))
+  view2.unmount()
+
+  // 3. Catalog error requires explicit confirmation before saving.
+  const form3 = createMockForm({ maxWorkers: 2 }, 1)
+  const ctx3 = createMockCtx({
+    form: form3,
+    catalogFn: async () => ({ ok: false }),
+  })
+  const view3 = mount(MissionForm, { ctx: ctx3 })
+  await flush()
+  view3.rerender()
+  findAll(view3.tree, n => n.type === 'select' && n.props.id === 'mp-max-workers')[0].props.onChange({ target: { value: '4' } })
+  view3.rerender()
+  const saveBtn3 = findAll(view3.tree, n => n.type === 'button' && textOf(n).includes('Save'))[0]
+  await saveBtn3.props.onClick()
+  view3.rerender()
+  assert.equal(form3.mutateCalls.length, 0, 'first Save click on catalog error should warn and ask confirmation')
+  assert.ok(findAll(view3.tree, n => n.props?.role === 'alert').some(n => textOf(n).includes('failed to load')))
+
+  const confirmBtn = findAll(view3.tree, n => n.type === 'button' && textOf(n).includes('Save without catalog check'))[0]
+  assert.ok(confirmBtn, 'second click label should clearly indicate unverified save')
+  await confirmBtn.props.onClick()
+  view3.rerender()
+  assert.equal(form3.mutateCalls.length, 1, 'confirmed Save should proceed')
+  view3.unmount()
+})
+
+test('MissionForm supports en vs vi localization, collapsible Advanced fields, and full a11y attributes', async () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { MissionForm, DICT_EN, DICT_VI } = mod.__internals
+
+  // 100% key parity between en and vi dictionaries.
+  assert.deepEqual(Object.keys(DICT_EN).sort(), Object.keys(DICT_VI).sort())
+
+  const form = createMockForm({ maxWorkers: 2 }, 1)
+  const ctx = createMockCtx({
+    form,
+    localeActive: 'en',
+    catalogFn: async () => ({ ok: true, value: { groups: SAMPLE_GROUPS, failures: [] } }),
+  })
+  mod.apply({ ...ctx, slots: { inject() {}, register() {} } })
+
+  const view = mount(MissionForm, { ctx })
+  await Promise.resolve()
+  view.rerender()
+
+  // English default text & dynamic scaling clarity on maxWorkers.
+  const enText = textOf(view.tree)
+  assert.ok(enText.includes('Upper ceiling (1–8, default 2)'))
+  assert.ok(enText.includes('1..maxWorkers'))
+  assert.ok(enText.includes('Advanced'))
+
+  // Open collapsible Advanced section and verify all 5 volatile fields.
+  const advBtn = findAll(view.tree, n => n.type === 'button' && n.props['aria-controls'] === 'mp-advanced-panel')[0]
+  assert.equal(advBtn.props['aria-expanded'], false)
+  advBtn.props.onClick()
+  view.rerender()
+  const advBtnOpen = findAll(view.tree, n => n.type === 'button' && n.props['aria-controls'] === 'mp-advanced-panel')[0]
+  assert.equal(advBtnOpen.props['aria-expanded'], true)
+
+  for (const fieldId of [
+    'mp-worker-timeout-ms',
+    'mp-validator-timeout-ms',
+    'mp-dispose-grace-ms',
+    'mp-auto-enable-teams',
+    'mp-state-ttl-days',
+  ]) {
+    const field = findAll(view.tree, n => n.props?.id === fieldId)[0]
+    assert.ok(field, `expected advanced field #${fieldId}`)
+  }
+
+  // Accessibility checks across the entire rendered form.
+  const allButtons = findAll(view.tree, n => n.type === 'button')
+  assert.ok(allButtons.length >= 4)
+  for (const btn of allButtons) {
+    assert.equal(btn.props.type, 'button', 'every <button> must declare type="button"')
+  }
+
+  const allControls = findAll(view.tree, n => n.type === 'select' || n.type === 'input')
+  const allIds = new Set(findAll(view.tree, n => typeof n.props?.id === 'string').map(n => n.props.id))
+  for (const ctrl of allControls) {
+    assert.ok(ctrl.props['aria-describedby'], `control ${ctrl.props.id} must have aria-describedby`)
+    assert.ok(allIds.has(ctrl.props['aria-describedby']), `aria-describedby target ${ctrl.props['aria-describedby']} must exist`)
+  }
+  assert.equal(view.tree.props['aria-busy'], false)
+  assert.ok(findAll(view.tree, n => n.props?.['aria-live'] === 'polite').length >= 1)
+
+  // Switch active locale to Vietnamese -> UI updates cleanly to Vietnamese!
+  ctx.locale.setActive('vi')
+  view.rerender()
+  const viText = textOf(view.tree)
+  assert.ok(viText.includes('Giới hạn trần (1–8, mặc định 2)'))
+  assert.ok(viText.includes('Nâng cao'))
+  assert.ok(viText.includes('Lưu cấu hình'))
+  view.unmount()
+})
+
+test('MissionForm sets aria-busy while saving, saves changed Advanced fields cleanly, and emits polite save notice', async () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { MissionForm } = mod.__internals
+
+  let finishMutate
+  const form = createMockForm({ maxWorkers: 2 }, 5, {
+    mutateImpl: (_ops, _rev, self) => new Promise(resolve => {
+      finishMutate = () => {
+        self.push({
+          value: { maxWorkers: 2, workerTimeoutMs: 300000, autoEnableTeams: false },
+          revision: 6,
+        })
+        resolve(true)
+      }
+    }),
+  })
+  const ctx = createMockCtx({
+    form,
+    catalogFn: async () => ({ ok: true, value: { groups: SAMPLE_GROUPS, failures: [] } }),
+  })
+  const view = mount(MissionForm, { ctx })
+  await flush()
+  view.rerender()
+
+  // Open Advanced and edit workerTimeoutMs + autoEnableTeams.
+  findAll(view.tree, n => n.type === 'button' && n.props['aria-controls'] === 'mp-advanced-panel')[0].props.onClick()
+  view.rerender()
+  findAll(view.tree, n => n.props?.id === 'mp-worker-timeout-ms')[0].props.onChange({ target: { value: '300000' } })
+  view.rerender()
+  findAll(view.tree, n => n.props?.id === 'mp-auto-enable-teams')[0].props.onChange({ target: { checked: false } })
+  view.rerender()
+
+  const saveBtn = findAll(view.tree, n => n.type === 'button' && textOf(n).includes('Save configuration'))[0]
+  const pendingSave = saveBtn.props.onClick()
+  view.rerender()
+  assert.equal(view.tree.props['aria-busy'], true, 'form must set aria-busy=true while save is in flight')
+
+  finishMutate()
+  await pendingSave
+  view.rerender()
+  assert.equal(view.tree.props['aria-busy'], false)
+  assert.deepEqual(plain(form.mutateCalls[0].ops), [
+    { op: 'set', path: ['workerTimeoutMs'], value: 300000 },
+    { op: 'set', path: ['autoEnableTeams'], value: false },
+  ])
+  const politeNotices = findAll(view.tree, n => n.props?.['aria-live'] === 'polite')
+  assert.ok(politeNotices.some(n => textOf(n).includes('Mission configuration saved')))
+  view.unmount()
+})
+
+test('MissionDock and MissionSessionBadge handle paused, stoppingUnconfirmed, and completed/null states', async () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { MissionDock, MissionSessionBadge } = mod.__internals
+
+  const face = createObservable({
+    id: 'm-9',
+    title: 'Paused run',
+    objective: 'Check paused UI',
+    phase: 'executing',
+    paused: true,
+    approved: true,
+    maxWorkers: 2,
+    runningWorkers: 0,
+    runningValidators: 0,
+    stoppingUnconfirmed: false,
+    roundsUsed: 0,
+    attemptsRun: 0,
+    maxValidationRounds: 3,
+    lastValidation: null,
+    tasks: [],
+    keptWorktreesCount: 0,
+    updatedAt: Date.now(),
+  })
+  const ctx = createMockCtx()
+  const dock = mount(MissionDock, { ctx, sessionId: 's1', missionFace: face })
+  assert.ok(textOf(dock.tree).includes('Paused'))
+  const resumeBtn = findAll(dock.tree, n => n.type === 'button' && textOf(n) === 'Resume')[0]
+  assert.ok(resumeBtn)
+  await resumeBtn.props.onClick()
+  assert.equal(ctx.executedCommands.at(-1).line, '/mission resume')
+
+  const badge = mount(MissionSessionBadge, { ctx, sessionId: 's1', missionFace: face })
+  assert.equal(badge.tree.props['data-mission-session-badge'], 'paused')
+
+  // Completed mission hides both dock and sidebar indicator badge.
+  face.set({ ...face.getSnapshot(), phase: 'completed', paused: false })
+  dock.rerender()
+  badge.rerender()
+  assert.equal(dock.tree, null)
+  assert.equal(badge.tree, null)
+
+  dock.unmount()
+  badge.unmount()
+})
+
+test('MissionSessionBadge supports unopened sidebar sessions via useSessions and sessions.list projection fallback', () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { MissionSessionBadge } = mod.__internals
+
+  const ctx = createMockCtx()
+  const unopenedSessions = { binding: () => undefined }
+
+  // 1. Unopened row resolved from useSessions -> byId[sessionId].projectionValues.mission
+  const summarySnapshot = {
+    ids: ['s-unopened', 's-alt'],
+    byId: {
+      's-unopened': {
+        projectionValues: {
+          mission: { id: 'm-1', phase: 'executing', paused: false },
+        },
+      },
+    },
+    projectionsBySession: {
+      's-alt': {
+        values: {
+          mission: { id: 'm-2', phase: 'validating', paused: true },
+        },
+      },
+    },
+  }
+  const useSessions = selector => selector(summarySnapshot)
+
+  const badge1 = mount(MissionSessionBadge, {
+    ctx,
+    sessionId: 's-unopened',
+    sessions: unopenedSessions,
+    useSessions,
+  })
+  assert.equal(badge1.tree?.props?.['data-mission-session-badge'], 'active')
+  badge1.unmount()
+
+  // 2. Unopened row resolved from useSessions -> projectionsBySession[sessionId].values.mission
+  const badge2 = mount(MissionSessionBadge, {
+    ctx,
+    sessionId: 's-alt',
+    sessions: unopenedSessions,
+    useSessions,
+  })
+  assert.equal(badge2.tree?.props?.['data-mission-session-badge'], 'paused')
+  badge2.unmount()
+
+  // 3. Fallback to sessions.list store when useSessions is not passed
+  const listStore = createObservable(summarySnapshot)
+  const badge3 = mount(MissionSessionBadge, {
+    ctx,
+    sessionId: 's-unopened',
+    sessions: { binding: () => undefined, list: listStore },
+  })
+  assert.equal(badge3.tree?.props?.['data-mission-session-badge'], 'active')
+
+  // Live cleared binding (null) takes precedence over stale summary entry.
+  const clearedFace = createObservable(null)
+  const badge4 = mount(MissionSessionBadge, {
+    ctx,
+    sessionId: 's-unopened',
+    sessions: {
+      binding: id => (id === 's-unopened' ? { session: { projections: { faceOf: k => (k === 'mission' ? clearedFace : null) } } } : undefined),
+      list: listStore,
+    },
+    useSessions,
+  })
+  assert.equal(badge4.tree, null)
+  badge3.unmount()
+  badge4.unmount()
+})
+
+test('CSS tokens in client.js have no invalid variables and match DSH design-platform.css', () => {
+  const { React } = createReactHarness()
+  const { mod } = loadClient(React)
+
+  assert.equal('warn' in mod.__internals.S, false, 'unused invalid S.warn must be deleted')
+  assert.equal(clientSource.includes('--dsw-alias-label-on-accent'), false)
+  assert.equal(clientSource.includes('--dsw-alias-state-warning-primary'), false)
+  assert.equal(clientSource.includes('--dsw-alias-label-primary-foreground'), true)
+
+  const usedTokens = [...new Set(clientSource.match(/--dsw-[a-z0-9-]+/g) ?? [])]
+  assert.ok(usedTokens.length > 0)
+
+  const themeCssPath = '/usr/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-client-ui-theme/src/styles/design-platform.css'
+  if (existsSync(themeCssPath)) {
+    const themeCss = readFileSync(themeCssPath, 'utf8')
+    for (const token of usedTokens) {
+      assert.ok(themeCss.includes(`${token}:`), `CSS token ${token} not found in design-platform.css`)
+    }
+  }
+})
+
+test('WebUI slots, MissionDock, MissionBoardTab, commandUi.decorate, session badge, and disposer cleanup', async () => {
+  const { React, mount } = createReactHarness()
+
+  // Mock minimal document.head to test :focus-visible style injection & cleanup.
+  let injectedStyle = null
+  const mockDocument = {
+    head: {
+      querySelector: () => injectedStyle,
+      appendChild(el) { injectedStyle = el },
+    },
+    createElement(tag) {
+      return {
+        tag,
+        attrs: {},
+        textContent: '',
+        setAttribute(k, v) { this.attrs[k] = v },
+        remove() { injectedStyle = null },
+      }
+    },
+  }
+
+  const { registration, mod } = loadClient(React, { document: mockDocument })
+  assert.equal(registration.id, '@local/dsh-mission-pilot')
+  assert.deepEqual([...mod.inject], ['slots', 'configForms', 'remote', 'remote.session'])
+
+  const missionProjection = createObservable({
+    id: 'm-42',
+    title: 'Refactor auth layer',
+    objective: 'Refactor authentication and add tests',
+    phase: 'executing',
+    paused: false,
+    approved: true,
+    maxWorkers: 4,
+    runningWorkers: 2,
+    runningValidators: 0,
+    stoppingUnconfirmed: false,
+    roundsUsed: 1,
+    attemptsRun: 1,
+    maxValidationRounds: 3,
+    lastValidation: { validatorName: 'mv-check-1', verdict: 'RETRY', summary: 'Missing edge test' },
+    tasks: [
+      { id: 't1', subject: 'Audit middleware', status: 'completed', mode: 'readonly', workerName: 'mw-t1-a', branch: null },
+      { id: 't2', subject: 'Patch token parser', status: 'in_progress', mode: 'worktree', workerName: 'mw-t2-b', branch: 'mission/m-42/t2' },
+    ],
+    keptWorktreesCount: 1,
+    updatedAt: Date.now(),
+  })
+
+  const sessionsMap = new Map([
+    ['sess-1', { session: { projections: { faceOf: key => (key === 'mission' ? missionProjection : null) } } }],
+  ])
+
+  const slotDisposed = []
+  const registeredSlots = new Map()
+  const registeredTabs = []
+  let decoratedCommand = null
+  const form = createMockForm({}, 1)
+  const ctx = createMockCtx({ form, sessionsMap })
+
+  ctx.slots = {
+    inject(name, cb) {
+      const inner = cb()
+      return () => {
+        inner?.()
+        slotDisposed.push(name)
+      }
+    },
+    register(entry, render) {
+      registeredSlots.set(entry.name, { entry, render })
+      return () => { registeredSlots.delete(entry.name) }
+    },
+  }
+  ctx.sidebarRightTabs = {
+    register(def) {
+      registeredTabs.push(def)
+      return () => { registeredTabs.length = 0 }
+    },
+  }
+  ctx.commandUi = {
+    decorate(dec) {
+      decoratedCommand = dec
+      return () => { decoratedCommand = null }
+    },
+  }
+
+  const dispose = mod.apply(ctx)
+  assert.ok(injectedStyle && injectedStyle.textContent.includes(':focus-visible'), 'focus-visible CSS must be injected')
+
+  // Verify all 6 slots registered.
+  for (const name of [
+    'plugins.row.config',
+    'conversation.input.dock',
+    'sidebar.right.pane.tab',
+    'sidebar.right.pane.tab.title',
+    'conversation.session.header.actions',
+    'sidebar.session.row.leading',
+  ]) {
+    assert.ok(registeredSlots.has(name), `slot ${name} must be registered`)
+  }
+  assert.equal(registeredSlots.get('conversation.input.dock').entry.order, 15)
+  assert.equal(registeredTabs.length, 1)
+  assert.equal(registeredTabs[0].kind, 'missionBoard')
+  assert.equal(registeredTabs[0].priority, 'extension')
+
+  // Render MissionDock via slot registration and trigger Pause & Board.
+  const dockSlot = registeredSlots.get('conversation.input.dock')
+  const dockInjected = dockSlot.entry.inject('sess-1')
+  const dockView = mount(dockSlot.render, { sessionId: 'sess-1', ...dockInjected })
+  const dockText = textOf(dockView.tree)
+  assert.ok(dockText.includes('Executing'))
+  assert.ok(dockText.includes('1/2 tasks'))
+  assert.ok(dockText.includes('2/4 workers'))
+  assert.ok(dockText.includes('Val 1/3'))
+  for (const btn of findAll(dockView.tree, n => n.type === 'button')) {
+    assert.equal(btn.props.type, 'button')
+  }
+  const pauseBtn = findAll(dockView.tree, n => n.type === 'button' && textOf(n) === 'Pause')[0]
+  await pauseBtn.props.onClick()
+  assert.equal(ctx.executedCommands.at(-1).line, '/mission pause')
+  const boardBtn = findAll(dockView.tree, n => n.type === 'button' && textOf(n) === 'Board')[0]
+  boardBtn.props.onClick()
+  assert.equal(ctx.openedTabs.at(-1).kind, 'missionBoard')
+  dockView.unmount()
+
+  // Render MissionBoardTab & MissionBoardTabTitle.
+  const boardSlot = registeredSlots.get('sidebar.right.pane.tab')
+  const boardView = mount(boardSlot.render, { sessionId: 'sess-1', ...boardSlot.entry.inject('sess-1') })
+  const boardText = textOf(boardView.tree)
+  assert.ok(boardText.includes('Patch token parser'))
+  assert.ok(boardText.includes('@mw-t2-b'))
+  assert.ok(boardText.includes('mission/m-42/t2'))
+  assert.ok(boardText.includes('RETRY'))
+  assert.ok(boardText.includes('Missing edge test'))
+  boardView.unmount()
+
+  const titleSlot = registeredSlots.get('sidebar.right.pane.tab.title')
+  const titleView = mount(titleSlot.render, { sessionId: 'sess-1', ...titleSlot.entry.inject('sess-1') })
+  assert.equal(textOf(titleView.tree), 'Mission · 1/2')
+  titleView.unmount()
+
+  // Render MissionHeaderAction & MissionSessionBadge.
+  const headerSlot = registeredSlots.get('conversation.session.header.actions')
+  const headerView = mount(headerSlot.render, { sessionId: 'sess-1', ...headerSlot.entry.inject('sess-1') })
+  assert.ok(textOf(headerView.tree).includes('Mission 1/2'))
+  headerView.unmount()
+
+  const badgeSlot = registeredSlots.get('sidebar.session.row.leading')
+  const badgeView = mount(badgeSlot.render, { sessionId: 'sess-1', ...badgeSlot.entry.inject() })
+  assert.equal(badgeView.tree.props['data-mission-session-badge'], 'active')
+  badgeView.unmount()
+
+  // Verify /mission commandUi.decorate options, confirmation on clear, and onSelect execution.
+  assert.ok(decoratedCommand && decoratedCommand.name === 'mission')
+  const opts = await decoratedCommand.ui.options({ sessionId: 'sess-1' }, new AbortController().signal)
+  assert.deepEqual(plain(opts.map(o => o.id)), ['status', 'models', 'board', 'worktrees', 'pause', 'resume', 'rescue', 'clear'])
+  const clearOpt = opts.find(o => o.id === 'clear')
+  assert.ok(clearOpt.confirmation && clearOpt.confirmation.title && clearOpt.confirmation.confirmLabel)
+  await decoratedCommand.ui.onSelect(opts.find(o => o.id === 'rescue'), { sessionId: 'sess-1' })
+  assert.equal(ctx.executedCommands.at(-1).line, '/mission rescue')
+
+  // Disposer cleans up EVERYTHING (HMR-safe) and is idempotent.
+  dispose()
+  dispose()
+  assert.equal(registeredSlots.size, 0)
+  assert.equal(registeredTabs.length, 0)
+  assert.equal(decoratedCommand, null)
+  assert.equal(injectedStyle, null)
+  assert.ok(ctx.disposed.includes('locale:missionPilot'))
+  assert.equal(slotDisposed.length, 6)
+})
+
+test('apply(ctx) degrades gracefully when optional services are absent', () => {
+  const { React } = createReactHarness()
+  const { mod } = loadClient(React)
+  const registered = []
+  const dispose = mod.apply({
+    slots: {
+      inject(name, cb) { cb() },
       register(entry, render) {
-        registrations.push({ entry, render })
+        registered.push(entry.name)
         return () => {}
       },
     },
     configForms: { get: id => ({ id }) },
   })
+  assert.ok(registered.includes('plugins.row.config'))
+  assert.equal(typeof dispose, 'function')
+  dispose()
+})
 
-  assert.equal(slotName, 'plugins.row.config')
-  assert.equal(registrations.length, 1)
-  assert.equal(registrations[0].entry.name, 'plugins.row.config')
-  assert.equal(registrations[0].entry.key, '@local/dsh-mission-pilot#local-dsh-mission-pilot')
-  const summary = registrations[0].render({ view: 'summary' })
-  assert.equal(typeof summary.type, 'function')
+test('locale/en.json points to English docs/DETAIL.md and locale/vi.json points to Vietnamese docs/DETAIL.vi.md', () => {
+  const en = JSON.parse(readFileSync(new URL('../locale/en.json', import.meta.url), 'utf8'))
+  const vi = JSON.parse(readFileSync(new URL('../locale/vi.json', import.meta.url), 'utf8'))
+
+  assert.equal(en.meta.detail, 'docs/DETAIL.md')
+  assert.equal(vi.meta.detail, 'docs/DETAIL.vi.md')
+
+  const enDoc = readFileSync(new URL('../docs/DETAIL.md', import.meta.url), 'utf8')
+  const viDoc = readFileSync(new URL('../docs/DETAIL.vi.md', import.meta.url), 'utf8')
+  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8')
+
+  assert.ok(enDoc.includes('Workflow in DSH WebUI'))
+  assert.ok(enDoc.includes('PlanReviewPanel'))
+  assert.ok(enDoc.includes('PASS_WITH_NOTES'))
+  assert.ok(enDoc.includes('ToolsService.guard'))
+  assert.ok(enDoc.includes('/mission rescue'))
+  assert.ok(enDoc.includes('/mission gc --prune-kept'))
+  assert.ok(enDoc.includes('/mission clear --force'))
+  assert.ok(enDoc.includes('DSH_HOME'))
+  assert.ok(enDoc.includes('2.36'))
+
+  assert.ok(viDoc.includes('Luồng hoạt động trên DSH WebUI'))
+  assert.ok(viDoc.includes('PlanReviewPanel'))
+  assert.ok(viDoc.includes('PASS_WITH_NOTES'))
+  assert.ok(viDoc.includes('ToolsService.guard'))
+  assert.ok(viDoc.includes('/mission rescue'))
+  assert.ok(viDoc.includes('/mission gc --prune-kept'))
+  assert.ok(viDoc.includes('/mission clear --force'))
+  assert.ok(viDoc.includes('DSH_HOME'))
+  assert.ok(viDoc.includes('2.36'))
+
+  assert.ok(readme.includes('docs/DETAIL.md'))
+  assert.ok(readme.includes('docs/DETAIL.vi.md'))
+  assert.ok(readme.includes('ToolsService.guard'))
+  assert.ok(readme.includes('outputSchema'))
 })

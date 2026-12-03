@@ -2,20 +2,189 @@
 // Read-only tasks (`mode: 'readonly'`) and Validator runs operate directly on an
 // existing canonical directory without requiring a separate Git worktree.
 // Write tasks (`mode: 'worktree'`) automatically get an isolated linked Git worktree.
-import { mkdir, realpath, rm, stat } from 'node:fs/promises'
-import { isAbsolute, join, relative } from 'node:path'
+import { createHash, randomBytes } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { lstat, mkdir, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises'
+import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 
 const run = promisify(execFile)
 
-async function gitRaw(cwd, args, timeout = 10_000) {
-  const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' }
-  for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_CEILING_DIRECTORIES']) {
-    delete env[key]
+export const MIN_GIT_VERSION = Object.freeze({ major: 2, minor: 36, patch: 0 })
+
+const GIT_SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i
+const MAX_BRANCH_ATTEMPTS = 8
+const MAX_LOCK_ATTEMPTS = 3
+const ignoreError = () => {}
+
+let cachedGitVersion = null
+
+/**
+ * Build a clean environment for child Git processes by stripping ALL `GIT_*`
+ * variables from `sourceEnv` (preventing inherited `GIT_DIR`, `GIT_WORK_TREE`,
+ * `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_CONFIG_*`, etc. from hijacking repo
+ * queries) while preserving non-Git vars like `PATH` and `HOME`.
+ * @param {NodeJS.ProcessEnv} [sourceEnv=process.env]
+ * @param {string} [platform=process.platform]
+ */
+export function buildGitEnv(sourceEnv = process.env, platform = process.platform) {
+  const env = {}
+  for (const [key, value] of Object.entries(sourceEnv ?? {})) {
+    if (value === undefined) continue
+    if (key.startsWith('GIT_') || (platform === 'win32' && /^git_/i.test(key))) continue
+    env[key] = value
   }
+  env.GIT_OPTIONAL_LOCKS = '0'
+  env.GIT_TERMINAL_PROMPT = '0'
+  return env
+}
+
+/**
+ * Parse a `git --version` output string into `{ major, minor, patch, raw }`.
+ * Returns `null` if no semantic version can be parsed.
+ * @param {string} str
+ */
+export function parseGitVersion(str) {
+  if (typeof str !== 'string') return null
+  const trimmed = str.trim()
+  const match = trimmed.match(/(?:^|\b)(\d+)\.(\d+)(?:\.(\d+))?/)
+  if (!match) return null
+  const major = Number(match[1])
+  const minor = Number(match[2])
+  const patch = match[3] !== undefined ? Number(match[3]) : 0
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) {
+    return null
+  }
+  return { major, minor, patch, raw: trimmed }
+}
+
+function isGitVersionSupported(version, min = MIN_GIT_VERSION) {
+  if (!version) return false
+  if (version.major !== min.major) return version.major > min.major
+  if (version.minor !== min.minor) return version.minor > min.minor
+  return version.patch >= min.patch
+}
+
+/**
+ * Preflight check ensuring the host has Git >= 2.36 (required for
+ * `git worktree list --porcelain -z` and `git rev-parse --path-format=absolute`).
+ * Result is cached per process unless `{ force: true }` or a custom `versionRunner` is passed.
+ * @param {{ force?: boolean, versionRunner?: () => Promise<string> | string }} [options]
+ */
+export async function checkGitVersion(options = {}) {
+  const useCustomRunner = typeof options?.versionRunner === 'function'
+  if (!useCustomRunner && !options?.force && cachedGitVersion) {
+    return cachedGitVersion
+  }
+
+  let rawOutput
+  try {
+    if (useCustomRunner) {
+      rawOutput = String(await options.versionRunner())
+    } else {
+      const { stdout } = await run('git', ['--version'], {
+        env: buildGitEnv(),
+        timeout: 5_000,
+        maxBuffer: 256 * 1024,
+        encoding: 'utf8',
+      })
+      rawOutput = stdout
+    }
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      throw new Error(
+        `Không tìm thấy lệnh git trên máy chủ DSH. Cần cài đặt Git >= ${MIN_GIT_VERSION.major}.${MIN_GIT_VERSION.minor} để sử dụng chế độ worktree.`,
+      )
+    }
+    const detail = typeof error?.stderr === 'string' && error.stderr.trim()
+      ? ` (${error.stderr.trim().split('\n')[0]})`
+      : (error?.message ? ` (${error.message})` : '')
+    throw new Error(`Không kiểm tra được phiên bản Git${detail}.`)
+  }
+
+  const parsed = parseGitVersion(rawOutput)
+  if (!parsed) {
+    throw new Error(
+      `Không đọc được phiên bản Git từ "${String(rawOutput ?? '').trim()}". Mission Pilot yêu cầu Git >= ${MIN_GIT_VERSION.major}.${MIN_GIT_VERSION.minor}.`,
+    )
+  }
+  if (!isGitVersionSupported(parsed, MIN_GIT_VERSION)) {
+    throw new Error(
+      `Phiên bản Git hiện tại (${parsed.major}.${parsed.minor}.${parsed.patch}) quá cũ; Mission Pilot yêu cầu Git >= ${MIN_GIT_VERSION.major}.${MIN_GIT_VERSION.minor} (hỗ trợ worktree --porcelain -z và rev-parse --path-format=absolute). Hãy nâng cấp Git trên máy chủ DSH.`,
+    )
+  }
+
+  const result = Object.freeze({ ...parsed, supported: true })
+  if (!useCustomRunner) cachedGitVersion = result
+  return result
+}
+
+/**
+ * Normalize path separators, duplicate slashes, trailing slashes, and (on win32)
+ * casing so Git porcelain paths can be compared safely against Node realpaths.
+ * @param {string} inputPath
+ * @param {string} [platform=process.platform]
+ */
+export function normalizePathForCompare(inputPath, platform = process.platform) {
+  if (typeof inputPath !== 'string') return ''
+  let normalized = inputPath.replaceAll('\\', '/')
+  if (normalized.startsWith('//')) {
+    normalized = `//${normalized.slice(2).replace(/\/+/g, '/')}`
+  } else {
+    normalized = normalized.replace(/\/+/g, '/')
+  }
+  if (normalized.length > 1 && normalized.endsWith('/') && !/^[a-zA-Z]:\/$/.test(normalized)) {
+    normalized = normalized.slice(0, -1)
+  }
+  if (platform === 'win32') {
+    normalized = normalized.toLowerCase()
+  }
+  return normalized
+}
+
+/**
+ * Compare two filesystem paths using platform-aware normalization.
+ * @param {string} a
+ * @param {string} b
+ * @param {string} [platform=process.platform]
+ */
+export function sameNormalizedPath(a, b, platform = process.platform) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false
+  return normalizePathForCompare(a, platform) === normalizePathForCompare(b, platform)
+}
+
+/**
+ * Check whether `targetPath` is contained within `rootDir` using `path.relative`.
+ * Rejects `..` escapes, sibling-prefix bypasses, and cross-drive absolute paths.
+ * @param {string} rootDir
+ * @param {string} targetPath
+ * @param {{ allowEqual?: boolean }} [options]
+ */
+export function isPathInside(rootDir, targetPath, { allowEqual = false } = {}) {
+  if (typeof rootDir !== 'string' || typeof targetPath !== 'string' || !rootDir || !targetPath) {
+    return false
+  }
+  const rel = relative(rootDir, targetPath)
+  if (rel === '') return Boolean(allowEqual)
+  if (isAbsolute(rel)) return false
+  if (rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || rel.startsWith('..\\')) {
+    return false
+  }
+  return true
+}
+
+function isValidGitSha(value) {
+  return typeof value === 'string' && GIT_SHA_RE.test(value.trim())
+}
+
+function shortHash(input, len = 6) {
+  return createHash('sha256').update(String(input)).digest('hex').slice(0, len)
+}
+
+async function gitRaw(cwd, args, timeout = 10_000) {
   const { stdout } = await run('git', ['-C', cwd, ...args], {
-    env,
+    env: buildGitEnv(),
     timeout,
     maxBuffer: 2 * 1024 * 1024,
     encoding: 'utf8',
@@ -29,7 +198,43 @@ async function git(cwd, ...args) {
   } catch (error) {
     if (error?.code === 'ENOENT') throw new Error('Không tìm thấy lệnh git trên máy chủ DSH.')
     const stderr = typeof error?.stderr === 'string' && error.stderr.trim() ? ` (${error.stderr.trim().split('\n')[0]})` : ''
-    throw new Error(`Không thực hiện được truy vấn Git tại "${cwd}"${stderr}.`)
+    const wrapped = new Error(`Không thực hiện được truy vấn Git tại "${cwd}"${stderr}.`)
+    if (error?.code) wrapped.code = error.code
+    wrapped.cause = error
+    throw wrapped
+  }
+}
+
+function parseWorktreeList(listed) {
+  return String(listed ?? '')
+    .split('\0\0')
+    .map(record => record.split('\0').filter(Boolean))
+    .filter(record => record.length > 0 && record[0]?.startsWith('worktree '))
+}
+
+async function findWorktreeRecord(records, targetCanonical) {
+  for (const record of records) {
+    const wtPath = record[0].slice('worktree '.length)
+    if (sameNormalizedPath(wtPath, targetCanonical)) return record
+  }
+  for (const record of records) {
+    const wtPath = record[0].slice('worktree '.length)
+    try {
+      const resolved = await realpath(wtPath)
+      if (sameNormalizedPath(resolved, targetCanonical)) return record
+    } catch {
+      /* Ignore stale/prunable worktree paths that no longer exist on disk. */
+    }
+  }
+  return undefined
+}
+
+async function isBareGitDir(dir) {
+  try {
+    const flag = await gitRaw(dir, ['rev-parse', '--is-bare-repository'])
+    return flag.trim() === 'true'
+  } catch {
+    return false
   }
 }
 
@@ -40,14 +245,20 @@ export async function canonicalDirectory(path, label = 'Thư mục') {
   let resolved
   try {
     resolved = await realpath(path)
-  } catch {
-    throw new Error(`${label} không tồn tại hoặc không truy cập được: ${path}`)
+  } catch (cause) {
+    const err = new Error(`${label} không tồn tại hoặc không truy cập được: ${path}`)
+    if (cause?.code) err.code = cause.code
+    err.cause = cause
+    throw err
   }
   let info
   try {
     info = await stat(resolved)
-  } catch {
-    throw new Error(`${label} không truy cập được: ${resolved}`)
+  } catch (cause) {
+    const err = new Error(`${label} không truy cập được: ${resolved}`)
+    if (cause?.code) err.code = cause.code
+    err.cause = cause
+    throw err
   }
   if (!info.isDirectory()) throw new Error(`${label} không phải là thư mục: ${resolved}`)
   return resolved
@@ -63,18 +274,243 @@ function safeSlug(input, maxLen = 28) {
   return clean || 'task'
 }
 
+// ---------------------------------------------------------------------------
+// Cross-HMR per-worktree lockfiles stored OUTSIDE the worktree working tree
+// under `<lockRoot>/.locks/<sha256(wtReal)>.lock` so `git status` stays clean.
+// ---------------------------------------------------------------------------
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    // EPERM indicates the process exists under another user.
+    return error?.code === 'EPERM'
+  }
+}
+
+function lockFileNameFor(wtReal) {
+  const key = createHash('sha256').update(normalizePathForCompare(wtReal)).digest('hex')
+  return `${key}.lock`
+}
+
+async function resolveLockFileCandidates(wtPath, worktreeRoot) {
+  let wtReal
+  try {
+    wtReal = await realpath(wtPath)
+  } catch {
+    wtReal = wtPath
+  }
+  const fileName = lockFileNameFor(wtReal)
+  const roots = []
+  if (typeof worktreeRoot === 'string' && isAbsolute(worktreeRoot) && !/[\x00-\x1f]/.test(worktreeRoot)) {
+    try {
+      roots.push(await realpath(worktreeRoot))
+    } catch {
+      roots.push(worktreeRoot)
+    }
+  } else {
+    const parent = dirname(wtReal)
+    const grandParent = dirname(parent)
+    if (parent && parent !== wtReal) roots.push(parent)
+    if (grandParent && grandParent !== parent) roots.push(grandParent)
+  }
+  const seen = new Set()
+  const candidates = []
+  for (const root of roots) {
+    const norm = normalizePathForCompare(root)
+    if (seen.has(norm)) continue
+    seen.add(norm)
+    candidates.push(join(root, '.locks', fileName))
+  }
+  return { wtReal, candidates }
+}
+
+async function inspectLockFile(lockPath) {
+  let raw
+  try {
+    raw = await readFile(lockPath, 'utf8')
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { state: 'absent', data: null }
+    // Unreadable lock file: fail closed.
+    return { state: 'live', data: null }
+  }
+  let data
+  try {
+    data = JSON.parse(raw)
+  } catch {
+    // Corrupt or mid-write lock file: fail closed.
+    return { state: 'live', data: null }
+  }
+  if (!data || typeof data !== 'object' || !Number.isInteger(data.pid) || data.pid <= 0) {
+    return { state: 'stale', data }
+  }
+  if (isPidAlive(data.pid)) {
+    return { state: 'live', data }
+  }
+  return { state: 'stale', data }
+}
+
+/**
+ * Acquire a cross-HMR lockfile for a worktree outside its working tree
+ * (`<worktreeRoot>/.locks/<sha256(wtReal)>.lock`). Automatically reclaims
+ * stale locks owned by dead PIDs.
+ * @param {string} wtPath
+ * @param {{ worktreeRoot?: string, runId?: string, taskId?: string, missionId?: string, pid?: number }} [meta]
+ */
+export async function acquireWorktreeLock(wtPath, meta = {}) {
+  const wtReal = await canonicalDirectory(wtPath, 'Thư mục worktree')
+  let lockRoot
+  if (meta?.worktreeRoot !== undefined) {
+    if (typeof meta.worktreeRoot !== 'string' || !isAbsolute(meta.worktreeRoot) || /[\x00-\x1f]/.test(meta.worktreeRoot)) {
+      throw new Error('worktreeRoot cho lockfile phải là đường dẫn tuyệt đối, không chứa ký tự điều khiển.')
+    }
+    await mkdir(meta.worktreeRoot, { recursive: true, mode: 0o700 })
+    lockRoot = await canonicalDirectory(meta.worktreeRoot, 'Thư mục gốc worktree')
+  } else {
+    lockRoot = dirname(wtReal)
+  }
+
+  const lockDir = join(lockRoot, '.locks')
+  await mkdir(lockDir, { recursive: true, mode: 0o700 })
+  const lockPath = join(lockDir, lockFileNameFor(wtReal))
+
+  const pid = Number.isInteger(meta?.pid) && meta.pid > 0 ? meta.pid : process.pid
+  const runId = typeof meta?.runId === 'string' && meta.runId.trim()
+    ? meta.runId.trim()
+    : randomBytes(8).toString('hex')
+  const payload = {
+    pid,
+    runId,
+    taskId: meta?.taskId ?? null,
+    missionId: meta?.missionId ?? null,
+    worktreePath: wtReal,
+    acquiredAt: Date.now(),
+  }
+
+  let staleCleared = false
+  for (let attempt = 0; attempt < MAX_LOCK_ATTEMPTS; attempt++) {
+    try {
+      await writeFile(lockPath, JSON.stringify(payload, null, 2), { flag: 'wx', mode: 0o600 })
+      return { ...payload, lockPath, staleCleared }
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error
+      const inspected = await inspectLockFile(lockPath)
+      if (inspected.state === 'absent') continue
+      if (inspected.state === 'stale') {
+        await unlink(lockPath).catch(ignoreError)
+        staleCleared = true
+        continue
+      }
+      if (inspected.data && inspected.data.runId === runId && inspected.data.pid === pid) {
+        return { ...inspected.data, lockPath, staleCleared }
+      }
+      const holder = inspected.data
+        ? `pid=${inspected.data.pid}, runId=${inspected.data.runId}`
+        : 'tiến trình khác'
+      const lockErr = new Error(`Worktree "${wtReal}" đang bị khóa bởi ${holder}.`)
+      lockErr.code = 'WORKTREE_LOCKED'
+      lockErr.lock = inspected.data
+      throw lockErr
+    }
+  }
+  const err = new Error(`Không thể chiếm khóa worktree "${wtReal}" do xung đột ghi đồng thời.`)
+  err.code = 'WORKTREE_LOCKED'
+  throw err
+}
+
+/**
+ * Release a worktree lockfile previously acquired via `acquireWorktreeLock`.
+ * When `runId` is specified, only releases if the lock is owned by that `runId`
+ * (or if the owning PID is already dead).
+ * @param {string} wtPath
+ * @param {string | { runId?: string, worktreeRoot?: string }} [runIdOrOptions]
+ * @param {{ worktreeRoot?: string }} [options]
+ * @returns {Promise<boolean>} true if a lockfile was removed
+ */
+export async function releaseWorktreeLock(wtPath, runIdOrOptions, options = {}) {
+  let runId
+  let worktreeRoot
+  if (runIdOrOptions && typeof runIdOrOptions === 'object') {
+    runId = runIdOrOptions.runId
+    worktreeRoot = runIdOrOptions.worktreeRoot
+  } else {
+    runId = runIdOrOptions
+    worktreeRoot = options?.worktreeRoot
+  }
+
+  const { candidates } = await resolveLockFileCandidates(wtPath, worktreeRoot)
+  let released = false
+  for (const lockPath of candidates) {
+    const inspected = await inspectLockFile(lockPath)
+    if (inspected.state === 'absent') continue
+    if (inspected.state === 'stale') {
+      await unlink(lockPath).catch(ignoreError)
+      released = true
+      continue
+    }
+    if (runId && inspected.data?.runId && inspected.data.runId !== runId) {
+      continue
+    }
+    try {
+      await unlink(lockPath)
+      released = true
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error
+    }
+  }
+  return released
+}
+
+/**
+ * Check whether a worktree currently has a live lockfile.
+ * Automatically removes any stale lockfile whose owning PID is no longer alive.
+ * @param {string} wtPath
+ * @param {{ worktreeRoot?: string }} [options]
+ * @returns {Promise<boolean>}
+ */
+export async function isWorktreeLocked(wtPath, options = {}) {
+  const { candidates } = await resolveLockFileCandidates(wtPath, options?.worktreeRoot)
+  for (const lockPath of candidates) {
+    const inspected = await inspectLockFile(lockPath)
+    if (inspected.state === 'absent') continue
+    if (inspected.state === 'stale') {
+      await unlink(lockPath).catch(ignoreError)
+      continue
+    }
+    return true
+  }
+  return false
+}
+
 /**
  * Non-throwing Git inspection for diagnostics and read-only vs worktree checks.
+ * Detects bare repositories cleanly via `--is-bare-repository`.
  * @param {string} cwd
  */
 export async function inspectGitRepo(cwd) {
   try {
     const dir = await canonicalDirectory(cwd, 'Thư mục làm việc')
+    if (await isBareGitDir(dir)) {
+      return {
+        isGitRepo: true,
+        isBare: true,
+        cwd: dir,
+        topLevel: null,
+        subPath: '',
+        head: null,
+        branch: null,
+        dirty: false,
+        error: `Thư mục "${dir}" là Git bare repository (không có working tree).`,
+      }
+    }
     const topRaw = await gitRaw(dir, ['rev-parse', '--show-toplevel'])
     const topLevel = await canonicalDirectory(topRaw, 'Gốc Git repository')
     let head = null
     try {
-      head = await gitRaw(topLevel, ['rev-parse', '--verify', 'HEAD'])
+      const candidateHead = await gitRaw(topLevel, ['rev-parse', '--verify', 'HEAD'])
+      head = isValidGitSha(candidateHead) ? candidateHead.trim() : null
     } catch {
       head = null
     }
@@ -87,6 +523,7 @@ export async function inspectGitRepo(cwd) {
     const status = await gitRaw(topLevel, ['status', '--porcelain'])
     return {
       isGitRepo: true,
+      isBare: false,
       cwd: dir,
       topLevel,
       subPath: relative(topLevel, dir),
@@ -95,7 +532,7 @@ export async function inspectGitRepo(cwd) {
       dirty: status.trim().length > 0,
     }
   } catch {
-    return { isGitRepo: false, cwd }
+    return { isGitRepo: false, isBare: false, cwd }
   }
 }
 
@@ -113,10 +550,20 @@ export async function validateWorktree(rootCwd, candidate) {
       throw new Error(`${label} phải là đường dẫn tuyệt đối, không chứa ký tự điều khiển.`)
     }
   }
+  await checkGitVersion()
+
   const [rootDir, child] = await Promise.all([
     canonicalDirectory(rootCwd, 'Thư mục của Lead'),
     canonicalDirectory(candidate, 'Worktree được giao'),
   ])
+
+  const [rootBare, childBare] = await Promise.all([
+    isBareGitDir(rootDir),
+    isBareGitDir(child),
+  ])
+  if (rootBare || childBare) {
+    throw new Error('Không hỗ trợ Git bare repository cho worktree; cả Lead và worktree phải là checkout có working tree hợp lệ.')
+  }
 
   let rootTopRaw, childTopRaw
   try {
@@ -134,10 +581,10 @@ export async function validateWorktree(rootCwd, candidate) {
     canonicalDirectory(childTopRaw, 'Gốc worktree được giao'),
   ])
 
-  if (root === child || rootDir === child) {
+  if (sameNormalizedPath(root, child) || sameNormalizedPath(rootDir, child)) {
     throw new Error('Không giao task sửa file (worktree) trực tiếp trên chính checkout của Lead. Hãy dùng worktree cô lập.')
   }
-  if (childTop !== child) {
+  if (!sameNormalizedPath(childTop, child)) {
     throw new Error('Worktree được giao phải là thư mục gốc của worktree, không phải thư mục con.')
   }
 
@@ -146,12 +593,16 @@ export async function validateWorktree(rootCwd, candidate) {
     git(child, 'rev-parse', '--path-format=absolute', '--git-common-dir'),
     git(root, 'worktree', 'list', '--porcelain', '-z'),
   ])
-  if (await canonicalDirectory(rootCommon, 'Git chung của Lead') !== await canonicalDirectory(childCommon, 'Git chung của worktree')) {
+  const [rootCommonReal, childCommonReal] = await Promise.all([
+    canonicalDirectory(rootCommon, 'Git chung của Lead'),
+    canonicalDirectory(childCommon, 'Git chung của worktree'),
+  ])
+  if (!sameNormalizedPath(rootCommonReal, childCommonReal)) {
     throw new Error('Lead và worker phải thuộc cùng một repository Git.')
   }
 
-  const records = listed.split('\0\0').map(record => record.split('\0'))
-  const entry = records.find(record => record[0] === `worktree ${child}`)
+  const records = parseWorktreeList(listed)
+  const entry = await findWorktreeRecord(records, child)
   if (!entry) throw new Error('Worktree này không có trong danh sách worktree của repository.')
   if (records[0] === entry) throw new Error('Đây là checkout chính của repository, không phải worktree phụ.')
   if (entry.some(field => /^(locked|prunable)( |$)/.test(field))) {
@@ -169,73 +620,194 @@ export async function validateWorktree(rootCwd, candidate) {
  * Automatically create (or reuse on task retry) a clean linked Git worktree
  * outside the user's checkout so `git status` in the main repo stays untouched.
  * @param {string} rootCwd Lead working directory
- * @param {{ worktreeRoot: string, missionId: string, taskId: string }} options
+ * @param {{ worktreeRoot: string, sessionId?: string, missionId: string, taskId: string }} options
  */
-export async function ensureTaskWorktree(rootCwd, { worktreeRoot, missionId, taskId }) {
+export async function ensureTaskWorktree(rootCwd, { worktreeRoot, sessionId = '', missionId, taskId } = {}) {
+  await checkGitVersion()
+
   const repo = await inspectGitRepo(rootCwd)
+  if (repo.isBare) {
+    throw new Error(
+      `Thư mục "${rootCwd}" là Git bare repository (không có working tree) nên không thể tạo worktree cô lập cho task "${taskId}". Hãy dùng một checkout có working tree hợp lệ.`,
+    )
+  }
   if (!repo.isGitRepo || !repo.topLevel) {
     throw new Error(`Thư mục "${rootCwd}" không nằm trong repository Git nên không thể tạo worktree cô lập cho task "${taskId}". Nếu đây là tác vụ chỉ đọc/đánh giá, hãy đặt mode="readonly".`)
   }
   if (!repo.head) {
     throw new Error(`Repository Git tại "${repo.topLevel}" chưa có commit khởi tạo (HEAD) nên chưa thể tách worktree.`)
   }
-  if (typeof worktreeRoot !== 'string' || !isAbsolute(worktreeRoot)) {
-    throw new Error('Thiếu thư mục gốc lưu trữ worktree của Mission.')
+  if (typeof worktreeRoot !== 'string' || !isAbsolute(worktreeRoot) || /[\x00-\x1f]/.test(worktreeRoot)) {
+    throw new Error('Thư mục gốc lưu trữ worktree của Mission phải là đường dẫn tuyệt đối, không chứa ký tự điều khiển.')
   }
+
+  // Reject symlink at worktreeRoot leaf itself.
+  try {
+    const wtRootStat = await lstat(worktreeRoot)
+    if (wtRootStat.isSymbolicLink()) {
+      throw new Error(`Thư mục gốc worktree "${worktreeRoot}" là symlink — từ chối để đảm bảo an toàn đường dẫn.`)
+    }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error
+  }
+
+  await mkdir(worktreeRoot, { recursive: true, mode: 0o700 })
+  const rootReal = await canonicalDirectory(worktreeRoot, 'Thư mục gốc lưu trữ worktree của Mission')
 
   const mSlug = safeSlug(missionId, 16)
   const tSlug = safeSlug(taskId, 24)
-  const parentDir = join(worktreeRoot, mSlug)
-  await mkdir(parentDir, { recursive: true })
-  const parentReal = await canonicalDirectory(parentDir, 'Thư mục chứa worktree Mission')
-  const candidateDir = join(parentReal, tSlug)
-  const baseBranch = `mission/${mSlug}/${tSlug}`
+  const mHash = shortHash(`${sessionId}\0${missionId}`, 6)
+  const tHash = shortHash(`${sessionId}\0${missionId}\0${taskId}`, 6)
+  const missionDirName = `${mSlug}-${mHash}`
+  const taskDirName = `${tSlug}-${tHash}`
 
-  // Reuse an already-provisioned valid worktree on task retry.
+  const parentDir = join(rootReal, missionDirName)
   try {
-    const existing = await validateWorktree(repo.topLevel, candidateDir)
-    const branch = await gitRaw(existing, ['symbolic-ref', '--short', 'HEAD'])
-    const cwd = repo.subPath ? join(existing, repo.subPath) : existing
-    return { worktreeTop: existing, cwd, branch, baseHead: repo.head, reused: true }
-  } catch {
-    /* Not yet created; proceed to provision a fresh linked worktree. */
+    const parentStat = await lstat(parentDir)
+    if (parentStat.isSymbolicLink()) {
+      throw new Error(`Thư mục chứa worktree Mission "${parentDir}" là symlink — từ chối để ngăn thoát khỏi worktreeRoot.`)
+    }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error
+  }
+
+  await mkdir(parentDir, { recursive: true, mode: 0o700 })
+  const parentReal = await canonicalDirectory(parentDir, 'Thư mục chứa worktree Mission')
+  if (!isPathInside(rootReal, parentReal, { allowEqual: false })) {
+    throw new Error(`Thư mục chứa worktree Mission "${parentReal}" thoát ra ngoài worktreeRoot "${rootReal}".`)
+  }
+
+  const candidateDir = join(parentReal, taskDirName)
+  if (!isPathInside(rootReal, candidateDir, { allowEqual: false }) || !isPathInside(parentReal, candidateDir, { allowEqual: false })) {
+    throw new Error(`Đường dẫn worktree "${candidateDir}" nằm ngoài phạm vi worktreeRoot "${rootReal}".`)
+  }
+
+  const baseBranch = `mission/${missionDirName}/${taskDirName}`
+
+  // Check whether candidateDir already exists; reject symlinks and narrow reuse catch to ENOENT only.
+  let candidateExists = false
+  try {
+    const candStat = await lstat(candidateDir)
+    if (candStat.isSymbolicLink()) {
+      throw new Error(`Đường dẫn worktree "${candidateDir}" là symlink — từ chối để ngăn thoát khỏi worktreeRoot.`)
+    }
+    if (!candStat.isDirectory()) {
+      throw new Error(`Đường dẫn worktree "${candidateDir}" đã tồn tại nhưng không phải thư mục.`)
+    }
+    candidateExists = true
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error
+  }
+
+  if (candidateExists) {
+    try {
+      const existing = await validateWorktree(repo.topLevel, candidateDir)
+      if (!isPathInside(rootReal, existing, { allowEqual: false })) {
+        throw new Error(`Worktree tái sử dụng "${existing}" thoát ra ngoài worktreeRoot "${rootReal}".`)
+      }
+      const branch = await gitRaw(existing, ['symbolic-ref', '--short', 'HEAD'])
+      const cwd = repo.subPath ? join(existing, repo.subPath) : existing
+      if (repo.subPath && !existsSync(cwd)) {
+        throw new Error(
+          `Thư mục con "${repo.subPath}" không tồn tại trong HEAD của worktree "${existing}" (có thể là thư mục chưa được commit vào Git). Hãy commit thư mục này hoặc mở Lead tại gốc repository "${repo.topLevel}".`,
+        )
+      }
+      return { worktreeTop: existing, cwd, branch, baseHead: repo.head, reused: true }
+    } catch (error) {
+      // Only fall through to fresh creation if the directory disappeared concurrently (ENOENT).
+      // Rethrow locked, detached HEAD, timeout, ENOBUFS, symlink, or subPath errors immediately.
+      if (error?.code !== 'ENOENT') throw error
+    }
   }
 
   // Prune any stale git worktree metadata before creating.
-  await gitRaw(repo.topLevel, ['worktree', 'prune']).catch(() => {})
+  await gitRaw(repo.topLevel, ['worktree', 'prune']).catch(ignoreError)
 
   let branch = baseBranch
-  let branchExists = false
-  try {
-    await gitRaw(repo.topLevel, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`])
-    branchExists = true
-  } catch {
-    branchExists = false
+  let created = false
+  let lastError = null
+  for (let attempt = 0; attempt < MAX_BRANCH_ATTEMPTS; attempt++) {
+    if (attempt > 0) {
+      branch = `${baseBranch}-${randomBytes(3).toString('hex')}`
+    }
+    let branchExists = false
+    try {
+      await gitRaw(repo.topLevel, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`])
+      branchExists = true
+    } catch {
+      branchExists = false
+    }
+    if (branchExists) continue
+
+    try {
+      await git(repo.topLevel, 'worktree', 'add', '-q', '-b', branch, candidateDir, repo.head)
+      created = true
+      break
+    } catch (error) {
+      lastError = error
+      const detail = `${error?.message ?? ''} ${error?.cause?.stderr ?? ''}`
+      if (/already exists/i.test(detail) && /branch/i.test(detail)) {
+        continue
+      }
+      throw error
+    }
   }
 
-  if (branchExists) {
-    branch = `${baseBranch}-${Date.now().toString(36).slice(-4)}`
+  if (!created) {
+    throw lastError ?? new Error(`Không thể tạo nhánh Git duy nhất từ "${baseBranch}" sau ${MAX_BRANCH_ATTEMPTS} lần thử.`)
   }
 
-  await git(repo.topLevel, 'worktree', 'add', '-q', '-b', branch, candidateDir, repo.head)
   const verifiedTop = await validateWorktree(repo.topLevel, candidateDir)
+  if (!isPathInside(rootReal, verifiedTop, { allowEqual: false })) {
+    throw new Error(`Worktree vừa tạo "${verifiedTop}" thoát ra ngoài worktreeRoot "${rootReal}".`)
+  }
+
   const cwd = repo.subPath ? join(verifiedTop, repo.subPath) : verifiedTop
+  if (repo.subPath && !existsSync(cwd)) {
+    // Best-effort cleanup of the freshly created worktree and branch so we don't leak orphans.
+    await gitRaw(repo.topLevel, ['worktree', 'remove', verifiedTop]).catch(ignoreError)
+    if (branch.startsWith('mission/')) {
+      await gitRaw(repo.topLevel, ['branch', '-d', branch]).catch(ignoreError)
+    }
+    throw new Error(
+      `Thư mục con "${repo.subPath}" không tồn tại trong HEAD của worktree "${verifiedTop}" (có thể là thư mục chưa được commit vào Git). Hãy commit thư mục này hoặc mở Lead tại gốc repository "${repo.topLevel}".`,
+    )
+  }
+
   return { worktreeTop: verifiedTop, cwd, branch, baseHead: repo.head, reused: false }
 }
 
 /**
- * Inspect commits and uncommitted edits inside a task's worktree after a worker finishes.
+ * Inspect commits, uncommitted edits, and `.gitignore`d files inside a task's worktree.
+ * Note: Intentionally does NOT check `git stash list` because `refs/stash` is repo-global.
  */
 export async function summarizeWorktreeState(worktreeTop, baseHead) {
   try {
-    const head = await gitRaw(worktreeTop, ['rev-parse', 'HEAD'])
+    let head = null
+    try {
+      const headRaw = await gitRaw(worktreeTop, ['rev-parse', '--verify', 'HEAD'])
+      head = isValidGitSha(headRaw) ? headRaw.trim() : null
+    } catch {
+      head = null
+    }
     const branch = await gitRaw(worktreeTop, ['symbolic-ref', '--short', '-q', 'HEAD']).catch(() => null)
-    const statusRaw = await gitRaw(worktreeTop, ['status', '--porcelain'])
-    const dirtyFiles = statusRaw.split('\n').map(line => line.trim()).filter(Boolean)
+    const statusRaw = await gitRaw(worktreeTop, ['status', '--porcelain', '--ignored=matching'])
+    const dirtyFiles = []
+    const ignoredFiles = []
+    for (const rawLine of statusRaw.split(/\r?\n/)) {
+      if (!rawLine) continue
+      if (rawLine.startsWith('!! ')) {
+        const ignoredPath = rawLine.slice(3).trim()
+        if (ignoredPath) ignoredFiles.push(ignoredPath)
+      } else {
+        const trimmed = rawLine.trim()
+        if (trimmed) dirtyFiles.push(trimmed)
+      }
+    }
     let commits = []
     if (baseHead && head && baseHead !== head) {
       const logRaw = await gitRaw(worktreeTop, ['log', '--oneline', `${baseHead}..HEAD`]).catch(() => '')
-      commits = logRaw.split('\n').map(line => line.trim()).filter(Boolean)
+      commits = logRaw.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
     }
     return {
       branch,
@@ -243,37 +815,316 @@ export async function summarizeWorktreeState(worktreeTop, baseHead) {
       baseHead: baseHead ?? null,
       commits,
       dirtyFiles,
-      hasChanges: commits.length > 0 || dirtyFiles.length > 0,
+      ignoredFiles,
     }
   } catch {
     return null
   }
 }
 
+async function isHeadMergedIntoLead(repoTopLevel, stateHead, leadHead) {
+  if (!isValidGitSha(stateHead) || !isValidGitSha(leadHead)) return false
+  if (stateHead === leadHead) return true
+  try {
+    await gitRaw(repoTopLevel, ['merge-base', '--is-ancestor', stateHead, leadHead])
+    return true
+  } catch {
+    return false
+  }
+}
+
 /**
- * Safely remove temporary Mission worktrees that have NO uncommitted files and
- * NO unmerged commits relative to the Lead repository `HEAD`. Worktrees carrying
- * unintegrated work are preserved so zero code is ever lost.
+ * Pre-validation check: detect any task worktrees with commits not yet merged into
+ * `rootCwd`'s `HEAD`, uncommitted dirty files, or `.gitignore`d files.
+ * @param {string} rootCwd
+ * @param {Record<string, { worktreeTop?: string, cwd?: string, branch?: string, baseHead?: string }>} [worktrees]
+ * @returns {Promise<{ ok: boolean, unmerged: Array<{ taskId: string, branch: string | null, headSha: string | null, worktreePath: string, reason: string, dirtyCount: number, ignoredCount: number }> }>}
  */
-export async function cleanupMissionWorktrees(rootCwd, worktrees = {}) {
+export async function inspectUnmergedWorktrees(rootCwd, worktrees = {}) {
+  const unmerged = []
+  const entries = Object.entries(worktrees ?? {})
+  if (entries.length === 0) return { ok: true, unmerged }
+
+  const repo = await inspectGitRepo(rootCwd)
+  if (!repo.isGitRepo || repo.isBare || !repo.topLevel || !isValidGitSha(repo.head)) {
+    const reason = repo.isBare
+      ? 'repository là bare repo (không có working tree)'
+      : 'không xác định được Git repository hoặc HEAD hợp lệ của Lead'
+    for (const [taskId, info] of entries) {
+      const wtPath = info?.worktreeTop || info?.cwd
+      if (!wtPath) continue
+      unmerged.push({
+        taskId,
+        branch: info?.branch ?? null,
+        headSha: null,
+        worktreePath: wtPath,
+        reason,
+        dirtyCount: 0,
+        ignoredCount: 0,
+      })
+    }
+    return { ok: unmerged.length === 0, unmerged }
+  }
+
+  for (const [taskId, info] of entries) {
+    const wtPath = info?.worktreeTop || info?.cwd
+    if (!wtPath) continue
+
+    try {
+      await stat(wtPath)
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        // Worktree directory is absent; still check if its branch carries unmerged commits.
+        if (typeof info?.branch === 'string' && info.branch) {
+          try {
+            const branchHead = (await gitRaw(repo.topLevel, ['rev-parse', '--verify', `refs/heads/${info.branch}`])).trim()
+            const merged = await isHeadMergedIntoLead(repo.topLevel, branchHead, repo.head)
+            if (!merged) {
+              unmerged.push({
+                taskId,
+                branch: info.branch,
+                headSha: isValidGitSha(branchHead) ? branchHead : null,
+                worktreePath: wtPath,
+                reason: 'nhánh task còn commit chưa gộp vào HEAD của Lead (thư mục worktree đã không còn)',
+                dirtyCount: 0,
+                ignoredCount: 0,
+              })
+            }
+          } catch {
+            /* Branch already deleted; nothing unmerged. */
+          }
+        }
+        continue
+      }
+      unmerged.push({
+        taskId,
+        branch: info?.branch ?? null,
+        headSha: null,
+        worktreePath: wtPath,
+        reason: `không truy cập được thư mục worktree (${error?.code || error?.message || 'lỗi hệ thống tệp'})`,
+        dirtyCount: 0,
+        ignoredCount: 0,
+      })
+      continue
+    }
+
+    const state = await summarizeWorktreeState(wtPath, info?.baseHead)
+    if (!state) {
+      unmerged.push({
+        taskId,
+        branch: info?.branch ?? null,
+        headSha: null,
+        worktreePath: wtPath,
+        reason: 'không đọc được trạng thái Git của worktree',
+        dirtyCount: 0,
+        ignoredCount: 0,
+      })
+      continue
+    }
+
+    const merged = await isHeadMergedIntoLead(repo.topLevel, state.head, repo.head)
+    const reasons = []
+    if (!merged) {
+      reasons.push(isValidGitSha(state.head)
+        ? 'còn commit trên nhánh task chưa gộp vào HEAD của Lead'
+        : 'không xác định được HEAD hợp lệ của worktree')
+    }
+    if (state.dirtyFiles.length > 0) {
+      reasons.push(`còn ${state.dirtyFiles.length} tệp chưa commit`)
+    }
+    if (state.ignoredFiles.length > 0) {
+      reasons.push(`còn ${state.ignoredFiles.length} tệp bị .gitignore`)
+    }
+
+    if (reasons.length > 0) {
+      unmerged.push({
+        taskId,
+        branch: state.branch ?? info?.branch ?? null,
+        headSha: state.head ?? null,
+        worktreePath: wtPath,
+        reason: reasons.join('; '),
+        dirtyCount: state.dirtyFiles.length,
+        ignoredCount: state.ignoredFiles.length,
+      })
+    }
+  }
+
+  return { ok: unmerged.length === 0, unmerged }
+}
+
+async function buildNormalizedPathSet(paths) {
+  const set = new Set()
+  if (!paths) return set
+  for (const raw of paths) {
+    if (typeof raw !== 'string' || !raw) continue
+    set.add(normalizePathForCompare(raw))
+    try {
+      set.add(normalizePathForCompare(await realpath(raw)))
+    } catch {
+      /* Keep raw normalized path when target does not exist. */
+    }
+  }
+  return set
+}
+
+/**
+ * Safely remove temporary Mission worktrees that are strictly inside `worktreeRoot`,
+ * registered in `git worktree list --porcelain -z`, unlocked, unprotected, have NO
+ * uncommitted files, NO `.gitignore`d files, and NO unmerged commits relative to
+ * the Lead repository `HEAD`. Fail-closed on every error so zero data is ever lost.
+ *
+ * @param {string} rootCwd
+ * @param {Record<string, { worktreeTop?: string, cwd?: string, branch?: string, baseHead?: string }>} [worktrees]
+ * @param {{ worktreeRoot?: string, protectedPaths?: Iterable<string> } | string} [options]
+ */
+export async function cleanupMissionWorktrees(rootCwd, worktrees = {}, options = {}) {
   const removed = []
   const kept = []
   const entries = Object.entries(worktrees ?? {})
   if (entries.length === 0) return { removed, kept }
 
+  const opts = typeof options === 'string' ? { worktreeRoot: options } : (options ?? {})
+  const worktreeRoot = opts.worktreeRoot
+
+  const keepAll = reason => {
+    for (const [taskId, info] of entries) {
+      const wtPath = info?.worktreeTop || info?.cwd
+      if (!wtPath) continue
+      kept.push({ taskId, cwd: wtPath, branch: info?.branch ?? null, reason })
+    }
+    return { removed, kept }
+  }
+
   const repo = await inspectGitRepo(rootCwd)
-  if (!repo.isGitRepo || !repo.topLevel) return { removed, kept }
+  if (!repo.isGitRepo || repo.isBare || !repo.topLevel) {
+    return keepAll(repo.isBare
+      ? 'repository là bare repo (không có working tree)'
+      : 'không đọc được Git repository của Lead')
+  }
+
+  if (typeof worktreeRoot !== 'string' || !worktreeRoot.trim() || !isAbsolute(worktreeRoot) || /[\x00-\x1f]/.test(worktreeRoot)) {
+    return keepAll('thiếu hoặc không hợp lệ worktreeRoot nên từ chối xóa worktree')
+  }
+
+  let rootReal = null
+  try {
+    rootReal = await canonicalDirectory(worktreeRoot, 'Thư mục gốc worktree')
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      return keepAll(`không xác thực được worktreeRoot (${error?.code || error?.message || 'lỗi hệ thống tệp'})`)
+    }
+  }
+
+  let listedRecords
+  try {
+    const listed = await git(repo.topLevel, 'worktree', 'list', '--porcelain', '-z')
+    listedRecords = parseWorktreeList(listed)
+  } catch {
+    return keepAll('không đọc được danh sách git worktree')
+  }
+
+  const protectedSet = await buildNormalizedPathSet(opts.protectedPaths)
 
   for (const [taskId, info] of entries) {
     const wtPath = info?.worktreeTop || info?.cwd
     if (!wtPath) continue
+
+    // Check existence and reject symlinks before calling stat/realpath.
+    let linkInfo
     try {
-      await stat(wtPath)
-    } catch {
-      removed.push(wtPath)
+      linkInfo = await lstat(wtPath)
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        if (typeof info?.branch === 'string' && info.branch.startsWith('mission/')) {
+          await gitRaw(repo.topLevel, ['branch', '-d', info.branch]).catch(ignoreError)
+        }
+        removed.push(wtPath)
+        continue
+      }
+      kept.push({
+        taskId,
+        cwd: wtPath,
+        branch: info?.branch ?? null,
+        reason: `không kiểm tra được thư mục worktree (${error?.code || error?.message || 'lỗi hệ thống tệp'})`,
+      })
       continue
     }
-    const state = await summarizeWorktreeState(wtPath, info?.baseHead)
+
+    if (linkInfo.isSymbolicLink()) {
+      kept.push({ taskId, cwd: wtPath, branch: info?.branch ?? null, reason: 'đường dẫn worktree là symlink nên từ chối xóa' })
+      continue
+    }
+
+    let wtReal
+    try {
+      await stat(wtPath)
+      wtReal = await realpath(wtPath)
+    } catch (error) {
+      kept.push({
+        taskId,
+        cwd: wtPath,
+        branch: info?.branch ?? null,
+        reason: `không xác định được đường dẫn thực của worktree (${error?.code || error?.message || 'lỗi hệ thống tệp'})`,
+      })
+      continue
+    }
+
+    if (!rootReal || !isPathInside(rootReal, wtReal, { allowEqual: false })) {
+      kept.push({
+        taskId,
+        cwd: wtPath,
+        branch: info?.branch ?? null,
+        reason: 'worktree nằm ngoài worktreeRoot nên từ chối xóa',
+      })
+      continue
+    }
+
+    const record = await findWorktreeRecord(listedRecords, wtReal)
+    if (!record) {
+      kept.push({
+        taskId,
+        cwd: wtPath,
+        branch: info?.branch ?? null,
+        reason: 'worktree không có trong danh sách git worktree list nên từ chối xóa',
+      })
+      continue
+    }
+    if (record === listedRecords[0]) {
+      kept.push({
+        taskId,
+        cwd: wtPath,
+        branch: info?.branch ?? null,
+        reason: 'đây là checkout chính của repository nên từ chối xóa',
+      })
+      continue
+    }
+
+    if (protectedSet.has(normalizePathForCompare(wtPath)) || protectedSet.has(normalizePathForCompare(wtReal))) {
+      kept.push({
+        taskId,
+        cwd: wtPath,
+        branch: info?.branch ?? null,
+        reason: 'worktree đang được bảo vệ (protectedPaths)',
+      })
+      continue
+    }
+
+    const gitLocked = record.some(field => /^locked( |$)/.test(field))
+    const fileLocked = (await isWorktreeLocked(wtReal, { worktreeRoot: rootReal }))
+      || (await isWorktreeLocked(wtReal))
+    if (gitLocked || fileLocked) {
+      kept.push({
+        taskId,
+        cwd: wtPath,
+        branch: info?.branch ?? null,
+        reason: gitLocked
+          ? 'worktree đang bị khóa bởi git worktree lock'
+          : 'worktree đang có phiên/tiến trình hoạt động giữ khóa (lockfile)',
+      })
+      continue
+    }
+
+    const state = await summarizeWorktreeState(wtReal, info?.baseHead)
     if (!state) {
       kept.push({ taskId, cwd: wtPath, branch: info?.branch ?? null, reason: 'không đọc được trạng thái Git' })
       continue
@@ -282,30 +1133,37 @@ export async function cleanupMissionWorktrees(rootCwd, worktrees = {}) {
       kept.push({ taskId, cwd: wtPath, branch: state.branch, reason: `còn ${state.dirtyFiles.length} tệp chưa commit` })
       continue
     }
-    let mergedIntoLead = true
-    if (state.head && repo.head && state.head !== repo.head) {
-      try {
-        await gitRaw(repo.topLevel, ['merge-base', '--is-ancestor', state.head, repo.head])
-        mergedIntoLead = true
-      } catch {
-        mergedIntoLead = false
-      }
-    }
-    if (!mergedIntoLead) {
-      kept.push({ taskId, cwd: wtPath, branch: state.branch, reason: 'còn commit trên nhánh task chưa gộp vào nhánh chính' })
+    if (state.ignoredFiles.length > 0) {
+      kept.push({
+        taskId,
+        cwd: wtPath,
+        branch: state.branch,
+        reason: `còn ${state.ignoredFiles.length} tệp bị .gitignore (giữ lại để tránh mất dữ liệu cục bộ)`,
+      })
       continue
     }
+
+    // Fail-closed: default false; only true when both SHAs are valid and merged into Lead HEAD.
+    const mergedIntoLead = await isHeadMergedIntoLead(repo.topLevel, state.head, repo.head)
+    if (!mergedIntoLead) {
+      const reason = (!isValidGitSha(state.head) || !isValidGitSha(repo.head))
+        ? 'không xác định được HEAD hợp lệ để xác minh đã gộp vào nhánh chính'
+        : 'còn commit trên nhánh task chưa gộp vào nhánh chính'
+      kept.push({ taskId, cwd: wtPath, branch: state.branch, reason })
+      continue
+    }
+
     try {
-      await gitRaw(repo.topLevel, ['worktree', 'remove', wtPath])
+      await gitRaw(repo.topLevel, ['worktree', 'remove', wtReal])
       if (state.branch && state.branch.startsWith('mission/')) {
-        await gitRaw(repo.topLevel, ['branch', '-d', state.branch]).catch(() => {})
+        await gitRaw(repo.topLevel, ['branch', '-d', state.branch]).catch(ignoreError)
       }
-      await rm(wtPath, { recursive: true, force: true }).catch(() => {})
       removed.push(wtPath)
     } catch {
       kept.push({ taskId, cwd: wtPath, branch: state.branch, reason: 'git worktree remove từ chối xóa' })
     }
   }
-  await gitRaw(repo.topLevel, ['worktree', 'prune']).catch(() => {})
+
+  await gitRaw(repo.topLevel, ['worktree', 'prune']).catch(ignoreError)
   return { removed, kept }
 }

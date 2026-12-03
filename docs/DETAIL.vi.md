@@ -1,0 +1,83 @@
+# Mission pilot
+
+`Mission pilot` mang trọn quy trình điều phối **Lead → Thẻ duyệt kế hoạch → Dàn Worker song song co giãn động → Cổng kiểm định Validator độc lập → Nghiệm thu & Dọn dẹp (Seal)** trực tiếp lên **DSH WebUI**. Bạn chỉ cần gõ `/mission <mục tiêu>` một lần, bấm duyệt trên thẻ kế hoạch; phần chia task, đồng bộ Agent Teams, tách Git worktree cô lập, kiểm định độc lập và nghiệm thu đều do Lead tự động điều phối.
+
+## Luồng hoạt động trên DSH WebUI
+
+1. **Khởi chạy Mission** trong một phiên gốc tại thư mục dự án:
+   ```
+   /mission <mục tiêu bất kỳ>
+   ```
+   *(Nếu mục tiêu bắt đầu bằng từ khóa lệnh phụ như `status` hoặc `clear`, hãy dùng `/mission plan <mục tiêu>`.)*
+2. **Tự động chuẩn bị**:
+   - Khi `autoEnableTeams` đang bật (mặc định `true`), Mission Pilot tự bật **Agent Teams** cho phiên gốc.
+   - Nếu có cấu hình route `lead`, phiên tự động chuyển sang model đó qua `agent.model.select`.
+   - **Đồng bộ Goal UI**: Mission Pilot tự động gắn và đồng bộ thanh Goal gốc của DSH WebUI (tạm dừng, tiếp tục, chỉnh sửa, hoàn tất và xóa luôn đồng bộ mà không ghi đè Goal thủ công đã tồn tại từ trước).
+3. **Khảo sát & Thẻ Duyệt Kế Hoạch gốc (`PlanReviewPanel`)**:
+   - Lead khảo sát phạm vi liên quan bằng các công cụ đọc rồi gọi `mission_propose_plan` để hiển thị **Thẻ Duyệt Kế Hoạch** gốc của DSH (`userQuestions` với intent `plan-review`) kèm danh sách task, phụ thuộc, chế độ chạy và cấu hình 3 model `Lead / Worker / Validator`.
+   - Thẻ `PlanReviewPanel` gốc của DSH có đúng hai nút:
+     - **Approve / Đồng ý thực thi** — duyệt kế hoạch, tự động khởi tạo bảng Shared Tasks của Agent Teams và mở khóa thực thi.
+     - **Request changes / Yêu cầu chỉnh sửa** — đóng thẻ duyệt để bạn gõ trực tiếp góp ý điều chỉnh trong ô chat thông thường (trên bản thân thẻ duyệt **không có** ô nhập góp ý nội tuyến). Lead sẽ cập nhật kế hoạch và gửi lại thẻ duyệt mới.
+4. **Dàn Worker song song co giãn động (`1..maxWorkers`) & Bảo vệ chỉ đọc**:
+   - Lead điều phối các task sẵn sàng qua `mission_dispatch`. `maxWorkers` (`1–8`, mặc định `2`) là **giới hạn trần** — Lead tự quyết định chạy từ `1` đến `maxWorkers` Worker dựa trên độ phức tạp và đồ thị phụ thuộc, đồng thời có thể truyền tham số `limit` (`1..maxWorkers`) trên `mission_dispatch` để giới hạn số Worker cho từng đợt.
+   - **Task chỉ đọc (`mode: "readonly"`)** chạy trực tiếp trong workspace mà không cần tạo Git worktree và được ép chỉ đọc ở tầng runtime thông qua **`ToolsService.guard`** của DSH (chặn các công cụ ghi/sửa tệp).
+   - **Task sửa mã nguồn (`mode: "worktree"`)** được tự động cấp phát **Git worktree liên kết cô lập** nằm ngoài thư mục checkout chính để các Worker chạy song song không ghi đè nhau và giữ `git status` luôn sạch.
+5. **Cổng kiểm định Validator độc lập (`outputSchema`, `PASS_WITH_NOTES`, trần 3 vòng)**:
+   - Khi mọi Worker hoàn tất, Lead gọi `mission_validate` (truyền `candidate_report` trực tiếp hoặc `report_path` để tạo bản chụp snapshot bất biến) nhằm khởi chạy **Validator** độc lập trên route `validator` (cũng được **`ToolsService.guard`** bảo vệ chỉ đọc).
+   - Validator trả về kết quả kiểm định có cấu trúc qua **`outputSchema`** của DSH với một trong ba kết luận:
+     - **`PASS`** — đạt toàn bộ tiêu chí nghiệm thu kèm bằng chứng xác thực; sẵn sàng đóng Mission.
+     - **`PASS_WITH_NOTES`** — đã đạt toàn bộ tiêu chí cốt lõi, chỉ còn lưu ý diễn đạt/chỉnh nhỏ không chặn nghiệm thu; Lead cập nhật lưu ý rồi đóng ngay mà không mở thêm vòng lặp thừa.
+     - **`RETRY`** — còn lỗi nghiêm trọng (blocker); Lead điều phối sửa đúng trọng tâm rồi kiểm định lại.
+   - **Trần 3 vòng kiểm định & Leo thang quyết định**: Mặc định giới hạn tối đa **3 vòng kiểm định**. Nếu chạm trần mà chưa đạt `PASS`, lệnh `mission_complete` sẽ mở thẻ tương tác để bạn chọn **chấp nhận & đóng Mission kèm cảnh báo** hoặc **cấp thêm 1 vòng kiểm định**.
+6. **Nghiệm thu (Seal) & Dọn dẹp Worktree**:
+   - `mission_complete` đóng Mission, tự động xóa các worktree tạm sạch/đã gộp (giữ nguyên mọi worktree còn thay đổi chưa gộp), hoàn tất mục Goal UI đã đồng bộ và xuất báo cáo tổng hợp cuối cùng.
+
+## Tiện ích trực quan trên DSH WebUI
+
+- **Thanh Dock trên khung nhập (`MissionDock`)**: hiển thị giai đoạn hiện tại, tiến độ task (`xong/tổng`), số Worker đang chạy trên trần `maxWorkers`, số vòng kiểm định (`đã dùng/tối đa`) cùng các nút thao tác nhanh **Tạm dừng / Tiếp tục**, **Cứu hộ** và **Bảng**.
+- **Bảng Mission (Thanh bên phải & Thanh tiêu đề phiên)**: liệt kê danh sách task trực tiếp (ID, trạng thái, chế độ, `@worker`, nhánh Git), kết luận + tóm tắt gần nhất của Validator và cảnh báo worktree còn giữ lại.
+- **Dấu báo trên danh sách phiên (Thanh bên trái)**: chấm trạng thái nhỏ gọn cho biết phiên đang có Mission chạy hoặc tạm dừng.
+- **Menu lệnh `/mission`**: gõ `/mission` mở danh sách thao tác có ô lọc (`status`, `models`, `board`, `worktrees`, `pause`, `resume`, `rescue` và `clear` kèm hộp thoại xác nhận).
+
+## Lệnh `/mission`
+
+| Lệnh | Tác dụng |
+|---|---|
+| `/mission <mục tiêu>` | Bắt đầu một Mission mới trên WebUI |
+| `/mission plan <mục tiêu>` | Khởi tạo Mission tường minh (hữu ích khi mục tiêu bắt đầu bằng tên lệnh phụ) |
+| `/mission` / `/mission status` | Xem giai đoạn hiện tại, tiến độ task, Worker/Validator đang chạy, số vòng kiểm định và cấu hình model |
+| `/mission models` | Kiểm tra route `lead`, `worker`, `validator`, tham số vận hành và preflight LLM trực tiếp |
+| `/mission board` | Xem bảng Shared Tasks của Agent Teams |
+| `/mission worktrees` | Kiểm tra các Git worktree tạm, nhánh và worktree đang giữ lại do còn thay đổi chưa gộp |
+| `/mission pause` / `/mission resume` | Tạm dừng hoặc mở lại việc cấp phát Worker/Validator mới |
+| `/mission rescue` | Cứu hộ khi Mission bị treo hoặc kẹt trạng thái dừng chưa xác nhận |
+| `/mission gc --prune-kept` | Dọn rác các worktree cũ/mồ côi (`--prune-kept` xóa cả worktree từng giữ lại do chưa gộp) |
+| `/mission clear` | Xóa trạng thái Mission hiện tại và dọn các worktree tạm sạch |
+| `/mission clear --force` | Ép xóa Mission hiện tại kể cả khi cần hủy các tác vụ đang chạy hoặc đang dừng chưa xác nhận |
+
+## Cấu hình (`Plugins → Mission pilot → Configure`)
+
+Danh sách provider, model và mức suy luận được nạp trực tiếp từ `remote.session.modelCatalog()` và tự đồng bộ khi cập nhật adapter/model hoặc khôi phục kết nối:
+
+| Trường | Ý nghĩa |
+|---|---|
+| `lead` | Tùy chọn. Để trống để giữ nguyên model hiện tại của phiên; nếu chọn, `/mission <mục tiêu>` sẽ tự chuyển phiên Lead sang model này. |
+| `worker` | Tùy chọn. Model và mức suy luận cho dàn Worker song song (để trống sẽ kế thừa từ `lead`). |
+| `validator` | Tùy chọn. Model và mức suy luận cho Validator kiểm định độc lập (để trống sẽ kế thừa từ `lead`). |
+| `maxWorkers` | Trần số Worker chạy đồng thời (`1–8`, mặc định `2`). Lead tự động chọn từ `1` đến `maxWorkers` theo độ phức tạp từng Mission. |
+
+### Cấu hình Nâng cao (mục thu gọn)
+
+| Trường | Mặc định | Giới hạn / Hành vi |
+|---|---|---|
+| `workerTimeoutMs` | `1.200.000` (20 phút) | `60.000–7.200.000` ms, hoặc đặt `0` để tắt |
+| `validatorTimeoutMs` | `600.000` (10 phút) | `60.000–7.200.000` ms, hoặc đặt `0` để tắt |
+| `disposeGraceMs` | `15.000` (15 giây) | `5.000–120.000` ms thời gian dừng êm khi đóng/reload plugin |
+| `autoEnableTeams` | `true` | Tự động bật Agent Teams trên phiên Lead |
+| `stateTtlDays` | `14` | `0–365` ngày giữ tệp trạng thái Mission đã hoàn tất (`0` tắt tự dọn) |
+
+## Lưu trữ, Độ bền & Yêu cầu hệ thống
+
+- **Đường dẫn lưu trữ (`DSH_HOME`)**: Trạng thái Mission theo từng phiên được lưu tại `$DSH_HOME/storages/mission-pilot/sessions/` (mặc định `~/.dsh/storages/mission-pilot/sessions/`) và Git worktree tạm tại `$DSH_HOME/storages/mission-pilot/worktrees/`. Trạng thái Mission đang mở **được giữ nguyên qua HMR reload** khi bạn chỉnh cấu hình giữa chừng.
+- **Yêu cầu Git ≥ 2.36**: Các task dùng `mode: "worktree"` yêu cầu **Git ≥ 2.36** và thư mục là Git repository đã có ít nhất một commit `HEAD`. Các task phân tích/rà soát dùng `mode: "readonly"` không yêu cầu Git.
+- **Thực thi `git` phía Host**: Quá trình tạo, kiểm tra và dọn dẹp worktree chạy lệnh `git` trực tiếp trên tiến trình **DSH Host** (bên ngoài sandbox của subagent) với cơ chế kiểm tra ràng buộc đường dẫn nghiêm ngặt.

@@ -6,27 +6,448 @@ window.__ModuleLoader__.load({
 
     const ENTRY = 'local-dsh-mission-pilot'
     const ROW_KEY = '@local/dsh-mission-pilot#local-dsh-mission-pilot'
-    const ROLES = [
-      ['lead', 'Lead', 'Để trống để giữ nguyên model hiện tại của phiên chat. Nếu chọn, khi gõ /mission <mục tiêu> hệ thống sẽ tự chuyển phiên sang model này.'],
-      ['worker', 'Worker', 'Model dùng cho dàn worker chạy song song. Để trống sẽ kế thừa model của Lead.'],
-      ['validator', 'Validator', 'Model dùng cho validator kiểm định độc lập. Để trống sẽ kế thừa model của Lead.'],
-    ]
+    const NS = 'missionPilot'
+    const BOARD_TAB_ID = '@local/dsh-mission-pilot/board'
+    const BOARD_TAB_KIND = 'missionBoard'
+    const STYLE_ATTR = 'data-mission-pilot-styles'
+
+    const ROLES = ['lead', 'worker', 'validator']
+    const DEFAULTS = Object.freeze({
+      maxWorkers: 2,
+      workerTimeoutMs: 1_200_000,
+      validatorTimeoutMs: 600_000,
+      disposeGraceMs: 15_000,
+      autoEnableTeams: true,
+      stateTtlDays: 14,
+    })
+
+    const MIN_TIMEOUT_MS = 60_000
+    const MAX_TIMEOUT_MS = 7_200_000
+    const MIN_DISPOSE_GRACE_MS = 5_000
+    const MAX_DISPOSE_GRACE_MS = 120_000
+    const MAX_STATE_TTL_DAYS = 365
+
+    const DICT_EN = Object.freeze({
+      'summary': 'Configure Mission Pilot models and runtime settings',
+      'form.intro': 'Configure model routing for the three Mission roles in WebUI. If Lead differs from the active session model, Mission switches the session automatically on start. Leave Worker or Validator empty to inherit from Lead.',
+      'form.loading': 'Loading Mission configuration…',
+      'form.unavailable': 'Mission configuration is not available from the Host. Verify the Mission Pilot plugin is enabled in this profile.',
+      'form.empty': 'No configuration available to display.',
+      'form.footer': 'After saving, run /mission to view status, or /mission <objective> in WebUI chat to start.',
+      'catalog.loading': 'Loading model catalog from DSH…',
+      'catalog.error': 'Unable to load the model catalog.',
+      'catalog.errorWithCache': 'Unable to refresh the model catalog; showing last loaded providers.',
+      'catalog.partial': 'Loaded catalog; {count} provider(s) failed.',
+      'catalog.ready': 'Model catalog ready: {count} provider(s).',
+      'catalog.reload': 'Reload',
+      'role.lead.title': 'Lead',
+      'role.lead.hint': 'Leave empty to keep the current session model. When selected, /mission <objective> automatically switches the session to this model.',
+      'role.worker.title': 'Worker',
+      'role.worker.hint': 'Model used for parallel Workers. Leave empty to inherit the Lead model.',
+      'role.validator.title': 'Validator',
+      'role.validator.hint': 'Model used for the independent Validator gate. Leave empty to inherit the Lead model.',
+      'field.provider.label': 'Provider',
+      'field.provider.hint': 'Populated live from active DSH LLM adapters.',
+      'field.provider.inheritSession': '— Inherit active session model —',
+      'field.provider.inheritLead': '— Inherit Lead model —',
+      'field.provider.missing': '{id} (no longer in catalog)',
+      'field.model.label': 'Model',
+      'field.model.hint': 'Model owned by the selected provider.',
+      'field.model.placeholder': '— Select model —',
+      'field.model.missing': '{id} (no longer in catalog)',
+      'field.reasoning.label': 'Reasoning',
+      'field.reasoning.hintSupported': 'Reasoning effort levels supported by this model.',
+      'field.reasoning.hintUnsupported': 'This model does not advertise reasoning efforts; use default.',
+      'field.reasoning.hintReset': 'Stored effort "{effort}" is no longer supported; select default to clear it.',
+      'field.reasoning.defaultNamed': 'Default ({name})',
+      'field.reasoning.default': 'Model default',
+      'field.reasoning.missing': '{id} (no longer supported)',
+      'workers.title': 'Worker concurrency ceiling',
+      'workers.label': 'maxWorkers',
+      'workers.hint': 'Upper ceiling (1–8, default 2). Lead dynamically chooses 1..maxWorkers based on task complexity. Validator always runs independently.',
+      'advanced.toggle': 'Advanced',
+      'advanced.hint': 'Runtime timeouts, shutdown grace period, Agent Teams automation, and persisted state retention.',
+      'advanced.workerTimeoutMs.label': 'Worker timeout (ms)',
+      'advanced.workerTimeoutMs.hint': 'Per-Worker timeout in milliseconds (60,000–7,200,000; default 1,200,000 = 20m; 0 disables).',
+      'advanced.validatorTimeoutMs.label': 'Validator timeout (ms)',
+      'advanced.validatorTimeoutMs.hint': 'Per-Validator timeout in milliseconds (60,000–7,200,000; default 600,000 = 10m; 0 disables).',
+      'advanced.disposeGraceMs.label': 'Dispose grace (ms)',
+      'advanced.disposeGraceMs.hint': 'Grace period in milliseconds for stopping child activations on unload/reload (5,000–120,000; default 15,000).',
+      'advanced.autoEnableTeams.label': 'Auto-enable Agent Teams',
+      'advanced.autoEnableTeams.hint': 'Automatically enable Agent Teams on the Lead session when starting or dispatching (default enabled).',
+      'advanced.stateTtlDays.label': 'State retention (days)',
+      'advanced.stateTtlDays.hint': 'Days to retain completed Mission state files before automatic cleanup (0–365; default 14; 0 disables).',
+      'actions.save': 'Save configuration',
+      'actions.saveAnyway': 'Save without catalog check',
+      'actions.saving': 'Saving…',
+      'actions.reset': 'Reset',
+      'status.dirty': 'Unsaved changes',
+      'status.externalChanged': 'Configuration changed externally; saving will check for conflicts',
+      'status.synced': 'In sync',
+      'notice.saved': 'Mission configuration saved. Any open Mission state is preserved across reloads.',
+      'notice.conflict': 'Host rejected the update or configuration changed elsewhere. Showing the latest accepted values.',
+      'notice.catalogLoading': 'Wait for the model catalog to finish loading before saving.',
+      'notice.catalogErrorConfirm': 'Model catalog failed to load, so reasoning effort could not be verified. Click Reload to retry, or click Save again to proceed anyway.',
+      'error.routeIncomplete': 'Role {role}: select both provider and model, or leave the role empty.',
+      'error.maxWorkers': 'maxWorkers must be an integer from 1 to 8.',
+      'error.workerTimeoutMs': 'workerTimeoutMs must be 0 or an integer from 60,000 to 7,200,000.',
+      'error.validatorTimeoutMs': 'validatorTimeoutMs must be 0 or an integer from 60,000 to 7,200,000.',
+      'error.disposeGraceMs': 'disposeGraceMs must be an integer from 5,000 to 120,000.',
+      'error.autoEnableTeams': 'autoEnableTeams must be a boolean.',
+      'error.stateTtlDays': 'stateTtlDays must be an integer from 0 to 365.',
+      'error.unsupportedEffort': 'Role {role}: reasoning effort "{effort}" is not supported by {provider}/{model}. Reset Reasoning to default before saving.',
+      'phase.planning': 'Planning',
+      'phase.executing': 'Executing',
+      'phase.validating': 'Validating',
+      'phase.completed': 'Completed',
+      'phase.paused': 'Paused',
+      'phase.stopping': 'Stopping',
+      'dock.aria': 'Active Mission status',
+      'dock.tasks': '{done}/{total} tasks',
+      'dock.workers': '{running}/{max} workers',
+      'dock.validators': '{running} validator',
+      'dock.validation': 'Val {used}/{max}',
+      'dock.pause': 'Pause',
+      'dock.resume': 'Resume',
+      'dock.rescue': 'Rescue',
+      'dock.board': 'Board',
+      'board.title': 'Mission Board',
+      'board.tabTitle': 'Mission · {done}/{total}',
+      'board.empty': 'No Mission is active in this session. Run /mission <objective> to start.',
+      'board.objective': 'Objective',
+      'board.metrics': 'Progress',
+      'board.tasksHeading': 'Tasks ({count})',
+      'board.noTasks': 'Plan not yet approved — no tasks created.',
+      'board.validationHeading': 'Last Validator verdict',
+      'board.noValidation': 'No validation run yet.',
+      'board.keptWorktrees': '{count} kept worktree(s) with unmerged changes',
+      'board.stoppingWarning': 'Stopping unconfirmed child activation(s) — use Rescue if stuck.',
+      'board.headerLabel': 'Mission {done}/{total}',
+      'board.headerAria': 'Open Mission Board ({phase})',
+      'board.status': 'Status',
+      'badge.active': 'Mission active ({phase})',
+      'badge.paused': 'Mission paused ({phase})',
+      'cmd.searchPlaceholder': 'Filter Mission actions…',
+      'cmd.empty': 'No Mission actions available.',
+      'cmd.noResults': 'No matching Mission actions.',
+      'cmd.group.inspect': 'Inspect',
+      'cmd.group.control': 'Control',
+      'cmd.group.danger': 'Reset',
+      'cmd.status.label': 'Mission status',
+      'cmd.status.detail': 'Show live phase, tasks, workers, and validation rounds (/mission status)',
+      'cmd.models.label': 'Mission models',
+      'cmd.models.detail': 'Inspect Lead / Worker / Validator routes and preflight status (/mission models)',
+      'cmd.board.label': 'Mission board',
+      'cmd.board.detail': 'Open the Mission Board sidebar or show Agent Teams tasks (/mission board)',
+      'cmd.worktrees.label': 'Mission worktrees',
+      'cmd.worktrees.detail': 'Inspect managed Git worktrees and unmerged changes (/mission worktrees)',
+      'cmd.pause.label': 'Pause Mission',
+      'cmd.pause.detail': 'Pause dispatching new Workers or Validators (/mission pause)',
+      'cmd.resume.label': 'Resume Mission',
+      'cmd.resume.detail': 'Resume dispatching on a paused Mission (/mission resume)',
+      'cmd.rescue.label': 'Rescue Mission',
+      'cmd.rescue.detail': 'Recover from stuck or unconfirmed stopping state (/mission rescue)',
+      'cmd.clear.label': 'Clear Mission',
+      'cmd.clear.detail': 'Clear current Mission state and remove clean temporary worktrees (/mission clear)',
+      'cmd.clear.confirmTitle': 'Clear current Mission?',
+      'cmd.clear.confirmDesc': 'This deletes the persisted Mission state for this session and cleans up clean temporary worktrees (worktrees with unmerged changes are preserved).',
+      'cmd.clear.ack': 'I understand this clears the current Mission state',
+      'cmd.clear.cancel': 'Cancel',
+      'cmd.clear.confirm': 'Clear Mission',
+    })
+
+    const DICT_VI = Object.freeze({
+      'summary': 'Cấu hình model và tham số vận hành cho Mission Pilot',
+      'form.intro': 'Cấu hình model cho 3 vai trò của Mission trên WebUI. Nếu chọn Lead khác phiên hiện tại, Mission sẽ tự chuyển phiên sang model đó khi bắt đầu. Để trống Worker hoặc Validator sẽ kế thừa từ Lead.',
+      'form.loading': 'Đang đọc cấu hình Mission…',
+      'form.unavailable': 'Cấu hình Mission chưa được Host cung cấp. Kiểm tra plugin Mission Pilot đang bật trong hồ sơ này.',
+      'form.empty': 'Chưa có cấu hình để hiển thị.',
+      'form.footer': 'Sau khi lưu, gõ /mission để xem trạng thái, hoặc /mission <mục tiêu> trên khung chat WebUI để bắt đầu.',
+      'catalog.loading': 'Đang tải danh sách model từ DSH…',
+      'catalog.error': 'Không tải được danh sách model.',
+      'catalog.errorWithCache': 'Không làm mới được danh sách model; đang hiển thị danh sách đã tải trước đó.',
+      'catalog.partial': 'Đã tải danh sách; {count} provider lỗi.',
+      'catalog.ready': 'Danh sách model đang có: {count} provider.',
+      'catalog.reload': 'Tải lại',
+      'role.lead.title': 'Lead',
+      'role.lead.hint': 'Để trống để giữ nguyên model hiện tại của phiên chat. Nếu chọn, khi gõ /mission <mục tiêu> hệ thống sẽ tự chuyển phiên sang model này.',
+      'role.worker.title': 'Worker',
+      'role.worker.hint': 'Model dùng cho dàn worker chạy song song. Để trống sẽ kế thừa model của Lead.',
+      'role.validator.title': 'Validator',
+      'role.validator.hint': 'Model dùng cho validator kiểm định độc lập. Để trống sẽ kế thừa model của Lead.',
+      'field.provider.label': 'Provider',
+      'field.provider.hint': 'Danh sách lấy trực tiếp từ các adapter đang hoạt động trong DSH.',
+      'field.provider.inheritSession': '— Kế thừa model của phiên —',
+      'field.provider.inheritLead': '— Kế thừa model của Lead —',
+      'field.provider.missing': '{id} (không còn trong danh sách)',
+      'field.model.label': 'Model',
+      'field.model.hint': 'Model thuộc provider đã chọn.',
+      'field.model.placeholder': '— Chọn model —',
+      'field.model.missing': '{id} (không còn trong danh sách)',
+      'field.reasoning.label': 'Reasoning',
+      'field.reasoning.hintSupported': 'Mức suy luận model này hỗ trợ.',
+      'field.reasoning.hintUnsupported': 'Model này không khai báo mức suy luận; để mặc định.',
+      'field.reasoning.hintReset': 'Mức "{effort}" đã lưu không còn được hỗ trợ; hãy chọn mặc định để xóa.',
+      'field.reasoning.defaultNamed': 'Mặc định ({name})',
+      'field.reasoning.default': 'Mặc định của model',
+      'field.reasoning.missing': '{id} (không còn hỗ trợ)',
+      'workers.title': 'Trần số worker đồng thời',
+      'workers.label': 'maxWorkers',
+      'workers.hint': 'Giới hạn trần (1–8, mặc định 2). Lead tự động chọn từ 1 đến maxWorkers tùy độ phức tạp của tác vụ. Validator luôn chạy độc lập.',
+      'advanced.toggle': 'Nâng cao',
+      'advanced.hint': 'Thời gian chờ tối đa, thời gian dừng êm, tự động bật Agent Teams và thời hạn lưu trạng thái.',
+      'advanced.workerTimeoutMs.label': 'Timeout Worker (ms)',
+      'advanced.workerTimeoutMs.hint': 'Thời gian chờ tối đa mỗi lượt Worker (60.000–7.200.000 ms; mặc định 1.200.000 = 20 phút; 0 để tắt).',
+      'advanced.validatorTimeoutMs.label': 'Timeout Validator (ms)',
+      'advanced.validatorTimeoutMs.hint': 'Thời gian chờ tối đa mỗi lượt Validator (60.000–7.200.000 ms; mặc định 600.000 = 10 phút; 0 để tắt).',
+      'advanced.disposeGraceMs.label': 'Thời gian dừng êm (ms)',
+      'advanced.disposeGraceMs.hint': 'Thời gian chờ tối đa để dừng các subagent khi đóng/reload plugin (5.000–120.000 ms; mặc định 15.000).',
+      'advanced.autoEnableTeams.label': 'Tự bật Agent Teams',
+      'advanced.autoEnableTeams.hint': 'Tự động bật Agent Teams trên phiên Lead khi khởi chạy hoặc cấp việc (mặc định bật).',
+      'advanced.stateTtlDays.label': 'Lưu trạng thái (ngày)',
+      'advanced.stateTtlDays.hint': 'Số ngày giữ tệp trạng thái Mission đã hoàn thành trước khi tự dọn (0–365; mặc định 14; 0 để tắt).',
+      'actions.save': 'Lưu cấu hình',
+      'actions.saveAnyway': 'Lưu bỏ qua kiểm tra catalog',
+      'actions.saving': 'Đang lưu…',
+      'actions.reset': 'Hoàn tác',
+      'status.dirty': 'Có thay đổi chưa lưu',
+      'status.externalChanged': 'Cấu hình đã thay đổi ở nơi khác; khi lưu sẽ kiểm tra xung đột',
+      'status.synced': 'Đã đồng bộ',
+      'notice.saved': 'Đã lưu cấu hình Mission. Trạng thái Mission đang mở vẫn được giữ nguyên qua reload.',
+      'notice.conflict': 'Host từ chối hoặc cấu hình đã bị thay đổi ở nơi khác. Đang hiển thị giá trị Host chấp nhận.',
+      'notice.catalogLoading': 'Vui lòng chờ tải xong danh sách model trước khi lưu.',
+      'notice.catalogErrorConfirm': 'Không tải được danh sách model nên chưa kiểm tra được mức suy luận. Bấm Tải lại để thử lại, hoặc bấm Lưu lần nữa để lưu không kiểm tra.',
+      'error.routeIncomplete': 'Vai trò {role}: hãy chọn cả provider và model, hoặc để trống toàn bộ.',
+      'error.maxWorkers': 'maxWorkers phải là số nguyên từ 1 đến 8.',
+      'error.workerTimeoutMs': 'workerTimeoutMs phải là 0 hoặc số nguyên từ 60.000 đến 7.200.000.',
+      'error.validatorTimeoutMs': 'validatorTimeoutMs phải là 0 hoặc số nguyên từ 60.000 đến 7.200.000.',
+      'error.disposeGraceMs': 'disposeGraceMs phải là số nguyên từ 5.000 đến 120.000.',
+      'error.autoEnableTeams': 'autoEnableTeams phải là kiểu boolean.',
+      'error.stateTtlDays': 'stateTtlDays phải là số nguyên từ 0 đến 365.',
+      'error.unsupportedEffort': 'Vai trò {role}: mức suy luận "{effort}" không được model {provider}/{model} hỗ trợ. Hãy đặt lại Reasoning về mặc định trước khi lưu.',
+      'phase.planning': 'Lập kế hoạch',
+      'phase.executing': 'Đang thực thi',
+      'phase.validating': 'Đang kiểm định',
+      'phase.completed': 'Hoàn tất',
+      'phase.paused': 'Tạm dừng',
+      'phase.stopping': 'Đang dừng',
+      'dock.aria': 'Trạng thái Mission đang mở',
+      'dock.tasks': '{done}/{total} task',
+      'dock.workers': '{running}/{max} worker',
+      'dock.validators': '{running} validator',
+      'dock.validation': 'KĐ {used}/{max}',
+      'dock.pause': 'Tạm dừng',
+      'dock.resume': 'Tiếp tục',
+      'dock.rescue': 'Cứu hộ',
+      'dock.board': 'Bảng',
+      'board.title': 'Bảng Mission',
+      'board.tabTitle': 'Mission · {done}/{total}',
+      'board.empty': 'Chưa có Mission đang mở trên phiên này. Gõ /mission <mục tiêu> để bắt đầu.',
+      'board.objective': 'Mục tiêu',
+      'board.metrics': 'Tiến độ',
+      'board.tasksHeading': 'Danh sách Task ({count})',
+      'board.noTasks': 'Chưa duyệt kế hoạch — chưa tạo task nào.',
+      'board.validationHeading': 'Kết luận Validator gần nhất',
+      'board.noValidation': 'Chưa chạy vòng kiểm định nào.',
+      'board.keptWorktrees': 'Đang giữ {count} worktree còn thay đổi chưa gộp',
+      'board.stoppingWarning': 'Có subagent đang dừng chưa xác nhận — dùng Cứu hộ nếu bị treo.',
+      'board.headerLabel': 'Mission {done}/{total}',
+      'board.headerAria': 'Mở Bảng Mission ({phase})',
+      'board.status': 'Trạng thái',
+      'badge.active': 'Mission đang chạy ({phase})',
+      'badge.paused': 'Mission đang tạm dừng ({phase})',
+      'cmd.searchPlaceholder': 'Lọc thao tác Mission…',
+      'cmd.empty': 'Không có thao tác Mission khả dụng.',
+      'cmd.noResults': 'Không tìm thấy thao tác phù hợp.',
+      'cmd.group.inspect': 'Kiểm tra',
+      'cmd.group.control': 'Điều khiển',
+      'cmd.group.danger': 'Đặt lại',
+      'cmd.status.label': 'Trạng thái Mission',
+      'cmd.status.detail': 'Xem giai đoạn, tiến độ task, worker và số vòng kiểm định (/mission status)',
+      'cmd.models.label': 'Cấu hình model Mission',
+      'cmd.models.detail': 'Kiểm tra route Lead / Worker / Validator và preflight (/mission models)',
+      'cmd.board.label': 'Bảng Mission',
+      'cmd.board.detail': 'Mở bảng Mission ở thanh bên hoặc xem Shared Tasks (/mission board)',
+      'cmd.worktrees.label': 'Worktree Mission',
+      'cmd.worktrees.detail': 'Kiểm tra các Git worktree tạm và thay đổi chưa gộp (/mission worktrees)',
+      'cmd.pause.label': 'Tạm dừng Mission',
+      'cmd.pause.detail': 'Tạm dừng cấp phát Worker hoặc Validator mới (/mission pause)',
+      'cmd.resume.label': 'Tiếp tục Mission',
+      'cmd.resume.detail': 'Mở lại cổng điều phối cho Mission đang tạm dừng (/mission resume)',
+      'cmd.rescue.label': 'Cứu hộ Mission',
+      'cmd.rescue.detail': 'Khôi phục khi Mission bị kẹt hoặc dừng chưa xác nhận (/mission rescue)',
+      'cmd.clear.label': 'Xóa Mission',
+      'cmd.clear.detail': 'Xóa trạng thái Mission hiện tại và dọn worktree tạm sạch (/mission clear)',
+      'cmd.clear.confirmTitle': 'Xóa Mission hiện tại?',
+      'cmd.clear.confirmDesc': 'Thao tác này xóa trạng thái Mission đã lưu của phiên và dọn các worktree tạm sạch (worktree còn thay đổi chưa gộp vẫn được giữ lại).',
+      'cmd.clear.ack': 'Tôi hiểu thao tác này sẽ xóa trạng thái Mission hiện tại',
+      'cmd.clear.cancel': 'Hủy',
+      'cmd.clear.confirm': 'Xóa Mission',
+    })
+
+    const DICTS = Object.freeze({ en: DICT_EN, vi: DICT_VI })
+
+    function interpolate(template, params) {
+      if (!params) return template
+      return String(template).replace(/\{(\w+)\}/g, (match, name) =>
+        Object.prototype.hasOwnProperty.call(params, name) ? String(params[name]) : match)
+    }
+
+    function normalizeLocaleId(raw) {
+      const tag = String(raw || 'en').toLowerCase()
+      return tag === 'vi' || tag.startsWith('vi-') ? 'vi' : 'en'
+    }
+
+    function createLocalTranslator(localeId) {
+      const dict = DICTS[normalizeLocaleId(localeId)] || DICT_EN
+      return (key, params) => interpolate(dict[key] ?? DICT_EN[key] ?? key, params)
+    }
+
+    function activeLocaleOf(ctx) {
+      const locale = ctx?.locale ?? ctx?.get?.('locale')
+      const snap = typeof locale?.getSnapshot === 'function'
+        ? locale.getSnapshot()
+        : typeof locale?.getLocale === 'function'
+          ? locale.getLocale()
+          : null
+      return snap?.active || 'en'
+    }
+
+    function translateFor(ctx, key, params) {
+      const locale = ctx?.locale ?? ctx?.get?.('locale')
+      if (typeof locale?.bind === 'function') {
+        try {
+          const bound = locale.bind(NS)
+          const value = bound(key, params)
+          if (value !== key || !(key in DICT_EN)) return value
+        } catch { /* fall back to local dictionary */ }
+      }
+      return createLocalTranslator(activeLocaleOf(ctx))(key, params)
+    }
+
+    const NOOP_STORE = Object.freeze({
+      subscribe: () => () => {},
+      getSnapshot: () => undefined,
+    })
+
+    function useMissionT(ctx, propT) {
+      const locale = ctx?.locale ?? ctx?.get?.('locale')
+      const subscribe = React.useCallback(
+        listener => (typeof locale?.subscribe === 'function' ? locale.subscribe(listener) : () => {}),
+        [locale],
+      )
+      const getSnapshot = React.useCallback(() => {
+        if (typeof locale?.getSnapshot === 'function') return locale.getSnapshot()
+        if (typeof locale?.getLocale === 'function') return locale.getLocale()
+        return null
+      }, [locale])
+      const snapshot = React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+      const active = snapshot?.active || 'en'
+      return React.useCallback((key, params) => {
+        if (typeof propT === 'function') {
+          const value = propT(key, params)
+          if (value !== key || !(key in DICT_EN)) return value
+        }
+        if (typeof locale?.bind === 'function') {
+          try {
+            const value = locale.bind(NS)(key, params)
+            if (value !== key || !(key in DICT_EN)) return value
+          } catch { /* fall back to local dictionary */ }
+        }
+        return createLocalTranslator(active)(key, params)
+      }, [propT, locale, active])
+    }
+
+    function useMissionProjection({ useProjection, missionFace, sessions, sessionId }) {
+      const fromHook = typeof useProjection === 'function' ? useProjection('mission') : undefined
+      const resolvedFace = missionFace
+        ?? (sessionId && typeof sessions?.binding === 'function'
+          ? sessions.binding(sessionId)?.session?.projections?.faceOf?.('mission')
+          : null)
+      const store = resolvedFace && typeof resolvedFace.subscribe === 'function' && typeof resolvedFace.getSnapshot === 'function'
+        ? resolvedFace
+        : NOOP_STORE
+      const fromFace = React.useSyncExternalStore(
+        React.useCallback(cb => store.subscribe(cb), [store]),
+        React.useCallback(() => store.getSnapshot(), [store]),
+        React.useCallback(() => store.getSnapshot(), [store]),
+      )
+      return fromHook !== undefined ? fromHook : fromFace
+    }
+
+    const FOCUS_CSS = [
+      '.mp-control:focus-visible {',
+      '  outline: 2px solid var(--dsw-alias-state-business-primary);',
+      '  outline-offset: 2px;',
+      '}',
+      '.mp-sr-only {',
+      '  position: absolute;',
+      '  width: 1px;',
+      '  height: 1px;',
+      '  padding: 0;',
+      '  margin: -1px;',
+      '  overflow: hidden;',
+      '  clip: rect(0, 0, 0, 0);',
+      '  white-space: nowrap;',
+      '  border: 0;',
+      '}',
+    ].join('\n')
+
+    function injectStyles() {
+      if (typeof document === 'undefined' || !document?.head || typeof document.createElement !== 'function') {
+        return () => {}
+      }
+      const existing = typeof document.head.querySelector === 'function'
+        ? document.head.querySelector(`style[${STYLE_ATTR}]`)
+        : null
+      if (existing) return () => {}
+      const style = document.createElement('style')
+      style.setAttribute(STYLE_ATTR, '1')
+      style.textContent = FOCUS_CSS
+      document.head.appendChild(style)
+      return () => {
+        try {
+          if (typeof style.remove === 'function') style.remove()
+          else if (style.parentNode && typeof style.parentNode.removeChild === 'function') {
+            style.parentNode.removeChild(style)
+          }
+        } catch { /* late unload */ }
+      }
+    }
 
     const S = {
       wrap: { display: 'flex', flexDirection: 'column', gap: '18px', maxWidth: '760px', color: 'var(--dsw-alias-label-primary)' },
       note: { color: 'var(--dsw-alias-label-secondary)', fontSize: '12px', lineHeight: '18px', margin: 0 },
       section: { display: 'flex', flexDirection: 'column', gap: '8px', padding: '14px', border: '1px solid var(--dsw-alias-border-l1)', borderRadius: '10px', background: 'var(--dsw-alias-bg-layer-1)' },
-      title: { fontSize: '13px', fontWeight: 600, margin: 0 },
-      grid: { display: 'grid', gridTemplateColumns: '120px minmax(0, 1fr)', gap: '8px', alignItems: 'center' },
+      title: { fontSize: '13px', fontWeight: 600, margin: 0, color: 'var(--dsw-alias-label-primary)' },
+      grid: { display: 'grid', gridTemplateColumns: '140px minmax(0, 1fr)', gap: '8px', alignItems: 'center' },
       label: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' },
       select: { width: '100%', boxSizing: 'border-box', padding: '6px 8px', fontSize: '12px', color: 'var(--dsw-alias-label-primary)', background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: '6px' },
+      input: { width: '100%', boxSizing: 'border-box', padding: '6px 8px', fontSize: '12px', color: 'var(--dsw-alias-label-primary)', background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: '6px' },
+      checkboxRow: { display: 'flex', alignItems: 'center', gap: '8px' },
       actions: { display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' },
       button: { padding: '6px 14px', fontSize: '12px', borderRadius: '6px', border: '1px solid var(--dsw-alias-border-l2)', background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-primary)', cursor: 'pointer' },
-      buttonPrimary: { background: 'var(--dsw-alias-state-business-primary)', color: 'var(--dsw-alias-label-on-accent)', borderColor: 'transparent' },
+      buttonPrimary: { background: 'var(--dsw-alias-state-business-primary)', color: 'var(--dsw-alias-label-primary-foreground)', borderColor: 'transparent' },
+      buttonCompact: { padding: '3px 8px', fontSize: '11px', borderRadius: '5px', border: '1px solid var(--dsw-alias-border-l2)', background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-primary)', cursor: 'pointer' },
+      disclosure: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%', padding: '4px 0', background: 'transparent', border: 'none', color: 'var(--dsw-alias-label-primary)', fontSize: '13px', fontWeight: 600, cursor: 'pointer', textAlign: 'left' },
       error: { color: 'var(--dsw-alias-state-error-primary)', fontSize: '12px', margin: 0 },
       ok: { color: 'var(--dsw-alias-state-success-primary)', fontSize: '12px', margin: 0 },
-      warn: { color: 'var(--dsw-alias-state-warning-primary)', fontSize: '12px', margin: 0 },
+      warnNotice: { color: 'var(--dsw-alias-state-warn-label)', background: 'var(--dsw-alias-state-warn-tertiary)', padding: '8px 10px', borderRadius: '6px', fontSize: '12px', margin: 0 },
       row: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' },
+      dock: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', padding: '6px 10px', borderRadius: '8px', border: '1px solid var(--dsw-alias-border-l2)', background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-primary)', fontSize: '12px' },
+      dockLeft: { display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: '1 1 auto', flexWrap: 'wrap' },
+      dockTitle: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '280px', fontWeight: 500, color: 'var(--dsw-alias-label-primary)' },
+      pill: { display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '2px 7px', borderRadius: '999px', fontSize: '11px', fontWeight: 500, background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-secondary)', border: '1px solid var(--dsw-alias-border-l1)' },
+      pillActive: { background: 'var(--dsw-alias-state-business-tertiary)', color: 'var(--dsw-alias-state-business-primary)', borderColor: 'transparent' },
+      pillSuccess: { background: 'var(--dsw-alias-state-success-tertiary)', color: 'var(--dsw-alias-state-success-primary)', borderColor: 'transparent' },
+      pillWarn: { background: 'var(--dsw-alias-state-warn-tertiary)', color: 'var(--dsw-alias-state-warn-label)', borderColor: 'transparent' },
+      pillError: { background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-state-error-primary)', borderColor: 'var(--dsw-alias-state-error-primary)' },
+      boardWrap: { display: 'flex', flexDirection: 'column', gap: '12px', padding: '14px', color: 'var(--dsw-alias-label-primary)', fontSize: '12px' },
+      taskList: { listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: '8px' },
+      taskCard: { display: 'flex', flexDirection: 'column', gap: '4px', padding: '10px', borderRadius: '8px', border: '1px solid var(--dsw-alias-border-l1)', background: 'var(--dsw-alias-bg-layer-2)' },
+      headerBtn: { display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '3px 8px', borderRadius: '6px', border: '1px solid var(--dsw-alias-border-l2)', background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-primary)', fontSize: '12px', cursor: 'pointer' },
+      dot: { display: 'inline-block', width: '7px', height: '7px', borderRadius: '50%', flexShrink: 0 },
+      sessionMark: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: '16px', height: '16px' },
     }
 
     function readRoute(value, role) {
@@ -38,12 +459,33 @@ window.__ModuleLoader__.load({
       return { provider: field('provider'), model: field('model'), reasoningEffort: field('reasoningEffort') }
     }
 
+    function readInt(value, key, fallback) {
+      const raw = value && typeof value === 'object' ? value[key] : undefined
+      return Number.isSafeInteger(raw) ? raw : fallback
+    }
+
+    function readBool(value, key, fallback) {
+      const raw = value && typeof value === 'object' ? value[key] : undefined
+      return typeof raw === 'boolean' ? raw : fallback
+    }
+
     function toDraft(value) {
       const draft = {}
-      for (const [role] of ROLES) draft[role] = readRoute(value, role)
-      const max = value && Number.isSafeInteger(value.maxWorkers) ? value.maxWorkers : 2
-      draft.maxWorkers = String(max)
+      for (const role of ROLES) draft[role] = readRoute(value, role)
+      draft.maxWorkers = String(readInt(value, 'maxWorkers', DEFAULTS.maxWorkers))
+      draft.workerTimeoutMs = String(readInt(value, 'workerTimeoutMs', DEFAULTS.workerTimeoutMs))
+      draft.validatorTimeoutMs = String(readInt(value, 'validatorTimeoutMs', DEFAULTS.validatorTimeoutMs))
+      draft.disposeGraceMs = String(readInt(value, 'disposeGraceMs', DEFAULTS.disposeGraceMs))
+      draft.autoEnableTeams = readBool(value, 'autoEnableTeams', DEFAULTS.autoEnableTeams)
+      draft.stateTtlDays = String(readInt(value, 'stateTtlDays', DEFAULTS.stateTtlDays))
       return draft
+    }
+
+    function sameRouteDraft(left, right) {
+      return Boolean(left && right)
+        && left.provider === right.provider
+        && left.model === right.model
+        && left.reasoningEffort === right.reasoningEffort
     }
 
     function sameDraft(left, right) {
@@ -51,11 +493,11 @@ window.__ModuleLoader__.load({
     }
 
     function groupOf(groups, provider) {
-      return groups.find(group => group.id === provider)
+      return Array.isArray(groups) ? groups.find(group => group.id === provider) : undefined
     }
 
     function modelOf(group, model) {
-      return group?.models.find(entry => entry.id === model)
+      return group?.models?.find(entry => entry.id === model)
     }
 
     function effortLabel(reasoning, id) {
@@ -63,158 +505,406 @@ window.__ModuleLoader__.load({
       return effort ? effort.name : id
     }
 
-    /** Build one atomic settings mutation from the staged values. */
-    function operations(draft) {
+    function parseStrictInt(raw) {
+      if (typeof raw === 'number') return Number.isSafeInteger(raw) ? raw : NaN
+      const text = String(raw ?? '').trim()
+      if (!/^\d+$/.test(text)) return NaN
+      const num = Number(text)
+      return Number.isSafeInteger(num) ? num : NaN
+    }
+
+    /** Validate reasoningEffort values against live model catalog when catalog is ready. */
+    function validateDraftEfforts(draft, groups, t = createLocalTranslator('en')) {
+      for (const role of ROLES) {
+        const route = draft?.[role]
+        if (!route) continue
+        const provider = String(route.provider ?? '').trim()
+        const modelId = String(route.model ?? '').trim()
+        const effort = String(route.reasoningEffort ?? '').trim()
+        if (!effort) continue
+        const group = groupOf(groups, provider)
+        const model = modelOf(group, modelId)
+        const efforts = model?.reasoning?.efforts ?? []
+        if (!model || !efforts.some(entry => entry.id === effort)) {
+          return t('error.unsupportedEffort', { role, effort, provider, model: modelId })
+        }
+      }
+      return null
+    }
+
+    /**
+     * Build one atomic settings mutation from staged values.
+     * When `baseDraft` is supplied, only changed roles/fields are emitted.
+     */
+    function operations(draft, baseDraft = null, t = createLocalTranslator('en')) {
       const ops = []
-      for (const [role] of ROLES) {
-        const route = draft[role]
-        const provider = route.provider.trim()
-        const model = route.model.trim()
-        const effort = route.reasoningEffort.trim()
+      for (const role of ROLES) {
+        const route = draft[role] ?? { provider: '', model: '', reasoningEffort: '' }
+        const provider = String(route.provider ?? '').trim()
+        const model = String(route.model ?? '').trim()
+        const effort = String(route.reasoningEffort ?? '').trim()
+        if ((provider || model || effort) && (!provider || !model)) {
+          throw new Error(t('error.routeIncomplete', { role }))
+        }
+        if (baseDraft && sameRouteDraft(route, baseDraft[role])) continue
         if (!provider && !model && !effort) {
           ops.push({ op: 'unset', path: [role] })
           continue
         }
-        if (!provider || !model) throw new Error(`Vai trò ${role}: hãy chọn cả provider và model, hoặc để trống toàn bộ.`)
         ops.push({ op: 'set', path: [role, 'provider'], value: provider })
         ops.push({ op: 'set', path: [role, 'model'], value: model })
         ops.push(effort
           ? { op: 'set', path: [role, 'reasoningEffort'], value: effort }
           : { op: 'unset', path: [role, 'reasoningEffort'] })
       }
-      const max = Number(draft.maxWorkers)
-      if (!Number.isSafeInteger(max) || max < 1 || max > 8) throw new Error('maxWorkers phải là số nguyên từ 1 đến 8.')
-      ops.push({ op: 'set', path: ['maxWorkers'], value: max })
+
+      const maxWorkers = parseStrictInt(draft.maxWorkers)
+      if (!Number.isSafeInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > 8) {
+        throw new Error(t('error.maxWorkers'))
+      }
+      if (!baseDraft || String(draft.maxWorkers) !== String(baseDraft.maxWorkers)) {
+        ops.push({ op: 'set', path: ['maxWorkers'], value: maxWorkers })
+      }
+
+      const workerTimeoutMs = draft.workerTimeoutMs === undefined
+        ? DEFAULTS.workerTimeoutMs
+        : parseStrictInt(draft.workerTimeoutMs)
+      if (!Number.isSafeInteger(workerTimeoutMs)
+        || (workerTimeoutMs !== 0 && (workerTimeoutMs < MIN_TIMEOUT_MS || workerTimeoutMs > MAX_TIMEOUT_MS))) {
+        throw new Error(t('error.workerTimeoutMs'))
+      }
+      if (baseDraft ? String(draft.workerTimeoutMs) !== String(baseDraft.workerTimeoutMs) : workerTimeoutMs !== DEFAULTS.workerTimeoutMs) {
+        ops.push({ op: 'set', path: ['workerTimeoutMs'], value: workerTimeoutMs })
+      }
+
+      const validatorTimeoutMs = draft.validatorTimeoutMs === undefined
+        ? DEFAULTS.validatorTimeoutMs
+        : parseStrictInt(draft.validatorTimeoutMs)
+      if (!Number.isSafeInteger(validatorTimeoutMs)
+        || (validatorTimeoutMs !== 0 && (validatorTimeoutMs < MIN_TIMEOUT_MS || validatorTimeoutMs > MAX_TIMEOUT_MS))) {
+        throw new Error(t('error.validatorTimeoutMs'))
+      }
+      if (baseDraft ? String(draft.validatorTimeoutMs) !== String(baseDraft.validatorTimeoutMs) : validatorTimeoutMs !== DEFAULTS.validatorTimeoutMs) {
+        ops.push({ op: 'set', path: ['validatorTimeoutMs'], value: validatorTimeoutMs })
+      }
+
+      const disposeGraceMs = draft.disposeGraceMs === undefined
+        ? DEFAULTS.disposeGraceMs
+        : parseStrictInt(draft.disposeGraceMs)
+      if (!Number.isSafeInteger(disposeGraceMs)
+        || disposeGraceMs < MIN_DISPOSE_GRACE_MS || disposeGraceMs > MAX_DISPOSE_GRACE_MS) {
+        throw new Error(t('error.disposeGraceMs'))
+      }
+      if (baseDraft ? String(draft.disposeGraceMs) !== String(baseDraft.disposeGraceMs) : disposeGraceMs !== DEFAULTS.disposeGraceMs) {
+        ops.push({ op: 'set', path: ['disposeGraceMs'], value: disposeGraceMs })
+      }
+
+      const autoEnableTeams = draft.autoEnableTeams === undefined ? DEFAULTS.autoEnableTeams : draft.autoEnableTeams
+      if (typeof autoEnableTeams !== 'boolean') {
+        throw new Error(t('error.autoEnableTeams'))
+      }
+      if (baseDraft ? autoEnableTeams !== baseDraft.autoEnableTeams : autoEnableTeams !== DEFAULTS.autoEnableTeams) {
+        ops.push({ op: 'set', path: ['autoEnableTeams'], value: autoEnableTeams })
+      }
+
+      const stateTtlDays = draft.stateTtlDays === undefined
+        ? DEFAULTS.stateTtlDays
+        : parseStrictInt(draft.stateTtlDays)
+      if (!Number.isSafeInteger(stateTtlDays) || stateTtlDays < 0 || stateTtlDays > MAX_STATE_TTL_DAYS) {
+        throw new Error(t('error.stateTtlDays'))
+      }
+      if (baseDraft ? String(draft.stateTtlDays) !== String(baseDraft.stateTtlDays) : stateTtlDays !== DEFAULTS.stateTtlDays) {
+        ops.push({ op: 'set', path: ['stateTtlDays'], value: stateTtlDays })
+      }
+
       return ops
     }
 
     function useCatalog(ctx) {
       const [catalog, setCatalog] = React.useState({ status: 'loading', groups: [], failures: [] })
+      const reqIdRef = React.useRef(0)
+      const mountedRef = React.useRef(true)
+
+      React.useEffect(() => {
+        mountedRef.current = true
+        return () => { mountedRef.current = false }
+      }, [])
+
       const load = React.useCallback(async () => {
+        const reqId = ++reqIdRef.current
         setCatalog(current => ({ ...current, status: 'loading' }))
         try {
           const response = await ctx.remote.session.modelCatalog()
+          if (!mountedRef.current || reqIdRef.current !== reqId) return
           if (response?.ok) {
             setCatalog({
               status: 'ready',
-              groups: response.value.groups ?? [],
-              failures: response.value.failures ?? [],
+              groups: response.value?.groups ?? [],
+              failures: response.value?.failures ?? [],
             })
           } else {
-            setCatalog({ status: 'error', groups: [], failures: [] })
+            setCatalog(current => ({
+              status: 'error',
+              groups: current.groups,
+              failures: current.failures,
+            }))
           }
         } catch {
-          setCatalog({ status: 'error', groups: [], failures: [] })
+          if (!mountedRef.current || reqIdRef.current !== reqId) return
+          setCatalog(current => ({
+            status: 'error',
+            groups: current.groups,
+            failures: current.failures,
+          }))
         }
       }, [ctx])
-      React.useEffect(() => { load() }, [load])
+
+      React.useEffect(() => { void load() }, [load])
+
       React.useEffect(() => {
         const disposers = []
-        for (const event of ['llm/adapters-updated', 'settings/document-updated', 'connection/reset']) {
-          if (typeof ctx.remote?.$on === 'function') disposers.push(ctx.remote.$on(event, load))
+        if (typeof ctx.remote?.$on === 'function') {
+          for (const event of ['llm/adapters-updated', 'llm/models-updated', 'settings/document-updated']) {
+            disposers.push(ctx.remote.$on(event, load))
+          }
+        }
+        if (typeof ctx.on === 'function') {
+          disposers.push(ctx.on('connection/reset', load))
         }
         return () => disposers.forEach(dispose => { try { dispose?.() } catch { /* late unload */ } })
       }, [ctx, load])
+
       return { ...catalog, reload: load }
     }
 
-    function Choice({ label, hint, value, disabled, onChange, children }) {
-      return h('label', { style: S.grid },
-        h('span', { style: S.label }, label),
-        h('select', { style: S.select, value, disabled, onChange: event => onChange(event.target.value) }, children),
-        h('span'),
-        hint ? h('span', { style: { ...S.note, gridColumn: '2' } }, hint) : null)
+    function Choice({ id, label, hint, value, disabled, onChange, children }) {
+      const hintId = hint ? `${id}-hint` : undefined
+      return h('div', { style: S.grid },
+        h('label', { htmlFor: id, style: S.label }, label),
+        h('select', {
+          id,
+          className: 'mp-control',
+          style: S.select,
+          value,
+          disabled,
+          'aria-describedby': hintId,
+          onChange: event => onChange(event.target.value),
+        }, children),
+        hint ? h('span', { id: hintId, style: { ...S.note, gridColumn: '2' } }, hint) : null)
     }
 
-    function RoleSection({ role, title, hint, draft, catalog, disabled, onProvider, onModel, onEffort }) {
+    function NumberField({ id, label, hint, value, min, max, step, disabled, onChange }) {
+      const hintId = hint ? `${id}-hint` : undefined
+      return h('div', { style: S.grid },
+        h('label', { htmlFor: id, style: S.label }, label),
+        h('input', {
+          id,
+          type: 'number',
+          inputMode: 'numeric',
+          className: 'mp-control',
+          style: S.input,
+          value,
+          min,
+          max,
+          step,
+          disabled,
+          'aria-describedby': hintId,
+          onChange: event => onChange(event.target.value),
+        }),
+        hint ? h('span', { id: hintId, style: { ...S.note, gridColumn: '2' } }, hint) : null)
+    }
+
+    function CheckboxField({ id, label, hint, checked, disabled, onChange }) {
+      const hintId = hint ? `${id}-hint` : undefined
+      return h('div', { style: S.grid },
+        h('label', { htmlFor: id, style: S.label }, label),
+        h('div', { style: S.checkboxRow },
+          h('input', {
+            id,
+            type: 'checkbox',
+            className: 'mp-control',
+            checked: Boolean(checked),
+            disabled,
+            'aria-describedby': hintId,
+            onChange: event => onChange(Boolean(event.target.checked)),
+          })),
+        hint ? h('span', { id: hintId, style: { ...S.note, gridColumn: '2' } }, hint) : null)
+    }
+
+    function RoleSection({ role, draft, catalog, disabled, onProvider, onModel, onEffort, t }) {
       const route = draft[role]
       const group = groupOf(catalog.groups, route.provider)
       const model = modelOf(group, route.model)
       const reasoning = model?.reasoning
       const efforts = reasoning?.efforts ?? []
-      const providers = [...catalog.groups]
+      const providers = [...(catalog.groups ?? [])]
       const storedProviderMissing = route.provider !== '' && !group
       const storedModelMissing = route.model !== '' && !model
+      const effortMissing = route.reasoningEffort !== '' && !efforts.some(effort => effort.id === route.reasoningEffort)
+      const reasoningDisabled = disabled || (efforts.length === 0 && route.reasoningEffort === '')
+      const reasoningHint = effortMissing
+        ? t('field.reasoning.hintReset', { effort: route.reasoningEffort })
+        : efforts.length > 0
+          ? t('field.reasoning.hintSupported')
+          : t('field.reasoning.hintUnsupported')
 
       return h('section', { style: S.section, key: role },
-        h('p', { style: S.title }, title),
-        h('p', { style: S.note }, hint),
+        h('p', { style: S.title }, t(`role.${role}.title`)),
+        h('p', { style: S.note }, t(`role.${role}.hint`)),
         h(Choice, {
-          label: 'Provider', hint: 'Danh sách lấy từ các adapter đang hoạt động trong DSH.',
-          value: route.provider, disabled,
+          id: `mp-${role}-provider`,
+          label: t('field.provider.label'),
+          hint: t('field.provider.hint'),
+          value: route.provider,
+          disabled,
           onChange: value => onProvider(role, value),
         },
-          h('option', { value: '' }, role === 'lead' ? '— Kế thừa model của phiên —' : '— Kế thừa model của Lead —'),
+          h('option', { value: '' }, role === 'lead' ? t('field.provider.inheritSession') : t('field.provider.inheritLead')),
           ...providers.map(provider => h('option', { key: provider.id, value: provider.id }, provider.name || provider.id)),
-          ...storedProviderMissing ? [h('option', { key: `missing-${route.provider}`, value: route.provider }, `${route.provider} (không còn trong danh sách)`)] : []),
+          ...storedProviderMissing
+            ? [h('option', { key: `missing-${route.provider}`, value: route.provider }, t('field.provider.missing', { id: route.provider }))]
+            : []),
         h(Choice, {
-          label: 'Model', hint: 'Model thuộc provider đã chọn.',
-          value: route.model, disabled: disabled || !route.provider,
+          id: `mp-${role}-model`,
+          label: t('field.model.label'),
+          hint: t('field.model.hint'),
+          value: route.model,
+          disabled: disabled || !route.provider,
           onChange: value => onModel(role, value),
         },
-          h('option', { value: '' }, '— Chọn model —'),
+          h('option', { value: '' }, t('field.model.placeholder')),
           ...(group?.models ?? []).map(entry => h('option', { key: entry.id, value: entry.id }, `${entry.name || entry.id} (${entry.id})`)),
-          ...storedModelMissing ? [h('option', { key: `missing-${route.model}`, value: route.model }, `${route.model} (không còn trong danh sách)`)] : []),
+          ...storedModelMissing
+            ? [h('option', { key: `missing-${route.model}`, value: route.model }, t('field.model.missing', { id: route.model }))]
+            : []),
         h(Choice, {
-          label: 'Reasoning', hint: efforts.length ? 'Mức suy luận model này hỗ trợ.' : 'Model này không khai báo mức suy luận; để mặc định.',
-          value: route.reasoningEffort, disabled: disabled || !model || efforts.length === 0,
+          id: `mp-${role}-reasoning`,
+          label: t('field.reasoning.label'),
+          hint: reasoningHint,
+          value: route.reasoningEffort,
+          disabled: reasoningDisabled,
           onChange: value => onEffort(role, value),
         },
-          h('option', { value: '' }, reasoning?.defaultEffort ? `Mặc định (${effortLabel(reasoning, reasoning.defaultEffort)})` : 'Mặc định của model'),
+          h('option', { value: '' }, reasoning?.defaultEffort
+            ? t('field.reasoning.defaultNamed', { name: effortLabel(reasoning, reasoning.defaultEffort) })
+            : t('field.reasoning.default')),
           ...efforts.map(effort => h('option', { key: effort.id, value: effort.id }, effort.name || effort.id)),
-          ...(route.reasoningEffort && !efforts.some(effort => effort.id === route.reasoningEffort))
-            ? [h('option', { key: `missing-${route.reasoningEffort}`, value: route.reasoningEffort }, `${route.reasoningEffort} (không còn hỗ trợ)`)]
+          ...effortMissing
+            ? [h('option', { key: `missing-${route.reasoningEffort}`, value: route.reasoningEffort }, t('field.reasoning.missing', { id: route.reasoningEffort }))]
             : []))
     }
 
-    function MissionForm({ ctx }) {
+    function MissionForm({ ctx, t: propT }) {
+      const t = useMissionT(ctx, propT)
       const form = React.useMemo(() => ctx.configForms.get(ENTRY), [ctx])
       const subscribe = React.useCallback(callback => form.subscribe(callback), [form])
       const snapshot = React.useSyncExternalStore(subscribe, () => form.getSnapshot())
       const catalog = useCatalog(ctx)
+
       const [draft, setDraft] = React.useState(null)
+      const [baseDraft, setBaseDraft] = React.useState(null)
+      const [draftRevision, setDraftRevision] = React.useState(undefined)
       const [busy, setBusy] = React.useState(false)
       const [notice, setNotice] = React.useState(null)
+      const [advancedOpen, setAdvancedOpen] = React.useState(false)
+      const [confirmWithoutCatalog, setConfirmWithoutCatalog] = React.useState(false)
+
+      const draftRef = React.useRef(draft)
+      const baseDraftRef = React.useRef(baseDraft)
+      draftRef.current = draft
+      baseDraftRef.current = baseDraft
 
       React.useEffect(() => {
-        if (snapshot.status === 'ready') setDraft(current => current ?? toDraft(snapshot.value))
-      }, [snapshot.status, snapshot.value])
+        if (snapshot.status !== 'ready') return
+        const serverDraft = toDraft(snapshot.value)
+        const currentDraft = draftRef.current
+        const currentBase = baseDraftRef.current
+        const isClean = currentDraft === null || currentBase === null || sameDraft(currentDraft, currentBase)
+        if (isClean) {
+          setDraft(serverDraft)
+          setBaseDraft(serverDraft)
+          setDraftRevision(snapshot.revision)
+          setConfirmWithoutCatalog(false)
+        }
+      }, [snapshot.status, snapshot.value, snapshot.revision])
 
-      if (snapshot.status === 'loading') return h('p', { style: S.note }, 'Đang đọc cấu hình Mission…')
+      React.useEffect(() => {
+        if (catalog.status === 'ready') setConfirmWithoutCatalog(false)
+      }, [catalog.status])
+
+      if (snapshot.status === 'loading') return h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('form.loading'))
       if (snapshot.status === 'unavailable') {
-        return h('p', { style: S.note }, 'Cấu hình Mission chưa được Host cung cấp. Kiểm tra plugin Mission đang bật trong hồ sơ này.')
+        return h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('form.unavailable'))
       }
-      if (!draft) return h('p', { style: S.note }, 'Chưa có cấu hình để hiển thị.')
+      if (!draft) return h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('form.empty'))
 
       const readonly = !snapshot.writable || busy
-      const dirty = !sameDraft(draft, toDraft(snapshot.value))
-      const edit = (role, patch) => {
+      const dirty = !sameDraft(draft, baseDraft ?? toDraft(snapshot.value))
+      const externalChanged = dirty && draftRevision !== undefined && snapshot.revision !== draftRevision
+
+      const stageEdit = updater => {
         setNotice(null)
-        setDraft(current => ({ ...current, [role]: { ...current[role], ...patch } }))
+        setConfirmWithoutCatalog(false)
+        if (!dirty) {
+          const freshBase = toDraft(snapshot.value)
+          setBaseDraft(freshBase)
+          setDraftRevision(snapshot.revision)
+        }
+        setDraft(current => updater(current))
       }
-      const onProvider = (role, provider) => edit(role, { provider, model: '', reasoningEffort: '' })
+
+      const editRole = (role, patch) => {
+        stageEdit(current => ({ ...current, [role]: { ...current[role], ...patch } }))
+      }
+      const onProvider = (role, provider) => editRole(role, { provider, model: '', reasoningEffort: '' })
       const onModel = (role, model) => {
         const group = groupOf(catalog.groups, draft[role].provider)
         const entry = modelOf(group, model)
         const supported = entry?.reasoning?.efforts?.some(effort => effort.id === draft[role].reasoningEffort)
-        edit(role, { model, reasoningEffort: supported ? draft[role].reasoningEffort : '' })
+        editRole(role, { model, reasoningEffort: supported ? draft[role].reasoningEffort : '' })
       }
-      const onEffort = (role, reasoningEffort) => edit(role, { reasoningEffort })
+      const onEffort = (role, reasoningEffort) => editRole(role, { reasoningEffort })
 
       const save = async () => {
         setNotice(null)
-        let ops
-        try { ops = operations(draft) } catch (error) { setNotice({ kind: 'error', text: error.message }); return }
-        setBusy(true)
-        try {
-          const accepted = await form.mutate(ops, snapshot.revision)
-          const next = form.getSnapshot()
-          if (accepted) {
-            setNotice({ kind: 'ok', text: 'Đã lưu cấu hình Mission. Trạng thái Mission đang mở vẫn được giữ nguyên qua reload.' })
-          } else {
-            setNotice({ kind: 'error', text: 'Host từ chối hoặc cấu hình đã bị thay đổi ở nơi khác. Đang hiển thị giá trị Host chấp nhận.' })
+        if (catalog.status === 'loading') {
+          setNotice({ kind: 'error', text: t('notice.catalogLoading') })
+          return
+        }
+        if (catalog.status === 'error' && !confirmWithoutCatalog) {
+          setConfirmWithoutCatalog(true)
+          setNotice({ kind: 'warn', text: t('notice.catalogErrorConfirm') })
+          return
+        }
+        if (catalog.status === 'ready') {
+          const effortError = validateDraftEfforts(draft, catalog.groups, t)
+          if (effortError) {
+            setNotice({ kind: 'error', text: effortError })
+            return
           }
-          setDraft(toDraft(next.value))
+        }
+        let ops
+        try {
+          ops = operations(draft, baseDraft, t)
+        } catch (error) {
+          setNotice({ kind: 'error', text: error.message })
+          return
+        }
+        setBusy(true)
+        setConfirmWithoutCatalog(false)
+        try {
+          const targetRevision = draftRevision !== undefined ? draftRevision : snapshot.revision
+          const accepted = await form.mutate(ops, targetRevision)
+          const next = form.getSnapshot()
+          const nextDraft = toDraft(next.value)
+          if (accepted) {
+            setNotice({ kind: 'ok', text: t('notice.saved') })
+          } else {
+            setNotice({ kind: 'error', text: t('notice.conflict') })
+          }
+          setDraft(nextDraft)
+          setBaseDraft(nextDraft)
+          setDraftRevision(next.revision)
         } catch (error) {
           setNotice({ kind: 'error', text: String(error && error.message ? error.message : error) })
         } finally {
@@ -222,50 +912,758 @@ window.__ModuleLoader__.load({
         }
       }
 
-      return h('div', { style: S.wrap },
-        h('p', { style: S.note }, 'Cấu hình model cho 3 vai trò của Mission trên WebUI. Nếu chọn Lead khác phiên hiện tại, Mission sẽ tự chuyển phiên sang model đó khi bắt đầu. Để trống Worker hoặc Validator sẽ kế thừa từ Lead.'),
+      const reset = () => {
+        const fresh = toDraft(snapshot.value)
+        setNotice(null)
+        setConfirmWithoutCatalog(false)
+        setDraft(fresh)
+        setBaseDraft(fresh)
+        setDraftRevision(snapshot.revision)
+      }
+
+      const catalogMessage = catalog.status === 'loading'
+        ? t('catalog.loading')
+        : catalog.status === 'error'
+          ? (catalog.groups.length > 0 ? t('catalog.errorWithCache') : t('catalog.error'))
+          : catalog.failures.length > 0
+            ? t('catalog.partial', { count: catalog.failures.length })
+            : t('catalog.ready', { count: catalog.groups.length })
+
+      const saveDisabled = readonly || !dirty || catalog.status === 'loading'
+      const saveLabel = busy
+        ? t('actions.saving')
+        : (catalog.status === 'error' && confirmWithoutCatalog ? t('actions.saveAnyway') : t('actions.save'))
+
+      return h('div', { style: S.wrap, 'aria-busy': busy },
+        h('p', { style: S.note }, t('form.intro')),
         h('div', { style: S.row },
-          h('span', { style: catalog.status === 'error' ? S.error : S.note },
-            catalog.status === 'loading' ? 'Đang tải danh sách model từ DSH…'
-              : catalog.status === 'error' ? 'Không tải được danh sách model.'
-                : catalog.failures.length ? `Đã tải danh sách; ${catalog.failures.length} provider lỗi.`
-                  : `Danh sách model đang có: ${catalog.groups.length} provider.`),
-          h('button', { style: S.button, disabled: catalog.status === 'loading', onClick: catalog.reload }, 'Tải lại')),
-        ...ROLES.map(([role, title, hint]) => h(RoleSection, {
-          key: role, role, title, hint, draft, catalog, disabled: readonly,
-          onProvider, onModel, onEffort,
+          h('span', {
+            style: catalog.status === 'error' ? S.error : S.note,
+            role: catalog.status === 'error' ? 'alert' : 'status',
+            'aria-live': catalog.status === 'error' ? undefined : 'polite',
+          }, catalogMessage),
+          h('button', {
+            type: 'button',
+            className: 'mp-control',
+            style: S.button,
+            disabled: catalog.status === 'loading',
+            onClick: catalog.reload,
+          }, t('catalog.reload'))),
+        ...ROLES.map(role => h(RoleSection, {
+          key: role,
+          role,
+          draft,
+          catalog,
+          disabled: readonly,
+          onProvider,
+          onModel,
+          onEffort,
+          t,
         })),
         h('section', { style: S.section, key: 'maxWorkers' },
-          h('p', { style: S.title }, 'Giới hạn worker'),
+          h('p', { style: S.title }, t('workers.title')),
           h(Choice, {
-            label: 'maxWorkers', hint: 'Số worker chạy đồng thời tối đa. Validator luôn chạy riêng.',
-            value: draft.maxWorkers, disabled: readonly,
-            onChange: value => { setNotice(null); setDraft(current => ({ ...current, maxWorkers: value })) },
+            id: 'mp-max-workers',
+            label: t('workers.label'),
+            hint: t('workers.hint'),
+            value: draft.maxWorkers,
+            disabled: readonly,
+            onChange: value => stageEdit(current => ({ ...current, maxWorkers: value })),
           }, ...[1, 2, 3, 4, 5, 6, 7, 8].map(count => h('option', { key: count, value: String(count) }, String(count))))),
+        h('section', { style: S.section, key: 'advanced' },
+          h('button', {
+            type: 'button',
+            className: 'mp-control',
+            style: S.disclosure,
+            'aria-expanded': advancedOpen,
+            'aria-controls': 'mp-advanced-panel',
+            onClick: () => setAdvancedOpen(open => !open),
+          },
+            h('span', null, t('advanced.toggle')),
+            h('span', { 'aria-hidden': true }, advancedOpen ? '▾' : '▸')),
+          h('p', { style: S.note }, t('advanced.hint')),
+          advancedOpen ? h('div', { id: 'mp-advanced-panel', style: { display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '4px' } },
+            h(NumberField, {
+              id: 'mp-worker-timeout-ms',
+              label: t('advanced.workerTimeoutMs.label'),
+              hint: t('advanced.workerTimeoutMs.hint'),
+              value: draft.workerTimeoutMs,
+              min: 0,
+              max: MAX_TIMEOUT_MS,
+              step: 1000,
+              disabled: readonly,
+              onChange: value => stageEdit(current => ({ ...current, workerTimeoutMs: value })),
+            }),
+            h(NumberField, {
+              id: 'mp-validator-timeout-ms',
+              label: t('advanced.validatorTimeoutMs.label'),
+              hint: t('advanced.validatorTimeoutMs.hint'),
+              value: draft.validatorTimeoutMs,
+              min: 0,
+              max: MAX_TIMEOUT_MS,
+              step: 1000,
+              disabled: readonly,
+              onChange: value => stageEdit(current => ({ ...current, validatorTimeoutMs: value })),
+            }),
+            h(NumberField, {
+              id: 'mp-dispose-grace-ms',
+              label: t('advanced.disposeGraceMs.label'),
+              hint: t('advanced.disposeGraceMs.hint'),
+              value: draft.disposeGraceMs,
+              min: MIN_DISPOSE_GRACE_MS,
+              max: MAX_DISPOSE_GRACE_MS,
+              step: 1000,
+              disabled: readonly,
+              onChange: value => stageEdit(current => ({ ...current, disposeGraceMs: value })),
+            }),
+            h(CheckboxField, {
+              id: 'mp-auto-enable-teams',
+              label: t('advanced.autoEnableTeams.label'),
+              hint: t('advanced.autoEnableTeams.hint'),
+              checked: draft.autoEnableTeams,
+              disabled: readonly,
+              onChange: checked => stageEdit(current => ({ ...current, autoEnableTeams: checked })),
+            }),
+            h(NumberField, {
+              id: 'mp-state-ttl-days',
+              label: t('advanced.stateTtlDays.label'),
+              hint: t('advanced.stateTtlDays.hint'),
+              value: draft.stateTtlDays,
+              min: 0,
+              max: MAX_STATE_TTL_DAYS,
+              step: 1,
+              disabled: readonly,
+              onChange: value => stageEdit(current => ({ ...current, stateTtlDays: value })),
+            })) : null),
         h('div', { style: S.actions },
           h('button', {
-            style: { ...S.button, ...(dirty && !readonly ? S.buttonPrimary : {}) },
-            disabled: readonly || !dirty,
+            type: 'button',
+            className: 'mp-control',
+            style: { ...S.button, ...(!saveDisabled ? S.buttonPrimary : {}) },
+            disabled: saveDisabled,
             onClick: save,
-          }, busy ? 'Đang lưu…' : 'Lưu cấu hình'),
+          }, saveLabel),
           h('button', {
-            style: S.button, disabled: readonly || !dirty,
-            onClick: () => { setNotice(null); setDraft(toDraft(snapshot.value)) },
-          }, 'Hoàn tác'),
-          h('span', { style: S.note }, dirty ? 'Có thay đổi chưa lưu' : 'Đã đồng bộ')),
-        notice ? h('p', { style: notice.kind === 'ok' ? S.ok : S.error }, notice.text) : null,
-        h('p', { style: S.note }, 'Sau khi lưu, gõ /mission để xem trạng thái, hoặc /mission <mục tiêu> trên khung chat WebUI để bắt đầu.'))
+            type: 'button',
+            className: 'mp-control',
+            style: S.button,
+            disabled: readonly || !dirty,
+            onClick: reset,
+          }, t('actions.reset')),
+          h('span', { style: S.note, role: 'status', 'aria-live': 'polite' },
+            externalChanged
+              ? t('status.externalChanged')
+              : dirty
+                ? t('status.dirty')
+                : t('status.synced'))),
+        notice
+          ? h('p', {
+            style: notice.kind === 'ok' ? S.ok : notice.kind === 'warn' ? S.warnNotice : S.error,
+            role: notice.kind === 'ok' ? 'status' : 'alert',
+            'aria-live': notice.kind === 'ok' ? 'polite' : undefined,
+          }, notice.text)
+          : null,
+        h('p', { style: S.note }, t('form.footer')))
     }
 
-    const Summary = () => h('span', null, 'Cấu hình model cho Mission')
+    function Summary({ ctx, t: propT }) {
+      const t = useMissionT(ctx, propT)
+      return h('span', null, t('summary'))
+    }
+
+    function missionPhaseText(mission, t) {
+      if (!mission) return ''
+      if (mission.stoppingUnconfirmed) return t('phase.stopping')
+      if (mission.paused) return t('phase.paused')
+      const key = `phase.${mission.phase}`
+      return DICT_EN[key] ? t(key) : String(mission.phase || '')
+    }
+
+    function missionTaskStats(mission) {
+      const tasks = Array.isArray(mission?.tasks) ? mission.tasks : []
+      let done = 0
+      for (const task of tasks) {
+        if (task?.status === 'completed') done += 1
+      }
+      return { done, total: tasks.length, tasks }
+    }
+
+    function phasePillStyle(mission) {
+      if (!mission) return S.pill
+      if (mission.stoppingUnconfirmed || mission.paused) return { ...S.pill, ...S.pillWarn }
+      if (mission.phase === 'completed') return { ...S.pill, ...S.pillSuccess }
+      return { ...S.pill, ...S.pillActive }
+    }
+
+    function verdictPillStyle(verdict) {
+      if (verdict === 'PASS' || verdict === 'PASS_WITH_NOTES') return { ...S.pill, ...S.pillSuccess }
+      if (verdict === 'RETRY') return { ...S.pill, ...S.pillWarn }
+      if (verdict === 'ERROR') return { ...S.pill, ...S.pillError }
+      return S.pill
+    }
+
+    function statusDotColor(mission) {
+      if (!mission) return 'var(--dsw-alias-state-idle-primary)'
+      if (mission.stoppingUnconfirmed || mission.paused) return 'var(--dsw-alias-state-warn-primary)'
+      if (mission.phase === 'completed') return 'var(--dsw-alias-state-done-primary)'
+      return 'var(--dsw-alias-state-business-primary)'
+    }
+
+    async function executeMissionCommand(ctx, sessionId, line) {
+      const exec = ctx?.remote?.commands?.execute
+      if (typeof exec !== 'function') {
+        return { ok: false, message: 'remote.commands.execute unavailable' }
+      }
+      try {
+        const result = await exec(sessionId, line, [])
+        if (result && result.ok === false) {
+          return { ok: false, message: result.error?.message || result.error?.code || 'command failed' }
+        }
+        return { ok: true, value: result?.value }
+      } catch (error) {
+        return { ok: false, message: error?.message || String(error) }
+      }
+    }
+
+    function openMissionBoard(ctx, sessionId) {
+      const sidebarRight = ctx?.sidebarRight ?? ctx?.get?.('sidebarRight')
+      if (typeof sidebarRight?.openTab === 'function') {
+        sidebarRight.openTab(BOARD_TAB_KIND, { params: { sessionId } })
+        return true
+      }
+      return false
+    }
+
+    function MissionDock({ ctx, sessionId, useProjection, missionFace, sessions, onRunCommand, onOpenBoard, t: propT }) {
+      const t = useMissionT(ctx, propT)
+      const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
+      const [pending, setPending] = React.useState(false)
+      const [actionError, setActionError] = React.useState(null)
+
+      if (!mission || mission.phase === 'completed') return null
+
+      const { done, total } = missionTaskStats(mission)
+      const runningWorkers = Number(mission.runningWorkers ?? 0)
+      const maxWorkers = Number(mission.maxWorkers ?? DEFAULTS.maxWorkers)
+      const runningValidators = Number(mission.runningValidators ?? 0)
+      const roundsUsed = Number(mission.roundsUsed ?? 0)
+      const maxValidationRounds = Number(mission.maxValidationRounds ?? 3)
+
+      const run = async line => {
+        if (pending) return
+        setPending(true)
+        setActionError(null)
+        try {
+          const res = onRunCommand
+            ? await onRunCommand(line)
+            : await executeMissionCommand(ctx, sessionId, line)
+          if (res && res.ok === false) setActionError(res.message || 'Command failed')
+        } catch (error) {
+          setActionError(error?.message || String(error))
+        } finally {
+          setPending(false)
+        }
+      }
+
+      const openBoard = () => {
+        if (typeof onOpenBoard === 'function') {
+          onOpenBoard()
+          return
+        }
+        if (!openMissionBoard(ctx, sessionId)) {
+          void run('/mission board')
+        }
+      }
+
+      return h('div', {
+        style: S.dock,
+        'data-mission-dock': '',
+        role: 'region',
+        'aria-label': t('dock.aria'),
+        'aria-busy': pending,
+      },
+        h('div', { style: S.dockLeft },
+          h('span', { style: phasePillStyle(mission) }, missionPhaseText(mission, t)),
+          h('span', { style: S.dockTitle, title: mission.objective || mission.title || '' },
+            mission.title || mission.objective || mission.id),
+          h('span', { style: S.pill }, t('dock.tasks', { done, total })),
+          h('span', { style: S.pill }, t('dock.workers', { running: runningWorkers, max: maxWorkers })),
+          runningValidators > 0
+            ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('dock.validators', { running: runningValidators }))
+            : null,
+          h('span', { style: S.pill }, t('dock.validation', { used: roundsUsed, max: maxValidationRounds })),
+          mission.lastValidation?.verdict
+            ? h('span', { style: verdictPillStyle(mission.lastValidation.verdict) }, mission.lastValidation.verdict)
+            : null),
+        actionError ? h('span', { style: S.error, role: 'alert' }, actionError) : null,
+        h('div', { style: S.row },
+          h('button', {
+            type: 'button',
+            className: 'mp-control',
+            style: S.buttonCompact,
+            disabled: pending,
+            onClick: () => { void run(mission.paused ? '/mission resume' : '/mission pause') },
+          }, mission.paused ? t('dock.resume') : t('dock.pause')),
+          h('button', {
+            type: 'button',
+            className: 'mp-control',
+            style: S.buttonCompact,
+            disabled: pending,
+            onClick: () => { void run('/mission rescue') },
+          }, t('dock.rescue')),
+          h('button', {
+            type: 'button',
+            className: 'mp-control',
+            style: S.buttonCompact,
+            disabled: pending,
+            onClick: openBoard,
+          }, t('dock.board'))))
+    }
+
+    function MissionBoardTab({ ctx, sessionId, useProjection, missionFace, sessions, onRunCommand, t: propT }) {
+      const t = useMissionT(ctx, propT)
+      const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
+      const [pending, setPending] = React.useState(false)
+      const [actionError, setActionError] = React.useState(null)
+
+      if (!mission) {
+        return h('div', { style: S.boardWrap, 'data-mission-board': 'empty' },
+          h('p', { style: S.title }, t('board.title')),
+          h('p', { style: S.note }, t('board.empty')))
+      }
+
+      const { done, total, tasks } = missionTaskStats(mission)
+      const runningWorkers = Number(mission.runningWorkers ?? 0)
+      const maxWorkers = Number(mission.maxWorkers ?? DEFAULTS.maxWorkers)
+      const runningValidators = Number(mission.runningValidators ?? 0)
+      const roundsUsed = Number(mission.roundsUsed ?? 0)
+      const maxValidationRounds = Number(mission.maxValidationRounds ?? 3)
+      const keptCount = Number(mission.keptWorktreesCount ?? 0)
+
+      const run = async line => {
+        if (pending) return
+        setPending(true)
+        setActionError(null)
+        try {
+          const res = onRunCommand
+            ? await onRunCommand(line)
+            : await executeMissionCommand(ctx, sessionId, line)
+          if (res && res.ok === false) setActionError(res.message || 'Command failed')
+        } catch (error) {
+          setActionError(error?.message || String(error))
+        } finally {
+          setPending(false)
+        }
+      }
+
+      return h('div', { style: S.boardWrap, 'data-mission-board': 'active', 'aria-busy': pending },
+        h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+          h('p', { style: S.title }, mission.title || t('board.title')),
+          h('span', { style: phasePillStyle(mission) }, missionPhaseText(mission, t))),
+        mission.objective
+          ? h('p', { style: S.note }, `${t('board.objective')}: ${mission.objective}`)
+          : null,
+        h('div', { style: S.row },
+          h('span', { style: S.pill }, t('dock.tasks', { done, total })),
+          h('span', { style: S.pill }, t('dock.workers', { running: runningWorkers, max: maxWorkers })),
+          runningValidators > 0
+            ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('dock.validators', { running: runningValidators }))
+            : null,
+          h('span', { style: S.pill }, t('dock.validation', { used: roundsUsed, max: maxValidationRounds }))),
+        mission.stoppingUnconfirmed
+          ? h('p', { style: S.warnNotice, role: 'alert' }, t('board.stoppingWarning'))
+          : null,
+        keptCount > 0
+          ? h('p', { style: S.warnNotice, role: 'status', 'aria-live': 'polite' }, t('board.keptWorktrees', { count: keptCount }))
+          : null,
+        h('div', { style: S.row },
+          h('button', {
+            type: 'button',
+            className: 'mp-control',
+            style: S.buttonCompact,
+            disabled: pending,
+            onClick: () => { void run(mission.paused ? '/mission resume' : '/mission pause') },
+          }, mission.paused ? t('dock.resume') : t('dock.pause')),
+          h('button', {
+            type: 'button',
+            className: 'mp-control',
+            style: S.buttonCompact,
+            disabled: pending,
+            onClick: () => { void run('/mission rescue') },
+          }, t('dock.rescue')),
+          h('button', {
+            type: 'button',
+            className: 'mp-control',
+            style: S.buttonCompact,
+            disabled: pending,
+            onClick: () => { void run('/mission status') },
+          }, t('board.status'))),
+        actionError ? h('p', { style: S.error, role: 'alert' }, actionError) : null,
+        h('section', { style: S.section },
+          h('p', { style: S.title }, t('board.tasksHeading', { count: tasks.length })),
+          tasks.length === 0
+            ? h('p', { style: S.note }, t('board.noTasks'))
+            : h('ul', { style: S.taskList },
+              ...tasks.map(task => h('li', { key: task.id, style: S.taskCard },
+                h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                  h('strong', { style: { fontSize: '12px' } }, `${task.id} — ${task.subject || ''}`),
+                  h('span', { style: S.pill }, String(task.status || 'pending'))),
+                h('div', { style: S.row },
+                  h('span', { style: S.pill }, String(task.mode || 'readonly')),
+                  task.workerName ? h('span', { style: S.pill }, `@${task.workerName}`) : null,
+                  task.branch ? h('span', { style: S.pill }, task.branch) : null))))),
+        h('section', { style: S.section },
+          h('p', { style: S.title }, t('board.validationHeading')),
+          mission.lastValidation
+            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+              h('div', { style: S.row },
+                h('span', { style: verdictPillStyle(mission.lastValidation.verdict) },
+                  String(mission.lastValidation.verdict || '')),
+                mission.lastValidation.validatorName
+                  ? h('span', { style: S.note }, `@${mission.lastValidation.validatorName}`)
+                  : null),
+              mission.lastValidation.summary
+                ? h('p', { style: S.note }, mission.lastValidation.summary)
+                : null)
+            : h('p', { style: S.note }, t('board.noValidation'))))
+    }
+
+    function MissionBoardTabTitle({ ctx, sessionId, useProjection, missionFace, sessions, t: propT }) {
+      const t = useMissionT(ctx, propT)
+      const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
+      if (!mission) return h('span', null, t('board.title'))
+      const { done, total } = missionTaskStats(mission)
+      return h('span', null, t('board.tabTitle', { done, total }))
+    }
+
+    function MissionHeaderAction({ ctx, sessionId, useProjection, missionFace, sessions, onOpenBoard, t: propT }) {
+      const t = useMissionT(ctx, propT)
+      const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
+      if (!mission) return null
+      const { done, total } = missionTaskStats(mission)
+      const phase = missionPhaseText(mission, t)
+      const handleClick = () => {
+        if (typeof onOpenBoard === 'function') {
+          onOpenBoard()
+          return
+        }
+        if (!openMissionBoard(ctx, sessionId)) {
+          void executeMissionCommand(ctx, sessionId, '/mission board')
+        }
+      }
+      return h('button', {
+        type: 'button',
+        className: 'mp-control',
+        style: S.headerBtn,
+        'data-mission-header-action': '',
+        'aria-label': t('board.headerAria', { phase }),
+        title: mission.title || mission.objective || phase,
+        onClick: handleClick,
+      },
+        h('span', { style: { ...S.dot, background: statusDotColor(mission) }, 'aria-hidden': true }),
+        h('span', null, t('board.headerLabel', { done, total })))
+    }
+
+    function extractSummaryMission(sessionsSnapshot, sessionId) {
+      if (!sessionsSnapshot || !sessionId) return undefined
+      const fromEntry = sessionsSnapshot.byId?.[sessionId]?.projectionValues?.mission
+      if (fromEntry !== undefined) return fromEntry
+      return sessionsSnapshot.projectionsBySession?.[sessionId]?.values?.mission
+    }
+
+    function MissionSessionBadge({ ctx, sessionId, sessions, missionFace, useSessions, t: propT }) {
+      const t = useMissionT(ctx, propT)
+      const fromBinding = useMissionProjection({ useProjection: null, missionFace, sessions, sessionId })
+      const fromUseSessions = typeof useSessions === 'function'
+        ? useSessions(state => extractSummaryMission(state, sessionId))
+        : undefined
+      const listStore = sessions?.list
+        && typeof sessions.list.subscribe === 'function'
+        && typeof sessions.list.getSnapshot === 'function'
+        ? sessions.list
+        : NOOP_STORE
+      const listSnapshot = React.useSyncExternalStore(
+        React.useCallback(cb => listStore.subscribe(cb), [listStore]),
+        React.useCallback(() => listStore.getSnapshot(), [listStore]),
+        React.useCallback(() => listStore.getSnapshot(), [listStore]),
+      )
+      const fromList = extractSummaryMission(listSnapshot, sessionId)
+      const mission = fromBinding !== undefined
+        ? fromBinding
+        : fromUseSessions !== undefined
+          ? fromUseSessions
+          : fromList
+      if (!mission || mission.phase === 'completed') return null
+      const phase = missionPhaseText(mission, t)
+      const label = mission.paused ? t('badge.paused', { phase }) : t('badge.active', { phase })
+      return h('span', {
+        style: S.sessionMark,
+        'data-mission-session-badge': mission.paused ? 'paused' : 'active',
+        title: label,
+        onClick: event => { event?.stopPropagation?.() },
+      },
+        h('span', { style: { ...S.dot, background: statusDotColor(mission) }, 'aria-hidden': true }),
+        h('span', { className: 'mp-sr-only' }, label))
+    }
+
+    function buildCommandOptions(ctx) {
+      const t = (key, params) => translateFor(ctx, key, params)
+      const inspectGroup = { name: 'inspect', label: t('cmd.group.inspect') }
+      const controlGroup = { name: 'control', label: t('cmd.group.control') }
+      const dangerGroup = { name: 'danger', label: t('cmd.group.danger') }
+      return [
+        { id: 'status', label: t('cmd.status.label'), detail: t('cmd.status.detail'), group: inspectGroup },
+        { id: 'models', label: t('cmd.models.label'), detail: t('cmd.models.detail'), group: inspectGroup },
+        { id: 'board', label: t('cmd.board.label'), detail: t('cmd.board.detail'), group: inspectGroup },
+        { id: 'worktrees', label: t('cmd.worktrees.label'), detail: t('cmd.worktrees.detail'), group: inspectGroup },
+        { id: 'pause', label: t('cmd.pause.label'), detail: t('cmd.pause.detail'), group: controlGroup },
+        { id: 'resume', label: t('cmd.resume.label'), detail: t('cmd.resume.detail'), group: controlGroup },
+        { id: 'rescue', label: t('cmd.rescue.label'), detail: t('cmd.rescue.detail'), group: controlGroup },
+        {
+          id: 'clear',
+          label: t('cmd.clear.label'),
+          detail: t('cmd.clear.detail'),
+          group: dangerGroup,
+          confirmation: {
+            title: t('cmd.clear.confirmTitle'),
+            description: t('cmd.clear.confirmDesc'),
+            acknowledgeLabel: t('cmd.clear.ack'),
+            cancelLabel: t('cmd.clear.cancel'),
+            confirmLabel: t('cmd.clear.confirm'),
+          },
+        },
+      ]
+    }
+
+    function addSlot(ctx, disposers, slotName, registerFn) {
+      if (typeof ctx?.slots?.inject !== 'function' || typeof ctx?.slots?.register !== 'function') return
+      let innerDispose = null
+      const outerDispose = ctx.slots.inject(slotName, () => {
+        innerDispose = registerFn()
+        return innerDispose
+      })
+      disposers.push(() => {
+        if (typeof outerDispose === 'function') {
+          try { outerDispose() } catch { /* late unload */ }
+          return
+        }
+        if (typeof innerDispose === 'function') {
+          try { innerDispose() } catch { /* late unload */ }
+        }
+      })
+    }
+
+    function withOptionalService(ctx, disposers, serviceName, setup) {
+      const registerCleanup = cleanup => {
+        if (typeof cleanup === 'function') disposers.push(cleanup)
+      }
+      if (typeof ctx?.inject === 'function') {
+        const fork = ctx.inject([serviceName], scope => {
+          const svc = scope?.[serviceName] ?? scope?.get?.(serviceName)
+          if (!svc) return
+          const cleanup = setup(svc, scope)
+          if (typeof cleanup === 'function') {
+            if (typeof scope.effect === 'function') scope.effect(() => cleanup)
+            else registerCleanup(cleanup)
+          }
+        })
+        if (typeof fork?.dispose === 'function') {
+          disposers.push(() => { try { fork.dispose() } catch { /* late unload */ } })
+        }
+        return
+      }
+      const svc = ctx?.[serviceName] ?? ctx?.get?.(serviceName)
+      if (svc) registerCleanup(setup(svc, ctx))
+    }
 
     return {
       inject: ['slots', 'configForms', 'remote', 'remote.session'],
       apply(ctx) {
-        ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
+        const disposers = []
+        disposers.push(injectStyles())
+
+        const sessionsOf = () => ctx?.sessions ?? ctx?.get?.('sessions')
+        const missionFaceOf = sessionId => {
+          const sessions = sessionsOf()
+          if (!sessionId || typeof sessions?.binding !== 'function') return null
+          return sessions.binding(sessionId)?.session?.projections?.faceOf?.('mission') ?? null
+        }
+
+        // Optional i18n dictionary registration (`en` + `vi`).
+        withOptionalService(ctx, disposers, 'locale', locale => {
+          if (typeof locale?.register !== 'function') return null
+          try {
+            return locale.register(NS, { en: DICT_EN, vi: DICT_VI })
+          } catch {
+            return null
+          }
+        })
+
+        // 1. Plugin row configuration slot (core settings form).
+        addSlot(ctx, disposers, 'plugins.row.config', () => ctx.slots.register({
           name: 'plugins.row.config',
           key: ROW_KEY,
-        }, ({ view }) => view === 'summary' ? h(Summary) : h(MissionForm, { ctx })))
+          locale: NS,
+        }, props => props?.view === 'summary'
+          ? h(Summary, { ctx, t: props?.t })
+          : h(MissionForm, { ctx, t: props?.t })))
+
+        // 2. Conversation input dock (`order: 15`).
+        addSlot(ctx, disposers, 'conversation.input.dock', () => ctx.slots.register({
+          name: 'conversation.input.dock',
+          id: 'mission-pilot',
+          order: 15,
+          locale: NS,
+          inject: sessionId => ({
+            missionFace: missionFaceOf(sessionId),
+            sessions: sessionsOf(),
+            onRunCommand: line => executeMissionCommand(ctx, sessionId, line),
+            onOpenBoard: () => {
+              if (!openMissionBoard(ctx, sessionId)) {
+                void executeMissionCommand(ctx, sessionId, '/mission board')
+              }
+            },
+          }),
+        }, props => h(MissionDock, { ...props, ctx })))
+
+        // 3. Right-sidebar Mission Board tab definition + body + title + header action.
+        withOptionalService(ctx, disposers, 'sidebarRightTabs', sidebarRightTabs => {
+          if (typeof sidebarRightTabs?.register !== 'function') return null
+          try {
+            return sidebarRightTabs.register({
+              id: BOARD_TAB_ID,
+              kind: BOARD_TAB_KIND,
+              priority: 'extension',
+              title: () => translateFor(ctx, 'board.title'),
+            })
+          } catch {
+            return null
+          }
+        })
+
+        addSlot(ctx, disposers, 'sidebar.right.pane.tab', () => ctx.slots.register({
+          name: 'sidebar.right.pane.tab',
+          key: BOARD_TAB_ID,
+          locale: NS,
+          inject: sessionId => ({
+            missionFace: missionFaceOf(sessionId),
+            sessions: sessionsOf(),
+            onRunCommand: line => executeMissionCommand(ctx, sessionId, line),
+          }),
+        }, props => h(MissionBoardTab, { ...props, ctx })))
+
+        addSlot(ctx, disposers, 'sidebar.right.pane.tab.title', () => ctx.slots.register({
+          name: 'sidebar.right.pane.tab.title',
+          key: BOARD_TAB_ID,
+          locale: NS,
+          inject: sessionId => ({
+            missionFace: missionFaceOf(sessionId),
+            sessions: sessionsOf(),
+          }),
+        }, props => h(MissionBoardTabTitle, { ...props, ctx })))
+
+        addSlot(ctx, disposers, 'conversation.session.header.actions', () => ctx.slots.register({
+          name: 'conversation.session.header.actions',
+          id: 'mission-board',
+          order: 25,
+          locale: NS,
+          inject: sessionId => ({
+            missionFace: missionFaceOf(sessionId),
+            sessions: sessionsOf(),
+            onOpenBoard: () => {
+              if (!openMissionBoard(ctx, sessionId)) {
+                void executeMissionCommand(ctx, sessionId, '/mission board')
+              }
+            },
+          }),
+        }, props => h(MissionHeaderAction, { ...props, ctx })))
+
+        // 4. `/mission` searchable command popup decoration with confirmation on `clear`.
+        withOptionalService(ctx, disposers, 'commandUi', commandUi => {
+          if (typeof commandUi?.decorate !== 'function') return null
+          try {
+            return commandUi.decorate({
+              name: 'mission',
+              available: session => {
+                const sessions = sessionsOf()
+                if (typeof sessions?.subagentAddress === 'function') {
+                  return sessions.subagentAddress(session.sessionId) === undefined
+                }
+                return true
+              },
+              ui: {
+                kind: 'popupSelect',
+                searchMode: 'substring',
+                searchLabels: () => ({
+                  placeholder: translateFor(ctx, 'cmd.searchPlaceholder'),
+                  empty: translateFor(ctx, 'cmd.empty'),
+                  noResults: translateFor(ctx, 'cmd.noResults'),
+                }),
+                options: async () => buildCommandOptions(ctx),
+                onSelect: async (option, session) => {
+                  if (option.id === 'board' && openMissionBoard(ctx, session.sessionId)) return
+                  const result = await executeMissionCommand(ctx, session.sessionId, `/mission ${option.id}`)
+                  if (!result.ok) throw new Error(result.message || `Failed to run /mission ${option.id}`)
+                },
+              },
+            })
+          } catch {
+            return null
+          }
+        })
+
+        // 5. Left-sidebar session row leading indicator badge.
+        addSlot(ctx, disposers, 'sidebar.session.row.leading', () => ctx.slots.register({
+          name: 'sidebar.session.row.leading',
+          id: 'mission-indicator',
+          order: 15,
+          locale: NS,
+          inject: () => ({ sessions: sessionsOf() }),
+        }, props => h(MissionSessionBadge, { ...props, ctx })))
+
+        let disposed = false
+        const disposeAll = () => {
+          if (disposed) return
+          disposed = true
+          for (const dispose of [...disposers].reverse()) {
+            try { dispose?.() } catch { /* late unload */ }
+          }
+          disposers.length = 0
+        }
+
+        if (typeof ctx?.effect === 'function') {
+          ctx.effect(() => disposeAll, 'mission-pilot: client disposers')
+        }
+        return disposeAll
+      },
+      __internals: {
+        ENTRY,
+        ROW_KEY,
+        NS,
+        BOARD_TAB_ID,
+        BOARD_TAB_KIND,
+        DEFAULTS,
+        ROLES,
+        S,
+        FOCUS_CSS,
+        DICT_EN,
+        DICT_VI,
+        toDraft,
+        sameDraft,
+        operations,
+        validateDraftEfforts,
+        useCatalog,
+        RoleSection,
+        MissionForm,
+        Summary,
+        MissionDock,
+        MissionBoardTab,
+        MissionBoardTabTitle,
+        MissionHeaderAction,
+        MissionSessionBadge,
+        buildCommandOptions,
+        createLocalTranslator,
+        translateFor,
       },
     }
   },

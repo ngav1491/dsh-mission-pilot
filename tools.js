@@ -5,30 +5,34 @@ import { importHostModule } from './schema.js'
 
 const { defineTool } = await importHostModule('@deepseek-ai/dsh-tools')
 
+export const MAX_MISSION_TASKS = 16
+
 export const MISSION_PROPOSE_PLAN = 'mission_propose_plan'
 export const MISSION_DISPATCH = 'mission_dispatch'
 export const MISSION_VALIDATE = 'mission_validate'
 export const MISSION_COMPLETE = 'mission_complete'
 
-const MISSION_POLICY = `Chế độ DSH Mission đang hoạt động trên phiên Lead này.
+export const MISSION_POLICY = `Chế độ DSH Mission đang hoạt động trên phiên Lead này.
 
 Quy trình điều phối bắt buộc trên WebUI:
 1. LẬP KẾ HOẠCH (phase = planning):
    - Khảo sát nhanh phạm vi liên quan bằng các công cụ đọc (glob, grep, read). Không tự sửa file dự án trước khi kế hoạch được duyệt.
-   - Chia mục tiêu thành 1–8 task rõ ràng, độc lập:
+   - Chia mục tiêu thành 1–${MAX_MISSION_TASKS} task rõ ràng, độc lập (ưu tiên 1–8 task gọn, thực chất; tối đa ${MAX_MISSION_TASKS} task):
      * Dùng mode = "readonly" cho mọi task phân tích, đánh giá, rà soát, kiểm tra mà không sửa tệp dự án (có thể bỏ qua mode nếu không có write_scopes, hệ thống sẽ tự mặc định "readonly").
      * Dùng mode = "worktree" cho các task cần tạo/sửa tệp mã nguồn trong Git repository, kèm write_scopes tách biệt và blocked_by (nếu có phụ thuộc thứ tự).
+   - Quy tắc tự điều tiết số Worker song song (Dynamic Scaling):
+     * Lead tự quyết định số worker song song từ 1 đến maxWorkers tùy độ phức tạp: 1–2 cho việc nhỏ, 3–4 cho việc vừa, 5–8 chỉ cho việc lớn đa mảng; không chia vụn chỉ để lấp đầy maxWorkers.
    - Gọi công cụ \`mission_propose_plan\` để hiển thị Thẻ Duyệt Kế Hoạch trực tiếp trên giao diện WebUI cho người dùng bấm duyệt. Không yêu cầu người dùng gõ lệnh CLI thủ công.
-   - Nếu người dùng chọn chỉnh sửa kèm góp ý (status = "revise"), hãy cập nhật kế hoạch theo góp ý và gọi lại \`mission_propose_plan\`.
+   - Nếu người dùng chọn thảo luận/chỉnh sửa (status = "revise" hoặc "revise_requested"), hãy đợi góp ý hoặc cập nhật kế hoạch theo góp ý và gọi lại \`mission_propose_plan\`.
 
 2. THỰC THI DÀN WORKER (phase = executing):
-   - Ngay khi \`mission_propose_plan\` trả về approved = true, gọi \`mission_dispatch\` để khởi chạy song song các task sẵn sàng (tối đa theo maxWorkers). Hệ thống tự quản lý bảng Shared Tasks và tự tạo Git worktree cô lập cho các task mode = "worktree".
-   - Sau khi gọi \`mission_dispatch\`, nếu chỉ còn chờ các Worker đang chạy hoàn tất, hãy KẾT THÚC LƯỢT NGAY (không lặp kiểm tra trạng thái, không ngủ chờ). Khi mỗi Worker hoàn thành, hệ thống sẽ tự gửi báo cáo vào phiên Lead và đánh thức bạn ở lượt tiếp theo.
+   - Ngay khi \`mission_propose_plan\` trả về approved = true, gọi \`mission_dispatch\` để khởi chạy song song các task sẵn sàng (có thể truyền \`limit\` từ 1–8 để chủ động điều tiết số worker trong đợt chạy, luôn bị chặn bởi trần maxWorkers). Hệ thống tự quản lý bảng Shared Tasks và tự tạo Git worktree cô lập cho các task mode = "worktree".
+   - Sau khi gọi \`mission_dispatch\`, nếu chỉ còn chờ các Worker đang chạy hoàn tất, hãy KẾT THÚC LƯỢT NGAY (không lặp kiểm tra trạng thái, không ngủ chờ). Khi các Worker hoàn thành, hệ thống sẽ tự gộp kết quả vào phiên Lead và đánh thức bạn ở lượt tiếp theo.
    - Khi được đánh thức mà vẫn còn Worker khác đang chạy (runningJobs > 0):
      * Nếu có task mới vừa mở khóa phụ thuộc (ready) và còn slot trống, gọi \`mission_dispatch\` cho task đó rồi kết thúc lượt.
      * Nếu chưa có task mới cần chạy, hãy kết thúc lượt ngắn gọn để chờ nốt các Worker còn lại hoàn tất; TUYỆT ĐỐI KHÔNG gọi \`mission_validate\` hoặc kết luận sớm khi vẫn còn Worker đang chạy.
    - Khi tất cả task đã hoàn thành (runningJobs = 0):
-     * Nếu có task mode = "worktree" tạo commit/thay đổi, hãy kiểm tra \`git diff\` / test và tích hợp sạch vào nhánh làm việc của Lead trước khi kiểm định.
+     * Nếu có task mode = "worktree" tạo commit/thay đổi, hãy kiểm tra \`git diff\` / test và tích hợp sạch vào nhánh làm việc của Lead trước khi gọi \`mission_validate\` (mặc định hệ thống sẽ chặn kiểm định nếu còn worktree chưa gộp/còn file bẩn, trừ khi bạn chủ động truyền \`allow_unmerged: true\`).
 
 3. CỔNG KIỂM ĐỊNH ĐỘC LẬP (Validator Gate) & CHỐNG XUNG ĐỘT:
    - Khi mọi task đã hoàn thành và runningJobs = 0, BẮT BUỘC gọi \`mission_validate\` kèm \`candidate_report\` (hoặc \`report_path\` tới tệp báo cáo đầy đủ; hệ thống tự tạo bản chụp snapshot bất biến cho Validator), rồi kết thúc lượt chờ Validator trả biên bản.
@@ -36,22 +40,25 @@ Quy trình điều phối bắt buộc trên WebUI:
    - Khi Validator trả kết quả về:
      * Nếu verdict là PASS hoặc PASS_WITH_NOTES: áp dụng nhanh các lưu ý nhỏ (nếu có) vào câu trả lời cuối, gọi \`mission_complete\` để đóng (seal) Mission, rồi trình bày báo cáo tổng hợp cuối cùng rõ ràng cho người dùng.
      * Nếu verdict là RETRY và chưa chạm trần số vòng kiểm định: chỉ sửa/chạy lại đúng các phần có lỗi nghiêm trọng (blocker) rồi gọi \`mission_validate\` lại.
-     * Nếu đã chạm trần số vòng kiểm định (validationAttempts >= maxValidationRounds) mà vẫn chưa PASS: TUYỆT ĐỐI KHÔNG tự ý bỏ cổng đóng và kết thúc lượt — hãy gọi \`mission_complete\` để hệ thống bật thẻ tương tác xin người dùng chọn "Chấp nhận & Đóng Mission (kèm cảnh báo)" hoặc "Chạy thêm 1 vòng kiểm định".
+     * Nếu đã chạm trần số vòng kiểm định (roundsUsed >= maxValidationRounds) mà vẫn chưa PASS: TUYỆT ĐỐI KHÔNG tự ý bỏ cổng đóng và kết thúc lượt — hãy gọi \`mission_complete\` để hệ thống bật thẻ tương tác xin người dùng chọn "Chấp nhận & Đóng Mission (kèm cảnh báo)" hoặc "Chạy thêm 1 vòng kiểm định".
 
 4. ĐỒNG BỘ THANH GOAL TRÊN UI:
    - Thanh Goal trên DSH WebUI được Mission Pilot tự động tạo, tạm dừng/tiếp tục và đóng khi gọi \`mission_complete\`.
    - TUYỆT ĐỐI KHÔNG tự gọi \`create_goal\` hoặc \`update_goal\` thủ công trong khi Mission đang mở.`
 
 /**
- * Synchronously register Mission prompt guidance, live state context, and Lead orchestration tools.
+ * Synchronously register Mission prompt guidance, live state context, Lead orchestration tools,
+ * and monotonic runtime tool guards (Goal authority + read-only Worker/Validator enforcement).
  * @param {any} toolCtx Cordis context with `tools` and `systemPrompt` available
  * @param {ReturnType<import('./index.js').createController>} control
  * @returns {() => void} cleanup disposer
  */
 export function registerMissionTools(toolCtx, control) {
+  // High order (9800) appends Mission policy near the tail of the system prompt
+  // so DSH's leading static prefix cache stays warm across non-Mission turns (OPT-04).
   const disposePolicy = toolCtx.systemPrompt.section({
     name: 'mission:policy',
-    order: 650,
+    order: 9800,
     interpolate: false,
     text: context => (context?.agent && control.isMissionLead(context.agent) ? MISSION_POLICY : ''),
   })
@@ -85,7 +92,7 @@ export function registerMissionTools(toolCtx, control) {
       tasks: {
         type: 'array',
         required: true,
-        description: 'Danh sách từ 1 đến 16 gói công việc (task) của Mission.',
+        description: `Danh sách từ 1 đến ${MAX_MISSION_TASKS} gói công việc (ưu tiên 1–8 task gọn, độc lập) của Mission.`,
         items: {
           type: 'object',
           additionalProperties: false,
@@ -129,7 +136,11 @@ export function registerMissionTools(toolCtx, control) {
         type: 'object',
         additionalProperties: false,
         properties: {
-          status: { type: 'string', required: true, enum: ['approved', 'revise', 'dismissed'] },
+          status: {
+            type: 'string',
+            required: true,
+            enum: ['approved', 'revise', 'revise_requested', 'dismissed', 'timed_out'],
+          },
           approved: { type: 'boolean', required: true },
           ready_task_ids: { type: 'array', required: true, items: { type: 'string' } },
           feedback: { type: 'string', required: true },
@@ -138,19 +149,27 @@ export function registerMissionTools(toolCtx, control) {
       },
       render: (_args, value) => [{ type: 'text', text: value.message }],
     },
-    presentCall: args => ({
-      card: 'generic',
-      title: `Kế hoạch Mission: ${args.title}`,
-      kind: 'other',
-      content: [{
-        type: 'text',
-        text: `${args.summary}\n\nSố lượng task: ${args.tasks.length} (${args.tasks.map(t => `${t.id} [${t.mode || (t.write_scopes?.length ? 'worktree' : 'readonly')}]`).join(', ')})`,
-      }],
-    }),
+    presentCall: args => {
+      const title = typeof args?.title === 'string' && args.title.trim() ? args.title.trim() : 'Mission'
+      const summary = typeof args?.summary === 'string' ? args.summary : ''
+      const tasks = Array.isArray(args?.tasks) ? args.tasks : []
+      const taskSummary = tasks
+        .map(t => `${t?.id ?? '?'} [${t?.mode || (t?.write_scopes?.length ? 'worktree' : 'readonly')}]`)
+        .join(', ')
+      return {
+        card: 'generic',
+        title: `Kế hoạch Mission: ${title}`,
+        kind: 'other',
+        content: [{
+          type: 'text',
+          text: `${summary}\n\nSố lượng task: ${tasks.length}${taskSummary ? ` (${taskSummary})` : ''}`,
+        }],
+      }
+    },
     presentResult: (_args, result) => ({
       card: 'generic',
-      title: 'Duyệt kế hoạch Mission',
-      content: result.content,
+      title: result?.isError ? 'Lỗi duyệt kế hoạch Mission' : 'Duyệt kế hoạch Mission',
+      content: Array.isArray(result?.content) ? result.content : [],
     }),
     async execute(args, exec) {
       if (!exec.agent) throw new Error('mission_propose_plan yêu cầu phiên Agent hợp lệ.')
@@ -160,12 +179,18 @@ export function registerMissionTools(toolCtx, control) {
 
   const dispatchTool = defineTool({
     name: MISSION_DISPATCH,
+    timeoutMs: 120_000,
     description: 'Khởi chạy song song các Worker subagent cho các task đã được duyệt (tự động dùng model Worker đã cấu hình và tự động chuẩn bị Git worktree nếu mode="worktree").',
     parameters: {
       task_ids: {
         type: 'array',
         items: { type: 'string' },
-        description: 'Danh sách ID task muốn khởi chạy ngay. Bỏ trống để hệ thống tự chọn tất cả task sẵn sàng (ready) theo giới hạn maxWorkers.',
+        description: 'Danh sách ID task muốn khởi chạy ngay. Bỏ trống để hệ thống tự chọn các task sẵn sàng (ready) theo giới hạn maxWorkers.',
+      },
+      limit: {
+        type: 'integer',
+        enum: [1, 2, 3, 4, 5, 6, 7, 8],
+        description: 'Tùy chọn: số Worker tối đa muốn khởi chạy trong đợt này (1–8, luôn bị chặn bởi trần maxWorkers) để chủ động điều tiết mức song song.',
       },
       retry_notes: {
         type: 'string',
@@ -192,6 +217,17 @@ export function registerMissionTools(toolCtx, control) {
               },
             },
           },
+          failed: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                task_id: { type: 'string', required: true },
+                error: { type: 'string', required: true },
+              },
+            },
+          },
           deferred_task_ids: { type: 'array', required: true, items: { type: 'string' } },
           running_count: { type: 'integer', required: true },
           message: { type: 'string', required: true },
@@ -199,17 +235,27 @@ export function registerMissionTools(toolCtx, control) {
       },
       render: (_args, value) => [{ type: 'text', text: value.message }],
     },
-    presentCall: args => ({
+    presentCall: args => {
+      const ids = Array.isArray(args?.task_ids) && args.task_ids.length > 0 ? args.task_ids.join(', ') : null
+      const limitSuffix = Number.isInteger(args?.limit) ? ` (giới hạn ${args.limit})` : ''
+      return {
+        card: 'generic',
+        title: ids
+          ? `Điều phối Worker: ${ids}${limitSuffix}`
+          : `Điều phối các Worker sẵn sàng${limitSuffix}`,
+        kind: 'execute',
+      }
+    },
+    presentResult: (_args, result) => ({
       card: 'generic',
-      title: args.task_ids?.length
-        ? `Điều phối Worker: ${args.task_ids.join(', ')}`
-        : 'Điều phối các Worker sẵn sàng',
-      kind: 'execute',
+      title: result?.isError ? 'Lỗi điều phối Worker' : 'Kết quả điều phối Worker',
+      content: Array.isArray(result?.content) ? result.content : [],
     }),
     async execute(args, exec) {
       if (!exec.agent) throw new Error('mission_dispatch yêu cầu phiên Agent hợp lệ.')
       return control.dispatchTasks(exec.agent, {
         taskIds: args.task_ids,
+        limit: args.limit,
         retryNotes: args.retry_notes,
       }, exec.signal)
     },
@@ -217,6 +263,7 @@ export function registerMissionTools(toolCtx, control) {
 
   const validateTool = defineTool({
     name: MISSION_VALIDATE,
+    timeoutMs: 120_000,
     description: 'Khởi chạy Validator subagent độc lập (dùng model Validator đã cấu hình) sau khi toàn bộ Worker hoàn tất để kiểm định kết quả và bằng chứng. Hỗ trợ truyền trực tiếp candidate_report hoặc đường dẫn tệp report_path (hệ thống tự tạo bản chụp snapshot bất biến).',
     parameters: {
       candidate_report: {
@@ -231,6 +278,10 @@ export function registerMissionTools(toolCtx, control) {
         type: 'array',
         items: { type: 'string' },
         description: 'Các điểm rủi ro hoặc tiêu chí nghiệm thu trọng tâm cần Validator soi kỹ.',
+      },
+      allow_unmerged: {
+        type: 'boolean',
+        description: 'Tùy chọn (mặc định false): cho phép chạy Validator dù vẫn còn nhánh worktree chưa gộp hoặc còn tệp bẩn (danh sách nhánh chưa gộp sẽ được đưa vào prompt cho Validator).',
       },
     },
     output: {
@@ -251,10 +302,15 @@ export function registerMissionTools(toolCtx, control) {
     },
     presentCall: args => ({
       card: 'generic',
-      title: args.report_path
+      title: args?.report_path
         ? `Khởi chạy Validator kiểm định (${args.report_path})`
         : 'Khởi chạy Validator kiểm định độc lập',
       kind: 'execute',
+    }),
+    presentResult: (_args, result) => ({
+      card: 'generic',
+      title: result?.isError ? 'Lỗi khởi chạy Validator' : 'Khởi chạy Validator kiểm định',
+      content: Array.isArray(result?.content) ? result.content : [],
     }),
     async execute(args, exec) {
       if (!exec.agent) throw new Error('mission_validate yêu cầu phiên Agent hợp lệ.')
@@ -262,6 +318,7 @@ export function registerMissionTools(toolCtx, control) {
         candidateReport: args.candidate_report,
         reportPath: args.report_path,
         focusAreas: args.focus_areas,
+        allowUnmerged: args.allow_unmerged,
       }, exec.signal)
     },
   })
@@ -281,7 +338,11 @@ export function registerMissionTools(toolCtx, control) {
         type: 'object',
         additionalProperties: false,
         properties: {
-          status: { type: 'string', required: true, enum: ['completed', 'continue', 'paused_at_limit'] },
+          status: {
+            type: 'string',
+            required: true,
+            enum: ['completed', 'continue', 'paused_at_limit', 'invalid_answer', 'timed_out'],
+          },
           validator_verdict: { type: 'string', required: true },
           removed_worktrees: { type: 'integer', required: true },
           kept_worktrees: { type: 'integer', required: true },
@@ -294,6 +355,11 @@ export function registerMissionTools(toolCtx, control) {
       card: 'generic',
       title: 'Nghiệm thu & Đóng Mission (Seal)',
       kind: 'other',
+    }),
+    presentResult: (_args, result) => ({
+      card: 'generic',
+      title: result?.isError ? 'Lỗi nghiệm thu Mission' : 'Nghiệm thu & Đóng Mission',
+      content: Array.isArray(result?.content) ? result.content : [],
     }),
     async execute(args, exec) {
       if (!exec.agent) throw new Error('mission_complete yêu cầu phiên Agent hợp lệ.')
@@ -309,6 +375,10 @@ export function registerMissionTools(toolCtx, control) {
     toolCtx.tools.register(validateTool, { when: whenLead }),
     toolCtx.tools.register(completeTool, { when: whenLead }),
   ]
+
+  if (typeof toolCtx.tools?.guard === 'function' && typeof control.checkToolGuard === 'function') {
+    disposers.push(toolCtx.tools.guard(exec => control.checkToolGuard(exec)))
+  }
 
   return () => {
     for (const dispose of [...disposers].reverse()) {

@@ -1,186 +1,1548 @@
-// Lightweight per-session Mission state persistence so HMR / plugin reloads
-// (for example when saving model settings in WebUI) preserve active missions.
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+// Per-session Mission state persistence, schema migration, immutable report snapshots,
+// TTL garbage collection, and kept-worktrees tracking.
+import { createHash, randomBytes } from 'node:crypto'
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
+import { lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
+import { setTimeout as delayMs } from 'node:timers/promises'
+import { importHostModule } from './schema.js'
 
+export const SCHEMA_VERSION = 3
 export const DEFAULT_MAX_VALIDATION_ROUNDS = 3
 export const MAX_HISTORY_ENTRIES = 40
+export const MAX_SNAPSHOT_BYTES = 512 * 1024
 
-function sanitizeFileKey(sessionId) {
-  return String(sessionId ?? '').replace(/[^a-zA-Z0-9._-]/g, '_')
+export const VALID_PHASES = Object.freeze(['planning', 'executing', 'validating', 'completed'])
+export const VALID_TASK_STATUSES = Object.freeze(['pending', 'in_progress', 'completed', 'failed'])
+export const VALID_TASK_MODES = Object.freeze(['readonly', 'worktree'])
+
+const VALID_PHASE_SET = new Set(VALID_PHASES)
+const VALID_TASK_STATUS_SET = new Set(VALID_TASK_STATUSES)
+const VALID_TASK_MODE_SET = new Set(VALID_TASK_MODES)
+
+const DIR_MODE = 0o700
+const FILE_MODE = 0o600
+const KEPT_WORKTREES_FILE = 'kept-worktrees.json'
+const KEPT_WORKTREES_VERSION = 1
+const SAFE_RUN_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/
+
+const DEFAULT_LOCK_WAIT_MS = 2_000
+const LOCK_RETRY_INITIAL_MS = 20
+const LOCK_RETRY_MAX_MS = 200
+
+// ---------------------------------------------------------------------------
+// Built-in atomic write + file lock fallback (mirrors @deepseek-ai/dsh-atomic-write)
+// ---------------------------------------------------------------------------
+
+function holderExited(record) {
+  if (!/^\d+\n$/.test(record)) return false
+  const pid = Number(record.trim())
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 2_147_483_647) return false
+  if (pid === process.pid) return false
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch (error) {
+    return error?.code === 'ESRCH'
+  }
+}
+
+async function fallbackWriteFileAtomic(filename, content, options = {}) {
+  const mode = options?.mode ?? FILE_MODE
+  const dirMode = options?.dirMode ?? DIR_MODE
+  await mkdir(dirname(filename), { recursive: true, mode: dirMode })
+  const temp = `${filename}.${randomBytes(6).toString('hex')}.tmp`
+  try {
+    await writeFile(temp, content, { mode, flag: 'wx' })
+    await rename(temp, filename)
+  } catch (error) {
+    await rm(temp, { force: true }).catch(() => {})
+    throw error
+  }
+}
+
+async function fallbackWithFileLock(filename, operation, options = {}) {
+  const lockPath = `${filename}.lock`
+  const deadline = Date.now() + (options?.waitMs ?? DEFAULT_LOCK_WAIT_MS)
+  let delay = LOCK_RETRY_INITIAL_MS
+
+  for (;;) {
+    options?.signal?.throwIfAborted()
+    try {
+      await writeFile(lockPath, `${process.pid}\n`, { mode: FILE_MODE, flag: 'wx' })
+      break
+    } catch (error) {
+      const code = error?.code
+      let contended = code === 'EEXIST'
+      if (!contended && code === 'EPERM') {
+        try {
+          await lstat(lockPath)
+          contended = true
+        } catch {
+          contended = false
+        }
+      }
+      if (!contended) throw error
+
+      // Take over lock if recorded PID has exited.
+      try {
+        const record = await readFile(lockPath, 'utf8')
+        if (holderExited(record)) {
+          const claim = `${lockPath}.takeover-${createHash('sha256').update(record).digest('hex').slice(0, 16)}`
+          let claimed = false
+          try {
+            await writeFile(claim, `${process.pid}\n`, { mode: FILE_MODE, flag: 'wx' })
+            claimed = true
+            const again = await readFile(lockPath, 'utf8').catch(() => undefined)
+            if (again === record && holderExited(record)) {
+              await rm(lockPath, { force: true }).catch(() => {})
+              continue
+            }
+          } catch {
+            // Another contender claimed it; retry after backoff.
+          } finally {
+            if (claimed) await rm(claim, { force: true }).catch(() => {})
+          }
+        }
+      } catch {
+        // Lock disappeared or unreadable; retry.
+      }
+    }
+
+    if (Date.now() >= deadline) {
+      const timeoutErr = new Error(`atomic-write: timed out waiting for the writer lock at ${lockPath}`)
+      timeoutErr.code = 'ELOCKTIMEOUT'
+      throw timeoutErr
+    }
+    await delayMs(delay, undefined, { signal: options?.signal })
+    delay = Math.min(delay * 2, LOCK_RETRY_MAX_MS)
+  }
+
+  try {
+    options?.signal?.throwIfAborted()
+    return await operation()
+  } finally {
+    await rm(lockPath, { force: true }).catch(() => {})
+  }
+}
+
+export const fallbackAtomicWrite = Object.freeze({
+  writeFileAtomic: fallbackWriteFileAtomic,
+  withFileLock: fallbackWithFileLock,
+})
+
+let cachedAtomicWritePromise = null
+
+async function resolveAtomicWrite(override) {
+  if (override && typeof override.writeFileAtomic === 'function' && typeof override.withFileLock === 'function') {
+    return override
+  }
+  if (!cachedAtomicWritePromise) {
+    cachedAtomicWritePromise = importHostModule('@deepseek-ai/dsh-atomic-write')
+      .then(mod => {
+        if (typeof mod?.writeFileAtomic === 'function' && typeof mod?.withFileLock === 'function') {
+          return mod
+        }
+        return fallbackAtomicWrite
+      })
+      .catch(() => fallbackAtomicWrite)
+  }
+  return cachedAtomicWritePromise
+}
+
+// ---------------------------------------------------------------------------
+// File key sanitization & storage root resolution
+// ---------------------------------------------------------------------------
+
+/**
+ * Legacy key sanitization (pre-Wave 1) kept exclusively for transparent read migration
+ * of pre-existing session files on disk.
+ * @param {string} id
+ * @returns {string}
+ */
+export function legacySanitizeFileKey(id) {
+  return String(id ?? '').replace(/[^a-zA-Z0-9._-]/g, '_')
+}
+
+/**
+ * Injective, fixed-length-bounded file key: `<safePrefix-24>-<sha256(id).slice(0,16)>`.
+ * Immune to separator collisions (`a/b` vs `a:b`), prefix collisions (`abc` vs `abc-candidate-1`),
+ * path traversal (`..`), and filesystem NAME_MAX limits (>255 byte IDs).
+ * @param {string} id
+ * @returns {string}
+ */
+export function sanitizeFileKey(id) {
+  const raw = String(id ?? '')
+  const hash = createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 16)
+  const prefix = raw.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/^_+|_+$/g, '').slice(0, 24) || 's'
+  return `${prefix}-${hash}`
+}
+
+function isSafeLegacyKey(key) {
+  return (
+    typeof key === 'string' &&
+    key.length > 0 &&
+    key.length <= 200 &&
+    key !== '.' &&
+    key !== '..' &&
+    !key.includes('/') &&
+    !key.includes('\\')
+  )
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function stripTrailingSeparators(pathStr) {
+  const trimmed = pathStr.trim()
+  const stripped = trimmed.replace(/[\\/]+$/, '')
+  return stripped || trimmed
 }
 
 /**
  * Determine the default storage root for Mission Pilot state and managed worktrees.
+ * Priority:
+ *  1. `ctx?.get?.('profileContext')?.home`
+ *  2. `env.DSH_HOME`
+ *  3. `profileDir` (`ctx?.get?.('profileContext')?.dir ?? env.DSH_PROFILE_DIR`):
+ *     - walks 2 levels up ONLY when `basename(dirname(profileDir)) === 'profiles'`
+ *     - otherwise stores under `join(profileDir, 'storages', 'mission-pilot')`
+ *  4. fallback `join(homedir(), '.dsh', 'storages', 'mission-pilot')`
  * @param {any} [ctx]
+ * @param {Record<string, string | undefined>} [env]
  * @returns {string}
  */
-export function defaultStorageRoot(ctx) {
-  const profileDir = ctx?.get?.('profileContext')?.dir ?? process.env.DSH_PROFILE_DIR
-  if (typeof profileDir === 'string' && profileDir.trim()) {
-    return join(dirname(dirname(profileDir)), 'storages', 'mission-pilot')
+export function defaultStorageRoot(ctx, env = process.env) {
+  const profileContext = ctx?.get?.('profileContext')
+  const ctxHome = profileContext?.home
+  if (typeof ctxHome === 'string' && ctxHome.trim()) {
+    return join(stripTrailingSeparators(ctxHome), 'storages', 'mission-pilot')
   }
+
+  const envHome = env?.DSH_HOME
+  if (typeof envHome === 'string' && envHome.trim()) {
+    return join(stripTrailingSeparators(envHome), 'storages', 'mission-pilot')
+  }
+
+  const profileDir = profileContext?.dir ?? env?.DSH_PROFILE_DIR
+  if (typeof profileDir === 'string' && profileDir.trim()) {
+    const cleanProfile = stripTrailingSeparators(profileDir)
+    if (basename(dirname(cleanProfile)) === 'profiles') {
+      return join(dirname(dirname(cleanProfile)), 'storages', 'mission-pilot')
+    }
+    return join(cleanProfile, 'storages', 'mission-pilot')
+  }
+
   return join(homedir(), '.dsh', 'storages', 'mission-pilot')
 }
 
-/**
- * Create a JSON file-backed (or in-memory when `stateDir === null`) session store.
- * @param {string | null | undefined} stateDir
- */
-export function createMissionStore(stateDir) {
-  if (stateDir === null) {
-    return {
-      stateDir: null,
-      worktreeRoot: null,
-      reportsDir: null,
-      load: () => null,
-      save: () => {},
-      remove: () => {},
-      writeReportSnapshot: () => null,
-      removeReportSnapshots: () => {},
-    }
-  }
-  const sessionsDir = join(stateDir, 'sessions')
-  const worktreeRoot = join(stateDir, 'worktrees')
-  const reportsDir = join(stateDir, 'reports')
-  const fileOf = sessionId => join(sessionsDir, `${sanitizeFileKey(sessionId)}.json`)
+// ---------------------------------------------------------------------------
+// Strict validation, schema migration (v1 -> v2 -> v3), serialization & hydration
+// ---------------------------------------------------------------------------
 
-  function load(sessionId) {
-    if (!sessionId) return null
-    const path = fileOf(sessionId)
-    if (!existsSync(path)) return null
-    try {
-      const parsed = JSON.parse(readFileSync(path, 'utf8'))
-      if (!parsed || typeof parsed !== 'object' || parsed.sessionId !== sessionId) return null
-      return parsed
-    } catch {
-      return null
-    }
-  }
+function makeStateError(code, message) {
+  const err = new Error(message)
+  err.code = code
+  return err
+}
 
-  function save(sessionId, snapshot) {
-    if (!sessionId || !snapshot) return
-    try {
-      mkdirSync(sessionsDir, { recursive: true })
-      const target = fileOf(sessionId)
-      const temp = `${target}.${process.pid}.tmp`
-      writeFileSync(temp, JSON.stringify({ ...snapshot, sessionId }, null, 2), 'utf8')
-      renameSync(temp, target)
-    } catch {
-      /* Persistence is best-effort; never crash live command/tool execution. */
-    }
-  }
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
 
-  function writeReportSnapshot(sessionId, attempt, content) {
-    if (!sessionId || typeof content !== 'string') return null
-    try {
-      mkdirSync(reportsDir, { recursive: true })
-      const key = sanitizeFileKey(sessionId)
-      const seq = Number.isSafeInteger(attempt) && attempt > 0 ? attempt : Date.now()
-      const target = join(reportsDir, `${key}-candidate-v${seq}.md`)
-      const temp = `${target}.${process.pid}.tmp`
-      writeFileSync(temp, content, 'utf8')
-      renameSync(temp, target)
-      return target
-    } catch {
-      return null
-    }
-  }
+function cloneShallowObject(obj) {
+  return isPlainObject(obj) ? { ...obj } : {}
+}
 
-  function removeReportSnapshots(sessionId) {
-    if (!sessionId || !existsSync(reportsDir)) return
-    const prefix = `${sanitizeFileKey(sessionId)}-candidate-`
-    try {
-      for (const entry of readdirSync(reportsDir)) {
-        if (!entry.startsWith(prefix)) continue
-        rmSync(join(reportsDir, entry), { force: true })
-      }
-    } catch {
-      /* Best-effort snapshot cleanup. */
-    }
+function normalizeActiveJob(job, now) {
+  if (!isPlainObject(job)) return null
+  return {
+    childId: typeof job.childId === 'string' && job.childId ? job.childId : null,
+    taskId: typeof job.taskId === 'string' && job.taskId ? job.taskId : null,
+    role: typeof job.role === 'string' && job.role ? job.role : 'worker',
+    worktreeTop: typeof job.worktreeTop === 'string' && job.worktreeTop ? job.worktreeTop : null,
+    state: typeof job.state === 'string' && job.state ? job.state : 'running',
+    startedAt: typeof job.startedAt === 'number' && Number.isFinite(job.startedAt) ? job.startedAt : now(),
   }
+}
 
-  function remove(sessionId) {
-    if (!sessionId) return
-    try {
-      rmSync(fileOf(sessionId), { force: true })
-    } catch {
-      /* Ignore missing or already-removed state files. */
-    }
-    removeReportSnapshots(sessionId)
+function normalizeKeptWorktreeEntry(entry, now) {
+  if (!isPlainObject(entry)) return null
+  const worktreePath = String(entry.worktreePath ?? entry.cwd ?? '').trim()
+  if (!worktreePath) return null
+  return {
+    worktreePath,
+    cwd: typeof entry.cwd === 'string' && entry.cwd.trim() ? entry.cwd.trim() : worktreePath,
+    taskId: typeof entry.taskId === 'string' && entry.taskId ? entry.taskId : null,
+    sessionId: typeof entry.sessionId === 'string' && entry.sessionId ? entry.sessionId : null,
+    missionId: typeof entry.missionId === 'string' && entry.missionId ? entry.missionId : null,
+    branch: typeof entry.branch === 'string' && entry.branch ? entry.branch : null,
+    headSha: typeof entry.headSha === 'string' && entry.headSha ? entry.headSha : null,
+    reason: typeof entry.reason === 'string' && entry.reason ? entry.reason : 'kept',
+    dirtyCount: Number.isInteger(entry.dirtyCount) && entry.dirtyCount >= 0 ? entry.dirtyCount : 0,
+    ignoredCount: Number.isInteger(entry.ignoredCount) && entry.ignoredCount >= 0 ? entry.ignoredCount : 0,
+    recordedAt: typeof entry.recordedAt === 'number' && Number.isFinite(entry.recordedAt) ? entry.recordedAt : now(),
   }
-
-  return { stateDir, worktreeRoot, reportsDir, load, save, remove, writeReportSnapshot, removeReportSnapshots }
 }
 
 /**
- * Convert an in-memory Mission plan object into a serializable snapshot.
+ * Strictly validate and normalize a tasks array (fields, blockedBy array, duplicates,
+ * dangling references, self-dependencies, and cycles).
+ * @param {unknown} rawTasks
+ * @returns {Array<Record<string, any>>}
  */
-export function serializePlan(plan) {
+export function validateSnapshotTasks(rawTasks) {
+  if (!Array.isArray(rawTasks)) {
+    throw makeStateError('INVALID_SNAPSHOT', 'Snapshot tasks must be an array.')
+  }
+
+  const byId = new Map()
+  const normalized = []
+
+  for (let i = 0; i < rawTasks.length; i++) {
+    const task = rawTasks[i]
+    if (!isPlainObject(task)) {
+      throw makeStateError('INVALID_SNAPSHOT', `Task at index ${i} must be a non-null object.`)
+    }
+    if (typeof task.id !== 'string' || !task.id.trim()) {
+      throw makeStateError('INVALID_SNAPSHOT', `Task at index ${i} has invalid or empty id.`)
+    }
+    const id = task.id.trim()
+    if (byId.has(id)) {
+      throw makeStateError('INVALID_SNAPSHOT', `Duplicate task id "${id}".`)
+    }
+    if (typeof task.subject !== 'string' || !task.subject.trim()) {
+      throw makeStateError('INVALID_SNAPSHOT', `Task "${id}" has invalid or empty subject.`)
+    }
+    if (typeof task.description !== 'string' || !task.description.trim()) {
+      throw makeStateError('INVALID_SNAPSHOT', `Task "${id}" has invalid or empty description.`)
+    }
+    if (typeof task.status !== 'string' || !VALID_TASK_STATUS_SET.has(task.status)) {
+      throw makeStateError('INVALID_SNAPSHOT', `Task "${id}" has invalid status "${String(task.status)}".`)
+    }
+    if (typeof task.mode !== 'string' || !VALID_TASK_MODE_SET.has(task.mode)) {
+      throw makeStateError('INVALID_SNAPSHOT', `Task "${id}" has invalid mode "${String(task.mode)}".`)
+    }
+    if (!Array.isArray(task.blockedBy)) {
+      throw makeStateError('INVALID_SNAPSHOT', `Task "${id}" must have an array blockedBy field.`)
+    }
+
+    const blockedBy = []
+    const seenDeps = new Set()
+    for (const dep of task.blockedBy) {
+      if (typeof dep !== 'string' || !dep.trim()) {
+        throw makeStateError('INVALID_SNAPSHOT', `Task "${id}" has an invalid blockedBy entry.`)
+      }
+      const trimmedDep = dep.trim()
+      if (!seenDeps.has(trimmedDep)) {
+        seenDeps.add(trimmedDep)
+        blockedBy.push(trimmedDep)
+      }
+    }
+
+    const entry = {
+      ...task,
+      id,
+      subject: task.subject.trim(),
+      description: task.description,
+      status: task.status,
+      mode: task.mode,
+      blockedBy,
+      writeScopes: Array.isArray(task.writeScopes)
+        ? task.writeScopes.filter(s => typeof s === 'string')
+        : [],
+    }
+    byId.set(id, entry)
+    normalized.push(entry)
+  }
+
+  // Validate references (self-dependency & dangling blockedBy).
+  for (const task of normalized) {
+    for (const dep of task.blockedBy) {
+      if (dep === task.id) {
+        throw makeStateError('INVALID_SNAPSHOT', `Task "${task.id}" cannot depend on itself.`)
+      }
+      if (!byId.has(dep)) {
+        throw makeStateError('INVALID_SNAPSHOT', `Task "${task.id}" references missing blockedBy task "${dep}".`)
+      }
+    }
+  }
+
+  // Detect cycles via 3-color DFS (0 = unvisited, 1 = visiting, 2 = visited).
+  const color = new Map()
+  const visit = id => {
+    const state = color.get(id) ?? 0
+    if (state === 1) {
+      throw makeStateError('INVALID_SNAPSHOT', `Dependency cycle detected involving task "${id}".`)
+    }
+    if (state === 2) return
+    color.set(id, 1)
+    for (const dep of byId.get(id).blockedBy) {
+      visit(dep)
+    }
+    color.set(id, 2)
+  }
+  for (const task of normalized) {
+    visit(task.id)
+  }
+
+  return normalized
+}
+
+function migrateV1ToV2(v1, now) {
+  const tasks = Array.isArray(v1.tasks)
+    ? v1.tasks.map(t => {
+      if (!isPlainObject(t)) return t
+      const inferredMode = t.mode ?? (Array.isArray(t.writeScopes) && t.writeScopes.length > 0 ? 'worktree' : 'readonly')
+      return {
+        ...t,
+        mode: inferredMode,
+        status: t.status ?? 'pending',
+        writeScopes: Array.isArray(t.writeScopes) ? [...t.writeScopes] : [],
+        blockedBy: Array.isArray(t.blockedBy) ? [...t.blockedBy] : [],
+      }
+    })
+    : v1.tasks
+
   return {
+    ...v1,
+    version: 2,
+    title: v1.title ?? null,
+    summary: v1.summary ?? null,
+    phase: v1.phase ?? 'planning',
+    paused: Boolean(v1.paused),
+    approved: Boolean(v1.approved),
+    validationCycle: Number.isInteger(v1.validationCycle) ? v1.validationCycle : 0,
+    validatedCycle: Number.isInteger(v1.validatedCycle) ? v1.validatedCycle : -1,
+    lastValidation: isPlainObject(v1.lastValidation) ? { ...v1.lastValidation } : null,
+    tasks,
+    worktrees: cloneShallowObject(v1.worktrees),
+    history: Array.isArray(v1.history) ? v1.history.map(h => (isPlainObject(h) ? { ...h } : h)) : [],
+    createdAt: typeof v1.createdAt === 'number' && Number.isFinite(v1.createdAt) ? v1.createdAt : now(),
+    updatedAt: typeof v1.updatedAt === 'number' && Number.isFinite(v1.updatedAt) ? v1.updatedAt : now(),
+    completedAt: typeof v1.completedAt === 'number' && Number.isFinite(v1.completedAt) ? v1.completedAt : null,
+  }
+}
+
+function inferV2ValidationAttempts(v2) {
+  if (Number.isInteger(v2.validationAttempts) && v2.validationAttempts >= 0) {
+    return v2.validationAttempts
+  }
+  if (isPlainObject(v2.lastValidation) && Number.isInteger(v2.lastValidation.round) && v2.lastValidation.round >= 0) {
+    return v2.lastValidation.round
+  }
+  if (Array.isArray(v2.history)) {
+    const validatorRuns = v2.history.filter(h => isPlainObject(h) && h.role === 'validator').length
+    if (validatorRuns > 0) return validatorRuns
+  }
+  return isPlainObject(v2.lastValidation) ? 1 : 0
+}
+
+function migrateV2ToV3(v2, now) {
+  const attempts = inferV2ValidationAttempts(v2)
+  const roundsUsed = Number.isInteger(v2.roundsUsed) && v2.roundsUsed >= 0 ? v2.roundsUsed : attempts
+  const attemptsRun = Number.isInteger(v2.attemptsRun) && v2.attemptsRun >= 0 ? v2.attemptsRun : attempts
+  const maxValidationRounds =
+    Number.isInteger(v2.maxValidationRounds) && v2.maxValidationRounds >= 1
+      ? v2.maxValidationRounds
+      : DEFAULT_MAX_VALIDATION_ROUNDS
+
+  return {
+    ...v2,
     version: 3,
+    goalId: typeof v2.goalId === 'string' && v2.goalId ? v2.goalId : null,
+    finalSummary: typeof v2.finalSummary === 'string' ? v2.finalSummary : null,
+    validationAttempts: attempts,
+    roundsUsed,
+    attemptsRun,
+    maxValidationRounds,
+    validationInterrupted: Boolean(v2.validationInterrupted),
+    sealedWithWarning: Boolean(v2.sealedWithWarning),
+    activeJobs: Array.isArray(v2.activeJobs)
+      ? v2.activeJobs.map(j => normalizeActiveJob(j, now)).filter(Boolean)
+      : [],
+    keptWorktrees: Array.isArray(v2.keptWorktrees)
+      ? v2.keptWorktrees.map(k => normalizeKeptWorktreeEntry(k, now)).filter(Boolean)
+      : [],
+    revision: Number.isInteger(v2.revision) && v2.revision >= 0 ? v2.revision : 0,
+  }
+}
+
+/**
+ * Pure migration chain `v1 -> v2 -> v3` with strict schema validation.
+ * Never mutates `raw`. Throws with `error.code === 'UNSUPPORTED_VERSION'` for `version > SCHEMA_VERSION`
+ * or `error.code === 'INVALID_SNAPSHOT'` for malformed snapshots.
+ * @param {unknown} raw
+ * @param {{ now?: () => number }} [options]
+ * @returns {Record<string, any>}
+ */
+export function migrateSnapshot(raw, { now = Date.now } = {}) {
+  if (!isPlainObject(raw)) {
+    throw makeStateError('INVALID_SNAPSHOT', 'Snapshot must be a non-null JSON object.')
+  }
+
+  const rawVersion = raw.version === undefined ? 1 : raw.version
+  if (typeof rawVersion !== 'number' || !Number.isInteger(rawVersion) || rawVersion < 1) {
+    throw makeStateError('INVALID_SNAPSHOT', `Invalid snapshot version: ${String(raw.version)}.`)
+  }
+  if (rawVersion > SCHEMA_VERSION) {
+    throw makeStateError(
+      'UNSUPPORTED_VERSION',
+      `Snapshot version ${rawVersion} is newer than supported schema version ${SCHEMA_VERSION}.`,
+    )
+  }
+
+  let current = { ...raw }
+  if (rawVersion === 1) {
+    current = migrateV1ToV2(current, now)
+  }
+  if (current.version === 2) {
+    current = migrateV2ToV3(current, now)
+  }
+
+  // Validate & normalize v3 shape strictly.
+  if (typeof current.objective !== 'string' || !current.objective.trim()) {
+    throw makeStateError('INVALID_SNAPSHOT', 'Snapshot objective must be a non-empty string.')
+  }
+  if (typeof current.phase !== 'string' || !VALID_PHASE_SET.has(current.phase)) {
+    throw makeStateError('INVALID_SNAPSHOT', `Invalid snapshot phase: "${String(current.phase)}".`)
+  }
+
+  const tasks = validateSnapshotTasks(current.tasks)
+  const validationAttempts =
+    Number.isInteger(current.validationAttempts) && current.validationAttempts >= 0
+      ? current.validationAttempts
+      : 0
+  const roundsUsed =
+    Number.isInteger(current.roundsUsed) && current.roundsUsed >= 0
+      ? current.roundsUsed
+      : validationAttempts
+  const attemptsRun =
+    Number.isInteger(current.attemptsRun) && current.attemptsRun >= 0
+      ? current.attemptsRun
+      : validationAttempts
+  const maxValidationRounds =
+    Number.isInteger(current.maxValidationRounds) && current.maxValidationRounds >= 1
+      ? current.maxValidationRounds
+      : DEFAULT_MAX_VALIDATION_ROUNDS
+
+  const worktrees = isPlainObject(current.worktrees)
+    ? Object.fromEntries(
+      Object.entries(current.worktrees).map(([k, v]) => [k, isPlainObject(v) ? { ...v } : v]),
+    )
+    : {}
+
+  const history = Array.isArray(current.history)
+    ? current.history.map(h => (isPlainObject(h) ? { ...h } : h))
+    : []
+
+  const activeJobs = Array.isArray(current.activeJobs)
+    ? current.activeJobs.map(j => normalizeActiveJob(j, now)).filter(Boolean)
+    : []
+
+  const keptWorktrees = Array.isArray(current.keptWorktrees)
+    ? current.keptWorktrees.map(k => normalizeKeptWorktreeEntry(k, now)).filter(Boolean)
+    : []
+
+  const migrated = {
+    version: SCHEMA_VERSION,
+    ...(typeof current.sessionId === 'string' && current.sessionId ? { sessionId: current.sessionId } : {}),
+    id: typeof current.id === 'string' && current.id ? current.id : 'restored',
+    objective: current.objective,
+    title: typeof current.title === 'string' ? current.title : null,
+    summary: typeof current.summary === 'string' ? current.summary : null,
+    finalSummary: typeof current.finalSummary === 'string' ? current.finalSummary : null,
+    goalId: typeof current.goalId === 'string' && current.goalId ? current.goalId : null,
+    phase: current.phase,
+    paused: Boolean(current.paused),
+    approved: Boolean(current.approved),
+    validationCycle: Number.isInteger(current.validationCycle) ? current.validationCycle : 0,
+    validatedCycle: Number.isInteger(current.validatedCycle) ? current.validatedCycle : -1,
+    validationAttempts,
+    roundsUsed,
+    attemptsRun,
+    maxValidationRounds,
+    validationInterrupted: Boolean(current.validationInterrupted),
+    sealedWithWarning: Boolean(current.sealedWithWarning),
+    lastValidation: isPlainObject(current.lastValidation) ? { ...current.lastValidation } : null,
+    tasks,
+    worktrees,
+    activeJobs,
+    keptWorktrees,
+    history,
+    revision: Number.isInteger(current.revision) && current.revision >= 0 ? current.revision : 0,
+    createdAt: typeof current.createdAt === 'number' && Number.isFinite(current.createdAt) ? current.createdAt : now(),
+    updatedAt: typeof current.updatedAt === 'number' && Number.isFinite(current.updatedAt) ? current.updatedAt : now(),
+    completedAt: typeof current.completedAt === 'number' && Number.isFinite(current.completedAt) ? current.completedAt : null,
+  }
+
+  return migrated
+}
+
+/**
+ * Convert an in-memory Mission plan object into a serializable v3 snapshot.
+ * Pure function; accepts injected `now` clock.
+ * @param {Record<string, any>} plan
+ * @param {{ now?: () => number }} [options]
+ */
+export function serializePlan(plan, { now = Date.now } = {}) {
+  const timestamp = now()
+  const validationAttempts =
+    Number.isInteger(plan.validationAttempts) && plan.validationAttempts >= 0
+      ? plan.validationAttempts
+      : (Number.isInteger(plan.roundsUsed) && plan.roundsUsed >= 0 ? plan.roundsUsed : 0)
+  const roundsUsed =
+    Number.isInteger(plan.roundsUsed) && plan.roundsUsed >= 0
+      ? plan.roundsUsed
+      : validationAttempts
+  const attemptsRun =
+    Number.isInteger(plan.attemptsRun) && plan.attemptsRun >= 0
+      ? plan.attemptsRun
+      : validationAttempts
+
+  let activeJobs = []
+  if (plan.jobs instanceof Set && plan.jobs.size > 0) {
+    activeJobs = [...plan.jobs]
+      .map(job => normalizeActiveJob({
+        childId: job?.childId ?? job?.activation?.childId ?? null,
+        taskId: job?.taskId ?? null,
+        role: job?.role ?? 'worker',
+        worktreeTop: job?.worktreeTop ?? job?.leaseKey ?? null,
+        state: job?.state ?? 'running',
+        startedAt: job?.startedAt ?? timestamp,
+      }, () => timestamp))
+      .filter(Boolean)
+  } else if (Array.isArray(plan.activeJobs)) {
+    activeJobs = plan.activeJobs.map(j => normalizeActiveJob(j, () => timestamp)).filter(Boolean)
+  }
+
+  return {
+    version: SCHEMA_VERSION,
     id: plan.id,
     objective: plan.objective,
     title: plan.title ?? null,
     summary: plan.summary ?? null,
+    finalSummary: typeof plan.finalSummary === 'string' ? plan.finalSummary : null,
     goalId: plan.goalId ?? null,
     phase: plan.phase,
     paused: Boolean(plan.paused),
     approved: Boolean(plan.approved),
-    validationCycle: plan.validationCycle ?? 0,
-    validatedCycle: plan.validatedCycle ?? -1,
-    validationAttempts: plan.validationAttempts ?? 0,
-    maxValidationRounds: plan.maxValidationRounds ?? DEFAULT_MAX_VALIDATION_ROUNDS,
+    validationCycle: Number.isInteger(plan.validationCycle) ? plan.validationCycle : 0,
+    validatedCycle: Number.isInteger(plan.validatedCycle) ? plan.validatedCycle : -1,
+    validationAttempts,
+    roundsUsed,
+    attemptsRun,
+    maxValidationRounds:
+      Number.isInteger(plan.maxValidationRounds) && plan.maxValidationRounds >= 1
+        ? plan.maxValidationRounds
+        : DEFAULT_MAX_VALIDATION_ROUNDS,
+    validationInterrupted: Boolean(plan.validationInterrupted),
     sealedWithWarning: Boolean(plan.sealedWithWarning),
-    lastValidation: plan.lastValidation ?? null,
-    tasks: Array.isArray(plan.tasks) ? plan.tasks.map(task => ({ ...task })) : [],
-    worktrees: plan.worktrees && typeof plan.worktrees === 'object' ? { ...plan.worktrees } : {},
-    history: Array.isArray(plan.history) ? plan.history.slice(-MAX_HISTORY_ENTRIES) : [],
-    createdAt: plan.createdAt ?? Date.now(),
-    updatedAt: Date.now(),
-    completedAt: plan.completedAt ?? null,
+    lastValidation: isPlainObject(plan.lastValidation) ? { ...plan.lastValidation } : null,
+    tasks: Array.isArray(plan.tasks)
+      ? plan.tasks.map(task => ({
+        ...task,
+        blockedBy: Array.isArray(task?.blockedBy) ? [...task.blockedBy] : [],
+        writeScopes: Array.isArray(task?.writeScopes) ? [...task.writeScopes] : [],
+      }))
+      : [],
+    worktrees: isPlainObject(plan.worktrees)
+      ? Object.fromEntries(
+        Object.entries(plan.worktrees).map(([k, v]) => [k, isPlainObject(v) ? { ...v } : v]),
+      )
+      : {},
+    activeJobs,
+    keptWorktrees: Array.isArray(plan.keptWorktrees)
+      ? plan.keptWorktrees.map(k => normalizeKeptWorktreeEntry(k, () => timestamp)).filter(Boolean)
+      : [],
+    history: Array.isArray(plan.history)
+      ? plan.history.slice(-MAX_HISTORY_ENTRIES).map(h => (isPlainObject(h) ? { ...h } : h))
+      : [],
+    revision: Number.isInteger(plan.revision) && plan.revision >= 0 ? plan.revision : 0,
+    createdAt: typeof plan.createdAt === 'number' && Number.isFinite(plan.createdAt) ? plan.createdAt : timestamp,
+    updatedAt: timestamp,
+    completedAt: typeof plan.completedAt === 'number' && Number.isFinite(plan.completedAt) ? plan.completedAt : null,
   }
 }
 
 /**
  * Hydrate an in-memory Mission plan from a persisted snapshot after HMR/reload.
+ * Validates strictly via `migrateSnapshot` and applies HMR recovery resets:
+ *  - `in_progress` tasks -> `pending`, clearing dead `workerName = null` while preserving `worktree`/`branch`
+ *    plus metadata (`interruptedAtHydration`, `previousWorkerName`, `needsWorktreeCheck`).
+ *  - `validating` phase -> `executing` with `validationInterrupted = true`, preserving `roundsUsed` and `attemptsRun`.
+ * Returns `null` if the snapshot is invalid or unsupported.
+ * @param {unknown} snapshot
+ * @param {{ now?: () => number }} [options]
  */
-export function hydratePlan(snapshot) {
-  if (!snapshot || typeof snapshot !== 'object' || typeof snapshot.objective !== 'string') return null
-  const tasks = Array.isArray(snapshot.tasks)
-    ? snapshot.tasks.map(task => ({
-      ...task,
-      // Any task marked `in_progress` before a plugin reload no longer has an
-      // active handle in this fresh controller instance; mark it retryable unless already completed.
-      status: task.status === 'in_progress' ? 'pending' : (task.status || 'pending'),
-    }))
-    : []
-  return {
-    id: typeof snapshot.id === 'string' && snapshot.id ? snapshot.id : 'restored',
-    objective: snapshot.objective,
-    title: snapshot.title ?? null,
-    summary: snapshot.summary ?? null,
-    goalId: typeof snapshot.goalId === 'string' && snapshot.goalId ? snapshot.goalId : null,
-    phase: snapshot.phase === 'validating' ? 'executing' : (snapshot.phase || 'planning'),
-    paused: Boolean(snapshot.paused),
-    approved: Boolean(snapshot.approved),
-    epoch: 0,
-    validationCycle: Number.isInteger(snapshot.validationCycle) ? snapshot.validationCycle : 0,
-    validatedCycle: Number.isInteger(snapshot.validatedCycle) ? snapshot.validatedCycle : -1,
-    validationAttempts: Number.isInteger(snapshot.validationAttempts) && snapshot.validationAttempts >= 0
-      ? snapshot.validationAttempts
-      : 0,
-    maxValidationRounds: Number.isInteger(snapshot.maxValidationRounds) && snapshot.maxValidationRounds >= 1
-      ? snapshot.maxValidationRounds
-      : DEFAULT_MAX_VALIDATION_ROUNDS,
-    sealedWithWarning: Boolean(snapshot.sealedWithWarning),
-    lastValidation: snapshot.lastValidation ?? null,
-    tasks,
-    worktrees: snapshot.worktrees && typeof snapshot.worktrees === 'object' ? { ...snapshot.worktrees } : {},
-    jobs: new Set(),
-    history: Array.isArray(snapshot.history) ? [...snapshot.history] : [],
-    createdAt: snapshot.createdAt ?? Date.now(),
-    completedAt: snapshot.completedAt ?? null,
+export function hydratePlan(snapshot, { now = Date.now } = {}) {
+  let migrated
+  try {
+    migrated = migrateSnapshot(snapshot, { now })
+  } catch {
+    return null
   }
+
+  const tasks = migrated.tasks.map(task => {
+    if (task.status === 'in_progress') {
+      const preservedWorktree = task.worktree ?? null
+      const preservedBranch = task.branch ?? null
+      return {
+        ...task,
+        status: 'pending',
+        workerName: null,
+        worktree: preservedWorktree,
+        branch: preservedBranch,
+        previousWorkerName: typeof task.workerName === 'string' && task.workerName ? task.workerName : null,
+        interruptedAtHydration: true,
+        needsWorktreeCheck: Boolean(preservedWorktree || preservedBranch),
+      }
+    }
+    return { ...task }
+  })
+
+  const wasValidating = migrated.phase === 'validating'
+  const phase = wasValidating ? 'executing' : migrated.phase
+  const validationInterrupted = wasValidating ? true : Boolean(migrated.validationInterrupted)
+
+  return {
+    id: migrated.id,
+    objective: migrated.objective,
+    title: migrated.title,
+    summary: migrated.summary,
+    finalSummary: migrated.finalSummary,
+    goalId: migrated.goalId,
+    phase,
+    paused: migrated.paused,
+    approved: migrated.approved,
+    epoch: 0,
+    validationCycle: migrated.validationCycle,
+    validatedCycle: migrated.validatedCycle,
+    validationAttempts: migrated.validationAttempts,
+    roundsUsed: migrated.roundsUsed,
+    attemptsRun: migrated.attemptsRun,
+    maxValidationRounds: migrated.maxValidationRounds,
+    validationInterrupted,
+    sealedWithWarning: migrated.sealedWithWarning,
+    lastValidation: migrated.lastValidation ? { ...migrated.lastValidation } : null,
+    tasks,
+    worktrees: Object.fromEntries(
+      Object.entries(migrated.worktrees).map(([k, v]) => [k, isPlainObject(v) ? { ...v } : v]),
+    ),
+    jobs: new Set(),
+    activeJobs: migrated.activeJobs.map(j => ({ ...j })),
+    keptWorktrees: migrated.keptWorktrees.map(k => ({ ...k })),
+    history: migrated.history.map(h => (isPlainObject(h) ? { ...h } : h)),
+    revision: migrated.revision,
+    createdAt: migrated.createdAt,
+    updatedAt: migrated.updatedAt,
+    completedAt: migrated.completedAt,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Kept worktrees registry (`kept-worktrees.json`)
+// ---------------------------------------------------------------------------
+
+const registryQueues = new Map()
+
+function enqueueRegistry(stateDir, fn) {
+  const prev = registryQueues.get(stateDir) ?? Promise.resolve()
+  const next = prev.then(fn, fn)
+  const cleanup = next.finally(() => {
+    if (registryQueues.get(stateDir) === cleanup) registryQueues.delete(stateDir)
+  })
+  registryQueues.set(stateDir, cleanup)
+  return next
+}
+
+function readKeptWorktreesFile(filePath) {
+  if (!existsSync(filePath)) return []
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'))
+    if (!isPlainObject(parsed) || !Array.isArray(parsed.entries)) return []
+    return parsed.entries.filter(isPlainObject)
+  } catch {
+    return []
+  }
+}
+
+/**
+ * List persisted unmerged kept worktree records from `<stateDir>/kept-worktrees.json`.
+ * @param {string | null | undefined} stateDir
+ * @returns {Array<Record<string, any>>}
+ */
+export function listKeptWorktrees(stateDir) {
+  if (typeof stateDir !== 'string' || !stateDir.trim()) return []
+  return readKeptWorktreesFile(join(stateDir, KEPT_WORKTREES_FILE))
+}
+
+/**
+ * Atomically record/upsert kept worktree entries in `<stateDir>/kept-worktrees.json`.
+ * @param {string | null | undefined} stateDir
+ * @param {Array<Record<string, any>>} entries
+ * @param {{ now?: () => number, atomicWrite?: { writeFileAtomic: Function, withFileLock: Function }, logger?: any, onWarn?: Function }} [options]
+ * @returns {Promise<{ ok: boolean, path: string | null, entries?: Array<Record<string, any>>, error?: Error }>}
+ */
+export async function recordKeptWorktrees(stateDir, entries, options = {}) {
+  const now = options?.now ?? Date.now
+  const list = Array.isArray(entries) ? entries : []
+  if (typeof stateDir !== 'string' || !stateDir.trim()) {
+    return { ok: false, path: null, error: new Error('Cannot record kept worktrees without a valid stateDir.') }
+  }
+  const normalizedIncoming = list.map(e => normalizeKeptWorktreeEntry(e, now)).filter(Boolean)
+  const target = join(stateDir, KEPT_WORKTREES_FILE)
+
+  return enqueueRegistry(stateDir, async () => {
+    try {
+      const atomic = await resolveAtomicWrite(options?.atomicWrite)
+      await mkdir(stateDir, { recursive: true, mode: DIR_MODE })
+      let merged = []
+      await atomic.withFileLock(target, async () => {
+        const existing = readKeptWorktreesFile(target)
+        const byPath = new Map()
+        for (const item of existing) {
+          const norm = normalizeKeptWorktreeEntry(item, now)
+          if (norm) byPath.set(norm.worktreePath, norm)
+        }
+        for (const item of normalizedIncoming) {
+          const prev = byPath.get(item.worktreePath)
+          byPath.set(item.worktreePath, prev ? { ...prev, ...item, recordedAt: prev.recordedAt } : item)
+        }
+        merged = [...byPath.values()]
+        const payload = JSON.stringify({
+          version: KEPT_WORKTREES_VERSION,
+          updatedAt: now(),
+          entries: merged,
+        }, null, 2)
+        await atomic.writeFileAtomic(target, payload, { mode: FILE_MODE, dirMode: DIR_MODE })
+      })
+      return { ok: true, path: target, entries: merged }
+    } catch (error) {
+      const msg = `Mission state: failed to update ${KEPT_WORKTREES_FILE}: ${error?.message || String(error)}`
+      options?.onWarn?.(msg, error)
+      options?.logger?.warn?.(msg)
+      return { ok: false, path: target, error }
+    }
+  })
+}
+
+/**
+ * Atomically remove a kept worktree record by path from `<stateDir>/kept-worktrees.json`.
+ * @param {string | null | undefined} stateDir
+ * @param {string} wtPath
+ * @param {{ now?: () => number, atomicWrite?: { writeFileAtomic: Function, withFileLock: Function }, logger?: any, onWarn?: Function }} [options]
+ * @returns {Promise<{ ok: boolean, removed: boolean, path: string | null, entries?: Array<Record<string, any>>, error?: Error }>}
+ */
+export async function removeKeptWorktreeRecord(stateDir, wtPath, options = {}) {
+  const now = options?.now ?? Date.now
+  if (typeof stateDir !== 'string' || !stateDir.trim()) {
+    return { ok: false, removed: false, path: null, error: new Error('Cannot remove kept worktree record without a valid stateDir.') }
+  }
+  const needle = String(wtPath ?? '').trim()
+  const target = join(stateDir, KEPT_WORKTREES_FILE)
+  if (!needle) {
+    return { ok: true, removed: false, path: target, entries: readKeptWorktreesFile(target) }
+  }
+
+  return enqueueRegistry(stateDir, async () => {
+    try {
+      if (!existsSync(target)) {
+        return { ok: true, removed: false, path: target, entries: [] }
+      }
+      const atomic = await resolveAtomicWrite(options?.atomicWrite)
+      await mkdir(stateDir, { recursive: true, mode: DIR_MODE })
+      let removed = false
+      let remaining = []
+      await atomic.withFileLock(target, async () => {
+        const existing = readKeptWorktreesFile(target)
+        remaining = existing.filter(entry => {
+          const p = String(entry?.worktreePath ?? entry?.cwd ?? '').trim()
+          if (p === needle) {
+            removed = true
+            return false
+          }
+          return true
+        })
+        if (removed) {
+          const payload = JSON.stringify({
+            version: KEPT_WORKTREES_VERSION,
+            updatedAt: now(),
+            entries: remaining,
+          }, null, 2)
+          await atomic.writeFileAtomic(target, payload, { mode: FILE_MODE, dirMode: DIR_MODE })
+        }
+      })
+      return { ok: true, removed, path: target, entries: remaining }
+    } catch (error) {
+      const msg = `Mission state: failed to remove kept worktree record "${needle}": ${error?.message || String(error)}`
+      options?.onWarn?.(msg, error)
+      options?.logger?.warn?.(msg)
+      return { ok: false, removed: false, path: target, error }
+    }
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Report snapshot cleanup & TTL garbage collection
+// ---------------------------------------------------------------------------
+
+function removeSessionReportFiles(reportsDir, sessionId) {
+  const removed = []
+  if (!sessionId || !reportsDir || !existsSync(reportsDir)) return removed
+  const hashedPrefix = `${sanitizeFileKey(sessionId)}-candidate-`
+  const legacyKey = legacySanitizeFileKey(sessionId)
+  const legacyPattern = isSafeLegacyKey(legacyKey)
+    ? new RegExp(`^${escapeRegExp(legacyKey)}-candidate-v\\d+\\.md$`)
+    : null
+
+  try {
+    for (const entry of readdirSync(reportsDir)) {
+      const matchesHashed = entry.startsWith(hashedPrefix)
+      const matchesLegacy = legacyPattern ? legacyPattern.test(entry) : false
+      if (!matchesHashed && !matchesLegacy) continue
+      const fullPath = join(reportsDir, entry)
+      rmSync(fullPath, { force: true })
+      removed.push(fullPath)
+    }
+  } catch {
+    /* Best-effort snapshot cleanup. */
+  }
+  return removed
+}
+
+/**
+ * Lazily prune expired `completed` session files & associated report snapshots older than
+ * `stateTtlDays`, plus orphan `*.tmp` files older than `tmpMaxAgeMs`.
+ * NEVER prunes active, paused, or uncompleted sessions, nor `kept-worktrees.json` or `worktrees/`.
+ *
+ * Accepts either `(stateDir, options)` or `({ stateDir, stateTtlDays, tmpMaxAgeMs, now })`.
+ */
+export function pruneExpiredState(stateDirOrOptions, maybeOptions = {}) {
+  let stateDir
+  let opts
+  if (isPlainObject(stateDirOrOptions)) {
+    stateDir = stateDirOrOptions.stateDir
+    opts = stateDirOrOptions
+  } else {
+    stateDir = stateDirOrOptions
+    opts = maybeOptions ?? {}
+  }
+
+  const prunedSessions = []
+  const prunedReports = []
+  const prunedTempFiles = []
+
+  if (typeof stateDir !== 'string' || !stateDir.trim() || !existsSync(stateDir)) {
+    return { prunedSessions, prunedReports, prunedTempFiles }
+  }
+
+  const stateTtlDays = typeof opts.stateTtlDays === 'number' && opts.stateTtlDays >= 0 ? opts.stateTtlDays : 14
+  const tmpMaxAgeMs = typeof opts.tmpMaxAgeMs === 'number' && opts.tmpMaxAgeMs >= 0 ? opts.tmpMaxAgeMs : 3_600_000
+  const nowFn = typeof opts.now === 'function' ? opts.now : Date.now
+  const currentTime = nowFn()
+  const ttlMs = stateTtlDays * 24 * 60 * 60 * 1000
+
+  const sessionsDir = join(stateDir, 'sessions')
+  const reportsDir = join(stateDir, 'reports')
+
+  // 1. Prune orphan *.tmp files across stateDir root, sessionsDir, and reportsDir.
+  for (const dir of [stateDir, sessionsDir, reportsDir]) {
+    if (!existsSync(dir)) continue
+    let entries
+    try {
+      entries = readdirSync(dir)
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      if (!entry.endsWith('.tmp')) continue
+      const fullPath = join(dir, entry)
+      try {
+        const st = statSync(fullPath)
+        if (!st.isFile()) continue
+        if (currentTime - st.mtimeMs > tmpMaxAgeMs) {
+          rmSync(fullPath, { force: true })
+          prunedTempFiles.push(fullPath)
+        }
+      } catch {
+        // Ignore transient or inaccessible files.
+      }
+    }
+  }
+
+  // 2. Prune expired completed (and non-paused) session JSON files + their .bak & report snapshots.
+  if (existsSync(sessionsDir)) {
+    let entries
+    try {
+      entries = readdirSync(sessionsDir)
+    } catch {
+      entries = []
+    }
+    for (const entry of entries) {
+      if (!entry.endsWith('.json')) continue
+      if (entry.includes('.corrupt.')) continue
+      const fullPath = join(sessionsDir, entry)
+      let st
+      try {
+        st = statSync(fullPath)
+        if (!st.isFile()) continue
+      } catch {
+        continue
+      }
+
+      let parsed
+      try {
+        parsed = JSON.parse(readFileSync(fullPath, 'utf8'))
+      } catch {
+        continue
+      }
+      if (!isPlainObject(parsed)) continue
+      // Never prune active, uncompleted, or paused sessions.
+      if (parsed.phase !== 'completed' || parsed.paused === true) continue
+
+      const refTime =
+        typeof parsed.completedAt === 'number' && Number.isFinite(parsed.completedAt)
+          ? parsed.completedAt
+          : (typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt)
+            ? parsed.updatedAt
+            : st.mtimeMs)
+
+      if (currentTime - refTime <= ttlMs) continue
+
+      try {
+        rmSync(fullPath, { force: true })
+        rmSync(`${fullPath}.bak`, { force: true })
+        prunedSessions.push(fullPath)
+        if (typeof parsed.sessionId === 'string' && parsed.sessionId) {
+          const removedReports = removeSessionReportFiles(reportsDir, parsed.sessionId)
+          prunedReports.push(...removedReports)
+        }
+      } catch {
+        // Best-effort GC.
+      }
+    }
+  }
+
+  return { prunedSessions, prunedReports, prunedTempFiles }
+}
+
+// ---------------------------------------------------------------------------
+// Session store (`createMissionStore` & standalone `loadDetailed`)
+// ---------------------------------------------------------------------------
+
+/**
+ * Create a JSON file-backed (or in-memory when `stateDir === null`) Mission session store.
+ * @param {string | null | undefined} stateDir
+ * @param {{
+ *   logger?: { warn?: (msg: string) => void },
+ *   onWarn?: (msg: string, error?: unknown) => void,
+ *   now?: () => number,
+ *   atomicWrite?: { writeFileAtomic: Function, withFileLock: Function },
+ * }} [options]
+ */
+export function createMissionStore(stateDir, options = {}) {
+  const logger = options?.logger
+  const onWarn = options?.onWarn
+  const now = typeof options?.now === 'function' ? options.now : Date.now
+  const atomicOverride = options?.atomicWrite
+
+  const warn = (message, error) => {
+    try { onWarn?.(message, error) } catch { /* ignore hook errors */ }
+    try { logger?.warn?.(message) } catch { /* ignore logger errors */ }
+  }
+
+  if (stateDir === null) {
+    let memKept = []
+    return {
+      stateDir: null,
+      worktreeRoot: null,
+      reportsDir: null,
+      load: () => null,
+      loadDetailed: () => ({ status: 'missing', plan: null }),
+      save: async () => ({ ok: true, path: null }),
+      flush: async () => {},
+      remove: () => {},
+      writeReportSnapshot: () => {
+        throw makeStateError('STATE_DIR_MISSING', 'Cannot write report snapshot when stateDir is null.')
+      },
+      removeReportSnapshots: () => {},
+      pruneExpiredState: () => ({ prunedSessions: [], prunedReports: [], prunedTempFiles: [] }),
+      recordKeptWorktrees: async entries => {
+        const list = (Array.isArray(entries) ? entries : [])
+          .map(e => normalizeKeptWorktreeEntry(e, now))
+          .filter(Boolean)
+        const byPath = new Map(memKept.map(e => [e.worktreePath, e]))
+        for (const item of list) {
+          const prev = byPath.get(item.worktreePath)
+          byPath.set(item.worktreePath, prev ? { ...prev, ...item, recordedAt: prev.recordedAt } : item)
+        }
+        memKept = [...byPath.values()]
+        return { ok: true, path: null, entries: memKept.map(e => ({ ...e })) }
+      },
+      listKeptWorktrees: () => memKept.map(e => ({ ...e })),
+      removeKeptWorktreeRecord: async wtPath => {
+        const needle = String(wtPath ?? '').trim()
+        const before = memKept.length
+        memKept = memKept.filter(e => e.worktreePath !== needle)
+        return { ok: true, removed: memKept.length < before, path: null, entries: memKept.map(e => ({ ...e })) }
+      },
+    }
+  }
+
+  const sessionsDir = join(stateDir, 'sessions')
+  const worktreeRoot = join(stateDir, 'worktrees')
+  const reportsDir = join(stateDir, 'reports')
+
+  const fileOf = sessionId => join(sessionsDir, `${sanitizeFileKey(sessionId)}.json`)
+  const legacyFileOf = sessionId => {
+    const legacyKey = legacySanitizeFileKey(sessionId)
+    return isSafeLegacyKey(legacyKey) ? join(sessionsDir, `${legacyKey}.json`) : null
+  }
+
+  const writeQueues = new Map()
+  const writeGenerations = new Map()
+
+  const getGen = key => writeGenerations.get(key) ?? 0
+  const bumpGen = key => {
+    const next = getGen(key) + 1
+    writeGenerations.set(key, next)
+    return next
+  }
+
+  function enqueue(key, fn) {
+    const prev = writeQueues.get(key) ?? Promise.resolve()
+    const next = prev.then(fn, fn)
+    const cleanup = next.finally(() => {
+      if (writeQueues.get(key) === cleanup) writeQueues.delete(key)
+    })
+    writeQueues.set(key, cleanup)
+    return next
+  }
+
+  function parseAndValidateCandidate(rawText, sessionId) {
+    let parsed
+    try {
+      parsed = JSON.parse(rawText)
+    } catch (error) {
+      return { kind: 'corrupt', error }
+    }
+
+    if (!isPlainObject(parsed)) {
+      return { kind: 'corrupt', error: makeStateError('INVALID_SNAPSHOT', 'Persisted state is not a JSON object.') }
+    }
+    if (parsed.sessionId !== sessionId) {
+      return {
+        kind: 'corrupt',
+        error: makeStateError('SESSION_MISMATCH', `Snapshot sessionId mismatch for "${sessionId}".`),
+      }
+    }
+
+    const rawVersion = parsed.version === undefined ? 1 : parsed.version
+    if (typeof rawVersion === 'number' && Number.isInteger(rawVersion) && rawVersion > SCHEMA_VERSION) {
+      return {
+        kind: 'unsupported-version',
+        error: makeStateError(
+          'UNSUPPORTED_VERSION',
+          `Snapshot version ${rawVersion} exceeds supported schema version ${SCHEMA_VERSION}.`,
+        ),
+      }
+    }
+
+    try {
+      const migrated = migrateSnapshot(parsed, { now })
+      return {
+        kind: 'ok',
+        plan: { ...migrated, sessionId },
+        ...(rawVersion < SCHEMA_VERSION ? { migratedFrom: rawVersion } : {}),
+      }
+    } catch (error) {
+      if (error?.code === 'UNSUPPORTED_VERSION') {
+        return { kind: 'unsupported-version', error }
+      }
+      return { kind: 'corrupt', error }
+    }
+  }
+
+  function quarantineCorruptFile(filePath) {
+    const baseCorrupt = `${filePath}.corrupt.${now()}.json`
+    const target = existsSync(baseCorrupt)
+      ? `${filePath}.corrupt.${now()}-${randomBytes(3).toString('hex')}.json`
+      : baseCorrupt
+    try {
+      renameSync(filePath, target)
+      return target
+    } catch (error) {
+      warn(`Mission state: failed to quarantine corrupt state file "${filePath}": ${error?.message || String(error)}`, error)
+      return null
+    }
+  }
+
+  function loadDetailed(sessionId) {
+    if (!sessionId || typeof sessionId !== 'string') {
+      return { status: 'missing', plan: null }
+    }
+
+    const primaryPath = fileOf(sessionId)
+    const legacyPath = legacyFileOf(sessionId)
+
+    let targetPath = primaryPath
+    if (!existsSync(primaryPath)) {
+      if (legacyPath && legacyPath !== primaryPath && existsSync(legacyPath)) {
+        targetPath = legacyPath
+      } else {
+        return { status: 'missing', plan: null }
+      }
+    }
+
+    let rawText
+    try {
+      rawText = readFileSync(targetPath, 'utf8')
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        return { status: 'missing', plan: null }
+      }
+      warn(`Mission state: failed to read "${targetPath}": ${error?.message || String(error)}`, error)
+      return { status: 'io-error', plan: null, error }
+    }
+
+    const primary = parseAndValidateCandidate(rawText, sessionId)
+    if (primary.kind === 'ok') {
+      return {
+        status: 'ok',
+        plan: primary.plan,
+        ...(primary.migratedFrom !== undefined ? { migratedFrom: primary.migratedFrom } : {}),
+      }
+    }
+    if (primary.kind === 'unsupported-version') {
+      warn(`Mission state: refusing to load unsupported schema version at "${targetPath}": ${primary.error.message}`, primary.error)
+      return { status: 'unsupported-version', plan: null, error: primary.error }
+    }
+
+    // Corrupt primary: quarantine for forensics, then attempt backup recovery.
+    const quarantined = quarantineCorruptFile(targetPath)
+    const backupCandidates = [`${targetPath}.bak`]
+    if (targetPath !== primaryPath) backupCandidates.push(`${primaryPath}.bak`)
+
+    for (const bakPath of backupCandidates) {
+      if (!existsSync(bakPath)) continue
+      try {
+        const bakText = readFileSync(bakPath, 'utf8')
+        const bakResult = parseAndValidateCandidate(bakText, sessionId)
+        if (bakResult.kind === 'ok') {
+          warn(
+            `Mission state: quarantined corrupt state (${quarantined ?? targetPath}) and recovered session "${sessionId}" from backup "${bakPath}".`,
+            primary.error,
+          )
+          return {
+            status: 'ok',
+            plan: bakResult.plan,
+            recoveredFromBackup: true,
+            ...(bakResult.migratedFrom !== undefined ? { migratedFrom: bakResult.migratedFrom } : {}),
+          }
+        }
+      } catch {
+        // Backup unreadable; fall through.
+      }
+    }
+
+    warn(
+      `Mission state: state file for session "${sessionId}" is corrupt (quarantined to ${quarantined ?? 'unknown'}) and no valid backup was available.`,
+      primary.error,
+    )
+    return { status: 'corrupt', plan: null, error: primary.error }
+  }
+
+  function load(sessionId) {
+    const result = loadDetailed(sessionId)
+    return result.status === 'ok' ? result.plan : null
+  }
+
+  function save(sessionId, snapshot) {
+    if (!sessionId || typeof sessionId !== 'string' || !isPlainObject(snapshot)) {
+      const error = makeStateError('INVALID_ARGUMENT', 'save() requires a valid sessionId and snapshot object.')
+      warn(error.message, error)
+      return Promise.resolve({ ok: false, error })
+    }
+
+    const key = sanitizeFileKey(sessionId)
+    const expectedGen = getGen(key)
+    const target = fileOf(sessionId)
+    const legacyPath = legacyFileOf(sessionId)
+    // Snapshot copy taken synchronously so caller mutations after save() cannot race serialization.
+    const snapshotCopy = { ...snapshot, sessionId }
+
+    return enqueue(key, async () => {
+      if (getGen(key) !== expectedGen) {
+        return { ok: false, error: makeStateError('SAVE_CANCELLED', 'Save cancelled by concurrent remove().') }
+      }
+
+      try {
+        const atomic = await resolveAtomicWrite(atomicOverride)
+        await mkdir(sessionsDir, { recursive: true, mode: DIR_MODE })
+
+        let persistedRevision = 0
+        await atomic.withFileLock(target, async () => {
+          if (getGen(key) !== expectedGen) {
+            throw makeStateError('SAVE_CANCELLED', 'Save cancelled by concurrent remove().')
+          }
+
+          let existingRevision = -1
+          let validExistingRaw = null
+          let migrateFromLegacy = false
+
+          const inspectExisting = async pathToCheck => {
+            try {
+              const raw = await readFile(pathToCheck, 'utf8')
+              const parsed = JSON.parse(raw)
+              if (isPlainObject(parsed) && parsed.sessionId === sessionId) {
+                const ver = parsed.version === undefined ? 1 : parsed.version
+                if (typeof ver === 'number' && ver > SCHEMA_VERSION) {
+                  throw makeStateError(
+                    'UNSUPPORTED_VERSION',
+                    `Refusing to overwrite newer schema version ${ver} at "${pathToCheck}".`,
+                  )
+                }
+                if (Number.isInteger(parsed.revision) && parsed.revision >= 0) {
+                  existingRevision = Math.max(existingRevision, parsed.revision)
+                } else {
+                  existingRevision = Math.max(existingRevision, 0)
+                }
+                return raw
+              }
+            } catch (error) {
+              if (error?.code === 'UNSUPPORTED_VERSION') throw error
+            }
+            return null
+          }
+
+          validExistingRaw = await inspectExisting(target)
+          if (validExistingRaw === null && legacyPath && legacyPath !== target && existsSync(legacyPath)) {
+            validExistingRaw = await inspectExisting(legacyPath)
+            if (validExistingRaw !== null) migrateFromLegacy = true
+          }
+
+          // Backup previous valid state before replacing.
+          if (validExistingRaw !== null) {
+            await atomic.writeFileAtomic(`${target}.bak`, validExistingRaw, {
+              mode: FILE_MODE,
+              dirMode: DIR_MODE,
+            })
+          }
+
+          const incomingRev =
+            Number.isInteger(snapshotCopy.revision) && snapshotCopy.revision >= 0
+              ? snapshotCopy.revision
+              : 0
+          persistedRevision = existingRevision >= 0
+            ? Math.max(incomingRev, existingRevision + 1)
+            : (incomingRev > 0 ? incomingRev : 1)
+
+          const payload = JSON.stringify({
+            ...snapshotCopy,
+            version: snapshotCopy.version ?? SCHEMA_VERSION,
+            revision: persistedRevision,
+            sessionId,
+          }, null, 2)
+
+          await atomic.writeFileAtomic(target, payload, {
+            mode: FILE_MODE,
+            dirMode: DIR_MODE,
+          })
+
+          // Clean up legacy filename once migrated to the hashed key file.
+          if (migrateFromLegacy && legacyPath && legacyPath !== target) {
+            await rm(legacyPath, { force: true }).catch(() => {})
+            await rm(`${legacyPath}.bak`, { force: true }).catch(() => {})
+          }
+        })
+
+        return { ok: true, path: target, revision: persistedRevision }
+      } catch (error) {
+        if (error?.code !== 'SAVE_CANCELLED') {
+          warn(`Mission state: failed to save session "${sessionId}": ${error?.message || String(error)}`, error)
+        }
+        return { ok: false, error }
+      }
+    })
+  }
+
+  function flush(sessionId) {
+    if (sessionId) {
+      const key = sanitizeFileKey(sessionId)
+      return (writeQueues.get(key) ?? Promise.resolve()).then(() => undefined)
+    }
+    return Promise.all([...writeQueues.values()]).then(() => undefined)
+  }
+
+  /**
+   * Write an immutable candidate report snapshot + SHA-256 metadata sidecar.
+   * Always writes with `O_CREAT|O_EXCL` (`wx`, mode `0o600`), enforces `MAX_SNAPSHOT_BYTES`,
+   * and THROWS on any validation or I/O error.
+   *
+   * Supported call forms:
+   *  - `writeReportSnapshot(sessionId, { runId?, round?, sourcePath?, maxBytes?, createdAt? }, content)`
+   *  - `writeReportSnapshot(sessionId, { content, runId?, round?, sourcePath?, maxBytes?, createdAt? })`
+   *  - `writeReportSnapshot(sessionId, runIdOrRound, content, meta?)`
+   *
+   * @returns {{ path: string, metaPath: string, runId: string, sha256: string, bytes: number }}
+   */
+  function writeReportSnapshot(sessionId, optionsOrRound, maybeContent, maybeMeta) {
+    if (!sessionId || typeof sessionId !== 'string') {
+      throw makeStateError('INVALID_ARGUMENT', 'writeReportSnapshot requires a non-empty sessionId.')
+    }
+
+    let content
+    let explicitRunId = null
+    let round = null
+    let sourcePath = null
+    let maxBytes = MAX_SNAPSHOT_BYTES
+    let createdAt = null
+
+    if (isPlainObject(optionsOrRound)) {
+      content = maybeContent !== undefined ? maybeContent : optionsOrRound.content
+      if (optionsOrRound.runId !== undefined && optionsOrRound.runId !== null) {
+        explicitRunId = String(optionsOrRound.runId)
+      }
+      if (Number.isSafeInteger(optionsOrRound.round) && optionsOrRound.round > 0) {
+        round = optionsOrRound.round
+      }
+      if (typeof optionsOrRound.sourcePath === 'string' && optionsOrRound.sourcePath.trim()) {
+        sourcePath = optionsOrRound.sourcePath.trim()
+      }
+      if (Number.isInteger(optionsOrRound.maxBytes) && optionsOrRound.maxBytes > 0) {
+        maxBytes = optionsOrRound.maxBytes
+      }
+      if (typeof optionsOrRound.createdAt === 'number' && Number.isFinite(optionsOrRound.createdAt)) {
+        createdAt = optionsOrRound.createdAt
+      }
+    } else {
+      content = maybeContent
+      const meta = isPlainObject(maybeMeta) ? maybeMeta : {}
+      if (typeof optionsOrRound === 'number' && Number.isSafeInteger(optionsOrRound) && optionsOrRound > 0) {
+        round = optionsOrRound
+      } else if (typeof optionsOrRound === 'string' && optionsOrRound.trim()) {
+        explicitRunId = optionsOrRound.trim()
+      }
+      if (meta.runId !== undefined && meta.runId !== null) explicitRunId = String(meta.runId)
+      if (Number.isSafeInteger(meta.round) && meta.round > 0) round = meta.round
+      if (typeof meta.sourcePath === 'string' && meta.sourcePath.trim()) sourcePath = meta.sourcePath.trim()
+      if (Number.isInteger(meta.maxBytes) && meta.maxBytes > 0) maxBytes = meta.maxBytes
+      if (typeof meta.createdAt === 'number' && Number.isFinite(meta.createdAt)) createdAt = meta.createdAt
+    }
+
+    if (typeof content !== 'string') {
+      throw makeStateError('INVALID_ARGUMENT', 'writeReportSnapshot requires string content.')
+    }
+
+    const bytes = Buffer.byteLength(content, 'utf8')
+    if (bytes > maxBytes) {
+      throw makeStateError(
+        'SNAPSHOT_TOO_LARGE',
+        `Report snapshot size (${bytes} bytes) exceeds maximum allowed (${maxBytes} bytes).`,
+      )
+    }
+
+    let runId
+    if (explicitRunId !== null) {
+      if (!SAFE_RUN_ID_RE.test(explicitRunId)) {
+        throw makeStateError('INVALID_ARGUMENT', `Invalid snapshot runId "${explicitRunId}".`)
+      }
+      runId = explicitRunId
+    } else {
+      const rand = randomBytes(8).toString('hex')
+      runId = round !== null ? `r${round}-${rand}` : rand
+    }
+
+    mkdirSync(reportsDir, { recursive: true, mode: DIR_MODE })
+
+    const key = sanitizeFileKey(sessionId)
+    const target = join(reportsDir, `${key}-candidate-${runId}.md`)
+    const metaPath = join(reportsDir, `${key}-candidate-${runId}.meta.json`)
+    const sha256 = createHash('sha256').update(content, 'utf8').digest('hex')
+    const metaPayload = JSON.stringify({
+      runId,
+      sha256,
+      bytes,
+      createdAt: createdAt ?? now(),
+      sourcePath,
+      round,
+    }, null, 2)
+
+    writeFileSync(target, content, { encoding: 'utf8', flag: 'wx', mode: FILE_MODE })
+    try {
+      writeFileSync(metaPath, metaPayload, { encoding: 'utf8', flag: 'wx', mode: FILE_MODE })
+    } catch (error) {
+      try { rmSync(target, { force: true }) } catch { /* ignore rollback error */ }
+      throw error
+    }
+
+    return { path: target, metaPath, runId, sha256, bytes }
+  }
+
+  function removeReportSnapshots(sessionId) {
+    removeSessionReportFiles(reportsDir, sessionId)
+  }
+
+  function remove(sessionId) {
+    if (!sessionId || typeof sessionId !== 'string') return
+    const key = sanitizeFileKey(sessionId)
+    bumpGen(key)
+
+    const primaryPath = fileOf(sessionId)
+    const legacyPath = legacyFileOf(sessionId)
+    const cleanupNow = () => {
+      for (const p of [primaryPath, `${primaryPath}.bak`, `${primaryPath}.lock`]) {
+        try { rmSync(p, { force: true }) } catch { /* ignore */ }
+      }
+      if (legacyPath && legacyPath !== primaryPath) {
+        for (const p of [legacyPath, `${legacyPath}.bak`, `${legacyPath}.lock`]) {
+          try { rmSync(p, { force: true }) } catch { /* ignore */ }
+        }
+      }
+      removeReportSnapshots(sessionId)
+    }
+
+    cleanupNow()
+    // Also schedule cleanup after any currently executing queued write for this key.
+    enqueue(key, async () => { cleanupNow() })
+  }
+
+  return {
+    stateDir,
+    worktreeRoot,
+    reportsDir,
+    load,
+    loadDetailed,
+    save,
+    flush,
+    remove,
+    writeReportSnapshot,
+    removeReportSnapshots,
+    pruneExpiredState: opts => pruneExpiredState(stateDir, { now, ...opts }),
+    recordKeptWorktrees: entries => recordKeptWorktrees(stateDir, entries, { now, atomicWrite: atomicOverride, logger, onWarn }),
+    listKeptWorktrees: () => listKeptWorktrees(stateDir),
+    removeKeptWorktreeRecord: wtPath => removeKeptWorktreeRecord(stateDir, wtPath, { now, atomicWrite: atomicOverride, logger, onWarn }),
+  }
+}
+
+/**
+ * Standalone helper to load a session with detailed status diagnostics.
+ * @param {string | null | undefined} stateDir
+ * @param {string} sessionId
+ * @param {Parameters<typeof createMissionStore>[1]} [options]
+ */
+export function loadDetailed(stateDir, sessionId, options = {}) {
+  return createMissionStore(stateDir, options).loadDetailed(sessionId)
 }

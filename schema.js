@@ -1,25 +1,60 @@
 // Locate the Schemastery runtime and DSH host packages owned by the *running*
 // DSH installation.
 //
-// A user bundle installed from a directory is linked into the profile, not
-// copied under it, and DSH launches Node with default symlink resolution, so a
-// bare `import '@deepseek-ai/schemastery'` inside this package does not resolve
-// through the profile. DSH_INSTALL_DIR is only injected into tool-shell
-// environments, never into the Host process. This resolver therefore walks the
-// real anchors a running Host provably has: its CLI entry (process.argv[1]),
-// the working directory, the bundle's own directory, and the documented global
-// prefixes. It never installs or downloads anything.
+// Resolution priority:
+// 1. Standard ESM/CJS host resolution (zero anchor walk when DSH's `routeLinked`
+//    intercepts packages declared in `peerDependencies`).
+// 2. Running Host entry (`argv1`, resolving relative paths against injected `cwd`).
+// 3. Explicit environment overrides (`MISSION_SCHEMA_ANCHOR`, `DSH_INSTALL_DIR`,
+//    `DSH_PROFILE_DIR`).
+// 4. Current working directory, bundle directory, and documented global prefixes.
+// It never installs or downloads anything.
 import { createRequire } from 'node:module'
 import { existsSync, realpathSync } from 'node:fs'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const MODULE = '@deepseek-ai/schemastery'
+const DEFAULT_MODULE_DIR = dirname(fileURLToPath(import.meta.url))
+export const DEFAULT_FALLBACK_PATHS = Object.freeze([
+  '/usr/lib/node_modules/@deepseek-ai/dsh',
+  '/usr/local/lib/node_modules/@deepseek-ai/dsh',
+])
+
 const require = createRequire(import.meta.url)
 const hostImports = new Map()
 
 function safeRealpath(path) {
   try { return realpathSync(path) } catch { return resolve(path) }
+}
+
+function resolveSeed(value, base) {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  return isAbsolute(trimmed) ? resolve(trimmed) : resolve(base, trimmed)
+}
+
+function inferAnchorFromEntry(entry) {
+  const marker = `${sep}node_modules${sep}`
+  const idx = entry.lastIndexOf(marker)
+  if (idx > 0) return entry.slice(0, idx)
+  return dirname(entry)
+}
+
+function tryStandardResolve(specifier, resolver = require) {
+  if (typeof resolver?.resolve !== 'function') return null
+  try {
+    const entry = resolver.resolve(specifier)
+    if (typeof entry === 'string' && entry.length > 0) {
+      return { entry, anchor: inferAnchorFromEntry(entry) }
+    }
+  } catch { /* fall through to Host anchors */ }
+  return null
+}
+
+function isModuleNotFound(error) {
+  return error?.code === 'ERR_MODULE_NOT_FOUND' || error?.code === 'MODULE_NOT_FOUND'
 }
 
 /** Return `start` and each existing parent directory, nearest first. */
@@ -36,26 +71,72 @@ function ancestors(start) {
 }
 
 /**
+ * Validate that a loaded module exposes the expected Schemastery API shape.
+ * @param {any} mod
+ * @param {string} [source]
+ */
+export function validateSchemastery(mod, source = MODULE) {
+  const candidate = typeof mod?.object === 'function' ? mod : mod?.default
+  if (
+    typeof candidate?.object !== 'function'
+    || typeof candidate?.string !== 'function'
+    || typeof candidate?.natural !== 'function'
+  ) {
+    const error = new Error(
+      `Mission đã nạp ${MODULE} từ "${source}" nhưng module không có API Schemastery hợp lệ `
+      + `(thiếu object/string/natural). Hãy kiểm tra phiên bản @deepseek-ai/schemastery (>= 3.18.0) `
+      + `hoặc đặt MISSION_SCHEMA_ANCHOR trỏ tới bản cài đặt DSH hoàn chỉnh.`,
+    )
+    error.code = 'MISSION_INVALID_SCHEMASTERY'
+    error.source = source
+    throw error
+  }
+  return candidate
+}
+
+/**
  * Build the ordered, de-duplicated list of directories whose
  * `node_modules/<MODULE>` should be tried.
- * @param {{argv1?: string, cwd?: string, moduleDir?: string, env?: Record<string, string|undefined>}} [input]
+ * @param {{
+ *   argv1?: string,
+ *   cwd?: string,
+ *   moduleDir?: string,
+ *   env?: Record<string, string|undefined>,
+ *   fallbackPaths?: readonly string[],
+ * }} [input]
  * @returns {string[]}
  */
-export function schemaAnchors({ argv1 = process.argv[1], cwd = process.cwd(), moduleDir = dirname(fileURLToPath(import.meta.url)), env = process.env } = {}) {
+export function schemaAnchors(input) {
+  const opts = input && typeof input === 'object' ? input : {}
+  const baseCwd = typeof opts.cwd === 'string' && opts.cwd.trim() !== ''
+    ? resolve(opts.cwd)
+    : process.cwd()
+  const argv1 = Object.hasOwn(opts, 'argv1') ? opts.argv1 : process.argv[1]
+  const moduleDir = Object.hasOwn(opts, 'moduleDir') ? opts.moduleDir : DEFAULT_MODULE_DIR
+  const env = Object.hasOwn(opts, 'env')
+    ? (opts.env && typeof opts.env === 'object' ? opts.env : {})
+    : (process.env ?? {})
+  const fallbackPaths = Object.hasOwn(opts, 'fallbackPaths')
+    ? (Array.isArray(opts.fallbackPaths) ? opts.fallbackPaths : [])
+    : DEFAULT_FALLBACK_PATHS
+
   const seeds = []
-  const add = (value, base) => {
-    if (typeof value !== 'string' || value.trim() === '') return
-    seeds.push(isAbsolute(value) ? value : join(base, value))
+  const add = (value, { realpath = false } = {}) => {
+    const resolved = resolveSeed(value, baseCwd)
+    if (!resolved) return
+    seeds.push(realpath ? safeRealpath(resolved) : resolved)
   }
-  // An explicit override wins for offline tests and unusual launches.
-  add(env.MISSION_SCHEMA_ANCHOR, cwd)
-  add(env.DSH_INSTALL_DIR, cwd)
-  add(env.DSH_PROFILE_DIR, cwd)
-  if (typeof argv1 === 'string' && argv1 !== '') add(safeRealpath(argv1), cwd)
-  add(cwd, cwd)
-  add(moduleDir, cwd)
-  add('/usr/lib/node_modules/@deepseek-ai/dsh', cwd)
-  add('/usr/local/lib/node_modules/@deepseek-ai/dsh', cwd)
+
+  // 1. Running Host entry first (resolving relative argv1 against injected cwd).
+  add(argv1, { realpath: true })
+  // 2. Explicit env overrides next for offline tests and unusual launches.
+  add(env.MISSION_SCHEMA_ANCHOR)
+  add(env.DSH_INSTALL_DIR)
+  add(env.DSH_PROFILE_DIR)
+  // 3. Working directory, bundle directory, and documented global prefixes.
+  add(baseCwd)
+  add(moduleDir)
+  for (const fallback of fallbackPaths) add(fallback)
 
   const seen = new Set()
   const anchors = []
@@ -70,13 +151,22 @@ export function schemaAnchors({ argv1 = process.argv[1], cwd = process.cwd(), mo
 }
 
 /**
- * Resolve any DSH-owned module from the same Host anchors.
+ * Resolve any DSH-owned module using standard Host resolution first, then Host anchors.
  * @param {string} specifier exact package specifier
- * @param {Parameters<typeof schemaAnchors>[0]} [input]
+ * @param {Parameters<typeof schemaAnchors>[0] & { tryStandard?: boolean, standardResolver?: { resolve(id: string): string } }} [input]
  * @returns {{entry: string, anchor: string}}
  * @throws when no candidate resolves the specifier.
  */
 export function resolveHostModule(specifier, input) {
+  if (typeof specifier !== 'string' || !specifier.trim()) {
+    const error = new Error('Mission: specifier của host module phải là chuỗi không rỗng.')
+    error.code = 'MISSION_INVALID_SPECIFIER'
+    throw error
+  }
+  if (input === undefined || input?.tryStandard === true) {
+    const direct = tryStandardResolve(specifier, input?.standardResolver)
+    if (direct) return direct
+  }
   const anchors = schemaAnchors(input)
   for (const anchor of anchors) {
     try {
@@ -84,28 +174,43 @@ export function resolveHostModule(specifier, input) {
       return { entry, anchor }
     } catch { /* try the next anchor */ }
   }
-  throw new Error(
+  const error = new Error(
     `Mission không tìm thấy ${specifier}. Hãy chắc chắn DSH đang chạy từ một bản cài đặt hoàn chỉnh `
     + `hoặc đặt MISSION_SCHEMA_ANCHOR trỏ tới thư mục gốc của bản cài đặt DSH. `
     + `Đã thử ${anchors.length} thư mục.`,
   )
+  error.code = 'MISSION_HOST_MODULE_NOT_FOUND'
+  error.specifier = specifier
+  error.anchors = anchors
+  throw error
 }
 
 /**
- * Dynamically import and cache a DSH-owned module resolved from Host anchors.
+ * Dynamically import and cache a DSH-owned module.
+ * Tries bare ESM `import(specifier)` first (for DSH `routeLinked` via `peerDependencies`),
+ * then falls back to Host anchor resolution.
  * @param {string} specifier exact package specifier
  * @returns {Promise<Record<string, any>>}
  */
 export function importHostModule(specifier) {
+  if (typeof specifier !== 'string' || !specifier.trim()) {
+    const error = new Error('Mission: specifier của host module phải là chuỗi không rỗng.')
+    error.code = 'MISSION_INVALID_SPECIFIER'
+    return Promise.reject(error)
+  }
   let pending = hostImports.get(specifier)
   if (!pending) {
-    pending = Promise.resolve().then(() => {
-      const { entry } = resolveHostModule(specifier)
-      return import(pathToFileURL(entry).href)
-    }).catch(error => {
-      hostImports.delete(specifier)
-      throw error
-    })
+    pending = Promise.resolve()
+      .then(() => import(specifier))
+      .catch(error => {
+        if (!isModuleNotFound(error)) throw error
+        const { entry } = resolveHostModule(specifier)
+        return import(pathToFileURL(entry).href)
+      })
+      .catch(error => {
+        hostImports.delete(specifier)
+        throw error
+      })
     hostImports.set(specifier, pending)
   }
   return pending
@@ -113,11 +218,15 @@ export function importHostModule(specifier) {
 
 /**
  * Resolve the schema runtime entry and the anchor directory that provided it.
- * @param {Parameters<typeof schemaAnchors>[0]} [input]
+ * @param {Parameters<typeof schemaAnchors>[0] & { tryStandard?: boolean, standardResolver?: { resolve(id: string): string } }} [input]
  * @returns {{entry: string, anchor: string}}
  * @throws when no candidate contains the package.
  */
 export function resolveSchema(input) {
+  if (input === undefined || input?.tryStandard === true) {
+    const direct = tryStandardResolve(MODULE, input?.standardResolver)
+    if (direct) return direct
+  }
   const anchors = schemaAnchors(input)
   for (const anchor of anchors) {
     const manifest = join(anchor, 'node_modules', MODULE, 'package.json')
@@ -127,14 +236,44 @@ export function resolveSchema(input) {
       return { entry, anchor }
     } catch { /* try the next anchor */ }
   }
-  throw new Error(
+  const error = new Error(
     `Mission không tìm thấy ${MODULE}. Hãy chắc chắn DSH đang chạy từ một bản cài đặt hoàn chỉnh `
     + `hoặc đặt MISSION_SCHEMA_ANCHOR trỏ tới thư mục gốc của bản cài đặt DSH. `
     + `Đã thử ${anchors.length} thư mục.`,
   )
+  error.code = 'MISSION_SCHEMA_NOT_FOUND'
+  error.specifier = MODULE
+  error.anchors = anchors
+  throw error
 }
 
-const located = resolveSchema()
+/**
+ * Resolve, require, and validate the Schemastery runtime.
+ * @param {Parameters<typeof resolveSchema>[0]} [input]
+ * @returns {{entry: string, anchor: string, schemastery: any}}
+ */
+export function loadSchemastery(input) {
+  const located = resolveSchema(input)
+  let loaded
+  try {
+    loaded = require(located.entry)
+  } catch (cause) {
+    const error = new Error(
+      `Mission không thể nạp ${MODULE} từ "${located.entry}": ${cause?.message || String(cause)}`,
+      { cause },
+    )
+    error.code = 'MISSION_SCHEMASTERY_LOAD_FAILED'
+    error.entry = located.entry
+    throw error
+  }
+  return {
+    ...located,
+    schemastery: validateSchemastery(loaded, located.entry),
+  }
+}
+
+const located = loadSchemastery()
 export const schemaAnchor = located.anchor
-export const schemastery = require(located.entry)
+export const schemastery = located.schemastery
+export const z = schemastery
 export default schemastery

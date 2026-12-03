@@ -1,12 +1,33 @@
-// Host-owned role model routing for Mission Pilot.
+// Host-owned role model routing and runtime settings for Mission Pilot.
 // The running DSH installation owns the schema runtime; schema.js locates it
-// from Host anchors.
+// via Host resolution / anchors.
 import { schemastery as z } from './schema.js'
 
 export const ROLES = Object.freeze(['lead', 'worker', 'validator'])
 const ROUTE_FIELDS = ['provider', 'model', 'reasoningEffort']
-const POLICY_KEY = 'subagentModelSelectionPolicy'
+const CONFIG_FIELDS = [
+  ...ROLES,
+  'maxWorkers',
+  'workerTimeoutMs',
+  'validatorTimeoutMs',
+  'disposeGraceMs',
+  'autoEnableTeams',
+  'stateTtlDays',
+]
+
 export const DEFAULT_WORKERS = 2
+export const DEFAULT_WORKER_TIMEOUT_MS = 1_200_000
+export const DEFAULT_VALIDATOR_TIMEOUT_MS = 600_000
+export const DEFAULT_DISPOSE_GRACE_MS = 15_000
+export const DEFAULT_AUTO_ENABLE_TEAMS = true
+export const DEFAULT_STATE_TTL_DAYS = 14
+
+const MIN_TIMEOUT_MS = 60_000
+const MAX_TIMEOUT_MS = 7_200_000
+const MIN_DISPOSE_GRACE_MS = 5_000
+const MAX_DISPOSE_GRACE_MS = 120_000
+const MAX_STATE_TTL_DAYS = 365
+
 const EXACT_ID = /^(?!\s)(?!.*\s$)[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+$/u
 const id = () => z.string().min(1).pattern(EXACT_ID)
 const role = description => z.object({
@@ -14,6 +35,11 @@ const role = description => z.object({
   model: id().description('Exact model ID owned by that provider.'),
   reasoningEffort: id().description('Optional effort ID advertised by this exact model. Omit for the model default.'),
 }).default({}).description(description).volatile()
+
+const timeoutField = (defaultValue, description) => z.union([
+  z.const(0),
+  z.natural().min(MIN_TIMEOUT_MS).max(MAX_TIMEOUT_MS),
+]).default(defaultValue).description(description).volatile()
 
 // An empty plugin configuration must mount so the user can edit it, and empty
 // roles inherit seamlessly from the Lead session route. .volatile() exposes live
@@ -23,7 +49,21 @@ export const Config = z.object({
   worker: role('Worker: model cho các worker thực thi song song (để trống sẽ kế thừa model của Lead).'),
   validator: role('Validator: model cho validator kiểm định độc lập (để trống sẽ kế thừa model của Lead).'),
   maxWorkers: z.natural().min(1).max(8).default(DEFAULT_WORKERS)
-    .description('Số worker chạy đồng thời tối đa, từ 1 đến 8.').volatile(),
+    .description('Trần số worker chạy đồng thời tối đa (1–8, mặc định 2). Lead tự quyết định số worker phù hợp từ 1 đến maxWorkers cho từng Mission.').volatile(),
+  workerTimeoutMs: timeoutField(
+    DEFAULT_WORKER_TIMEOUT_MS,
+    'Thời gian chờ tối đa (ms) cho mỗi lượt Worker (60.000–7.200.000 ms, mặc định 1.200.000 ms = 20 phút; đặt 0 để tắt).',
+  ),
+  validatorTimeoutMs: timeoutField(
+    DEFAULT_VALIDATOR_TIMEOUT_MS,
+    'Thời gian chờ tối đa (ms) cho mỗi lượt Validator (60.000–7.200.000 ms, mặc định 600.000 ms = 10 phút; đặt 0 để tắt).',
+  ),
+  disposeGraceMs: z.natural().min(MIN_DISPOSE_GRACE_MS).max(MAX_DISPOSE_GRACE_MS).default(DEFAULT_DISPOSE_GRACE_MS)
+    .description('Thời gian chờ tối đa (ms) để dừng các activation khi đóng/reload plugin (5.000–120.000 ms, mặc định 15.000 ms).').volatile(),
+  autoEnableTeams: z.boolean().default(DEFAULT_AUTO_ENABLE_TEAMS)
+    .description('Tự động bật Agent Teams trên phiên Lead khi bắt đầu hoặc cấp phát Worker/Validator (mặc định true).').volatile(),
+  stateTtlDays: z.natural().min(0).max(MAX_STATE_TTL_DAYS).default(DEFAULT_STATE_TTL_DAYS)
+    .description('Số ngày lưu giữ tệp trạng thái Mission đã hoàn thành trước khi tự động dọn dẹp (0–365 ngày, mặc định 14; đặt 0 để tắt).').volatile(),
 })
 
 function object(value, label) {
@@ -48,11 +88,35 @@ function unwrap(value) {
   return typeof value?.get === 'function' ? value.get() : value
 }
 
+function readIntegerRange(raw, fallback, min, max, label) {
+  const n = raw === undefined ? fallback : raw
+  if (!Number.isSafeInteger(n) || n < min || n > max) {
+    throw new Error(`${label} must be an integer from ${min} to ${max}`)
+  }
+  return n
+}
+
+function readTimeoutMs(raw, fallback, label) {
+  const n = raw === undefined ? fallback : raw
+  if (!Number.isSafeInteger(n) || (n !== 0 && (n < MIN_TIMEOUT_MS || n > MAX_TIMEOUT_MS))) {
+    throw new Error(`${label} must be 0 or an integer from ${MIN_TIMEOUT_MS} to ${MAX_TIMEOUT_MS}`)
+  }
+  return n
+}
+
+function readBoolean(raw, fallback, label) {
+  const b = raw === undefined ? fallback : raw
+  if (typeof b !== 'boolean') {
+    throw new Error(`${label} must be a boolean`)
+  }
+  return b
+}
+
 function readRoute(value, label, partial = false) {
   fields(value, ROUTE_FIELDS, label)
   const route = {}
   for (const key of ROUTE_FIELDS) {
-    if (Object.hasOwn(value, key) && value[key] !== undefined && value[key] !== '') {
+    if (Object.hasOwn(value, key) && value[key] !== undefined && value[key] !== null && value[key] !== '') {
       route[key] = identifier(value[key], `${label}.${key}`)
     }
   }
@@ -62,26 +126,58 @@ function readRoute(value, label, partial = false) {
 
 /** Snapshot the live form, including unfinished routes, for read-only display. */
 export function inspectConfig(config = {}) {
-  fields(config, [...ROLES, 'maxWorkers'], 'Mission configuration')
+  fields(config, CONFIG_FIELDS, 'Mission configuration')
   const result = {}
   for (const name of ROLES) {
     const value = unwrap(config[name])
     result[name] = readRoute(value === undefined ? {} : value, name, true)
   }
-  const value = unwrap(config.maxWorkers)
-  const n = value === undefined ? DEFAULT_WORKERS : value
-  if (!Number.isSafeInteger(n) || n < 1 || n > 8) throw new Error('maxWorkers must be an integer from 1 to 8')
-  return { ...result, maxWorkers: n }
+  const maxWorkers = readIntegerRange(unwrap(config.maxWorkers), DEFAULT_WORKERS, 1, 8, 'maxWorkers')
+  const workerTimeoutMs = readTimeoutMs(unwrap(config.workerTimeoutMs), DEFAULT_WORKER_TIMEOUT_MS, 'workerTimeoutMs')
+  const validatorTimeoutMs = readTimeoutMs(unwrap(config.validatorTimeoutMs), DEFAULT_VALIDATOR_TIMEOUT_MS, 'validatorTimeoutMs')
+  const disposeGraceMs = readIntegerRange(
+    unwrap(config.disposeGraceMs),
+    DEFAULT_DISPOSE_GRACE_MS,
+    MIN_DISPOSE_GRACE_MS,
+    MAX_DISPOSE_GRACE_MS,
+    'disposeGraceMs',
+  )
+  const autoEnableTeams = readBoolean(unwrap(config.autoEnableTeams), DEFAULT_AUTO_ENABLE_TEAMS, 'autoEnableTeams')
+  const stateTtlDays = readIntegerRange(unwrap(config.stateTtlDays), DEFAULT_STATE_TTL_DAYS, 0, MAX_STATE_TTL_DAYS, 'stateTtlDays')
+  return {
+    ...result,
+    maxWorkers,
+    workerTimeoutMs,
+    validatorTimeoutMs,
+    disposeGraceMs,
+    autoEnableTeams,
+    stateTtlDays,
+  }
 }
 
 /** Structural validation of Mission configuration; omitted roles inherit at runtime. */
 export function normalizeConfig(config = {}) {
-  const { lead, worker, validator, maxWorkers } = inspectConfig(config)
+  const {
+    lead,
+    worker,
+    validator,
+    maxWorkers,
+    workerTimeoutMs,
+    validatorTimeoutMs,
+    disposeGraceMs,
+    autoEnableTeams,
+    stateTtlDays,
+  } = inspectConfig(config)
   return {
     lead: Object.keys(lead).length ? readRoute(lead, 'lead') : undefined,
     worker: Object.keys(worker).length ? readRoute(worker, 'worker') : undefined,
     validator: Object.keys(validator).length ? readRoute(validator, 'validator') : undefined,
     maxWorkers,
+    workerTimeoutMs,
+    validatorTimeoutMs,
+    disposeGraceMs,
+    autoEnableTeams,
+    stateTtlDays,
   }
 }
 
@@ -147,20 +243,6 @@ export function assertChildRouteAllowed(policy, parent, route) {
   throw new Error(`Child route ${route.provider}/${route.model} is not allowed for this session`)
 }
 
-/** Diagnostic-only check whether a route is also listed in the generic subagent allowlist. */
-export function isRouteInSessionPolicy(ctx, agent, route) {
-  try {
-    const registry = ctx?.get?.('sessionProjections')
-    if (typeof registry?.stateOf !== 'function' || !agent?.session) return undefined
-    const policy = registry.stateOf(agent.session, POLICY_KEY)
-    if (policy === undefined) return undefined
-    assertChildRouteAllowed(policy, currentSessionRoute(agent), route)
-    return true
-  } catch {
-    return false
-  }
-}
-
 export async function resolveRoute(ctx, route, signal) {
   signal?.throwIfAborted()
   const checked = readRoute(route, 'route')
@@ -187,12 +269,23 @@ export async function validateLiveRoute(ctx, input, agent, signal) {
 }
 
 /**
- * Resolve effective `lead`, `worker`, and `validator` routes from the Host-owned
- * Mission Pilot configuration, inheriting from the Lead route when a role is left blank.
+ * Resolve effective `lead`, `worker`, and `validator` routes plus runtime settings
+ * from the Host-owned Mission Pilot configuration, inheriting from the Lead route
+ * when a role is left blank.
  */
 export async function validateLiveConfig(ctx, config, agent, signal) {
   signal?.throwIfAborted()
-  const { lead: configuredLead, worker: configuredWorker, validator: configuredValidator, maxWorkers } = normalizeConfig(config)
+  const {
+    lead: configuredLead,
+    worker: configuredWorker,
+    validator: configuredValidator,
+    maxWorkers,
+    workerTimeoutMs,
+    validatorTimeoutMs,
+    disposeGraceMs,
+    autoEnableTeams,
+    stateTtlDays,
+  } = normalizeConfig(config)
   const sessionRoute = currentSessionRoute(agent)
   const targetLead = configuredLead ?? sessionRoute
   const lead = await resolveRoute(ctx, targetLead, signal)
@@ -204,6 +297,11 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     worker,
     validator,
     maxWorkers,
+    workerTimeoutMs,
+    validatorTimeoutMs,
+    disposeGraceMs,
+    autoEnableTeams,
+    stateTtlDays,
     sessionRoute,
     leadNeedsSwitch,
     inherited: {
@@ -221,7 +319,19 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
 export async function ensureMissionRoutes(ctx, config, agent, signal) {
   const live = await validateLiveConfig(ctx, config, agent, signal)
   let switchedLead = false
-  if (live.leadNeedsSwitch && typeof agent?.model?.select === 'function') {
+  if (live.leadNeedsSwitch) {
+    if (typeof agent?.model?.select !== 'function') {
+      const target = formatRoute(live.lead)
+      const current = formatRoute(live.sessionRoute)
+      const error = new Error(
+        `Mission không thể chuyển model phiên Lead từ "${current}" sang "${target}" `
+        + `vì phiên hiện tại không hỗ trợ agent.model.select.`,
+      )
+      error.code = 'MISSION_LEAD_SWITCH_UNSUPPORTED'
+      error.targetRoute = live.lead
+      error.currentRoute = live.sessionRoute
+      throw error
+    }
     agent.model.select({
       provider: live.lead.provider,
       model: live.lead.model,

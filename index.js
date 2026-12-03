@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { readFileSync, statSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, openSync, readFileSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import {
   ROLES,
@@ -11,9 +11,12 @@ import {
 } from './models.js'
 import { MAX_DISPATCH_PROMPT_CHARS, dispatchRole, makeSubagentName } from './dispatch.js'
 import {
+  acquireWorktreeLock,
   cleanupMissionWorktrees,
   ensureTaskWorktree,
   inspectGitRepo,
+  inspectUnmergedWorktrees,
+  releaseWorktreeLock,
   summarizeWorktreeState,
   validateWorktree,
 } from './worktree.js'
@@ -26,13 +29,50 @@ import {
   hydratePlan,
   serializePlan,
 } from './state.js'
-import { registerMissionTools } from './tools.js'
+import { MAX_MISSION_TASKS, registerMissionTools } from './tools.js'
 
 const llmHost = await importHostModule('@deepseek-ai/dsh-llm')
+const sessionHost = await importHostModule('@deepseek-ai/dsh-session').catch(() => null)
 
 export { Config } from './models.js'
 export const name = 'mission-pilot'
 export const inject = ['commands']
+
+export const MISSION_PROJECTION_KEY = 'mission'
+export const MISSION_RECORD_TYPE = 'plugin:mission-pilot/state'
+export const MISSION_GOAL_MAX_ROUNDS = 48
+
+export const VALIDATOR_OUTPUT_SCHEMA = Object.freeze({
+  type: 'object',
+  properties: {
+    verdict: { type: 'string', enum: ['PASS', 'PASS_WITH_NOTES', 'RETRY'] },
+    summary: { type: 'string' },
+    blockers: { type: 'array', items: { type: 'string' } },
+    notes: { type: 'array', items: { type: 'string' } },
+  },
+  required: ['verdict', 'summary'],
+  additionalProperties: false,
+})
+
+const VALIDATOR_VERDICTS = new Set(['PASS', 'PASS_WITH_NOTES', 'RETRY'])
+const ALLOWED_VALIDATOR_STRUCTURED_KEYS = new Set(['verdict', 'summary', 'blockers', 'notes'])
+
+const READONLY_DENIED_TOOLS = new Set([
+  'write',
+  'edit',
+  'apply_patch',
+  'str_replace_editor',
+  'create_file',
+  'delete_file',
+  'multi_edit',
+  'write_file',
+  'edit_file',
+  'patch_file',
+  'notebook_edit',
+  'move_file',
+  'rename_file',
+  'mkdir',
+])
 
 const APPROVE_LABEL = 'Duyệt & Chạy Mission'
 const REVISE_LABEL = 'Chỉnh sửa kế hoạch'
@@ -40,27 +80,61 @@ const REVIEW_QUESTION_ID = 'mission-plan-review'
 const ESCALATE_QUESTION_ID = 'mission-validation-escalation'
 const SEAL_WITH_WARNING_LABEL = 'Chấp nhận & Đóng Mission (kèm cảnh báo)'
 const EXTEND_VALIDATION_LABEL = 'Chạy thêm 1 vòng kiểm định'
-const MISSION_GOAL_MAX_ROUNDS = 24
 const MAX_REPORT_FILE_BYTES = 512 * 1024
 const MAX_INLINE_REPORT_CHARS = 200_000
 const SNAPSHOT_INLINE_THRESHOLD = 16_000
+const DEFAULT_WAKE_BATCH_MS = 150
+const MAX_SESSION_CACHE_ENTRIES = 500
+const STALE_KEPT_WORKTREE_MS = 7 * 24 * 60 * 60 * 1000
+const LAZY_GC_INTERVAL_MS = 12 * 60 * 60 * 1000
 
 const HELP = `Mission — điều phối tự động trên DSH WebUI (Lead · Worker · Validator)
 /mission <mục tiêu> — khởi chạy luồng Mission trên WebUI: Lead khảo sát → hiện Thẻ Duyệt Kế Hoạch → chạy dàn Worker → kiểm định qua Validator độc lập → báo cáo nghiệm thu
+/mission plan <mục tiêu> — dạng tường minh để khởi tạo Mission mới (dùng khi mục tiêu bắt đầu bằng từ khóa lệnh)
 /mission — xem nhanh trạng thái Mission hiện tại, tiến độ các Task và cấu hình 3 vai trò model
 /mission models — kiểm tra chi tiết cấu hình model Lead / Worker / Validator và giới hạn maxWorkers
 /mission board — xem bảng Shared tasks của Agent Teams
 /mission pause | resume — tạm dừng hoặc mở lại việc cấp phát Worker/Validator mới
-/mission clear — đóng/xóa Mission hiện tại khi không còn Worker/Validator đang chạy`
+/mission rescue — ngắt và giải phóng các Worker/Validator đang treo hoặc stopping-unconfirmed (giữ nguyên toàn bộ worktree)
+/mission clear [--force] — đóng/xóa Mission hiện tại (dùng --force để cưỡng bức tách phiên khi có tác vụ stopping-unconfirmed, vẫn giữ nguyên worktree)
+/mission worktrees — liệt kê các worktree tạm đang được giữ lại (kept) và cảnh báo bản cũ >7 ngày
+/mission gc [--prune-kept] — dọn trạng thái Mission đã hết hạn TTL (thêm --prune-kept để dọn các worktree kept cũ >7 ngày đã sạch/hợp nhất)`
 
 const START_USAGE = '/mission start worker|validator <worktree tuyệt đối> :: <mô tả việc>'
 const ok = text => ({ kind: 'success', text })
 const err = text => ({ kind: 'error', text })
+const ignore = () => {}
 const ttl = 5 * 60_000
 const token = () => randomBytes(8).toString('hex')
 const keyOf = r => JSON.stringify([r.provider, r.model, r.reasoningEffort ?? null])
-const printable = s => typeof s === 'string' && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\p{Cf}]/u.test(s)
 const usage = text => err(`${text}\nDùng /mission help để xem hướng dẫn.`)
+
+// Allow ZWJ (\u200D) & variation selectors for emojis, strip BOM (\uFEFF),
+// while still blocking C0/C1 controls and BiDi override/isolate controls.
+const CONTROL_OR_BIDI_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u
+
+export function printable(s) {
+  if (typeof s !== 'string') return false
+  const stripped = s.replace(/\ufeff/gu, '')
+  return !CONTROL_OR_BIDI_RE.test(stripped)
+}
+
+function stripBom(s) {
+  return String(s ?? '').replace(/\ufeff/gu, '')
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function boundedSetAdd(set, key, maxEntries = MAX_SESSION_CACHE_ENTRIES) {
+  if (set.has(key)) set.delete(key)
+  set.add(key)
+  while (set.size > maxEntries) {
+    const oldest = set.values().next().value
+    set.delete(oldest)
+  }
+}
 
 function phaseLabel(plan) {
   if (!plan) return 'chưa khởi tạo'
@@ -95,6 +169,18 @@ function clipText(text, maxChars) {
   return `${s.slice(0, Math.max(0, maxChars - 1))}…`
 }
 
+function boundNoticeSummary(summary) {
+  const s = String(summary ?? '').replace(/\s+/gu, ' ').trim() || 'DSH Mission update'
+  return s.length <= 120 ? s : `${s.slice(0, 119)}…`
+}
+
+function escapeMarkdownCell(text) {
+  return String(text ?? '')
+    .replace(/\r?\n/g, ' ')
+    .replaceAll('\r', ' ')
+    .replaceAll('|', '\\|')
+}
+
 function kickoffMessageText(objective) {
   return [
     '[DSH Mission] Mục tiêu mới từ người dùng:',
@@ -104,24 +190,39 @@ function kickoffMessageText(objective) {
   ].join('\n')
 }
 
-function createUserMessage(text, attachments = []) {
+/**
+ * Create a plugin-sourced user-role message that NEVER carries `{ kind: 'user' }`,
+ * preventing Goal authority spoofing (`dsh-tool-goal/src/authority.ts`).
+ */
+function createMissionMessage(text, summary, attachments = []) {
   if (typeof llmHost?.createUserMessage !== 'function') {
     throw new Error('Mission: Host không cung cấp createUserMessage.')
   }
   return llmHost.createUserMessage({
     content: [...attachments, { type: 'text', text }],
-    source: { kind: 'user' },
+    source: {
+      kind: 'mission-pilot',
+      form: 'notice',
+      summary: boundNoticeSummary(summary),
+    },
   })
 }
 
-function sanitizeWriteScopes(scopes) {
+export function sanitizeWriteScopes(scopes) {
   if (!Array.isArray(scopes)) return []
   const seen = new Set()
   const clean = []
   for (const raw of scopes) {
     if (typeof raw !== 'string') continue
-    const normalized = raw.trim().replaceAll('\\', '/').replace(/^\.\//u, '').replace(/^\/+/u, '').replace(/\/+$/u, '')
-    if (!normalized || normalized === '.' || /^[a-z]:/iu.test(normalized)) continue
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    // Reject absolute POSIX/UNC paths and Windows drive paths BEFORE stripping leading ./
+    if (trimmed.startsWith('/') || trimmed.startsWith('\\') || /^[a-zA-Z]:/u.test(trimmed)) continue
+    const normalized = trimmed
+      .replaceAll('\\', '/')
+      .replace(/^(?:\.\/)+/u, '')
+      .replace(/\/+$/u, '')
+    if (!normalized || normalized === '.' || normalized.startsWith('/') || /^[a-zA-Z]:/u.test(normalized)) continue
     const parts = normalized.split('/')
     if (parts.some(seg => !seg || seg === '.' || seg === '..')) continue
     if (!seen.has(normalized)) {
@@ -133,8 +234,8 @@ function sanitizeWriteScopes(scopes) {
 }
 
 function validateProposedTasks(rawTasks) {
-  if (!Array.isArray(rawTasks) || rawTasks.length < 1 || rawTasks.length > 16) {
-    throw new Error('Kế hoạch Mission cần từ 1 đến 16 task.')
+  if (!Array.isArray(rawTasks) || rawTasks.length < 1 || rawTasks.length > MAX_MISSION_TASKS) {
+    throw new Error(`Kế hoạch Mission cần từ 1 đến ${MAX_MISSION_TASKS} task.`)
   }
   const byId = new Map()
   const normalized = []
@@ -205,6 +306,8 @@ function validateProposedTasks(rawTasks) {
 }
 
 function buildPlanReviewMarkdown({ title, objective, summary, tasks, live, displayNames }) {
+  const initialReady = tasks.filter(t => t.blockedBy.length === 0).length
+  const firstWave = Math.min(initialReady, live.maxWorkers)
   const lines = [
     `# ${title}`,
     '',
@@ -213,6 +316,7 @@ function buildPlanReviewMarkdown({ title, objective, summary, tasks, live, displ
     '### Cấu hình thực thi Mission',
     `- **Lead:** \`${formatRoute(live.lead, displayNames)}\``,
     `- **Worker:** \`${formatRoute(live.worker, displayNames)}\` *(tối đa ${live.maxWorkers} worker song song)*`,
+    `- **Dự kiến chạy đợt đầu:** ${firstWave} / trần tối đa ${live.maxWorkers} worker`,
     `- **Validator:** \`${formatRoute(live.validator, displayNames)}\` *(kiểm định độc lập)*`,
     '',
     '### Tóm tắt khảo sát & chiến lược',
@@ -224,9 +328,9 @@ function buildPlanReviewMarkdown({ title, objective, summary, tasks, live, displ
   ]
   for (const t of tasks) {
     const modeLabel = t.mode === 'readonly' ? 'Chỉ đọc (`readonly`)' : 'Git Worktree (`worktree`)'
-    const deps = t.blockedBy.length ? t.blockedBy.map(d => `\`${d}\``).join(', ') : '—'
-    const scopes = t.writeScopes.length ? t.writeScopes.map(s => `\`${s}\``).join(', ') : '—'
-    lines.push(`| \`${t.id}\` | ${t.subject.replaceAll('|', '\\|')} | ${modeLabel} | ${deps} | ${scopes} |`)
+    const deps = t.blockedBy.length ? t.blockedBy.map(d => `\`${escapeMarkdownCell(d)}\``).join(', ') : '—'
+    const scopes = t.writeScopes.length ? t.writeScopes.map(s => `\`${escapeMarkdownCell(s)}\``).join(', ') : '—'
+    lines.push(`| \`${escapeMarkdownCell(t.id)}\` | ${escapeMarkdownCell(t.subject)} | ${modeLabel} | ${deps} | ${scopes} |`)
   }
   lines.push('', '### Chi tiết tiêu chí nghiệm thu từng Task')
   for (const t of tasks) {
@@ -240,7 +344,7 @@ function buildWorkerPrompt(plan, task, wtInfo, retryNotes) {
     ? [
       'CHẾ ĐỘ CHỈ ĐỌC (READ-ONLY WORKER):',
       '- Chỉ đọc mã nguồn, tài liệu, cấu hình hoặc chạy lệnh kiểm tra không làm thay đổi tệp của dự án.',
-      '- TUYỆT ĐỐI KHÔNG tạo, sửa hoặc xóa tệp dự án.',
+      '- TUYỆT ĐỐI KHÔNG tạo, sửa hoặc xóa tệp dự án (hệ thống chặn tự động các công cụ sửa tệp).',
       '- Mọi nhận định phải kèm dẫn chứng cụ thể (đường dẫn tệp, dòng mã, kết quả kiểm tra thực tế).',
     ].join('\n')
     : [
@@ -268,7 +372,11 @@ function buildWorkerPrompt(plan, task, wtInfo, retryNotes) {
   return prompt.length <= MAX_DISPATCH_PROMPT_CHARS ? prompt : clipText(prompt, MAX_DISPATCH_PROMPT_CHARS)
 }
 
-function buildValidatorPrompt(plan, { inlineReport = '', snapshotPath = null, sourceReportPath = '', fileExcerpt = '' }, focusAreas) {
+function buildValidatorPrompt(
+  plan,
+  { inlineReport = '', snapshotPath = null, sourceReportPath = '', fileExcerpt = '', unmergedWorktrees = [] },
+  focusAreas,
+) {
   const MAX_TASK_DESC_CHARS = 1_200
   const MAX_TASKS_BLOCK_CHARS = 14_000
   const taskEntries = (plan.tasks ?? []).map(t => {
@@ -286,30 +394,37 @@ function buildValidatorPrompt(plan, { inlineReport = '', snapshotPath = null, so
     ? ['', 'Các trọng tâm cần kiểm tra kỹ:', ...focusAreas.slice(0, 20).map(item => `- ${clipText(String(item ?? '').trim(), 600)}`)].join('\n')
     : ''
 
+  // Never fall back to mutable sourceReportPath (BUG-P0-02): only cite the immutable snapshot.
   const snapshotBlock = snapshotPath
     ? [
       '',
       `BẢN CHỤP BÁO CÁO ỨNG VIÊN BẤT BIẾN (FROZEN SNAPSHOT): ${snapshotPath}`,
       ...(sourceReportPath && sourceReportPath !== snapshotPath
-        ? [`(Bản chụp cố định từ nguồn: ${sourceReportPath} — CHỈ đối chiếu tệp snapshot bất biến ở trên để tránh lệch dữ liệu nếu bản gốc thay đổi.)`]
+        ? [`(Bản chụp cố định tạo từ nguồn "${sourceReportPath}" — CHỈ đọc và đối chiếu tệp snapshot bất biến ở trên để tránh lệch dữ liệu nếu bản gốc thay đổi.)`]
         : ['(Hãy dùng công cụ read đọc toàn bộ tệp snapshot bất biến trên để kiểm định chi tiết.)']),
     ].join('\n')
-    : (sourceReportPath
-      ? `\nĐường dẫn tệp báo cáo ứng viên: ${sourceReportPath} (hãy dùng công cụ read đọc đầy đủ để đối chiếu).`
-      : '')
+    : ''
+
+  const unmergedBlock = Array.isArray(unmergedWorktrees) && unmergedWorktrees.length > 0
+    ? [
+      '',
+      'CẢNH BÁO — CÁC NHÁNH WORKTREE CHƯA GỘP VÀO HEAD CỦA LEAD (allow_unmerged=true):',
+      '| Task | Nhánh | HEAD SHA | Worktree | Lý do |',
+      '|---|---|---|---|---|',
+      ...unmergedWorktrees.map(item =>
+        `| \`${escapeMarkdownCell(item.taskId)}\` | \`${escapeMarkdownCell(item.branch ?? '—')}\` | \`${escapeMarkdownCell(item.headSha ? item.headSha.slice(0, 12) : '—')}\` | \`${escapeMarkdownCell(item.worktreePath)}\` | ${escapeMarkdownCell(item.reason)} |`),
+    ].join('\n')
+    : ''
 
   const header = [
     'Bạn là Mission Validator độc lập (cổng kiểm định chất lượng cuối cùng của DSH Mission).',
     '',
     'NGUYÊN TẮC BẮT BUỘC:',
-    '1. TUYỆT ĐỐI KHÔNG sửa đổi, tạo mới hay xóa tệp mã nguồn của dự án.',
+    '1. TUYỆT ĐỐI KHÔNG sửa đổi, tạo mới hay xóa tệp mã nguồn của dự án (công cụ ghi/sửa bị chặn tự động).',
     '2. KHÔNG gửi tin nhắn tiến độ giữa chừng cho Lead (không dùng send_message để báo tạm); chỉ trả MỘT biên bản kiểm định hoàn chỉnh duy nhất khi kết thúc lượt.',
     '3. Tự mình đối chiếu trực tiếp mã nguồn, git diff/log, test hoặc bằng chứng thực tế trong workspace đối với từng tiêu chí nghiệm thu — không tin mù quáng vào lời tóm tắt của Worker/Lead.',
     '4. Phân biệt rõ lỗi nghiêm trọng (blocker: sai sự thật/bằng chứng, thiếu tiêu chí cốt lõi, lỗi logic) với lưu ý diễn đạt nhỏ (minor note).',
-    '5. Ở cuối biên bản, BẮT BUỘC ghi rõ đúng một dòng kết luận theo một trong ba định dạng:',
-    '   MISSION_VERDICT: PASS',
-    '   MISSION_VERDICT: PASS_WITH_NOTES',
-    '   MISSION_VERDICT: RETRY',
+    '5. Trả kết quả theo đúng JSON Schema có cấu trúc (trường verdict nhận một trong ba giá trị "PASS", "PASS_WITH_NOTES", "RETRY" kèm summary, blockers, notes). Nếu môi trường trả về dạng văn bản thuần, dòng cuối cùng duy nhất của biên bản phải viết từ khóa MISSION_VERDICT theo sau là dấu hai chấm, một khoảng trắng và đúng một mã kết luận ("PASS", "PASS_WITH_NOTES" hoặc "RETRY"), không lặp lại từ khóa đó ở thân bài.',
     '   - PASS: đạt toàn bộ mục tiêu và tiêu chí nghiệm thu có bằng chứng xác thực, không còn lỗi đáng kể.',
     '   - PASS_WITH_NOTES: đã đạt toàn bộ tiêu chí cốt lõi và bằng chứng xác thực; chỉ còn lưu ý/chỉnh sửa diễn đạt rất nhỏ không cần mở thêm vòng kiểm định mới (ghi rõ các lưu ý để Lead phản ánh vào báo cáo cuối).',
     '   - RETRY: còn lỗi nghiêm trọng (blocker), sai lệch số liệu/bằng chứng hoặc thiếu tiêu chí bắt buộc; liệt kê ngắn gọn, cụ thể các blocker cần khắc phục.',
@@ -318,6 +433,7 @@ function buildValidatorPrompt(plan, { inlineReport = '', snapshotPath = null, so
     '',
     `Danh sách Task & Tiêu chí nghiệm thu:\n${taskLines || '(trống)'}`,
     focusBlock,
+    unmergedBlock,
     snapshotBlock,
   ].filter(Boolean).join('\n')
 
@@ -334,7 +450,7 @@ function buildValidatorPrompt(plan, { inlineReport = '', snapshotPath = null, so
     return clipText(header, MAX_DISPATCH_PROMPT_CHARS)
   }
   const clippedBody = rawBody.length > remaining
-    ? `${rawBody.slice(0, remaining)}\n\n… [đã rút gọn phần trích inline; hãy đọc đầy đủ tại ${snapshotPath || sourceReportPath || 'nội dung trên'}]`
+    ? `${rawBody.slice(0, remaining)}\n\n… [đã rút gọn phần trích inline; hãy đọc đầy đủ tại ${snapshotPath || 'nội dung trên'}]`
     : rawBody
 
   const full = `${header}${bodyLabel}${clippedBody}`
@@ -345,8 +461,9 @@ function buildEscalationMarkdown({ plan, summary }) {
   const verdict = plan.lastValidation?.verdict ?? 'CHƯA ĐẠT'
   const validatorName = plan.lastValidation?.validatorName ?? 'Validator'
   const lastNotes = clipText(plan.lastValidation?.summary || '(không có trích đoạn)', 2_500)
+  const roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? 0
   return [
-    `# Mission đã chạm trần kiểm định (${plan.validationAttempts}/${plan.maxValidationRounds} vòng)`,
+    `# Mission đã chạm trần kiểm định (${roundsUsed}/${plan.maxValidationRounds} vòng)`,
     '',
     `**Mục tiêu:** ${plan.title || plan.objective}`,
     `**Trạng thái kiểm định gần nhất (@${validatorName}):** \`${verdict}\``,
@@ -369,7 +486,7 @@ function legacyTaskPrompt(role, objective, task) {
 }
 
 function summarize(result) {
-  const reason = ['completed', 'error', 'cancelled', 'aborted', 'max-tokens', 'refusal', 'interrupted']
+  const reason = ['completed', 'error', 'cancelled', 'aborted', 'max-tokens', 'refusal', 'interrupted', 'timeout']
     .includes(result?.stopReason)
     ? result.stopReason
     : 'unknown'
@@ -383,16 +500,247 @@ function summarize(result) {
   return { reason, text: clipped, fullText }
 }
 
-function parseValidatorVerdict(stopReason, fullText) {
+function stripLightMarkdown(line) {
+  let current = String(line ?? '').trim()
+  for (let i = 0; i < 6; i++) {
+    const prev = current
+    current = current.replace(/^(?:>\s*|[-*]\s+)+/, '').trim()
+    if (current.length >= 4 && current.startsWith('**') && current.endsWith('**')) {
+      current = current.slice(2, -2).trim()
+    } else if (current.length >= 4 && current.startsWith('__') && current.endsWith('__')) {
+      current = current.slice(2, -2).trim()
+    } else if (current.length >= 2 && current.startsWith('`') && current.endsWith('`')) {
+      current = current.slice(1, -1).trim()
+    }
+    if (current === prev) break
+  }
+  return current
+}
+
+const STRICT_VERDICT_LINE_RE = /^MISSION_VERDICT:[ \t]*(PASS_WITH_NOTES|PASS|RETRY)$/
+const ANY_VERDICT_PREFIX_RE = /^MISSION_VERDICT\s*:/i
+
+/**
+ * Strict fallback verdict parser for Validator plain-text output (BUG-P0-01).
+ * - Fails closed to `'ERROR'` when `stopReason !== 'completed'`.
+ * - Trims trailing blank lines; requires the LAST non-empty line (after stripping
+ *   light surrounding markdown `**...**`, `__...__`, `` `...` ``, leading `> ` / `- `)
+ *   to match `/^MISSION_VERDICT:[ \t]*(PASS_WITH_NOTES|PASS|RETRY)$/`.
+ * - Requires total verdict lines across the text === 1 (`>=2`, mid-body only,
+ *   newline after `:`, or malformed verdict line -> `'ERROR'`; `0` -> `'RETRY'`).
+ */
+export function parseValidatorVerdict(text, stopReason = 'completed') {
   if (stopReason !== 'completed') return 'ERROR'
-  const matches = [...String(fullText ?? '').matchAll(/MISSION_VERDICT\s*:\s*(PASS_WITH_NOTES|PASS|RETRY)\b/giu)]
-  if (matches.length > 0) return matches.at(-1)[1].toUpperCase()
-  return 'RETRY'
+  const lines = String(text ?? '').split(/\r?\n/)
+  while (lines.length > 0 && lines.at(-1).trim() === '') {
+    lines.pop()
+  }
+  if (lines.length === 0) return 'RETRY'
+
+  const lastIndex = lines.length - 1
+  let validVerdictCount = 0
+  let lastLineVerdict = null
+
+  for (let i = 0; i <= lastIndex; i++) {
+    const cleaned = stripLightMarkdown(lines[i])
+    if (!ANY_VERDICT_PREFIX_RE.test(cleaned)) continue
+    const match = STRICT_VERDICT_LINE_RE.exec(cleaned)
+    if (!match) {
+      // Malformed verdict line (e.g. newline after `:`, lowercase, unknown token, trailing text).
+      return 'ERROR'
+    }
+    validVerdictCount++
+    if (i === lastIndex) lastLineVerdict = match[1]
+  }
+
+  if (validVerdictCount === 0) return 'RETRY'
+  if (validVerdictCount >= 2) return 'ERROR'
+  if (lastLineVerdict === null) return 'ERROR'
+  return lastLineVerdict
+}
+
+function parseStructuredValidatorResult(structured) {
+  if (!isPlainObject(structured)) return null
+  for (const key of Object.keys(structured)) {
+    if (!ALLOWED_VALIDATOR_STRUCTURED_KEYS.has(key)) return null
+  }
+  if (typeof structured.verdict !== 'string' || !VALIDATOR_VERDICTS.has(structured.verdict)) return null
+  if (typeof structured.summary !== 'string') return null
+  if (structured.blockers !== undefined) {
+    if (!Array.isArray(structured.blockers) || !structured.blockers.every(item => typeof item === 'string')) return null
+  }
+  if (structured.notes !== undefined) {
+    if (!Array.isArray(structured.notes) || !structured.notes.every(item => typeof item === 'string')) return null
+  }
+  return {
+    verdict: structured.verdict,
+    summary: structured.summary.trim(),
+    blockers: Array.isArray(structured.blockers) ? structured.blockers.map(s => s.trim()).filter(Boolean) : [],
+    notes: Array.isArray(structured.notes) ? structured.notes.map(s => s.trim()).filter(Boolean) : [],
+  }
+}
+
+function extractValidatorOutcome(res) {
+  const sum = summarize(res)
+  if (sum.reason !== 'completed') {
+    return {
+      sum,
+      verdict: 'ERROR',
+      structured: null,
+      summaryText: sum.text,
+      blockers: [],
+      notes: [],
+    }
+  }
+  const structured = parseStructuredValidatorResult(res?.structured)
+  if (structured) {
+    const parts = []
+    if (structured.summary) parts.push(structured.summary)
+    if (structured.blockers.length > 0) {
+      parts.push(`Blockers:\n${structured.blockers.map(b => `- ${b}`).join('\n')}`)
+    }
+    if (structured.notes.length > 0) {
+      parts.push(`Notes:\n${structured.notes.map(n => `- ${n}`).join('\n')}`)
+    }
+    const summaryText = clipText(parts.join('\n\n') || sum.text, 2000)
+    return {
+      sum: { ...sum, text: summaryText },
+      verdict: structured.verdict,
+      structured,
+      summaryText,
+      blockers: structured.blockers,
+      notes: structured.notes,
+    }
+  }
+  const verdict = parseValidatorVerdict(sum.fullText, sum.reason)
+  return {
+    sum,
+    verdict,
+    structured: null,
+    summaryText: sum.text,
+    blockers: [],
+    notes: [],
+  }
+}
+
+function readReportFileSingleFd(rawReportPath) {
+  let fd
+  try {
+    fd = openSync(rawReportPath, 'r')
+    const st = fstatSync(fd)
+    if (!st.isFile()) {
+      throw new Error(`report_path "${rawReportPath}" không phải tệp thường.`)
+    }
+    if (st.size === 0) {
+      throw new Error(`Tệp báo cáo tại "${rawReportPath}" đang rỗng.`)
+    }
+    if (st.size > MAX_REPORT_FILE_BYTES) {
+      throw new Error(`Tệp báo cáo tại "${rawReportPath}" vượt quá giới hạn ${Math.round(MAX_REPORT_FILE_BYTES / 1024)} KB.`)
+    }
+    const buf = readFileSync(fd)
+    if (buf.byteLength === 0) {
+      throw new Error(`Tệp báo cáo tại "${rawReportPath}" đang rỗng.`)
+    }
+    if (buf.byteLength > MAX_REPORT_FILE_BYTES) {
+      throw new Error(`Tệp báo cáo tại "${rawReportPath}" vượt quá giới hạn ${Math.round(MAX_REPORT_FILE_BYTES / 1024)} KB.`)
+    }
+    return buf.toString('utf8')
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      throw new Error(`Không tìm thấy tệp báo cáo tại report_path "${rawReportPath}".`)
+    }
+    if (error?.code === 'EISDIR') {
+      throw new Error(`report_path "${rawReportPath}" không phải tệp thường.`)
+    }
+    throw error
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* ignore fd close errors */ }
+    }
+  }
+}
+
+function withTimeout(promise, ms) {
+  let timer
+  return new Promise((resolve, reject) => {
+    timer = setTimeout(() => resolve({ timedOut: true }), ms)
+    timer.unref?.()
+    Promise.resolve(promise).then(
+      value => {
+        clearTimeout(timer)
+        resolve({ timedOut: false, value })
+      },
+      error => {
+        clearTimeout(timer)
+        reject(error)
+      },
+    )
+  })
+}
+
+function parseMissionProjectionView(value) {
+  if (value === null) return null
+  if (!isPlainObject(value)) throw new Error('mission projection must be null or an object')
+  if (typeof value.id !== 'string' || !value.id) throw new Error('mission projection id must be a non-empty string')
+  if (typeof value.phase !== 'string') throw new Error('mission projection phase must be a string')
+  if (typeof value.paused !== 'boolean') throw new Error('mission projection paused must be a boolean')
+  if (typeof value.approved !== 'boolean') throw new Error('mission projection approved must be a boolean')
+  if (!Number.isInteger(value.maxWorkers)) throw new Error('mission projection maxWorkers must be an integer')
+  if (!Number.isInteger(value.runningWorkers)) throw new Error('mission projection runningWorkers must be an integer')
+  if (!Number.isInteger(value.runningValidators)) throw new Error('mission projection runningValidators must be an integer')
+  if (!Number.isInteger(value.stoppingUnconfirmed)) throw new Error('mission projection stoppingUnconfirmed must be an integer')
+  if (!Number.isInteger(value.roundsUsed)) throw new Error('mission projection roundsUsed must be an integer')
+  if (!Number.isInteger(value.attemptsRun)) throw new Error('mission projection attemptsRun must be an integer')
+  if (!Number.isInteger(value.maxValidationRounds)) throw new Error('mission projection maxValidationRounds must be an integer')
+  if (!Array.isArray(value.tasks)) throw new Error('mission projection tasks must be an array')
+  if (!Number.isInteger(value.keptWorktreesCount)) throw new Error('mission projection keptWorktreesCount must be an integer')
+  if (typeof value.updatedAt !== 'number' || !Number.isFinite(value.updatedAt)) {
+    throw new Error('mission projection updatedAt must be a finite number')
+  }
+  return value
+}
+
+const missionProjectionSchema = Object.freeze({ parse: parseMissionProjectionView })
+
+/**
+ * Server-side DSH Session Projection definition for Mission state (`OPT-07`).
+ * Folds `plugin:mission-pilot/state` ignorable whole-value plugin records.
+ */
+export const missionProjectionDefinition = Object.freeze({
+  key: MISSION_PROJECTION_KEY,
+  stateVersion: 1,
+  stateSchema: missionProjectionSchema,
+  init: () => null,
+  apply(state, event) {
+    if (!event || event.type !== MISSION_RECORD_TYPE) return state
+    return event.data === undefined ? null : event.data
+  },
+  wire: Object.freeze({
+    viewSchema: missionProjectionSchema,
+    view: state => state,
+    summary: true,
+  }),
+})
+
+function jobCountsOf(plan) {
+  let runningWorkers = 0
+  let runningValidators = 0
+  let stoppingUnconfirmed = 0
+  for (const job of plan?.jobs ?? []) {
+    if (job.state === 'stopping-unconfirmed') {
+      stoppingUnconfirmed++
+    } else if (job.role === 'validator') {
+      runningValidators++
+    } else {
+      runningWorkers++
+    }
+  }
+  return { runningWorkers, runningValidators, stoppingUnconfirmed }
 }
 
 /**
  * Each mount owns its gates, per-root Mission state (backed by session storage across HMR),
- * and exact subagent activation handles.
+ * per-session serialization mutex, monotonic generation guard, and exact activation handles.
  */
 export function createController(
   ctx,
@@ -401,29 +749,394 @@ export function createController(
     dispatch = dispatchRole,
     worktree = validateWorktree,
     ensureWorktree = ensureTaskWorktree,
+    acquireLock = acquireWorktreeLock,
+    releaseLock = releaseWorktreeLock,
     stateDir = undefined,
     maxValidationRounds = DEFAULT_MAX_VALIDATION_ROUNDS,
+    wakeBatchMs = DEFAULT_WAKE_BATCH_MS,
     now = Date.now,
   } = {},
 ) {
   let closed = false
+  let lastGcAt = -Infinity
   const defaultMaxValidationRounds = Number.isInteger(maxValidationRounds) && maxValidationRounds >= 1
     ? maxValidationRounds
     : DEFAULT_MAX_VALIDATION_ROUNDS
+  const resolvedWakeBatchMs = Number.isSafeInteger(wakeBatchMs) && wakeBatchMs >= 0
+    ? wakeBatchMs
+    : DEFAULT_WAKE_BATCH_MS
   const resolvedStateDir = stateDir !== undefined
     ? stateDir
     : (typeof ctx?.effect === 'function' ? defaultStorageRoot(ctx) : null)
-  const store = createMissionStore(resolvedStateDir)
+  const store = createMissionStore(resolvedStateDir, { logger: ctx?.logger, now })
+
   const plans = new Map() // Keyed by exact live root Agent instance.
+  const sessionGenerations = new Map() // sessionId -> monotonic integer generation.
+  const sessionLocks = new Map() // sessionId -> mutex tail Promise.
+  const planningInFlight = new Set() // sessionId currently inside beginPlanning.
   const clearedSessions = new Set()
-  const missingSessions = new Set() // Negative cache to avoid repeated fs checks for non-mission sessions.
+  const missingSessions = new Set() // Negative cache ONLY for status === 'missing'.
+  const unsupportedVersionSessions = new Set() // Refuses overwrite when newer schema on disk.
   const syncingGoals = new Set() // Re-entrancy guard for Mission <-> DSH GoalService sync.
   const leases = new Map() // Exclusive worktree path -> running job.
   const draining = new Set()
+  const readonlyChildren = new Map() // runId -> { childId, name, role }
+  const pendingWakes = new Map() // agent -> { events: [], timer }
+  const latestViews = new Map() // sessionId -> MissionWireView | null
 
   const rootIsLive = agent => !closed && !!agent?.session?.id &&
     ctx.get('agents')?.get(agent.session.id) === agent && ctx.get('subagents')?.rootOf(agent) === agent
   const cwdOf = agent => ctx.get('workingDirectory')?.get(agent.session)
+
+  const getSessionGeneration = sessionId => sessionGenerations.get(sessionId) ?? 0
+  const bumpSessionGeneration = sessionId => {
+    const next = getSessionGeneration(sessionId) + 1
+    sessionGenerations.set(sessionId, next)
+    return next
+  }
+
+  function safeConfigSnapshot() {
+    try {
+      return inspectConfig(config)
+    } catch {
+      return {
+        maxWorkers: 2,
+        workerTimeoutMs: 1_200_000,
+        validatorTimeoutMs: 600_000,
+        disposeGraceMs: 15_000,
+        autoEnableTeams: true,
+        stateTtlDays: 14,
+      }
+    }
+  }
+
+  function resolveWorktreeRoot(agent) {
+    if (store.worktreeRoot) return store.worktreeRoot
+    const rootCwd = agent ? cwdOf(agent) : null
+    if (typeof rootCwd === 'string' && isAbsolute(rootCwd)) {
+      return `${rootCwd}.mission-worktrees`
+    }
+    return null
+  }
+
+  function maybeRunLazyGc() {
+    if (!store.stateDir) return
+    const current = now()
+    if (current - lastGcAt < LAZY_GC_INTERVAL_MS) return
+    const { stateTtlDays } = safeConfigSnapshot()
+    if (!stateTtlDays || stateTtlDays <= 0) return
+    lastGcAt = current
+    try {
+      store.pruneExpiredState({ stateTtlDays, now })
+    } catch (error) {
+      ctx.logger?.warn?.(`Mission GC: lỗi khi dọn trạng thái hết hạn: ${error?.message || String(error)}`)
+    }
+  }
+
+  async function withPlanLock(sessionId, fn) {
+    if (!sessionId) return fn()
+    const prev = sessionLocks.get(sessionId) ?? Promise.resolve()
+    let release
+    const gate = new Promise(resolve => { release = resolve })
+    const tail = prev.then(() => gate, () => gate)
+    sessionLocks.set(sessionId, tail)
+    await prev.catch(ignore)
+    try {
+      return await fn()
+    } finally {
+      release()
+      if (sessionLocks.get(sessionId) === tail) sessionLocks.delete(sessionId)
+    }
+  }
+
+  function ensureRuntimeFields(plan, sessionId) {
+    if (!(plan.jobs instanceof Set)) plan.jobs = new Set()
+    if (!(plan.dispatchingTasks instanceof Set)) plan.dispatchingTasks = new Set()
+    if (!(plan.protectedPaths instanceof Set)) plan.protectedPaths = new Set()
+    if (!Array.isArray(plan.activeJobs)) plan.activeJobs = []
+    if (!Array.isArray(plan.keptWorktrees)) plan.keptWorktrees = []
+    if (!Array.isArray(plan.history)) plan.history = []
+    if (!isPlainObject(plan.worktrees)) plan.worktrees = {}
+    if (!Number.isInteger(plan.roundsUsed)) plan.roundsUsed = Number.isInteger(plan.validationAttempts) ? plan.validationAttempts : 0
+    if (!Number.isInteger(plan.attemptsRun)) plan.attemptsRun = Number.isInteger(plan.validationAttempts) ? plan.validationAttempts : 0
+    if (!Number.isInteger(plan.validationAttempts)) plan.validationAttempts = plan.roundsUsed
+    if (plan.generation === undefined) plan.generation = getSessionGeneration(sessionId)
+    if (plan.inFlightReview === undefined) plan.inFlightReview = false
+    if (plan.completing === undefined) plan.completing = false
+    if (plan.validatingStarting === undefined) plan.validatingStarting = false
+    if (plan.blockedReason === undefined) plan.blockedReason = null
+    return plan
+  }
+
+  function buildMissionWireView(plan) {
+    if (!plan) return null
+    const cfg = safeConfigSnapshot()
+    const { runningWorkers, runningValidators, stoppingUnconfirmed } = jobCountsOf(plan)
+    return {
+      id: plan.id,
+      title: plan.title ?? null,
+      objective: plan.objective,
+      phase: plan.phase,
+      paused: Boolean(plan.paused),
+      approved: Boolean(plan.approved),
+      maxWorkers: cfg.maxWorkers,
+      runningWorkers,
+      runningValidators,
+      stoppingUnconfirmed,
+      roundsUsed: plan.roundsUsed ?? 0,
+      attemptsRun: plan.attemptsRun ?? 0,
+      maxValidationRounds: plan.maxValidationRounds ?? defaultMaxValidationRounds,
+      lastValidation: plan.lastValidation
+        ? {
+          validatorName: plan.lastValidation.validatorName ?? null,
+          verdict: plan.lastValidation.verdict ?? null,
+          stopReason: plan.lastValidation.stopReason ?? null,
+          summary: plan.lastValidation.summary ?? null,
+          round: plan.lastValidation.round ?? null,
+          cycle: plan.lastValidation.cycle ?? null,
+          at: plan.lastValidation.at ?? null,
+        }
+        : null,
+      tasks: (plan.tasks ?? []).map(t => ({
+        id: t.id,
+        subject: t.subject,
+        status: t.status,
+        mode: t.mode,
+        workerName: t.workerName ?? null,
+        branch: t.branch ?? null,
+      })),
+      keptWorktreesCount: store.listKeptWorktrees().length,
+      updatedAt: now(),
+    }
+  }
+
+  function publishProjection(agent, plan) {
+    const sessionId = agent?.session?.id
+    if (!sessionId) return
+    const view = plan ? buildMissionWireView(plan) : null
+    latestViews.set(sessionId, view)
+    try {
+      if (sessionHost?.Session && agent.session instanceof sessionHost.Session
+        && typeof sessionHost.appendPluginRecord === 'function') {
+        sessionHost.appendPluginRecord(agent.session, MISSION_RECORD_TYPE, view)
+      } else if (typeof agent?.session?.appendPluginRecord === 'function') {
+        agent.session.appendPluginRecord(MISSION_RECORD_TYPE, view)
+      }
+    } catch {
+      /* Ignore projection append when session is mock, unentered, or reentering publication. */
+    }
+  }
+
+  function isCurrentPlan(agent, plan) {
+    const sessionId = agent?.session?.id
+    if (!sessionId || !plan) return false
+    return plans.get(agent) === plan
+      && !clearedSessions.has(sessionId)
+      && !unsupportedVersionSessions.has(sessionId)
+      && plan.generation === getSessionGeneration(sessionId)
+  }
+
+  function trackReadonlyChild(job) {
+    if (job.role === 'validator' || job.mode === 'readonly') {
+      readonlyChildren.set(job.runId, {
+        childId: job.childId ?? null,
+        name: job.name,
+        role: job.role,
+      })
+    }
+  }
+
+  function untrackReadonlyChild(runId) {
+    readonlyChildren.delete(runId)
+  }
+
+  function findReadonlyChild(targetAgent) {
+    if (!targetAgent) return null
+    const id = targetAgent.id ?? targetAgent.session?.id ?? null
+    const agentName = targetAgent.name ?? null
+    for (const entry of readonlyChildren.values()) {
+      if (id && entry.childId && entry.childId === id) return entry
+      if (agentName && entry.name && entry.name === agentName) return entry
+    }
+    return null
+  }
+
+  function checkToolGuard(exec) {
+    if (!exec?.agent || !exec?.name) return undefined
+    if (exec.name === 'create_goal' || exec.name === 'update_goal') {
+      if (isMissionLead(exec.agent)) {
+        const plan = getPlan(exec.agent)
+        if (plan && plan.goalId !== null) {
+          return {
+            reason: 'Mission Pilot đang tự động quản lý thanh Goal trên phiên này; không được gọi create_goal hoặc update_goal thủ công.',
+            info: { name: 'MissionGoalGuardError', code: 'MISSION_GOAL_MANAGED' },
+          }
+        }
+      }
+      return undefined
+    }
+    if (READONLY_DENIED_TOOLS.has(exec.name)) {
+      const tracked = findReadonlyChild(exec.agent)
+      if (tracked) {
+        const label = tracked.role === 'validator' ? 'Validator' : 'Worker chế độ readonly'
+        return {
+          reason: `Mission từ chối: ${label} không được phép sử dụng công cụ sửa tệp "${exec.name}".`,
+          info: { name: 'MissionReadonlyGuardError', code: 'MISSION_READONLY_DENIED' },
+        }
+      }
+    }
+    return undefined
+  }
+
+  function getProtectedPaths(plan) {
+    const paths = new Set()
+    for (const p of plan?.protectedPaths ?? []) {
+      if (typeof p === 'string' && p) paths.add(p)
+    }
+    for (const job of plan?.jobs ?? []) {
+      if (job.worktreeTop) paths.add(job.worktreeTop)
+      if (job.leaseKey) paths.add(job.leaseKey)
+    }
+    return paths
+  }
+
+  async function reconcileSurvivingChildren(agent, plan) {
+    if (!plan || !Array.isArray(plan.activeJobs) || plan.activeJobs.length === 0) return
+    const agents = ctx.get('agents')
+    const subagents = ctx.get('subagents')
+    const runningIds = new Set()
+
+    if (typeof subagents?.listDescendants === 'function') {
+      try {
+        const descendants = await subagents.listDescendants(agent.session.id)
+        for (const entry of Array.isArray(descendants) ? descendants : []) {
+          if (entry?.kind === 'child' && entry.activity === 'running' && entry.id) {
+            runningIds.add(entry.id)
+          }
+        }
+      } catch (error) {
+        ctx.logger?.warn?.(`Mission HMR: không thể truy vấn listDescendants: ${error?.message || String(error)}`)
+      }
+    }
+
+    if (!isCurrentPlan(agent, plan) || !rootIsLive(agent)) return
+
+    const stillActive = []
+    for (const entry of plan.activeJobs) {
+      const cid = entry?.childId
+      const isLive = Boolean(cid && (runningIds.has(cid) || agents?.get?.(cid)))
+      if (!isLive) {
+        if (entry?.worktreeTop) {
+          releaseLock(entry.worktreeTop, { worktreeRoot: resolveWorktreeRoot(agent) }).catch(ignore)
+        }
+        continue
+      }
+      stillActive.push(entry)
+      const alreadyTracked = [...plan.jobs].some(j => j.childId === cid)
+      if (alreadyTracked) continue
+      const task = entry.taskId ? (plan.tasks ?? []).find(t => t.id === entry.taskId) : null
+      const mode = entry.role === 'validator' ? 'readonly' : (task?.mode ?? (entry.worktreeTop ? 'worktree' : 'readonly'))
+      const runId = `hmr-${token().slice(0, 8)}`
+      const job = {
+        runId,
+        name: task?.previousWorkerName || cid,
+        role: entry.role || 'worker',
+        mode,
+        taskId: entry.taskId ?? null,
+        route: null,
+        cwd: task?.worktree ?? entry.worktreeTop ?? cwdOf(agent) ?? '',
+        worktreeTop: entry.worktreeTop ?? null,
+        leaseKey: entry.worktreeTop ?? null,
+        lockAcquired: Boolean(entry.worktreeTop),
+        state: entry.state === 'stopping-unconfirmed' ? 'stopping-unconfirmed' : 'running',
+        childId: cid,
+        startedAt: entry.startedAt ?? now(),
+        deadlineMs: 0,
+        timer: null,
+        ctrl: new AbortController(),
+        start: null,
+        activation: null,
+        stopping: null,
+        settled: null,
+        finished: false,
+        survivedHmr: true,
+      }
+      plan.jobs.add(job)
+      if (job.leaseKey) leases.set(job.leaseKey, job)
+      if (job.worktreeTop) plan.protectedPaths.add(job.worktreeTop)
+      if (task && job.state === 'running') {
+        task.status = 'in_progress'
+        task.workerName = job.name
+      }
+      if (job.role === 'validator' && job.state === 'running') {
+        plan.phase = 'validating'
+      }
+      trackReadonlyChild(job)
+    }
+
+    plan.activeJobs = stillActive
+    persist(agent, plan)
+  }
+
+  function onSubagentEnd(info) {
+    const childId = info?.id
+    if (!childId) return
+    for (const [agent, plan] of plans.entries()) {
+      for (const job of [...plan.jobs]) {
+        if (job.childId !== childId) continue
+        // Only handle surviving HMR jobs or stopping-unconfirmed jobs whose activation promise isn't tracking them.
+        if (!job.survivedHmr && job.state !== 'stopping-unconfirmed') continue
+        const stopReason = info.stopReason ?? 'completed'
+        const okRun = stopReason === 'completed'
+        const outputBlocks = Array.isArray(info.lastAssistantMessage) ? info.lastAssistantMessage : []
+        const sum = summarize({ stopReason, output: outputBlocks })
+
+        if (job.worktreeTop) plan.protectedPaths.delete(job.worktreeTop)
+        if (job.role === 'worker' && job.taskId) {
+          const task = (plan.tasks ?? []).find(t => t.id === job.taskId)
+          if (task && job.survivedHmr) {
+            task.status = okRun ? 'completed' : 'failed'
+            task.lastSummary = sum.text
+          }
+        } else if (job.role === 'validator' && job.survivedHmr) {
+          const verdict = parseValidatorVerdict(sum.fullText, sum.reason)
+          if (verdict !== 'ERROR') {
+            plan.roundsUsed = (plan.roundsUsed ?? 0) + 1
+            plan.validationAttempts = plan.roundsUsed
+          }
+          plan.lastValidation = {
+            validatorName: job.name,
+            stopReason: sum.reason,
+            verdict,
+            summary: sum.text,
+            blockers: [],
+            notes: [],
+            cycle: plan.validationCycle,
+            round: plan.roundsUsed,
+            attempt: plan.attemptsRun,
+            snapshotPath: null,
+            at: now(),
+          }
+          if (isPassingVerdict(verdict)) plan.validatedCycle = plan.validationCycle
+          if (plan.phase === 'validating') plan.phase = 'executing'
+        }
+
+        // Force-settle even if job.finished was previously set during stopping-unconfirmed.
+        job.finished = false
+        finish(agent, plan, job, sum, { terminalState: 'settled' })
+        if (job.survivedHmr && rootIsLive(agent)) {
+          enqueueLeadWake(agent, plan, {
+            role: job.role,
+            name: job.name,
+            taskId: job.taskId,
+            stopReason: sum.reason,
+            summary: sum.text,
+            verdict: job.role === 'validator' ? plan.lastValidation?.verdict : null,
+          }, { immediate: job.role === 'validator' || plan.jobs.size === 0 })
+        }
+      }
+    }
+  }
 
   function getPlan(agent) {
     if (!agent?.session?.id) return undefined
@@ -431,19 +1144,48 @@ export function createController(
     if (existing) return existing
     const sessionId = agent.session.id
     if (clearedSessions.has(sessionId) || missingSessions.has(sessionId) || !rootIsLive(agent)) return undefined
-    const loaded = hydratePlan(store.load(sessionId))
+    const detailed = store.loadDetailed(sessionId)
+    if (detailed.status === 'missing') {
+      boundedSetAdd(missingSessions, sessionId)
+      return undefined
+    }
+    if (detailed.status === 'unsupported-version') {
+      boundedSetAdd(unsupportedVersionSessions, sessionId)
+      ctx.logger?.warn?.(`Mission: phiên "${sessionId}" có schema mới hơn phiên bản hiện tại; từ chối nạp/ghi đè.`)
+      return undefined
+    }
+    if (detailed.status === 'corrupt' || detailed.status === 'io-error') {
+      ctx.logger?.warn?.(`Mission: không thể nạp trạng thái phiên "${sessionId}" (${detailed.status}): ${detailed.error?.message || 'lỗi đọc dữ liệu'}`)
+      return undefined
+    }
+    const loaded = hydratePlan(detailed.plan, { now })
     if (loaded) {
+      ensureRuntimeFields(loaded, sessionId)
       plans.set(agent, loaded)
+      publishProjection(agent, loaded)
+      if (loaded.activeJobs.length > 0) {
+        void reconcileSurvivingChildren(agent, loaded)
+      }
       return loaded
     }
-    missingSessions.add(sessionId)
+    ctx.logger?.warn?.(`Mission: dữ liệu trạng thái của phiên "${sessionId}" không hợp lệ sau hydrate.`)
     return undefined
   }
 
   function persist(agent, plan) {
-    if (!agent?.session?.id || !plan) return
-    missingSessions.delete(agent.session.id)
-    store.save(agent.session.id, serializePlan(plan))
+    const sessionId = agent?.session?.id
+    if (!sessionId || !plan) return Promise.resolve({ ok: false })
+    if (!isCurrentPlan(agent, plan)) return Promise.resolve({ ok: false })
+    missingSessions.delete(sessionId)
+    publishProjection(agent, plan)
+    const snapshot = serializePlan(plan, { now })
+    const promise = store.save(sessionId, snapshot)
+    void Promise.resolve(promise).then(result => {
+      if (result && result.ok === false && result.error?.code !== 'SAVE_CANCELLED') {
+        ctx.logger?.warn?.(`Mission: lưu trạng thái phiên "${sessionId}" thất bại: ${result.error?.message || String(result.error)}`)
+      }
+    })
+    return promise
   }
 
   function goalsService() {
@@ -570,39 +1312,52 @@ export function createController(
     if (!agent || !change || syncingGoals.has(agent) || !rootIsLive(agent)) return
     const plan = getPlan(agent)
     if (!plan || !plan.goalId || change.ref?.id !== plan.goalId) return
+    if (plan.phase === 'completed') return
 
     if (change.operation === 'pause') {
       plan.paused = true
       plan.epoch++
       plan.pending = null
-      for (const job of plan.jobs) if (!job.activation) stopJob(job).catch(() => {})
+      for (const job of plan.jobs) if (!job.activation) stopJob(job, 'paused').catch(ignore)
+      persist(agent, plan)
+      return
+    }
+    if (change.operation === 'block') {
+      plan.paused = true
+      plan.blockedReason = change.goal?.blockedReason ?? null
+      plan.epoch++
+      plan.pending = null
+      for (const job of plan.jobs) if (!job.activation) stopJob(job, 'blocked').catch(ignore)
       persist(agent, plan)
       return
     }
     if (change.operation === 'resume') {
-      if (plan.paused) {
-        plan.paused = false
-        persist(agent, plan)
-      }
+      const changed = plan.paused || plan.blockedReason !== null
+      plan.paused = false
+      plan.blockedReason = null
+      if (changed) persist(agent, plan)
       return
     }
     if (change.operation === 'edit' && typeof change.goal?.objective === 'string') {
       const edited = stripGoalPrefix(change.goal.objective)
-      if (edited) {
+      if (edited && edited !== plan.objective) {
         plan.objective = edited
-        if (plan.title) plan.title = edited
+        // Do NOT overwrite plan.title; invalidate prior validation pass so re-validation is required.
+        plan.validationCycle++
+        plan.validatedCycle = -1
+        plan.lastValidation = null
         persist(agent, plan)
       }
       return
     }
-    if (change.operation === 'clear' || (change.operation === 'complete' && plan.phase !== 'completed')) {
+    if (change.operation === 'clear' || change.operation === 'complete') {
       plan.goalId = null
       persist(agent, plan)
     }
   }
 
   const usable = (agent, plan, signal) =>
-    !signal?.aborted && rootIsLive(agent) && getPlan(agent) === plan && !plan.paused
+    !signal?.aborted && rootIsLive(agent) && isCurrentPlan(agent, plan) && !plan.paused && plan.phase !== 'completed'
 
   function isMissionLead(agent) {
     if (!rootIsLive(agent)) return false
@@ -610,10 +1365,13 @@ export function createController(
     return Boolean(plan && plan.phase !== 'completed')
   }
 
-  async function ensureTeamsEnabled(agent, signal) {
+  async function ensureTeamsEnabled(agent, signal, { autoEnableTeams = safeConfigSnapshot().autoEnableTeams } = {}) {
     const teams = ctx.get('agentTeams')
     if (!teams) return undefined
     if (teams.isEnabled(agent) !== true) {
+      if (!autoEnableTeams) {
+        throw new Error('Mission cần Agent Teams nhưng autoEnableTeams=false: hãy bật Enable agent teamwork thủ công trên phiên gốc hoặc bật autoEnableTeams trong cài đặt.')
+      }
       if (typeof teams.setEnabled === 'function') {
         await teams.setEnabled(agent, true, signal)
       } else {
@@ -625,88 +1383,362 @@ export function createController(
 
   function room(plan, role, cwd, maxWorkers, mode = 'worktree') {
     if (mode === 'worktree' && leases.has(cwd)) return false
-    if (role === 'validator') return plan.jobs.size === 0
-    return plan.jobs.size < maxWorkers && [...plan.jobs].every(job => job.role === 'worker')
+    if (role === 'validator') return plan.jobs.size === 0 && plan.dispatchingTasks.size === 0
+    return (plan.jobs.size + plan.dispatchingTasks.size) < maxWorkers
+      && [...plan.jobs].every(job => job.role === 'worker' && job.state === 'running')
+  }
+
+  function isCasMismatchError(error) {
+    if (!error) return false
+    const code = String(error.code ?? '')
+    const msg = String(error.message ?? '')
+    return code === 'TASK_STALE_REVISION' || code === 'STALE_REVISION' || /revision|stale|conflict/i.test(msg)
+  }
+
+  async function runTeamTaskUpdate(teams, agent, taskId, stepFn, signal) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const current = teams.getTask(agent, taskId)
+        return await stepFn(current)
+      } catch (error) {
+        if (attempt === 0 && isCasMismatchError(error)) continue
+        ctx.logger?.warn?.(`Mission: đồng bộ Shared Task "${taskId}" thất bại: ${error?.message || String(error)}`)
+        return undefined
+      }
+    }
+    return undefined
   }
 
   async function syncTeamTaskOnStart(agent, task, childId, signal) {
     const teams = ctx.get('agentTeams')
     if (!task?.teamTaskId || typeof teams?.getTask !== 'function' || typeof teams?.updateTask !== 'function') return
-    try {
-      let current = teams.getTask(agent, task.teamTaskId)
-      if (current.status === 'completed') {
-        current = await teams.updateTask(agent, {
+    await runTeamTaskUpdate(teams, agent, task.teamTaskId, async current => {
+      let latest = current
+      if (latest.status === 'completed') {
+        latest = await teams.updateTask(agent, {
           taskId: task.teamTaskId,
-          expectedRevision: current.revision,
+          expectedRevision: latest.revision,
           action: 'reopen',
         }, signal)
       }
-      if (childId && (current.status === 'pending' || current.status === 'in_progress')) {
+      if (childId && (latest.status === 'pending' || latest.status === 'in_progress')) {
         await teams.updateTask(agent, {
           taskId: task.teamTaskId,
-          expectedRevision: current.revision,
+          expectedRevision: latest.revision,
           action: 'reassign',
           owner: childId,
         }, signal)
       }
-    } catch {
-      /* Board synchronization is best-effort so mock/offline tests never fail on missing child catalog entries. */
-    }
+    }, signal)
   }
 
   async function syncTeamTaskOnFinish(agent, task, completed) {
     const teams = ctx.get('agentTeams')
     if (!task?.teamTaskId || typeof teams?.getTask !== 'function' || typeof teams?.updateTask !== 'function') return
-    try {
-      let current = teams.getTask(agent, task.teamTaskId)
-      if (current.status === 'pending' && completed) {
-        current = await teams.updateTask(agent, {
+    await runTeamTaskUpdate(teams, agent, task.teamTaskId, async current => {
+      let latest = current
+      if (!completed && latest.status === 'completed') {
+        await teams.updateTask(agent, {
           taskId: task.teamTaskId,
-          expectedRevision: current.revision,
+          expectedRevision: latest.revision,
+          action: 'reopen',
+        })
+        return
+      }
+      if (latest.status === 'pending' && completed) {
+        latest = await teams.updateTask(agent, {
+          taskId: task.teamTaskId,
+          expectedRevision: latest.revision,
           action: 'claim',
         })
       }
-      if (current.status !== 'in_progress') return
+      if (latest.status !== 'in_progress') return
       await teams.updateTask(agent, {
         taskId: task.teamTaskId,
-        expectedRevision: current.revision,
+        expectedRevision: latest.revision,
         action: completed ? 'complete' : 'release',
       })
-    } catch {
-      /* Ignore board races if user/teammate already updated the task. */
+    })
+  }
+
+  function clearPendingWake(agent) {
+    const buf = pendingWakes.get(agent)
+    if (!buf) return
+    if (buf.timer) clearTimeout(buf.timer)
+    pendingWakes.delete(agent)
+  }
+
+  function flushLeadWake(agent, plan) {
+    const buf = pendingWakes.get(agent)
+    if (!buf) return
+    if (buf.timer) clearTimeout(buf.timer)
+    pendingWakes.delete(agent)
+    if (buf.events.length === 0) return
+    if (closed || !rootIsLive(agent) || !isCurrentPlan(agent, plan)) return
+    if (typeof agent.followup !== 'function') return
+
+    const lines = ['[DSH Mission] Cập nhật kết quả từ tác vụ nền:']
+    for (const ev of buf.events) {
+      if (ev.role === 'validator') {
+        lines.push(`- Validator @${ev.name}: verdict=${ev.verdict ?? 'ERROR'} (stopReason=${ev.stopReason})`)
+        if (ev.blockers?.length) lines.push(`  Blockers: ${ev.blockers.join(' | ')}`)
+        if (ev.notes?.length) lines.push(`  Notes: ${ev.notes.join(' | ')}`)
+        if (ev.summary) lines.push(`  Tóm tắt: ${clipText(ev.summary, 1200)}`)
+      } else {
+        const gitBit = ev.branch
+          ? ` [branch=${ev.branch}${ev.commits ? `, ${ev.commits} commit` : ''}${ev.dirtyCount ? `, ${ev.dirtyCount} dirty` : ''}]`
+          : ''
+        lines.push(`- Worker @${ev.name}${ev.taskId ? ` (task ${ev.taskId})` : ''}: ${ev.stopReason}${gitBit}`)
+        if (ev.summary) lines.push(`  Tóm tắt: ${clipText(ev.summary, 1000)}`)
+      }
+    }
+    const { runningWorkers, runningValidators, stoppingUnconfirmed } = jobCountsOf(plan)
+    const activeTotal = runningWorkers + runningValidators + stoppingUnconfirmed
+    if (activeTotal > 0) {
+      lines.push('', `Trạng thái hiện tại: còn ${activeTotal} tác vụ nền (${runningWorkers} worker, ${runningValidators} validator${stoppingUnconfirmed ? `, ${stoppingUnconfirmed} stopping-unconfirmed` : ''}).`)
+    } else {
+      lines.push('', 'Trạng thái hiện tại: không còn tác vụ nền đang chạy (runningJobs = 0).')
+    }
+
+    const summaryTitle = buf.events.length === 1
+      ? `${buf.events[0].role === 'validator' ? 'Validator' : 'Worker'} @${buf.events[0].name} settled`
+      : `${buf.events.length} Mission jobs settled`
+
+    try {
+      agent.followup(createMissionMessage(lines.join('\n'), summaryTitle))
+    } catch (error) {
+      ctx.logger?.warn?.(`Mission: không thể đánh thức Lead qua followup: ${error?.message || String(error)}`)
     }
   }
 
-  function finish(agent, plan, job, summary) {
-    if (!plan.jobs.delete(job)) return
-    if (job.leaseKey && leases.get(job.leaseKey) === job) leases.delete(job.leaseKey)
-    plan.history.push({ name: job.name, role: job.role, taskId: job.taskId ?? null, reason: summary.reason, text: summary.text })
-    if (plan.history.length > MAX_HISTORY_ENTRIES) plan.history.shift()
-    persist(agent, plan)
+  function enqueueLeadWake(agent, plan, event, { immediate = false } = {}) {
+    if (closed || !rootIsLive(agent) || !isCurrentPlan(agent, plan)) return
+    let buf = pendingWakes.get(agent)
+    if (!buf) {
+      buf = { events: [], timer: null }
+      pendingWakes.set(agent, buf)
+    }
+    buf.events.push(event)
+    if (immediate || resolvedWakeBatchMs <= 0) {
+      flushLeadWake(agent, plan)
+      return
+    }
+    if (!buf.timer) {
+      buf.timer = setTimeout(() => flushLeadWake(agent, plan), resolvedWakeBatchMs)
+      buf.timer.unref?.()
+    }
   }
 
-  function stopJob(job) {
+  function finish(agent, plan, job, summary, { terminalState = 'settled' } = {}) {
+    if (job.finished) return false
+    job.finished = true
+    if (job.timer) {
+      clearTimeout(job.timer)
+      job.timer = null
+    }
+
+    if (terminalState === 'stopping-unconfirmed') {
+      job.state = 'stopping-unconfirmed'
+      if (job.worktreeTop) plan.protectedPaths.add(job.worktreeTop)
+      if (job.leaseKey) plan.protectedPaths.add(job.leaseKey)
+      plan.history.push({
+        name: job.name,
+        role: job.role,
+        taskId: job.taskId ?? null,
+        reason: summary.reason,
+        text: summary.text,
+      })
+      if (plan.history.length > MAX_HISTORY_ENTRIES) plan.history.shift()
+      persist(agent, plan)
+      return true
+    }
+
+    job.state = terminalState
+    untrackReadonlyChild(job.runId)
+    plan.jobs.delete(job)
+    if (job.leaseKey && leases.get(job.leaseKey) === job) leases.delete(job.leaseKey)
+    if (job.lockAcquired && job.worktreeTop) {
+      job.lockAcquired = false
+      const wtRoot = resolveWorktreeRoot(agent)
+      void Promise.resolve(releaseLock(job.worktreeTop, { runId: job.runId, worktreeRoot: wtRoot })).catch(error => {
+        ctx.logger?.warn?.(`Mission: không thể giải phóng lockfile cho worktree "${job.worktreeTop}": ${error?.message || String(error)}`)
+      })
+    }
+    plan.history.push({
+      name: job.name,
+      role: job.role,
+      taskId: job.taskId ?? null,
+      reason: summary.reason,
+      text: summary.text,
+    })
+    if (plan.history.length > MAX_HISTORY_ENTRIES) plan.history.shift()
+    persist(agent, plan)
+    return true
+  }
+
+  function stopJob(job, reason = 'stopped', graceMs = safeConfigSnapshot().disposeGraceMs) {
+    if (job.timer) {
+      clearTimeout(job.timer)
+      job.timer = null
+    }
     job.ctrl.abort()
     return job.stopping ??= (async () => {
-      const activation = await job.start?.catch(() => undefined)
-      if (activation) await activation.dispose()
+      let activation = job.activation
+      if (!activation && job.start) {
+        try {
+          const waited = await withTimeout(
+            Promise.resolve(job.start).then(act => ({ ok: true, act }), () => ({ ok: false, act: undefined })),
+            graceMs,
+          )
+          if (waited.timedOut) {
+            job.state = 'stopping-unconfirmed'
+            if (job.childId) {
+              try { ctx.get('subagents')?.interrupt?.(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
+            }
+            ctx.logger?.warn?.(`Mission: quá thời gian chờ (${graceMs}ms) khi dừng khởi tạo @${job.name} (${reason}); đánh dấu stopping-unconfirmed.`)
+            return { outcome: 'stopping-unconfirmed', reason }
+          }
+          activation = waited.value.act
+        } catch {
+          activation = undefined
+        }
+      }
+      if (!activation) {
+        if (job.childId) {
+          try { ctx.get('subagents')?.interrupt?.(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
+        }
+        job.state = 'stopped'
+        return { outcome: 'stopped', reason }
+      }
+      try {
+        const disposed = await withTimeout(Promise.resolve(activation.dispose()), graceMs)
+        if (disposed.timedOut) {
+          job.state = 'stopping-unconfirmed'
+          if (job.childId) {
+            try { ctx.get('subagents')?.interrupt?.(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
+          }
+          ctx.logger?.warn?.(`Mission: activation.dispose() của @${job.name} vượt quá ${graceMs}ms (${reason}); đánh dấu stopping-unconfirmed.`)
+          return { outcome: 'stopping-unconfirmed', reason }
+        }
+        job.state = 'stopped'
+        return { outcome: 'stopped', reason }
+      } catch (error) {
+        job.state = 'stopping-unconfirmed'
+        if (job.childId) {
+          try { ctx.get('subagents')?.interrupt?.(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
+        }
+        ctx.logger?.warn?.(`Mission: lỗi khi dừng @${job.name} (${reason}): ${error?.message || String(error)}`)
+        return { outcome: 'stopping-unconfirmed', reason, error }
+      }
     })()
   }
 
-  function forget(agent, { deletePersisted = false } = {}) {
+  function armJobDeadline(agent, plan, job, timeoutMs, graceMs) {
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) return
+    job.timer = setTimeout(() => {
+      job.timer = null
+      if (job.finished || job.state !== 'running') return
+      job.timedOut = true
+      const timeoutMsg = `Tác vụ @${job.name} vượt quá giới hạn thời gian (${Math.round(timeoutMs / 1000)}s).`
+      void stopJob(job, 'timeout', graceMs).then(async stopRes => {
+        if (job.finished) return
+        const unconfirmed = stopRes?.outcome === 'stopping-unconfirmed'
+        if (job.role === 'worker' && job.taskId) {
+          const task = (plan.tasks ?? []).find(t => t.id === job.taskId)
+          if (task && task.status === 'in_progress') {
+            task.status = 'failed'
+            task.lastSummary = timeoutMsg
+            await syncTeamTaskOnFinish(agent, task, false)
+          }
+        } else if (job.role === 'validator') {
+          plan.lastValidation = {
+            validatorName: job.name,
+            stopReason: 'timeout',
+            verdict: 'ERROR',
+            summary: timeoutMsg,
+            blockers: [],
+            notes: [],
+            cycle: plan.validationCycle,
+            round: plan.roundsUsed ?? 0,
+            attempt: plan.attemptsRun ?? 0,
+            snapshotPath: job.snapshotPath ?? null,
+            at: now(),
+          }
+          if (plan.phase === 'validating') plan.phase = 'executing'
+        }
+        finish(agent, plan, job, { reason: 'timeout', text: timeoutMsg }, {
+          terminalState: unconfirmed ? 'stopping-unconfirmed' : 'stopped',
+        })
+        enqueueLeadWake(agent, plan, {
+          role: job.role,
+          name: job.name,
+          taskId: job.taskId,
+          stopReason: 'timeout',
+          verdict: job.role === 'validator' ? 'ERROR' : null,
+          summary: timeoutMsg,
+        }, { immediate: job.role === 'validator' || plan.jobs.size === 0 })
+      })
+    }, timeoutMs)
+    job.timer.unref?.()
+  }
+
+  function forget(agent, { deletePersisted = false, skipStopWait = false } = {}) {
     const plan = plans.get(agent)
-    if (deletePersisted && agent?.session?.id) {
-      clearedSessions.add(agent.session.id)
-      missingSessions.add(agent.session.id)
-      store.remove(agent.session.id)
+    const sessionId = agent?.session?.id
+    clearPendingWake(agent)
+    if (deletePersisted && sessionId) {
+      bumpSessionGeneration(sessionId)
+      boundedSetAdd(clearedSessions, sessionId)
+      boundedSetAdd(missingSessions, sessionId)
+      unsupportedVersionSessions.delete(sessionId)
+      store.remove(sessionId)
+      publishProjection(agent, null)
     }
     if (!plan) return Promise.resolve()
     plans.delete(agent)
     plan.pending = null
     plan.epoch++
-    const done = Promise.allSettled([...plan.jobs].map(stopJob)).then(out => {
-      if (out.some(v => v.status === 'rejected')) {
-        throw new Error('Mission: không thể xác nhận đã dừng tất cả activation.')
+    const jobsToStop = [...plan.jobs]
+    for (const job of jobsToStop) {
+      if (job.timer) {
+        clearTimeout(job.timer)
+        job.timer = null
+      }
+      if (skipStopWait) {
+        job.ctrl.abort()
+        untrackReadonlyChild(job.runId)
+        plan.jobs.delete(job)
+        if (job.leaseKey && leases.get(job.leaseKey) === job) leases.delete(job.leaseKey)
+        if (job.lockAcquired && job.worktreeTop) {
+          job.lockAcquired = false
+          void Promise.resolve(releaseLock(job.worktreeTop, { runId: job.runId, worktreeRoot: resolveWorktreeRoot(agent) })).catch(ignore)
+        }
+      }
+    }
+    if (skipStopWait) return Promise.resolve()
+
+    const graceMs = safeConfigSnapshot().disposeGraceMs
+    const done = Promise.allSettled(jobsToStop.map(job => stopJob(job, 'forget', graceMs))).then(out => {
+      let anyUnconfirmed = false
+      for (let i = 0; i < jobsToStop.length; i++) {
+        const job = jobsToStop[i]
+        const res = out[i]
+        const outcome = res.status === 'fulfilled' ? res.value?.outcome : 'stopping-unconfirmed'
+        if (outcome === 'stopping-unconfirmed') {
+          anyUnconfirmed = true
+          if (job.worktreeTop) plan.protectedPaths.add(job.worktreeTop)
+        } else {
+          untrackReadonlyChild(job.runId)
+          plan.jobs.delete(job)
+          if (job.leaseKey && leases.get(job.leaseKey) === job) leases.delete(job.leaseKey)
+          if (job.lockAcquired && job.worktreeTop) {
+            job.lockAcquired = false
+            void Promise.resolve(releaseLock(job.worktreeTop, { runId: job.runId, worktreeRoot: resolveWorktreeRoot(agent) })).catch(ignore)
+          }
+        }
+      }
+      if (anyUnconfirmed) {
+        ctx.logger?.warn?.('Mission: có activation chưa xác nhận dừng kịp trong thời gian disposeGraceMs (stopping-unconfirmed).')
       }
     })
     draining.add(done)
@@ -714,9 +1746,22 @@ export function createController(
     return done
   }
 
+  function onAgentDisposed(agent) {
+    const sessionId = agent?.session?.id
+    const res = forget(agent, { deletePersisted: false })
+    if (sessionId) {
+      clearedSessions.delete(sessionId)
+      missingSessions.delete(sessionId)
+      unsupportedVersionSessions.delete(sessionId)
+      latestViews.delete(sessionId)
+    }
+    return res
+  }
+
   function dispose() {
     closed = true
-    for (const agent of [...plans.keys()]) forget(agent, { deletePersisted: false })
+    for (const agent of [...pendingWakes.keys()]) clearPendingWake(agent)
+    for (const agent of [...plans.keys()]) void forget(agent, { deletePersisted: false })
     return Promise.all([...draining]).then(() => undefined)
   }
 
@@ -724,33 +1769,45 @@ export function createController(
     if (!Array.isArray(plan?.tasks)) return []
     const byId = new Map(plan.tasks.map(t => [t.id, t]))
     return plan.tasks.filter(task =>
-      (task.status === 'pending' || task.status === 'failed') &&
-      task.blockedBy.every(depId => byId.get(depId)?.status === 'completed'))
+      (task.status === 'pending' || task.status === 'failed')
+      && !plan.dispatchingTasks?.has(task.id)
+      && task.blockedBy.every(depId => byId.get(depId)?.status === 'completed'))
   }
 
   function renderPromptContext(agent) {
     const plan = getPlan(agent)
     if (!plan || plan.phase === 'completed') return ''
-    const running = [...plan.jobs].map(j => `${j.name} (${j.role}${j.taskId ? ` · ${j.taskId}` : ''})`)
+    const { maxWorkers } = safeConfigSnapshot()
+    const { runningWorkers, runningValidators, stoppingUnconfirmed } = jobCountsOf(plan)
+    const running = [...plan.jobs].map(j => `${j.name} (${j.role}${j.taskId ? ` · ${j.taskId}` : ''}${j.state === 'stopping-unconfirmed' ? ' · stopping-unconfirmed' : ''})`)
+
     const taskLines = (plan.tasks ?? []).map(t => {
+      if (t.status === 'completed') {
+        const branch = t.branch ? ` branch=${t.branch}` : ''
+        const sha = t.gitSummary?.head ? ` sha=${t.gitSummary.head.slice(0, 10)}` : ''
+        return `  - ${t.id}: status=completed${branch}${sha}`
+      }
       const deps = t.blockedBy?.length ? ` blockedBy=[${t.blockedBy.join(',')}]` : ''
       const branch = t.branch ? ` branch=${t.branch}` : ''
       const worker = t.workerName ? ` worker=${t.workerName}` : ''
       return `  - ${t.id}: status=${t.status} mode=${t.mode}${deps}${worker}${branch} — ${t.subject}`
     })
-    const attempts = plan.validationAttempts ?? 0
+
+    const roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? 0
+    const attemptsRun = plan.attemptsRun ?? roundsUsed
     const maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
     const passedCurrent = plan.validatedCycle === plan.validationCycle && isPassingVerdict(plan.lastValidation?.verdict)
     const validationLine = plan.lastValidation
-      ? `Validator gần nhất (${plan.lastValidation.validatorName}): verdict=${plan.lastValidation.verdict} (vòng ${attempts}/${maxRounds}, cycle=${plan.lastValidation.cycle}/${plan.validationCycle})`
-      : `Validator: chưa chạy cho chu kỳ hiện tại (vòng ${attempts}/${maxRounds})`
-    const limitAlert = !passedCurrent && attempts >= maxRounds && plan.jobs.size === 0
-      ? `⚠️ ĐÃ CHẠM TRẦN KIỂM ĐỊNH (${attempts}/${maxRounds}): hãy gọi mission_complete ngay để mở thẻ xin quyết định của người dùng (không gọi mission_validate thêm).`
+      ? `Validator gần nhất (${plan.lastValidation.validatorName}): verdict=${plan.lastValidation.verdict} (vòng ${roundsUsed}/${maxRounds}, lượt chạy ${attemptsRun}, cycle=${plan.lastValidation.cycle}/${plan.validationCycle})`
+      : `Validator: chưa chạy cho chu kỳ hiện tại (vòng ${roundsUsed}/${maxRounds}, lượt chạy ${attemptsRun})`
+    const limitAlert = !passedCurrent && roundsUsed >= maxRounds && plan.jobs.size === 0
+      ? `⚠️ ĐÃ CHẠM TRẦN KIỂM ĐỊNH (${roundsUsed}/${maxRounds}): hãy gọi mission_complete ngay để mở thẻ xin quyết định của người dùng (không gọi mission_validate thêm).`
       : null
+    const objectiveLine = plan.phase === 'planning' ? plan.objective : clipText(plan.objective, 200)
     return [
-      `<mission-state id="${plan.id}" phase="${plan.phase}" paused="${plan.paused}" runningJobs="${plan.jobs.size}" validationAttempts="${attempts}" maxValidationRounds="${maxRounds}">`,
-      `Mục tiêu: ${plan.objective}`,
-      `Đang chạy (${plan.jobs.size}): ${running.length ? running.join(', ') : 'không có'}`,
+      `<mission-state id="${plan.id}" phase="${plan.phase}" paused="${plan.paused}" maxWorkers="${maxWorkers}" runningJobs="${plan.jobs.size}" runningWorkers="${runningWorkers}" runningValidators="${runningValidators}" stoppingUnconfirmed="${stoppingUnconfirmed}" roundsUsed="${roundsUsed}" attemptsRun="${attemptsRun}" maxValidationRounds="${maxRounds}">`,
+      `Mục tiêu: ${objectiveLine}`,
+      `Đang chạy (${runningWorkers} worker / trần ${maxWorkers}, ${runningValidators} validator${stoppingUnconfirmed ? `, ${stoppingUnconfirmed} stopping-unconfirmed` : ''}): ${running.length ? running.join(', ') : 'không có'}`,
       taskLines.length ? `Tasks (${plan.tasks.length}):\n${taskLines.join('\n')}` : 'Tasks: chưa lập kế hoạch (hãy gọi mission_propose_plan)',
       validationLine,
       ...(limitAlert ? [limitAlert] : []),
@@ -760,276 +1817,443 @@ export function createController(
 
   async function proposePlan(agent, args, exec) {
     if (!rootIsLive(agent)) throw new Error('Chỉ phiên Lead gốc mới được đề xuất kế hoạch Mission.')
-    const plan = getPlan(agent)
-    if (!plan || plan.phase === 'completed') throw new Error('Chưa có Mission đang mở trên phiên này.')
-    if (plan.approved) throw new Error('Kế hoạch Mission đã được duyệt; hãy gọi mission_dispatch hoặc mission_validate.')
-    if (plan.paused) throw new Error('Mission đang tạm dừng (/mission pause). Hãy mở lại bằng /mission resume trước.')
-    if (plan.jobs.size > 0) throw new Error('Đang có Worker/Validator chạy; không thể thay đổi kế hoạch lúc này.')
+    const sessionId = agent.session.id
+    let plan
+    let startEpoch
+    let startGen
 
-    const title = String(args?.title ?? '').trim()
-    const summary = String(args?.summary ?? '').trim()
-    if (!title || title.length > 200) throw new Error('Tiêu đề kế hoạch không được rỗng và tối đa 200 ký tự.')
-    if (!summary || summary.length > 8000) throw new Error('Tóm tắt khảo sát không được rỗng và tối đa 8.000 ký tự.')
-
-    const tasks = validateProposedTasks(args?.tasks)
-    if (tasks.some(t => t.mode === 'worktree')) {
-      const rootCwd = cwdOf(agent)
-      const repo = await inspectGitRepo(rootCwd)
-      if (!repo.isGitRepo || !repo.head) {
-        throw new Error(
-          `Kế hoạch có task dùng mode="worktree" nhưng thư mục "${rootCwd}" không phải Git repository đã có commit HEAD. `
-          + 'Nếu chỉ phân tích/đánh giá, hãy chuyển các task sang mode="readonly"; nếu sửa code, hãy khởi tạo Git commit trước.',
-        )
-      }
-    }
-
-    const live = await validateLiveConfig(ctx, config, agent, exec?.signal)
-    const displayNames = await resolveDisplayNames(ctx, [live.lead, live.worker, live.validator])
-    const markdown = buildPlanReviewMarkdown({
-      title,
-      objective: plan.objective,
-      summary,
-      tasks,
-      live,
-      displayNames,
+    await withPlanLock(sessionId, async () => {
+      plan = getPlan(agent)
+      if (!plan || plan.phase === 'completed') throw new Error('Chưa có Mission đang mở trên phiên này.')
+      if (plan.approved) throw new Error('Kế hoạch Mission đã được duyệt; hãy gọi mission_dispatch hoặc mission_validate.')
+      if (plan.paused) throw new Error('Mission đang tạm dừng (/mission pause). Hãy mở lại bằng /mission resume trước.')
+      if (plan.jobs.size > 0) throw new Error('Đang có Worker/Validator chạy; không thể thay đổi kế hoạch lúc này.')
+      if (plan.inFlightReview) throw new Error('Đang có Thẻ Duyệt Kế Hoạch đang mở; hãy chờ người dùng phản hồi.')
+      plan.inFlightReview = true
+      startEpoch = plan.epoch
+      startGen = plan.generation
     })
 
-    const interaction = ctx.get('userQuestions')
-    if (typeof interaction?.ask !== 'function') {
-      throw new Error('Không tìm thấy dịch vụ thẻ tương tác WebUI (userQuestions) trên phiên này.')
-    }
-
-    let answer
     try {
-      answer = await interaction.ask({
-        questions: [{
-          id: REVIEW_QUESTION_ID,
-          header: 'Duyệt kế hoạch Mission',
-          question: 'Anh xác nhận duyệt kế hoạch này để bắt đầu điều phối dàn Worker & Validator?',
-          detail: markdown,
-          options: [
-            {
-              label: APPROVE_LABEL,
-              description: 'Tự động tạo bảng Shared Tasks, khởi chạy dàn Worker và kiểm định qua Validator độc lập.',
-            },
-            {
-              label: REVISE_LABEL,
-              description: 'Giữ ở bước lập kế hoạch; gửi góp ý để Lead điều chỉnh lại.',
-            },
-          ],
-          intent: { kind: 'plan-review', approve: APPROVE_LABEL, callId: exec?.callId },
-        }],
-        agent,
-        signal: exec?.signal,
+      const title = String(args?.title ?? '').trim()
+      const summary = String(args?.summary ?? '').trim()
+      if (!title || title.length > 200) throw new Error('Tiêu đề kế hoạch không được rỗng và tối đa 200 ký tự.')
+      if (!summary || summary.length > 8000) throw new Error('Tóm tắt khảo sát không được rỗng và tối đa 8.000 ký tự.')
+
+      const tasks = validateProposedTasks(args?.tasks)
+      if (tasks.some(t => t.mode === 'worktree')) {
+        const rootCwd = cwdOf(agent)
+        const repo = await inspectGitRepo(rootCwd)
+        if (!usable(agent, plan, exec?.signal) || plan.generation !== startGen || plan.epoch !== startEpoch) {
+          throw new Error('Phiên Mission đã thay đổi hoặc tạm dừng trong lúc kiểm tra Git repository.')
+        }
+        if (!repo.isGitRepo || repo.isBare || !repo.head) {
+          throw new Error(
+            `Kế hoạch có task dùng mode="worktree" nhưng thư mục "${rootCwd}" không phải Git repository đã có commit HEAD. `
+            + 'Nếu chỉ phân tích/đánh giá, hãy chuyển các task sang mode="readonly"; nếu sửa code, hãy khởi tạo Git commit trước.',
+          )
+        }
+      }
+
+      const live = await validateLiveConfig(ctx, config, agent, exec?.signal)
+      const displayNames = await resolveDisplayNames(ctx, [live.lead, live.worker, live.validator])
+      if (!usable(agent, plan, exec?.signal) || plan.generation !== startGen || plan.epoch !== startEpoch) {
+        throw new Error('Phiên Mission đã thay đổi hoặc tạm dừng trước khi mở thẻ duyệt.')
+      }
+
+      const markdown = buildPlanReviewMarkdown({
+        title,
+        objective: plan.objective,
+        summary,
+        tasks,
+        live,
+        displayNames,
       })
-    } catch (cause) {
-      if (cause && typeof cause === 'object' && cause.code === 'ASK_CANCELLED') {
-        exec?.concludeTurn?.()
-        // Disarm DSH Goal continuation so goal-round-driver does not hijack the turn
-        // before the user finishes typing their feedback in the chat box.
-        syncGoalDisarm(agent, plan)
+
+      const interaction = ctx.get('userQuestions')
+      if (typeof interaction?.ask !== 'function') {
+        throw new Error('Không tìm thấy dịch vụ thẻ tương tác WebUI (userQuestions) trên phiên này.')
+      }
+
+      let answer
+      try {
+        answer = await interaction.ask({
+          questions: [{
+            id: REVIEW_QUESTION_ID,
+            header: 'Duyệt kế hoạch Mission',
+            question: 'Anh xác nhận duyệt kế hoạch này để bắt đầu điều phối dàn Worker & Validator?',
+            detail: markdown,
+            options: [
+              {
+                label: APPROVE_LABEL,
+                description: 'Tự động tạo bảng Shared Tasks, khởi chạy dàn Worker và kiểm định qua Validator độc lập.',
+              },
+              {
+                label: REVISE_LABEL,
+                description: 'Giữ ở bước lập kế hoạch; gửi góp ý để Lead điều chỉnh lại.',
+              },
+            ],
+            intent: { kind: 'plan-review', approve: APPROVE_LABEL, callId: exec?.callId },
+          }],
+          agent,
+          signal: exec?.signal,
+        })
+      } catch (cause) {
+        const code = cause && typeof cause === 'object' ? cause.code : undefined
+        if (code === 'ASK_CANCELLED') {
+          exec?.concludeTurn?.()
+          if (isCurrentPlan(agent, plan)) syncGoalDisarm(agent, plan)
+          return {
+            status: 'revise_requested',
+            approved: false,
+            ready_task_ids: [],
+            feedback: '',
+            message: 'Người dùng đã đóng thẻ duyệt kế hoạch để trao đổi/chỉnh sửa trực tiếp trong khung chat. Giữ nguyên trạng thái lập kế hoạch (planning).',
+          }
+        }
+        if (code === 'ASK_TIMED_OUT') {
+          exec?.concludeTurn?.()
+          if (isCurrentPlan(agent, plan)) syncGoalDisarm(agent, plan)
+          return {
+            status: 'timed_out',
+            approved: false,
+            ready_task_ids: [],
+            feedback: '',
+            message: 'Thẻ duyệt kế hoạch đã hết thời gian chờ phản hồi (ASK_TIMED_OUT). Giữ nguyên trạng thái lập kế hoạch.',
+          }
+        }
+        if (code === 'ASK_ABORTED') {
+          throw new Error('Thẻ duyệt kế hoạch đã bị hủy giữa chừng (ASK_ABORTED); giữ nguyên trạng thái lập kế hoạch.')
+        }
+        throw cause
+      }
+
+      if (closed || !rootIsLive(agent) || !isCurrentPlan(agent, plan) || plan.generation !== startGen) {
+        throw new Error('Phiên Mission đã đóng hoặc tải lại trong lúc chờ duyệt; hãy trình bày lại kế hoạch.')
+      }
+      if (plan.paused || plan.approved || plan.phase === 'completed' || plan.epoch !== startEpoch) {
+        throw new Error('Trạng thái Mission đã thay đổi (tạm dừng, đã duyệt hoặc đã đóng) trong lúc chờ duyệt; từ chối áp dụng bản duyệt cũ.')
+      }
+
+      const item = answer?.answers?.find(entry => entry.id === REVIEW_QUESTION_ID)
+      const approved = item?.selected?.length === 1 && item.selected[0] === APPROVE_LABEL && item.custom === undefined
+      if (!approved) {
+        const feedback = String(item?.custom ?? '').trim()
+        const msg = feedback
+          ? `Người dùng yêu cầu chỉnh sửa kế hoạch với góp ý: "${feedback}". Hãy điều chỉnh và gọi lại mission_propose_plan.`
+          : 'Người dùng chọn chỉnh sửa kế hoạch. Hãy rà soát/điều chỉnh và gọi lại mission_propose_plan.'
         return {
-          status: 'dismissed',
+          status: 'revise',
           approved: false,
           ready_task_ids: [],
-          feedback: '',
-          message: 'Người dùng đã đóng thẻ duyệt kế hoạch để phản hồi trực tiếp trong khung chat. Giữ nguyên trạng thái lập kế hoạch.',
+          feedback,
+          message: msg,
         }
       }
-      throw cause
-    }
 
-    if (closed || !rootIsLive(agent) || getPlan(agent) !== plan) {
-      throw new Error('Phiên Mission đã đóng hoặc tải lại trong lúc chờ duyệt; hãy trình bày lại kế hoạch.')
-    }
-
-    const item = answer?.answers?.find(entry => entry.id === REVIEW_QUESTION_ID)
-    const approved = item?.selected?.length === 1 && item.selected[0] === APPROVE_LABEL && item.custom === undefined
-    if (!approved) {
-      const feedback = String(item?.custom ?? '').trim()
-      const msg = feedback
-        ? `Người dùng yêu cầu chỉnh sửa kế hoạch với góp ý: "${feedback}". Hãy điều chỉnh và gọi lại mission_propose_plan.`
-        : 'Người dùng chọn chỉnh sửa kế hoạch. Hãy rà soát/điều chỉnh và gọi lại mission_propose_plan.'
-      return {
-        status: 'revise',
-        approved: false,
-        ready_task_ids: [],
-        feedback,
-        message: msg,
-      }
-    }
-
-    // Populate Agent Teams Shared Task Board automatically.
-    const teams = await ensureTeamsEnabled(agent, exec?.signal)
-    if (typeof teams?.createTask === 'function') {
-      const idMap = new Map()
-      for (const t of tasks) {
-        const created = await teams.createTask(agent, {
-          subject: `[${t.id}] ${t.subject}`.slice(0, 200),
-          description: t.description.slice(0, 16_000),
-          writeScopes: t.writeScopes,
-        }, exec?.signal)
-        t.teamTaskId = created.id
-        idMap.set(t.id, created.id)
-      }
-      if (typeof teams.updateTask === 'function') {
+      // Populate Agent Teams Shared Task Board automatically.
+      const teams = await ensureTeamsEnabled(agent, exec?.signal, { autoEnableTeams: live.autoEnableTeams })
+      if (typeof teams?.createTask === 'function') {
+        const idMap = new Map()
         for (const t of tasks) {
-          if (!t.blockedBy.length || !t.teamTaskId) continue
-          const mappedBlockers = t.blockedBy.map(dep => idMap.get(dep)).filter(Boolean)
-          if (!mappedBlockers.length) continue
-          const latest = teams.getTask ? teams.getTask(agent, t.teamTaskId) : { revision: 1 }
-          await teams.updateTask(agent, {
-            taskId: t.teamTaskId,
-            expectedRevision: latest.revision,
-            action: 'set_dependencies',
-            blockedBy: mappedBlockers,
+          if (!usable(agent, plan, exec?.signal) || plan.generation !== startGen || plan.epoch !== startEpoch) {
+            throw new Error('Mission đã thay đổi hoặc bị xóa trong lúc khởi tạo bảng Shared Tasks.')
+          }
+          const created = await teams.createTask(agent, {
+            subject: `[${t.id}] ${t.subject}`.slice(0, 200),
+            description: t.description.slice(0, 16_000),
+            writeScopes: t.writeScopes,
           }, exec?.signal)
+          t.teamTaskId = created.id
+          idMap.set(t.id, created.id)
+        }
+        if (typeof teams.updateTask === 'function') {
+          for (const t of tasks) {
+            if (!t.blockedBy.length || !t.teamTaskId) continue
+            const mappedBlockers = t.blockedBy.map(dep => idMap.get(dep)).filter(Boolean)
+            if (!mappedBlockers.length) continue
+            const latest = teams.getTask ? teams.getTask(agent, t.teamTaskId) : { revision: 1 }
+            await teams.updateTask(agent, {
+              taskId: t.teamTaskId,
+              expectedRevision: latest.revision,
+              action: 'set_dependencies',
+              blockedBy: mappedBlockers,
+            }, exec?.signal)
+          }
         }
       }
-    }
 
-    plan.title = title
-    plan.summary = summary
-    plan.tasks = tasks
-    plan.approved = true
-    plan.phase = 'executing'
-    plan.validationCycle++
-    persist(agent, plan)
-    syncGoalOnApprove(agent, plan)
+      await withPlanLock(sessionId, async () => {
+        if (closed || !rootIsLive(agent) || !isCurrentPlan(agent, plan) || plan.generation !== startGen
+          || plan.paused || plan.approved || plan.phase === 'completed' || plan.epoch !== startEpoch) {
+          throw new Error('Trạng thái Mission đã thay đổi trước khi hoàn tất duyệt kế hoạch.')
+        }
+        plan.title = title
+        plan.summary = summary
+        plan.tasks = tasks
+        plan.approved = true
+        plan.phase = 'executing'
+        plan.validationCycle++
+        persist(agent, plan)
+      })
+      syncGoalOnApprove(agent, plan)
 
-    const readyIds = readyTasksOf(plan).map(t => t.id)
-    return {
-      status: 'approved',
-      approved: true,
-      ready_task_ids: readyIds,
-      feedback: '',
-      message: `Người dùng đã DUYỆT kế hoạch Mission (${tasks.length} task đã được tạo trên bảng Shared Tasks). Các task sẵn sàng chạy ngay: ${readyIds.join(', ')}. Hãy gọi mission_dispatch ngay ở bước tiếp theo!`,
+      const readyIds = readyTasksOf(plan).map(t => t.id)
+      return {
+        status: 'approved',
+        approved: true,
+        ready_task_ids: readyIds,
+        feedback: '',
+        message: `Người dùng đã DUYỆT kế hoạch Mission (${tasks.length} task đã được tạo trên bảng Shared Tasks). Các task sẵn sàng chạy ngay: ${readyIds.join(', ')}. Hãy gọi mission_dispatch ngay ở bước tiếp theo!`,
+      }
+    } finally {
+      if (plan) plan.inFlightReview = false
     }
   }
 
-  async function dispatchTasks(agent, { taskIds, retryNotes } = {}, signal) {
+  async function dispatchTasks(agent, { taskIds, retryNotes, limit } = {}, signal) {
     if (!rootIsLive(agent)) throw new Error('Chỉ phiên Lead gốc mới được điều phối Worker.')
-    const plan = getPlan(agent)
-    if (!plan || !plan.approved) throw new Error('Kế hoạch Mission chưa được duyệt. Hãy gọi mission_propose_plan trước.')
-    if (plan.phase === 'completed') throw new Error('Mission này đã nghiệm thu và đóng.')
-    if (plan.paused) throw new Error('Mission đang tạm dừng (/mission pause).')
-    if ([...plan.jobs].some(job => job.role === 'validator')) {
-      throw new Error('Validator đang chạy; hãy đợi Validator hoàn tất trước khi cấp phát Worker.')
+    if (limit !== undefined && limit !== null) {
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 8) {
+        throw new Error('Tham số limit phải là số nguyên từ 1 đến 8.')
+      }
     }
 
-    await ensureTeamsEnabled(agent, signal)
-    const live = await validateLiveConfig(ctx, config, agent, signal)
-    const rootCwd = cwdOf(agent)
-    if (!isAbsolute(rootCwd ?? '')) throw new Error('Không xác định được thư mục làm việc tuyệt đối của phiên Lead.')
+    const sessionId = agent.session.id
+    let plan
+    let startGen
+    let toStart = []
+    let deferred = []
+    let earlyReturn = null
 
-    const byId = new Map(plan.tasks.map(t => [t.id, t]))
-    let candidates
-    if (Array.isArray(taskIds) && taskIds.length > 0) {
-      const uniqueIds = [...new Set(taskIds.map(id => String(id ?? '').trim()).filter(Boolean))]
-      candidates = uniqueIds.map(id => {
-        const t = byId.get(id)
-        if (!t) throw new Error(`Không tìm thấy task "${id}" trong kế hoạch Mission.`)
-        if (t.status === 'in_progress') throw new Error(`Task "${id}" đang có Worker thực thi (${t.workerName}).`)
-        const unmet = t.blockedBy.filter(dep => byId.get(dep)?.status !== 'completed')
-        if (unmet.length > 0) {
-          throw new Error(`Task "${id}" vẫn đang chờ các task phụ thuộc hoàn thành: ${unmet.join(', ')}.`)
+    await withPlanLock(sessionId, async () => {
+      plan = getPlan(agent)
+      if (!plan || !plan.approved) throw new Error('Kế hoạch Mission chưa được duyệt. Hãy gọi mission_propose_plan trước.')
+      if (plan.phase === 'completed') throw new Error('Mission này đã nghiệm thu và đóng.')
+      if (plan.paused) throw new Error('Mission đang tạm dừng (/mission pause).')
+      if (plan.completing) throw new Error('Mission đang trong quá trình đóng (seal); không thể cấp phát thêm Worker.')
+      if (plan.validatingStarting || [...plan.jobs].some(job => job.role === 'validator')) {
+        throw new Error('Validator đang chạy; hãy đợi Validator hoàn tất trước khi cấp phát Worker.')
+      }
+      startGen = plan.generation
+
+      const byId = new Map(plan.tasks.map(t => [t.id, t]))
+      let candidates
+      if (Array.isArray(taskIds) && taskIds.length > 0) {
+        const uniqueIds = [...new Set(taskIds.map(id => String(id ?? '').trim()).filter(Boolean))]
+        candidates = uniqueIds.map(id => {
+          const t = byId.get(id)
+          if (!t) throw new Error(`Không tìm thấy task "${id}" trong kế hoạch Mission.`)
+          if (t.status === 'in_progress' || plan.dispatchingTasks.has(id)) {
+            throw new Error(`Task "${id}" đang có Worker thực thi hoặc đang được khởi tạo (${t.workerName || 'starting'}).`)
+          }
+          const unmet = t.blockedBy.filter(dep => byId.get(dep)?.status !== 'completed')
+          if (unmet.length > 0) {
+            throw new Error(`Task "${id}" vẫn đang chờ các task phụ thuộc hoàn thành: ${unmet.join(', ')}.`)
+          }
+          return t
+        })
+      } else {
+        candidates = readyTasksOf(plan)
+      }
+
+      if (candidates.length === 0) {
+        earlyReturn = {
+          started: [],
+          failed: [],
+          deferred_task_ids: [],
+          running_count: plan.jobs.size,
+          message: plan.jobs.size > 0
+            ? `Hiện không có thêm task mới sẵn sàng; đang có ${plan.jobs.size} Worker chạy nền. Hãy kết thúc lượt để chờ các Worker hoàn tất.`
+            : 'Không còn task nào ở trạng thái chờ chạy. Nếu tất cả task đã hoàn tất, hãy gọi mission_validate.',
         }
-        return t
-      })
-    } else {
-      candidates = readyTasksOf(plan)
-    }
-
-    if (candidates.length === 0) {
-      return {
-        started: [],
-        deferred_task_ids: [],
-        running_count: plan.jobs.size,
-        message: plan.jobs.size > 0
-          ? `Hiện không có thêm task mới sẵn sàng; đang có ${plan.jobs.size} Worker chạy nền. Hãy kết thúc lượt để chờ các Worker hoàn tất.`
-          : 'Không còn task nào ở trạng thái chờ chạy. Nếu tất cả task đã hoàn tất, hãy gọi mission_validate.',
+        return
       }
-    }
 
-    const availableSlots = Math.max(0, live.maxWorkers - plan.jobs.size)
-    if (availableSlots === 0) {
-      return {
-        started: [],
-        deferred_task_ids: candidates.map(t => t.id),
-        running_count: plan.jobs.size,
-        message: `Đã đạt trần ${live.maxWorkers} Worker chạy đồng thời. Các task chờ lượt kế tiếp: ${candidates.map(t => t.id).join(', ')}. Hãy kết thúc lượt chờ Worker hiện tại hoàn thành.`,
+      const cfg = safeConfigSnapshot()
+      const activeCount = plan.jobs.size + plan.dispatchingTasks.size
+      const availableSlots = Math.max(0, cfg.maxWorkers - activeCount)
+      if (availableSlots === 0) {
+        earlyReturn = {
+          started: [],
+          failed: [],
+          deferred_task_ids: candidates.map(t => t.id),
+          running_count: plan.jobs.size,
+          message: `Đã đạt trần ${cfg.maxWorkers} Worker chạy đồng thời. Các task chờ lượt kế tiếp: ${candidates.map(t => t.id).join(', ')}. Hãy kết thúc lượt chờ Worker hiện tại hoàn thành.`,
+        }
+        return
       }
+
+      const effectiveLimit = Math.min(availableSlots, limit ?? availableSlots)
+      toStart = candidates.slice(0, effectiveLimit)
+      deferred = candidates.slice(effectiveLimit).map(t => t.id)
+      for (const task of toStart) plan.dispatchingTasks.add(task.id)
+    })
+
+    if (earlyReturn) return earlyReturn
+
+    const releaseAllReservations = () => {
+      for (const t of toStart) plan.dispatchingTasks.delete(t.id)
     }
 
-    const toStart = candidates.slice(0, availableSlots)
-    const deferred = candidates.slice(availableSlots).map(t => t.id)
+    let live
+    let rootCwd
+    try {
+      const cfg = safeConfigSnapshot()
+      await ensureTeamsEnabled(agent, signal, { autoEnableTeams: cfg.autoEnableTeams })
+      if (!usable(agent, plan, signal) || plan.generation !== startGen) {
+        throw new Error('Cổng nhận việc của Mission đã đóng hoặc thay đổi trong lúc bật Agent Teams.')
+      }
+      live = await validateLiveConfig(ctx, config, agent, signal)
+      if (!usable(agent, plan, signal) || plan.generation !== startGen) {
+        throw new Error('Cổng nhận việc của Mission đã đóng hoặc thay đổi trong lúc kiểm tra cấu hình model.')
+      }
+      rootCwd = cwdOf(agent)
+      if (!isAbsolute(rootCwd ?? '')) throw new Error('Không xác định được thư mục làm việc tuyệt đối của phiên Lead.')
+    } catch (error) {
+      releaseAllReservations()
+      throw error
+    }
+
     const started = []
+    const failed = []
     let bumpedCycle = false
 
     for (const task of toStart) {
-      signal?.throwIfAborted()
-      if (!usable(agent, plan, signal)) throw new Error('Cổng nhận việc của Mission đã đóng hoặc tạm dừng.')
-
       let wtInfo = null
       let targetCwd = rootCwd
       let leaseKey = null
-
-      if (task.mode === 'worktree') {
-        const wtRoot = store.worktreeRoot || `${rootCwd}.mission-worktrees`
-        wtInfo = await ensureWorktree(rootCwd, {
-          worktreeRoot: wtRoot,
-          missionId: plan.id,
-          taskId: task.id,
-        })
-        if (leases.has(wtInfo.worktreeTop)) {
-          deferred.push(task.id)
-          continue
-        }
-        targetCwd = wtInfo.cwd
-        leaseKey = wtInfo.worktreeTop
-        plan.worktrees[task.id] = wtInfo
+      let lockAcquired = false
+      let job = null
+      const runId = `wk-${token()}`
+      const wtRoot = resolveWorktreeRoot(agent)
+      const prevSnapshot = {
+        status: task.status,
+        workerName: task.workerName,
+        worktree: task.worktree,
+        branch: task.branch,
+        attempts: task.attempts,
       }
 
-      const workerName = makeSubagentName('worker', task.id, token().slice(0, 6))
-      const prompt = buildWorkerPrompt(plan, task, wtInfo, retryNotes)
-      const job = {
-        name: workerName,
-        role: 'worker',
-        mode: task.mode,
-        taskId: task.id,
-        route: live.worker,
-        cwd: targetCwd,
-        leaseKey,
-        ctrl: new AbortController(),
+      const rollbackTaskFields = () => {
+        task.status = prevSnapshot.status
+        task.workerName = prevSnapshot.workerName
+        task.worktree = prevSnapshot.worktree
+        task.branch = prevSnapshot.branch
+        task.attempts = prevSnapshot.attempts
       }
-      plan.jobs.add(job)
-      if (leaseKey) leases.set(leaseKey, job)
-
-      const startSignal = AbortSignal.any([signal, job.ctrl.signal].filter(Boolean))
-      job.start = Promise.resolve().then(() => {
-        startSignal.throwIfAborted()
-        if (!usable(agent, plan, startSignal)) throw new Error('Cổng Mission đã đóng trước khi khởi chạy Worker.')
-        return dispatch(ctx, { agent }, {
-          role: 'worker',
-          mode: task.mode,
-          route: live.worker,
-          prompt,
-          name: workerName,
-          label: `Mission · ${task.id}`,
-          cwd: targetCwd,
-          worktreeTop: wtInfo?.worktreeTop,
-          delivery: 'parent',
-          signal: startSignal,
-        })
-      })
 
       try {
+        signal?.throwIfAborted()
+        if (!usable(agent, plan, signal) || plan.generation !== startGen) {
+          throw new Error('Cổng nhận việc của Mission đã đóng hoặc tạm dừng.')
+        }
+
+        if (task.mode === 'worktree') {
+          wtInfo = await ensureWorktree(rootCwd, {
+            worktreeRoot: wtRoot,
+            sessionId,
+            missionId: plan.id,
+            taskId: task.id,
+          })
+          // If /mission clear or pause happened mid-provisioning, cancel & clean up freshly created worktree.
+          if (!usable(agent, plan, signal) || plan.generation !== startGen) {
+            if (!wtInfo.reused && wtRoot) {
+              await cleanupMissionWorktrees(rootCwd, { [task.id]: wtInfo }, { worktreeRoot: wtRoot }).catch(ignore)
+            }
+            throw new Error('Mission đã bị xóa hoặc tạm dừng trong lúc tạo worktree.')
+          }
+          if (leases.has(wtInfo.worktreeTop)) {
+            deferred.push(task.id)
+            continue
+          }
+          await acquireLock(wtInfo.worktreeTop, {
+            worktreeRoot: wtRoot,
+            runId,
+            taskId: task.id,
+            missionId: plan.id,
+          })
+          lockAcquired = true
+          if (!usable(agent, plan, signal) || plan.generation !== startGen) {
+            await Promise.resolve(releaseLock(wtInfo.worktreeTop, { runId, worktreeRoot: wtRoot })).catch(ignore)
+            lockAcquired = false
+            if (!wtInfo.reused && wtRoot) {
+              await cleanupMissionWorktrees(rootCwd, { [task.id]: wtInfo }, { worktreeRoot: wtRoot }).catch(ignore)
+            }
+            throw new Error('Mission đã bị xóa hoặc tạm dừng ngay sau khi khóa worktree.')
+          }
+          targetCwd = wtInfo.cwd
+          leaseKey = wtInfo.worktreeTop
+          plan.worktrees[task.id] = wtInfo
+        }
+
+        const workerName = makeSubagentName('worker', task.id)
+        const prompt = buildWorkerPrompt(plan, task, wtInfo, retryNotes)
+        job = {
+          runId,
+          name: workerName,
+          role: 'worker',
+          mode: task.mode,
+          taskId: task.id,
+          route: live.worker,
+          cwd: targetCwd,
+          worktreeTop: wtInfo?.worktreeTop ?? null,
+          leaseKey,
+          lockAcquired,
+          state: 'running',
+          childId: null,
+          startedAt: now(),
+          deadlineMs: live.workerTimeoutMs,
+          timer: null,
+          ctrl: new AbortController(),
+          start: null,
+          activation: null,
+          stopping: null,
+          settled: null,
+          finished: false,
+        }
+        plan.jobs.add(job)
+        if (leaseKey) leases.set(leaseKey, job)
+
+        const startSignal = AbortSignal.any([signal, job.ctrl.signal].filter(Boolean))
+        job.start = Promise.resolve().then(() => {
+          startSignal.throwIfAborted()
+          if (!usable(agent, plan, startSignal) || plan.generation !== startGen) {
+            throw new Error('Cổng Mission đã đóng trước khi khởi chạy Worker.')
+          }
+          return dispatch(ctx, { agent }, {
+            role: 'worker',
+            mode: task.mode,
+            route: live.worker,
+            prompt,
+            name: workerName,
+            label: `Mission · ${task.id}`,
+            cwd: targetCwd,
+            worktreeTop: wtInfo?.worktreeTop,
+            delivery: 'caller',
+            autoEnableTeams: live.autoEnableTeams,
+            signal: startSignal,
+          })
+        })
+
         const activation = await job.start
         if (!activation || typeof activation.dispose !== 'function' || typeof activation.result?.then !== 'function') {
           throw new Error('Dịch vụ subagent trả về activation không hợp lệ.')
         }
         job.activation = activation
+        job.childId = activation.childId ?? null
         job.name = activation.name || workerName
+
+        // Check gate BEFORE mutating task fields or attaching `.then` (BUG-P1-03).
+        if (!usable(agent, plan, startSignal) || job.stopping || plan.generation !== startGen) {
+          const stopRes = await stopJob(job, 'gate-closed', live.disposeGraceMs)
+          finish(agent, plan, job, { reason: 'aborted', text: 'Mission đóng trong lúc khởi tạo Worker.' }, {
+            terminalState: stopRes?.outcome === 'stopping-unconfirmed' ? 'stopping-unconfirmed' : 'stopped',
+          })
+          throw new Error('Mission đã tạm dừng/đóng ngay trong lúc khởi tạo Worker.')
+        }
+
+        trackReadonlyChild(job)
         task.status = 'in_progress'
         task.workerName = job.name
         task.worktree = targetCwd
@@ -1040,33 +2264,70 @@ export function createController(
           plan.validationCycle++
           bumpedCycle = true
         }
+        armJobDeadline(agent, plan, job, live.workerTimeoutMs, live.disposeGraceMs)
         persist(agent, plan)
 
         await syncTeamTaskOnStart(agent, task, activation.childId, startSignal)
 
-        activation.result.then(
+        job.settled = activation.result.then(
           async res => {
-            const sum = summarize(res)
-            const okRun = sum.reason === 'completed'
-            if (task.mode === 'worktree' && wtInfo?.worktreeTop) {
-              task.gitSummary = await summarizeWorktreeState(wtInfo.worktreeTop, wtInfo.baseHead)
+            let sum = { reason: 'error', text: '' }
+            let okRun = false
+            try {
+              sum = summarize(res)
+              okRun = sum.reason === 'completed'
+              if (task.mode === 'worktree' && wtInfo?.worktreeTop) {
+                task.gitSummary = await summarizeWorktreeState(wtInfo.worktreeTop, wtInfo.baseHead).catch(() => null)
+              }
+              task.status = okRun ? 'completed' : 'failed'
+              task.lastSummary = sum.text
+              await syncTeamTaskOnFinish(agent, task, okRun)
+            } catch (handlerErr) {
+              ctx.logger?.warn?.(`Mission: lỗi xử lý kết quả Worker @${job.name}: ${handlerErr?.message || String(handlerErr)}`)
+              task.status = 'failed'
+              sum = { reason: 'error', text: handlerErr?.message || String(handlerErr) }
+            } finally {
+              const didFinish = finish(agent, plan, job, sum, { terminalState: 'settled' })
+              if (didFinish) {
+                enqueueLeadWake(agent, plan, {
+                  role: 'worker',
+                  name: job.name,
+                  taskId: task.id,
+                  stopReason: sum.reason,
+                  summary: sum.text,
+                  branch: task.gitSummary?.branch ?? task.branch ?? null,
+                  commits: task.gitSummary?.commits?.length ?? 0,
+                  dirtyCount: task.gitSummary?.dirtyFiles?.length ?? 0,
+                }, { immediate: plan.jobs.size === 0 })
+              }
             }
-            task.status = okRun ? 'completed' : 'failed'
-            task.lastSummary = sum.text
-            await syncTeamTaskOnFinish(agent, task, okRun)
-            finish(agent, plan, job, sum)
           },
-          async () => {
-            task.status = 'failed'
-            await syncTeamTaskOnFinish(agent, task, false)
-            finish(agent, plan, job, { reason: 'error', text: '' })
+          async errReason => {
+            const msg = errReason?.message ? String(errReason.message) : ''
+            try {
+              if (!job.finished) {
+                task.status = 'failed'
+                if (msg) task.lastSummary = msg
+                await syncTeamTaskOnFinish(agent, task, false)
+              }
+            } catch (handlerErr) {
+              ctx.logger?.warn?.(`Mission: lỗi xử lý thất bại Worker @${job.name}: ${handlerErr?.message || String(handlerErr)}`)
+            } finally {
+              const didFinish = finish(agent, plan, job, { reason: 'error', text: msg }, { terminalState: 'settled' })
+              if (didFinish) {
+                enqueueLeadWake(agent, plan, {
+                  role: 'worker',
+                  name: job.name,
+                  taskId: task.id,
+                  stopReason: 'error',
+                  summary: msg,
+                }, { immediate: plan.jobs.size === 0 })
+              }
+            }
           },
-        )
-
-        if (!usable(agent, plan, startSignal) || job.stopping) {
-          await stopJob(job)
-          throw new Error('Mission đã tạm dừng/đóng ngay trong lúc khởi tạo Worker.')
-        }
+        ).catch(unhandled => {
+          ctx.logger?.warn?.(`Mission: ngoại lệ cuối trên Worker @${job.name}: ${unhandled?.message || String(unhandled)}`)
+        })
 
         started.push({
           task_id: task.id,
@@ -1076,194 +2337,343 @@ export function createController(
           branch: wtInfo?.branch ?? '(workspace)',
         })
       } catch (error) {
-        task.status = 'pending'
-        finish(agent, plan, job, { reason: 'error', text: error?.message ?? '' })
-        throw error
+        rollbackTaskFields()
+        if (job) {
+          if (!job.finished) {
+            finish(agent, plan, job, { reason: 'error', text: error?.message ?? '' }, { terminalState: 'stopped' })
+          }
+        } else if (lockAcquired && wtInfo?.worktreeTop) {
+          await Promise.resolve(releaseLock(wtInfo.worktreeTop, { runId, worktreeRoot: wtRoot })).catch(ignore)
+        }
+        failed.push({
+          task_id: task.id,
+          error: error?.message || String(error),
+        })
+        if (started.length === 0 && toStart.length === 1) {
+          releaseAllReservations()
+          throw error
+        }
+      } finally {
+        plan.dispatchingTasks.delete(task.id)
       }
+    }
+
+    if (started.length === 0 && failed.length > 0) {
+      throw new Error(failed.map(f => `${f.task_id}: ${f.error}`).join('; '))
     }
 
     const summaryLines = [
       `Đã khởi chạy ${started.length} Worker song song (${started.map(s => `${s.task_id} → @${s.worker_name}`).join(', ')}).`,
+      ...(failed.length ? [`Không khởi chạy được ${failed.length} task: ${failed.map(f => `${f.task_id} (${f.error})`).join('; ')}.`] : []),
       ...(deferred.length ? [`Các task chờ slot trống tiếp theo: ${deferred.join(', ')}.`] : []),
-      'Khi mỗi Worker hoàn thành, kết quả sẽ tự động gửi về đánh thức phiên Lead. Hãy kết thúc lượt hiện tại để chờ báo cáo từ các Worker.',
+      'Khi các Worker hoàn thành, kết quả sẽ tự động được gộp và gửi về đánh thức phiên Lead. Hãy kết thúc lượt hiện tại để chờ báo cáo từ các Worker.',
     ]
     return {
       started,
+      failed,
       deferred_task_ids: deferred,
       running_count: plan.jobs.size,
       message: summaryLines.join('\n'),
     }
   }
 
-  async function runValidator(agent, { candidateReport, reportPath, focusAreas } = {}, signal) {
+  async function runValidator(agent, { candidateReport, reportPath, focusAreas, allowUnmerged = false } = {}, signal) {
     if (!rootIsLive(agent)) throw new Error('Chỉ phiên Lead gốc mới được gọi Validator.')
-    const plan = getPlan(agent)
-    if (!plan || !plan.approved) throw new Error('Kế hoạch Mission chưa được duyệt.')
-    if (plan.phase === 'completed') throw new Error('Mission này đã đóng.')
-    if (plan.paused) throw new Error('Mission đang tạm dừng (/mission pause).')
-    if (plan.jobs.size > 0) {
-      const names = [...plan.jobs].map(j => j.name).join(', ')
-      throw new Error(`Không thể chạy Validator khi vẫn còn ${plan.jobs.size} tác vụ đang chạy (${names}). Hãy đợi tất cả Worker hoàn tất trước.`)
-    }
-    const incomplete = (plan.tasks ?? []).filter(t => t.status !== 'completed')
-    if (incomplete.length > 0) {
-      throw new Error(`Chưa thể kiểm định: còn ${incomplete.length} task chưa hoàn tất (${incomplete.map(t => `${t.id}:${t.status}`).join(', ')}).`)
-    }
+    const sessionId = agent.session.id
+    let plan
+    let startGen
+    let roundsUsed
+    let maxRounds
 
-    const attempts = plan.validationAttempts ?? 0
-    const maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
-    if (attempts >= maxRounds) {
-      throw new Error(
-        `Đã chạm trần ${attempts}/${maxRounds} vòng kiểm định Validator. `
-        + 'Hãy gọi mission_complete ngay để hiển thị thẻ quyết định cho người dùng chọn "Chấp nhận & Đóng Mission (kèm cảnh báo)" hoặc "Chạy thêm 1 vòng kiểm định".',
-      )
-    }
-
-    const inlineReport = typeof candidateReport === 'string' ? candidateReport.trim() : ''
-    const rawReportPath = typeof reportPath === 'string' ? reportPath.trim() : ''
-    if (!inlineReport && !rawReportPath) {
-      throw new Error('Cần truyền candidate_report hoặc report_path (đường dẫn tuyệt đối tới tệp báo cáo ứng viên) để Validator kiểm định.')
-    }
-    if (inlineReport.length > MAX_INLINE_REPORT_CHARS) {
-      throw new Error(`candidate_report vượt quá giới hạn ${MAX_INLINE_REPORT_CHARS.toLocaleString('vi-VN')} ký tự; hãy ghi ra tệp và truyền qua report_path.`)
-    }
-
-    let fileContent = ''
-    if (rawReportPath) {
-      if (!isAbsolute(rawReportPath)) {
-        throw new Error('report_path phải là đường dẫn tuyệt đối tới tệp báo cáo ứng viên.')
+    await withPlanLock(sessionId, async () => {
+      plan = getPlan(agent)
+      if (!plan || !plan.approved) throw new Error('Kế hoạch Mission chưa được duyệt.')
+      if (plan.phase === 'completed') throw new Error('Mission này đã đóng.')
+      if (plan.paused) throw new Error('Mission đang tạm dừng (/mission pause).')
+      if (plan.completing) throw new Error('Mission đang trong quá trình đóng (seal).')
+      if (plan.validatingStarting) throw new Error('Validator đang được khởi tạo; không thể gọi đồng thời.')
+      if (plan.jobs.size > 0 || plan.dispatchingTasks.size > 0) {
+        const names = [...plan.jobs].map(j => j.name).join(', ')
+        const total = plan.jobs.size + plan.dispatchingTasks.size
+        throw new Error(`Không thể chạy Validator khi vẫn còn ${total} tác vụ đang chạy (${names || [...plan.dispatchingTasks].join(', ')}). Hãy đợi tất cả Worker hoàn tất trước.`)
       }
-      let stat
-      try {
-        stat = statSync(rawReportPath)
-      } catch {
-        throw new Error(`Không tìm thấy tệp báo cáo tại report_path "${rawReportPath}".`)
+      const incomplete = (plan.tasks ?? []).filter(t => t.status !== 'completed')
+      if (incomplete.length > 0) {
+        throw new Error(`Chưa thể kiểm định: còn ${incomplete.length} task chưa hoàn tất (${incomplete.map(t => `${t.id}:${t.status}`).join(', ')}).`)
       }
-      if (!stat.isFile()) {
-        throw new Error(`report_path "${rawReportPath}" không phải tệp thường.`)
-      }
-      if (stat.size === 0) {
-        throw new Error(`Tệp báo cáo tại "${rawReportPath}" đang rỗng.`)
-      }
-      if (stat.size > MAX_REPORT_FILE_BYTES) {
-        throw new Error(`Tệp báo cáo tại "${rawReportPath}" vượt quá giới hạn ${Math.round(MAX_REPORT_FILE_BYTES / 1024)} KB.`)
-      }
-      fileContent = readFileSync(rawReportPath, 'utf8')
-      if (!fileContent.trim()) {
-        throw new Error(`Tệp báo cáo tại "${rawReportPath}" chỉ chứa khoảng trắng.`)
-      }
-    }
 
-    await ensureTeamsEnabled(agent, signal)
-    const live = await validateLiveConfig(ctx, config, agent, signal)
-    const rootCwd = cwdOf(agent)
-    if (!isAbsolute(rootCwd ?? '')) throw new Error('Không xác định được thư mục làm việc của Lead.')
-
-    const nextRound = attempts + 1
-    let snapshotPath = null
-    if (rawReportPath) {
-      snapshotPath = store.writeReportSnapshot(agent.session.id, nextRound, fileContent)
-    } else if (inlineReport.length > SNAPSHOT_INLINE_THRESHOLD) {
-      snapshotPath = store.writeReportSnapshot(agent.session.id, nextRound, inlineReport)
-    }
-
-    const validatorName = makeSubagentName('validator', 'audit', token().slice(0, 6))
-    const prompt = buildValidatorPrompt(
-      plan,
-      {
-        inlineReport: snapshotPath && !rawReportPath && inlineReport.length > SNAPSHOT_INLINE_THRESHOLD
-          ? clipText(inlineReport, 6_000)
-          : inlineReport,
-        snapshotPath,
-        sourceReportPath: rawReportPath,
-        fileExcerpt: !inlineReport && fileContent ? clipText(fileContent, 6_000) : '',
-      },
-      focusAreas,
-    )
-    const cycleAtStart = plan.validationCycle
-    const job = {
-      name: validatorName,
-      role: 'validator',
-      mode: 'readonly',
-      taskId: null,
-      route: live.validator,
-      cwd: rootCwd,
-      leaseKey: null,
-      ctrl: new AbortController(),
-    }
-    plan.jobs.add(job)
-    plan.phase = 'validating'
-    persist(agent, plan)
-
-    const startSignal = AbortSignal.any([signal, job.ctrl.signal].filter(Boolean))
-    job.start = Promise.resolve().then(() => {
-      startSignal.throwIfAborted()
-      if (!usable(agent, plan, startSignal)) throw new Error('Cổng Mission đã đóng trước khi khởi chạy Validator.')
-      return dispatch(ctx, { agent }, {
-        role: 'validator',
-        mode: 'readonly',
-        route: live.validator,
-        prompt,
-        name: validatorName,
-        label: 'Mission · validator',
-        cwd: rootCwd,
-        delivery: 'parent',
-        signal: startSignal,
-      })
+      roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? 0
+      maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
+      if (roundsUsed >= maxRounds) {
+        throw new Error(
+          `Đã chạm trần ${roundsUsed}/${maxRounds} vòng kiểm định Validator. `
+          + 'Hãy gọi mission_complete ngay để hiển thị thẻ quyết định cho người dùng chọn "Chấp nhận & Đóng Mission (kèm cảnh báo)" hoặc "Chạy thêm 1 vòng kiểm định".',
+        )
+      }
+      plan.validatingStarting = true
+      startGen = plan.generation
     })
 
+    let job = null
     try {
+      const inlineReport = typeof candidateReport === 'string' ? candidateReport.trim() : ''
+      const rawReportPath = typeof reportPath === 'string' ? reportPath.trim() : ''
+      if (!inlineReport && !rawReportPath) {
+        throw new Error('Cần truyền candidate_report hoặc report_path (đường dẫn tuyệt đối tới tệp báo cáo ứng viên) để Validator kiểm định.')
+      }
+      if (inlineReport.length > MAX_INLINE_REPORT_CHARS) {
+        throw new Error(`candidate_report vượt quá giới hạn ${MAX_INLINE_REPORT_CHARS.toLocaleString('vi-VN')} ký tự; hãy ghi ra tệp và truyền qua report_path.`)
+      }
+
+      let fileContent = ''
+      if (rawReportPath) {
+        if (!isAbsolute(rawReportPath)) {
+          throw new Error('report_path phải là đường dẫn tuyệt đối tới tệp báo cáo ứng viên.')
+        }
+        fileContent = readReportFileSingleFd(rawReportPath)
+        if (!fileContent.trim()) {
+          throw new Error(`Tệp báo cáo tại "${rawReportPath}" chỉ chứa khoảng trắng.`)
+        }
+      }
+
+      const cfg = safeConfigSnapshot()
+      await ensureTeamsEnabled(agent, signal, { autoEnableTeams: cfg.autoEnableTeams })
+      if (!usable(agent, plan, signal) || plan.generation !== startGen) {
+        throw new Error('Mission đã đóng hoặc tạm dừng trước khi khởi chạy Validator.')
+      }
+      const live = await validateLiveConfig(ctx, config, agent, signal)
+      if (!usable(agent, plan, signal) || plan.generation !== startGen) {
+        throw new Error('Mission đã đóng hoặc tạm dừng trước khi khởi chạy Validator.')
+      }
+      const rootCwd = cwdOf(agent)
+      if (!isAbsolute(rootCwd ?? '')) throw new Error('Không xác định được thư mục làm việc của Lead.')
+
+      // FEAT-04: Pre-validation unmerged worktree guard.
+      let unmergedWorktrees = []
+      if (Object.keys(plan.worktrees ?? {}).length > 0) {
+        const mergeCheck = await inspectUnmergedWorktrees(rootCwd, plan.worktrees)
+        if (!usable(agent, plan, signal) || plan.generation !== startGen) {
+          throw new Error('Mission đã đóng hoặc tạm dừng trong lúc kiểm tra worktree chưa gộp.')
+        }
+        if (!mergeCheck.ok) {
+          if (!allowUnmerged) {
+            const detail = mergeCheck.unmerged
+              .map(u => `- ${u.taskId} (${u.branch ?? 'detached'} @ ${u.worktreePath}): ${u.reason}`)
+              .join('\n')
+            throw new Error(
+              `Chưa thể chạy Validator vì còn ${mergeCheck.unmerged.length} worktree chưa được gộp sạch vào HEAD của Lead:\n${detail}\n`
+              + 'Hãy merge/tích hợp sạch vào nhánh Lead trước, hoặc truyền allow_unmerged: true nếu muốn Validator kiểm định trực tiếp trên các nhánh chưa gộp.',
+            )
+          }
+          unmergedWorktrees = mergeCheck.unmerged
+        }
+      }
+
+      const nextRound = roundsUsed + 1
+      const runId = `val-${token()}`
+      let snapshotPath = null
+      let snapshotSha256 = null
+      // BUG-P0-02: Write immutable snapshot; let failures throw and abort runValidator (NEVER fall back to sourceReportPath).
+      if (rawReportPath) {
+        const snap = store.writeReportSnapshot(sessionId, {
+          runId,
+          round: nextRound,
+          sourcePath: rawReportPath,
+        }, fileContent)
+        snapshotPath = snap.path
+        snapshotSha256 = snap.sha256
+      } else if (inlineReport.length > SNAPSHOT_INLINE_THRESHOLD) {
+        const snap = store.writeReportSnapshot(sessionId, {
+          runId,
+          round: nextRound,
+        }, inlineReport)
+        snapshotPath = snap.path
+        snapshotSha256 = snap.sha256
+      }
+
+      const validatorName = makeSubagentName('validator', 'audit')
+      const prompt = buildValidatorPrompt(
+        plan,
+        {
+          inlineReport: snapshotPath && !rawReportPath && inlineReport.length > SNAPSHOT_INLINE_THRESHOLD
+            ? clipText(inlineReport, 6_000)
+            : inlineReport,
+          snapshotPath,
+          sourceReportPath: rawReportPath,
+          fileExcerpt: !inlineReport && fileContent ? clipText(fileContent, 6_000) : '',
+          unmergedWorktrees,
+        },
+        focusAreas,
+      )
+      const cycleAtStart = plan.validationCycle
+      job = {
+        runId,
+        name: validatorName,
+        role: 'validator',
+        mode: 'readonly',
+        taskId: null,
+        route: live.validator,
+        cwd: rootCwd,
+        worktreeTop: null,
+        leaseKey: null,
+        lockAcquired: false,
+        state: 'running',
+        childId: null,
+        startedAt: now(),
+        deadlineMs: live.validatorTimeoutMs,
+        snapshotPath,
+        timer: null,
+        ctrl: new AbortController(),
+        start: null,
+        activation: null,
+        stopping: null,
+        settled: null,
+        finished: false,
+      }
+      plan.jobs.add(job)
+      plan.phase = 'validating'
+      persist(agent, plan)
+
+      const startSignal = AbortSignal.any([signal, job.ctrl.signal].filter(Boolean))
+      job.start = Promise.resolve().then(() => {
+        startSignal.throwIfAborted()
+        if (!usable(agent, plan, startSignal) || plan.generation !== startGen) {
+          throw new Error('Cổng Mission đã đóng trước khi khởi chạy Validator.')
+        }
+        return dispatch(ctx, { agent }, {
+          role: 'validator',
+          mode: 'readonly',
+          route: live.validator,
+          prompt,
+          name: validatorName,
+          label: 'Mission · validator',
+          cwd: rootCwd,
+          delivery: 'caller',
+          outputSchema: VALIDATOR_OUTPUT_SCHEMA,
+          autoEnableTeams: live.autoEnableTeams,
+          signal: startSignal,
+        })
+      })
+
       const activation = await job.start
       if (!activation || typeof activation.dispose !== 'function' || typeof activation.result?.then !== 'function') {
         throw new Error('Dịch vụ subagent trả về Validator activation không hợp lệ.')
       }
       job.activation = activation
+      job.childId = activation.childId ?? null
       job.name = activation.name || validatorName
-      plan.validationAttempts = nextRound
-      persist(agent, plan)
 
-      activation.result.then(
-        res => {
-          const sum = summarize(res)
-          const verdict = parseValidatorVerdict(sum.reason, sum.fullText)
-          plan.lastValidation = {
-            validatorName: job.name,
-            stopReason: sum.reason,
-            verdict,
-            summary: sum.text,
-            cycle: cycleAtStart,
-            round: nextRound,
-            snapshotPath: snapshotPath ?? null,
-            at: now(),
-          }
-          if (isPassingVerdict(verdict) && plan.validationCycle === cycleAtStart) {
-            plan.validatedCycle = cycleAtStart
-          }
-          if (plan.phase === 'validating') plan.phase = 'executing'
-          finish(agent, plan, job, sum)
-        },
-        () => {
-          plan.lastValidation = {
-            validatorName: job.name,
-            stopReason: 'error',
-            verdict: 'ERROR',
-            summary: '',
-            cycle: cycleAtStart,
-            round: nextRound,
-            snapshotPath: snapshotPath ?? null,
-            at: now(),
-          }
-          if (plan.phase === 'validating') plan.phase = 'executing'
-          finish(agent, plan, job, { reason: 'error', text: '' })
-        },
-      )
-
-      if (!usable(agent, plan, startSignal) || job.stopping) {
-        await stopJob(job)
-        plan.phase = 'executing'
-        persist(agent, plan)
+      // Check gate BEFORE mutating attemptsRun or attaching `.then` (BUG-P1-03).
+      if (!usable(agent, plan, startSignal) || job.stopping || plan.generation !== startGen) {
+        const stopRes = await stopJob(job, 'gate-closed', live.disposeGraceMs)
+        if (plan.phase === 'validating') plan.phase = 'executing'
+        finish(agent, plan, job, { reason: 'aborted', text: 'Mission đóng trong lúc khởi tạo Validator.' }, {
+          terminalState: stopRes?.outcome === 'stopping-unconfirmed' ? 'stopping-unconfirmed' : 'stopped',
+        })
         throw new Error('Mission đã tạm dừng/đóng trong lúc khởi tạo Validator.')
       }
+
+      trackReadonlyChild(job)
+      plan.attemptsRun = (plan.attemptsRun ?? 0) + 1
+      const attemptAtStart = plan.attemptsRun
+      armJobDeadline(agent, plan, job, live.validatorTimeoutMs, live.disposeGraceMs)
+      persist(agent, plan)
+
+      job.settled = activation.result.then(
+        res => {
+          let outcome = { sum: { reason: 'error', text: '' }, verdict: 'ERROR', summaryText: '', blockers: [], notes: [] }
+          try {
+            outcome = extractValidatorOutcome(res)
+            if (outcome.verdict !== 'ERROR') {
+              plan.roundsUsed = (plan.roundsUsed ?? 0) + 1
+              plan.validationAttempts = plan.roundsUsed
+            }
+            plan.lastValidation = {
+              validatorName: job.name,
+              stopReason: outcome.sum.reason,
+              verdict: outcome.verdict,
+              summary: outcome.summaryText,
+              blockers: outcome.blockers,
+              notes: outcome.notes,
+              cycle: cycleAtStart,
+              round: outcome.verdict !== 'ERROR' ? plan.roundsUsed : (plan.roundsUsed ?? 0),
+              attempt: attemptAtStart,
+              snapshotPath: snapshotPath ?? null,
+              snapshotSha256: snapshotSha256 ?? null,
+              at: now(),
+            }
+            if (isPassingVerdict(outcome.verdict) && plan.validationCycle === cycleAtStart) {
+              plan.validatedCycle = cycleAtStart
+            }
+            if (plan.phase === 'validating') plan.phase = 'executing'
+          } catch (handlerErr) {
+            ctx.logger?.warn?.(`Mission: lỗi xử lý kết quả Validator @${job.name}: ${handlerErr?.message || String(handlerErr)}`)
+            plan.lastValidation = {
+              validatorName: job.name,
+              stopReason: 'error',
+              verdict: 'ERROR',
+              summary: handlerErr?.message || '',
+              blockers: [],
+              notes: [],
+              cycle: cycleAtStart,
+              round: plan.roundsUsed ?? 0,
+              attempt: attemptAtStart,
+              snapshotPath: snapshotPath ?? null,
+              at: now(),
+            }
+            if (plan.phase === 'validating') plan.phase = 'executing'
+          } finally {
+            const didFinish = finish(agent, plan, job, outcome.sum, { terminalState: 'settled' })
+            if (didFinish) {
+              enqueueLeadWake(agent, plan, {
+                role: 'validator',
+                name: job.name,
+                taskId: null,
+                stopReason: outcome.sum.reason,
+                verdict: outcome.verdict,
+                summary: outcome.summaryText,
+                blockers: outcome.blockers,
+                notes: outcome.notes,
+              }, { immediate: true })
+            }
+          }
+        },
+        errReason => {
+          const msg = errReason?.message ? String(errReason.message) : ''
+          try {
+            if (!job.finished) {
+              plan.lastValidation = {
+                validatorName: job.name,
+                stopReason: 'error',
+                verdict: 'ERROR',
+                summary: msg,
+                blockers: [],
+                notes: [],
+                cycle: cycleAtStart,
+                round: plan.roundsUsed ?? 0,
+                attempt: attemptAtStart,
+                snapshotPath: snapshotPath ?? null,
+                at: now(),
+              }
+              if (plan.phase === 'validating') plan.phase = 'executing'
+            }
+          } finally {
+            const didFinish = finish(agent, plan, job, { reason: 'error', text: msg }, { terminalState: 'settled' })
+            if (didFinish) {
+              enqueueLeadWake(agent, plan, {
+                role: 'validator',
+                name: job.name,
+                taskId: null,
+                stopReason: 'error',
+                verdict: 'ERROR',
+                summary: msg,
+              }, { immediate: true })
+            }
+          }
+        },
+      ).catch(unhandled => {
+        ctx.logger?.warn?.(`Mission: ngoại lệ cuối trên Validator @${job.name}: ${unhandled?.message || String(unhandled)}`)
+      })
 
       const routeStr = formatRoute(live.validator)
       const snapNote = snapshotPath ? ` (bản chụp snapshot bất biến: ${snapshotPath})` : ''
@@ -1277,136 +2687,234 @@ export function createController(
         message: `Đã khởi chạy Validator độc lập @${job.name} (${routeStr}, vòng ${nextRound}/${maxRounds})${snapNote}. Hãy kết thúc lượt hiện tại và KHÔNG chỉnh sửa tệp báo cáo trong lúc chờ; biên bản kiểm định sẽ tự động gửi về đánh thức phiên Lead khi hoàn tất.`,
       }
     } catch (error) {
-      if (plan.phase === 'validating') plan.phase = 'executing'
-      finish(agent, plan, job, { reason: 'error', text: error?.message ?? '' })
+      if (plan && plan.phase === 'validating') plan.phase = 'executing'
+      if (job && !job.finished) {
+        finish(agent, plan, job, { reason: 'error', text: error?.message ?? '' }, { terminalState: 'stopped' })
+      }
       throw error
+    } finally {
+      if (plan) plan.validatingStarting = false
     }
   }
 
   async function completeMission(agent, { summary } = {}, exec) {
     if (!rootIsLive(agent)) throw new Error('Chỉ phiên Lead gốc mới được đóng Mission.')
-    const plan = getPlan(agent)
-    if (!plan || !plan.approved) throw new Error('Chưa có Mission đã duyệt để đóng.')
-    if (plan.jobs.size > 0) throw new Error('Vẫn còn Worker/Validator đang chạy; không thể đóng Mission.')
-    const incomplete = (plan.tasks ?? []).filter(t => t.status !== 'completed')
-    if (incomplete.length > 0) {
-      throw new Error(`Còn ${incomplete.length} task chưa hoàn tất (${incomplete.map(t => t.id).join(', ')}).`)
-    }
+    const sessionId = agent.session.id
+    let plan
+    let startCycle
+    let startEpoch
+    let startGen
 
-    const passed = plan.validatedCycle === plan.validationCycle && isPassingVerdict(plan.lastValidation?.verdict)
-    let sealedWithWarning = false
-    let finalVerdict = plan.lastValidation?.verdict ?? 'PASS'
-
-    if (!passed) {
-      const attempts = plan.validationAttempts ?? 0
-      const maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
-      if (attempts < maxRounds) {
-        const currentVerdict = plan.lastValidation?.verdict ?? 'CHƯA KIỂM ĐỊNH'
-        throw new Error(
-          `Chưa qua cổng kiểm định Validator cho chu kỳ hiện tại (trạng thái: ${currentVerdict}, vòng ${attempts}/${maxRounds}). `
-          + 'Bắt buộc gọi mission_validate và đạt MISSION_VERDICT: PASS hoặc PASS_WITH_NOTES trước khi gọi mission_complete.',
-        )
+    await withPlanLock(sessionId, async () => {
+      plan = getPlan(agent)
+      if (!plan || !plan.approved) throw new Error('Chưa có Mission đã duyệt để đóng.')
+      if (plan.phase === 'completed') throw new Error('Mission này đã được đóng trước đó.')
+      if (plan.paused) throw new Error('Mission đang tạm dừng (/mission pause). Hãy mở lại trước khi đóng.')
+      if (plan.completing) throw new Error('Mission đang trong quá trình nghiệm thu/đóng.')
+      if (plan.jobs.size > 0 || plan.dispatchingTasks.size > 0 || plan.validatingStarting) {
+        throw new Error('Vẫn còn Worker/Validator đang chạy; không thể đóng Mission.')
       }
-
-      const interaction = ctx.get('userQuestions')
-      if (typeof interaction?.ask !== 'function') {
-        throw new Error(
-          `Đã chạm trần ${attempts}/${maxRounds} vòng kiểm định (trạng thái gần nhất: ${plan.lastValidation?.verdict ?? 'RETRY'}) `
-          + 'nhưng không có thẻ tương tác WebUI (userQuestions) để xin quyết định người dùng. Dùng /mission clear nếu muốn đóng thủ công.',
-        )
+      const incomplete = (plan.tasks ?? []).filter(t => t.status !== 'completed')
+      if (incomplete.length > 0) {
+        throw new Error(`Còn ${incomplete.length} task chưa hoàn tất (${incomplete.map(t => t.id).join(', ')}).`)
       }
+      plan.completing = true
+      startCycle = plan.validationCycle
+      startEpoch = plan.epoch
+      startGen = plan.generation
+    })
 
-      let answer
-      try {
-        answer = await interaction.ask({
-          questions: [{
-            id: ESCALATE_QUESTION_ID,
-            header: 'Quyết định cổng kiểm định Mission',
-            question: `Mission đã chạm trần ${attempts}/${maxRounds} vòng kiểm định mà Validator chưa trả PASS. Anh muốn xử lý thế nào?`,
-            detail: buildEscalationMarkdown({ plan, summary }),
-            options: [
-              {
-                label: SEAL_WITH_WARNING_LABEL,
-                description: 'Đóng (seal) Mission ngay kèm cảnh báo từ biên bản Validator gần nhất, dọn worktree sạch và hoàn tất Goal.',
-              },
-              {
-                label: EXTEND_VALIDATION_LABEL,
-                description: `Tăng giới hạn lên ${maxRounds + 1} vòng để Lead khắc phục tiếp rồi chạy Validator lại.`,
-              },
-            ],
-          }],
-          agent,
-          signal: exec?.signal,
-        })
-      } catch (cause) {
-        if (cause && typeof cause === 'object' && cause.code === 'ASK_CANCELLED') {
-          exec?.concludeTurn?.()
-          syncGoalBlock(
-            agent,
-            plan,
-            'validation-limit-reached',
-            `Mission đã chạm trần ${attempts}/${maxRounds} vòng kiểm định; đang chờ người dùng quyết định.`,
+    try {
+      const passed = plan.validatedCycle === plan.validationCycle && isPassingVerdict(plan.lastValidation?.verdict)
+      let sealedWithWarning = false
+      let finalVerdict = plan.lastValidation?.verdict ?? 'PASS'
+      let warningNote = ''
+
+      if (!passed) {
+        const roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? 0
+        const maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
+        if (roundsUsed < maxRounds) {
+          const currentVerdict = plan.lastValidation?.verdict ?? 'CHƯA KIỂM ĐỊNH'
+          throw new Error(
+            `Chưa qua cổng kiểm định Validator cho chu kỳ hiện tại (trạng thái: ${currentVerdict}, vòng ${roundsUsed}/${maxRounds}). `
+            + 'Bắt buộc gọi mission_validate và đạt PASS hoặc PASS_WITH_NOTES trước khi gọi mission_complete.',
           )
+        }
+
+        const interaction = ctx.get('userQuestions')
+        if (typeof interaction?.ask !== 'function') {
+          throw new Error(
+            `Đã chạm trần ${roundsUsed}/${maxRounds} vòng kiểm định (trạng thái gần nhất: ${plan.lastValidation?.verdict ?? 'RETRY'}) `
+            + 'nhưng không có thẻ tương tác WebUI (userQuestions) để xin quyết định người dùng. Dùng /mission clear nếu muốn đóng thủ công.',
+          )
+        }
+
+        let answer
+        try {
+          answer = await interaction.ask({
+            questions: [{
+              id: ESCALATE_QUESTION_ID,
+              header: 'Quyết định cổng kiểm định Mission',
+              question: `Mission đã chạm trần ${roundsUsed}/${maxRounds} vòng kiểm định mà Validator chưa trả PASS. Anh muốn xử lý thế nào?`,
+              detail: buildEscalationMarkdown({ plan, summary }),
+              options: [
+                {
+                  label: SEAL_WITH_WARNING_LABEL,
+                  description: 'Đóng (seal) Mission ngay kèm cảnh báo từ biên bản Validator gần nhất, dọn worktree sạch và hoàn tất Goal.',
+                },
+                {
+                  label: EXTEND_VALIDATION_LABEL,
+                  description: `Tăng giới hạn lên ${maxRounds + 1} vòng để Lead khắc phục tiếp rồi chạy Validator lại.`,
+                },
+              ],
+            }],
+            agent,
+            signal: exec?.signal,
+          })
+        } catch (cause) {
+          const code = cause && typeof cause === 'object' ? cause.code : undefined
+          if (code === 'ASK_CANCELLED') {
+            exec?.concludeTurn?.()
+            if (isCurrentPlan(agent, plan)) {
+              syncGoalBlock(
+                agent,
+                plan,
+                'validation-limit-reached',
+                `Mission đã chạm trần ${roundsUsed}/${maxRounds} vòng kiểm định; đang chờ người dùng quyết định.`,
+              )
+            }
+            return {
+              status: 'paused_at_limit',
+              validator_verdict: plan.lastValidation?.verdict ?? 'RETRY',
+              removed_worktrees: 0,
+              kept_worktrees: 0,
+              message: `Người dùng đã đóng thẻ quyết định tại trần kiểm định (${roundsUsed}/${maxRounds}). Đã tạm dừng tự động lặp Goal để chờ chỉ dẫn trực tiếp từ người dùng.`,
+            }
+          }
+          if (code === 'ASK_TIMED_OUT') {
+            exec?.concludeTurn?.()
+            if (isCurrentPlan(agent, plan)) {
+              syncGoalBlock(
+                agent,
+                plan,
+                'validation-limit-reached',
+                `Thẻ quyết định tại trần kiểm định (${roundsUsed}/${maxRounds}) đã hết hạn chờ phản hồi.`,
+              )
+            }
+            return {
+              status: 'timed_out',
+              validator_verdict: plan.lastValidation?.verdict ?? 'RETRY',
+              removed_worktrees: 0,
+              kept_worktrees: 0,
+              message: `Thẻ quyết định tại trần kiểm định (${roundsUsed}/${maxRounds}) đã hết thời gian chờ (ASK_TIMED_OUT). Đã tạm dừng tự động lặp Goal.`,
+            }
+          }
+          if (code === 'ASK_ABORTED') {
+            throw new Error('Thẻ quyết định tại trần kiểm định đã bị hủy giữa chừng (ASK_ABORTED).')
+          }
+          throw cause
+        }
+
+        // BUG-P1-04: Re-verify ALL invariants after await ask().
+        const allCompleted = (plan.tasks ?? []).every(t => t.status === 'completed')
+        if (closed || !rootIsLive(agent) || !isCurrentPlan(agent, plan) || plan.generation !== startGen
+          || plan.paused || plan.phase === 'completed' || plan.jobs.size > 0 || !allCompleted
+          || plan.validationCycle !== startCycle || plan.epoch !== startEpoch) {
+          throw new Error('Trạng thái Mission đã thay đổi trong lúc chờ quyết định kiểm định; từ chối áp dụng câu trả lời cũ.')
+        }
+
+        const matchedItems = Array.isArray(answer?.answers)
+          ? answer.answers.filter(entry => entry?.id === ESCALATE_QUESTION_ID)
+          : []
+        const item = matchedItems.length === 1 ? matchedItems[0] : null
+        const selected = Array.isArray(item?.selected) ? item.selected : []
+        const isSeal = selected.length === 1 && selected[0] === SEAL_WITH_WARNING_LABEL
+        const isExtend = selected.length === 1 && selected[0] === EXTEND_VALIDATION_LABEL
+
+        if (!isSeal && !isExtend) {
           return {
-            status: 'paused_at_limit',
+            status: 'invalid_answer',
             validator_verdict: plan.lastValidation?.verdict ?? 'RETRY',
             removed_worktrees: 0,
             kept_worktrees: 0,
-            message: `Người dùng đã đóng thẻ quyết định tại trần kiểm định (${attempts}/${maxRounds}). Đã tạm dừng tự động lặp Goal để chờ chỉ dẫn trực tiếp từ người dùng.`,
+            message: 'Phản hồi từ thẻ quyết định kiểm định không khớp lựa chọn hợp lệ (trống hoặc sai ID); giữ nguyên trần kiểm định hiện tại.',
           }
         }
-        throw cause
-      }
 
-      if (closed || !rootIsLive(agent) || getPlan(agent) !== plan) {
-        throw new Error('Phiên Mission đã đóng hoặc tải lại trong lúc chờ quyết định kiểm định.')
-      }
-
-      const item = answer?.answers?.find(entry => entry.id === ESCALATE_QUESTION_ID)
-      const acceptSeal = item?.selected?.length === 1 && item.selected[0] === SEAL_WITH_WARNING_LABEL && item.custom === undefined
-      if (!acceptSeal) {
-        plan.maxValidationRounds = maxRounds + 1
-        persist(agent, plan)
-        syncGoalResume(agent, plan)
-        const customNote = String(item?.custom ?? '').trim()
-        const noteSuffix = customNote ? ` Góp ý thêm từ người dùng: "${customNote}".` : ''
-        return {
-          status: 'continue',
-          validator_verdict: plan.lastValidation?.verdict ?? 'RETRY',
-          removed_worktrees: 0,
-          kept_worktrees: 0,
-          message: `Người dùng chọn cấp thêm 1 vòng kiểm định (trần mới: ${plan.validationAttempts}/${plan.maxValidationRounds}).${noteSuffix} Hãy khắc phục đúng các blocker rồi gọi lại mission_validate.`,
+        if (isExtend) {
+          plan.maxValidationRounds = maxRounds + 1
+          persist(agent, plan)
+          syncGoalResume(agent, plan)
+          const customNote = String(item?.custom ?? '').trim()
+          const noteSuffix = customNote ? ` Góp ý thêm từ người dùng: "${customNote}".` : ''
+          return {
+            status: 'continue',
+            validator_verdict: plan.lastValidation?.verdict ?? 'RETRY',
+            removed_worktrees: 0,
+            kept_worktrees: 0,
+            message: `Người dùng chọn cấp thêm 1 vòng kiểm định (trần mới: ${plan.roundsUsed}/${plan.maxValidationRounds}).${noteSuffix} Hãy khắc phục đúng các blocker rồi gọi lại mission_validate.`,
+          }
         }
+
+        sealedWithWarning = true
+        finalVerdict = 'PASSED_WITH_WARNING'
+        warningNote = String(item?.custom ?? '').trim()
       }
 
-      sealedWithWarning = true
-      finalVerdict = 'PASSED_WITH_WARNING'
-    }
+      const rootCwd = cwdOf(agent)
+      const wtRoot = resolveWorktreeRoot(agent)
+      const cleanup = rootCwd && Object.keys(plan.worktrees ?? {}).length > 0
+        ? await cleanupMissionWorktrees(rootCwd, plan.worktrees, {
+          worktreeRoot: wtRoot,
+          protectedPaths: getProtectedPaths(plan),
+        })
+        : { removed: [], kept: [] }
 
-    const rootCwd = cwdOf(agent)
-    const cleanup = rootCwd
-      ? await cleanupMissionWorktrees(rootCwd, plan.worktrees)
-      : { removed: [], kept: [] }
+      if (cleanup.kept.length > 0) {
+        const keptRecords = cleanup.kept.map(k => ({
+          worktreePath: k.cwd,
+          cwd: k.cwd,
+          taskId: k.taskId,
+          sessionId,
+          missionId: plan.id,
+          branch: k.branch,
+          reason: k.reason,
+          recordedAt: now(),
+        }))
+        plan.keptWorktrees = keptRecords
+        await store.recordKeptWorktrees(keptRecords)
+      }
 
-    plan.phase = 'completed'
-    plan.sealedWithWarning = sealedWithWarning
-    plan.completedAt = now()
-    plan.finalSummary = String(summary ?? '').trim()
-    persist(agent, plan)
-    syncGoalComplete(agent, plan)
+      await withPlanLock(sessionId, async () => {
+        if (closed || !rootIsLive(agent) || !isCurrentPlan(agent, plan) || plan.generation !== startGen) {
+          throw new Error('Phiên Mission đã đóng hoặc thay đổi trước khi hoàn tất seal.')
+        }
+        plan.phase = 'completed'
+        plan.sealedWithWarning = sealedWithWarning
+        plan.completedAt = now()
+        const baseSummary = String(summary ?? '').trim()
+        plan.finalSummary = warningNote
+          ? `${baseSummary}${baseSummary ? '\n\n' : ''}[Ghi chú cảnh báo từ người dùng]: ${warningNote}`
+          : baseSummary
+        persist(agent, plan)
+      })
+      syncGoalComplete(agent, plan)
 
-    const keptNote = cleanup.kept.length
-      ? ` Giữ lại ${cleanup.kept.length} worktree còn thay đổi chưa gộp (${cleanup.kept.map(k => `${k.taskId}: ${k.cwd}`).join('; ')}).`
-      : ''
-    const verdictDesc = sealedWithWarning
-      ? `được người dùng chấp nhận đóng kèm cảnh báo kiểm định (sau ${plan.validationAttempts} vòng)`
-      : `nghiệm thu đạt chuẩn (${finalVerdict} bởi @${plan.lastValidation.validatorName})`
-    return {
-      status: 'completed',
-      validator_verdict: finalVerdict,
-      removed_worktrees: cleanup.removed.length,
-      kept_worktrees: cleanup.kept.length,
-      message: `Mission "${plan.title || plan.objective}" đã ${verdictDesc} và đóng thành công. Đã dọn ${cleanup.removed.length} worktree tạm.${keptNote} Hãy xuất báo cáo tổng hợp cuối cùng cho người dùng.`,
+      const keptNote = cleanup.kept.length
+        ? ` Giữ lại ${cleanup.kept.length} worktree còn thay đổi chưa gộp (${cleanup.kept.map(k => `${k.taskId}: ${k.cwd}`).join('; ')}).`
+        : ''
+      const verdictDesc = sealedWithWarning
+        ? `được người dùng chấp nhận đóng kèm cảnh báo kiểm định (sau ${plan.roundsUsed} vòng)`
+        : `nghiệm thu đạt chuẩn (${finalVerdict} bởi @${plan.lastValidation.validatorName})`
+      return {
+        status: 'completed',
+        validator_verdict: finalVerdict,
+        removed_worktrees: cleanup.removed.length,
+        kept_worktrees: cleanup.kept.length,
+        message: `Mission "${plan.title || plan.objective}" đã ${verdictDesc} và đóng thành công. Đã dọn ${cleanup.removed.length} worktree tạm.${keptNote} Hãy xuất báo cáo tổng hợp cuối cùng cho người dùng.`,
+      }
+    } finally {
+      if (plan) plan.completing = false
     }
   }
 
@@ -1431,7 +2939,8 @@ export function createController(
       return `${role}: ${Object.keys(cfg[role]).length ? formatRoute(cfg[role]) : 'kế thừa mặc định'}`
     })
     lines.push(
-      `maxWorkers: ${cfg.maxWorkers}`,
+      `maxWorkers: ${cfg.maxWorkers} (Lead tự chọn 1–${cfg.maxWorkers} worker song song theo độ phức tạp)`,
+      `autoEnableTeams: ${cfg.autoEnableTeams} | workerTimeoutMs: ${cfg.workerTimeoutMs} | validatorTimeoutMs: ${cfg.validatorTimeoutMs} | disposeGraceMs: ${cfg.disposeGraceMs} | stateTtlDays: ${cfg.stateTtlDays}`,
       live
         ? 'Preflight: SẴN SÀNG (cả 3 vai trò đều hợp lệ trên DSH runtime).'
         : `Preflight: LỖI — ${preflightError ?? 'kiểm tra cấu hình model/effort trong Plugins → Mission pilot.'}`,
@@ -1444,12 +2953,7 @@ export function createController(
       return 'Chưa có Mission đang mở. Gõ `/mission <mục tiêu>` trên khung chat WebUI để bắt đầu.'
     }
     if (plan.pending && plan.pending.until <= now()) plan.pending = null
-    const counts = {
-      pending: 0,
-      in_progress: 0,
-      completed: 0,
-      failed: 0,
-    }
+    const counts = { pending: 0, in_progress: 0, completed: 0, failed: 0 }
     for (const t of plan.tasks ?? []) counts[t.status] = (counts[t.status] ?? 0) + 1
     const taskProgress = plan.tasks?.length
       ? `Tiến độ Task (${plan.tasks.length}): ${counts.completed} hoàn thành · ${counts.in_progress} đang chạy · ${counts.pending} chờ · ${counts.failed} lỗi`
@@ -1459,21 +2963,30 @@ export function createController(
     const liveGoal = goals && agent && plan.goalId ? (() => {
       try { return ownedGoal(goals, agent, plan) } catch { return null }
     })() : null
-    const attempts = plan.validationAttempts ?? 0
+
+    const cfg = safeConfigSnapshot()
+    const { runningWorkers, runningValidators, stoppingUnconfirmed } = jobCountsOf(plan)
+    const roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? 0
+    const attemptsRun = plan.attemptsRun ?? roundsUsed
     const maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
+
+    const runningSummary = `Đang chạy: ${runningWorkers} worker / trần ${cfg.maxWorkers}`
+      + (runningValidators > 0 ? ` · ${runningValidators} validator` : '')
+      + (stoppingUnconfirmed > 0 ? ` · ⚠️ ${stoppingUnconfirmed} stopping-unconfirmed (dùng /mission rescue)` : '')
 
     return [
       `Mission [${plan.id}]: ${phaseLabel(plan)}`,
       ...(plan.title ? [`Tiêu đề: ${plan.title}`] : []),
       `Mục tiêu: ${plan.objective}`,
+      ...(plan.blockedReason ? [`Lý do chặn Goal: [${plan.blockedReason.code}] ${plan.blockedReason.message}`] : []),
       ...(liveGoal ? [`Goal UI: ${liveGoal.phase} (${liveGoal.activation}) — ${liveGoal.objective}`] : []),
       taskProgress,
       ...(plan.tasks ?? []).map(t =>
         `  • [${t.status}] ${t.id} (${t.mode}${t.workerName ? ` · @${t.workerName}` : ''}${t.branch ? ` · ${t.branch}` : ''}) — ${t.subject}`),
-      `Đang chạy: ${plan.jobs.size}`,
-      ...[...plan.jobs].map(j => `  • @${j.name} (${j.role} · ${formatRoute(j.route)}) — ${j.cwd}`),
-      ...(plan.lastValidation || attempts > 0
-        ? [`Kiểm định (${attempts}/${maxRounds} vòng)${plan.lastValidation ? ` — gần nhất (@${plan.lastValidation.validatorName}): ${plan.lastValidation.verdict}` : ''}`]
+      runningSummary,
+      ...[...plan.jobs].map(j => `  • @${j.name} (${j.role}${j.state !== 'running' ? ` · ${j.state}` : ''} · ${formatRoute(j.route)}) — ${j.cwd}`),
+      ...(plan.lastValidation || roundsUsed > 0 || attemptsRun > 0
+        ? [`Kiểm định (${roundsUsed}/${maxRounds} vòng · ${attemptsRun} lượt chạy)${plan.lastValidation ? ` — gần nhất (@${plan.lastValidation.validatorName}): ${plan.lastValidation.verdict}` : ''}`]
         : []),
       ...(plan.pending
         ? [`Bản xem trước thủ công đang chờ xác nhận: ${plan.pending.role} — ${plan.pending.cwd}`]
@@ -1484,7 +2997,8 @@ export function createController(
   }
 
   async function preflightManual(inv, role, candidate) {
-    await ensureTeamsEnabled(inv.agent, inv.signal)
+    const cfg = safeConfigSnapshot()
+    await ensureTeamsEnabled(inv.agent, inv.signal, { autoEnableTeams: cfg.autoEnableTeams })
     const rootCwd = cwdOf(inv.agent)
     if (!isAbsolute(rootCwd ?? '') || !isAbsolute(candidate)) {
       throw new Error('Đường dẫn thư mục của Lead và worktree phải là đường dẫn tuyệt đối.')
@@ -1495,7 +3009,16 @@ export function createController(
     if (!isAbsolute(cwd) || rootCwd !== cwdOf(inv.agent)) {
       throw new Error('Thư mục làm việc của phiên Lead đã thay đổi trong lúc kiểm tra.')
     }
-    return { cwd, rootCwd, mode, route: live[role], maxWorkers: live.maxWorkers }
+    return {
+      cwd,
+      rootCwd,
+      mode,
+      route: live[role],
+      maxWorkers: live.maxWorkers,
+      autoEnableTeams: live.autoEnableTeams,
+      timeoutMs: role === 'validator' ? live.validatorTimeoutMs : live.workerTimeoutMs,
+      disposeGraceMs: live.disposeGraceMs,
+    }
   }
 
   async function beginPlanning(inv, objective) {
@@ -1503,77 +3026,193 @@ export function createController(
     if (!text || text.length > 6000) return usage('Mục tiêu phải dài 1–6000 ký tự.')
     if (!rootIsLive(inv.agent)) return err('Chỉ bắt đầu Mission từ phiên Lead gốc còn hoạt động.')
 
-    let routesInfo
+    const sessionId = inv.agent.session.id
+    if (unsupportedVersionSessions.has(sessionId)) {
+      return err('Phiên này đang lưu trạng thái Mission ở phiên bản schema mới hơn; từ chối ghi đè. Hãy nâng cấp plugin Mission Pilot.')
+    }
+    if (planningInFlight.has(sessionId)) {
+      return err('Đang khởi tạo Mission cho phiên này; vui lòng chờ hoàn tất.')
+    }
+
+    planningInFlight.add(sessionId)
     try {
-      await ensureTeamsEnabled(inv.agent, inv.signal)
-      routesInfo = await ensureMissionRoutes(ctx, config, inv.agent, inv.signal)
-    } catch (error) {
-      return err(`Không thể khởi tạo Mission: ${error?.message || String(error)}`)
+      maybeRunLazyGc()
+      const cfg = safeConfigSnapshot()
+      let routesInfo
+      try {
+        await ensureTeamsEnabled(inv.agent, inv.signal, { autoEnableTeams: cfg.autoEnableTeams })
+        routesInfo = await ensureMissionRoutes(ctx, config, inv.agent, inv.signal)
+      } catch (error) {
+        return err(`Không thể khởi tạo Mission: ${error?.message || String(error)}`)
+      }
+
+      if (closed || !rootIsLive(inv.agent) || inv.signal?.aborted) {
+        return err('Phiên Lead đã đóng hoặc lệnh đã hủy trong lúc khởi tạo Mission.')
+      }
+
+      let plan
+      let createdErr = null
+      await withPlanLock(sessionId, async () => {
+        const existing = getPlan(inv.agent)
+        if (existing && existing.phase !== 'completed') {
+          createdErr = err(`Đang có Mission chưa đóng ("${existing.objective.slice(0, 80)}"). Dùng /mission clear trước khi tạo Mission mới.`)
+          return
+        }
+        if (existing && existing.phase === 'completed') {
+          await forget(inv.agent, { deletePersisted: true })
+        }
+        const missionId = token().slice(0, 8)
+        const gen = bumpSessionGeneration(sessionId)
+        clearedSessions.delete(sessionId)
+        missingSessions.delete(sessionId)
+        plan = {
+          id: missionId,
+          generation: gen,
+          objective: text,
+          title: null,
+          summary: null,
+          finalSummary: null,
+          goalId: null,
+          phase: 'planning',
+          paused: false,
+          blockedReason: null,
+          approved: false,
+          epoch: 0,
+          validationCycle: 0,
+          validatedCycle: -1,
+          validationAttempts: 0,
+          roundsUsed: 0,
+          attemptsRun: 0,
+          maxValidationRounds: defaultMaxValidationRounds,
+          validationInterrupted: false,
+          sealedWithWarning: false,
+          lastValidation: null,
+          pending: null,
+          inFlightReview: false,
+          completing: false,
+          validatingStarting: false,
+          tasks: [],
+          worktrees: {},
+          jobs: new Set(),
+          dispatchingTasks: new Set(),
+          protectedPaths: new Set(),
+          activeJobs: [],
+          keptWorktrees: [],
+          history: [],
+          revision: 0,
+          createdAt: now(),
+          completedAt: null,
+        }
+        plans.set(inv.agent, plan)
+        persist(inv.agent, plan)
+      })
+      if (createdErr) return createdErr
+
+      try {
+        const msg = createMissionMessage(
+          kickoffMessageText(text),
+          `Khởi tạo Mission: ${text}`,
+          inv.attachments ?? [],
+        )
+        inv.agent.followup(msg)
+      } catch (error) {
+        plans.delete(inv.agent)
+        bumpSessionGeneration(sessionId)
+        boundedSetAdd(missingSessions, sessionId)
+        store.remove(sessionId)
+        publishProjection(inv.agent, null)
+        return err(`Không gửi được yêu cầu khởi chạy Mission cho Lead: ${error?.message || 'kiểm tra model của phiên rồi thử lại.'}`)
+      }
+
+      const goalSync = syncGoalStart(inv.agent, plan)
+      const display = await resolveDisplayNames(ctx, [routesInfo.lead, routesInfo.worker, routesInfo.validator])
+      const goalLine = goalSync.attached
+        ? '• Goal UI: đã bật tự động trên thanh Goal của DSH WebUI (đồng bộ Pause/Resume/Edit/Block/Complete).'
+        : goalSync.existing
+          ? '• Goal UI: phiên đang có sẵn Goal thủ công chưa đóng nên Mission giữ nguyên Goal đó (không ghi đè).'
+          : null
+      return ok([
+        `Đã khởi tạo Mission [${plan.id}] trên WebUI!`,
+        `• Lead: ${formatRoute(routesInfo.lead, display)}${routesInfo.switchedLead ? ' (đã tự động chuyển phiên sang model Lead)' : ''}`,
+        `• Worker: ${formatRoute(routesInfo.worker, display)} (trần ${routesInfo.maxWorkers} song song — Lead tự chọn 1–${routesInfo.maxWorkers})`,
+        `• Validator: ${formatRoute(routesInfo.validator, display)}`,
+        ...(goalLine ? [goalLine] : []),
+        'Lead đang khảo sát và sẽ hiển thị Thẻ Duyệt Kế Hoạch ngay trên khung chat để anh bấm duyệt.',
+      ].join('\n'))
+    } finally {
+      planningInFlight.delete(sessionId)
+    }
+  }
+
+  async function handleRescue(agent, plan) {
+    if (plan.jobs.size === 0) {
+      return ok('Không có Worker/Validator nào đang chạy hoặc stopping-unconfirmed cần giải cứu.')
+    }
+    const subagents = ctx.get('subagents')
+    const wtRoot = resolveWorktreeRoot(agent)
+    const rescued = []
+    const keptToRecord = []
+
+    for (const job of [...plan.jobs]) {
+      job.ctrl.abort()
+      if (job.timer) {
+        clearTimeout(job.timer)
+        job.timer = null
+      }
+      if (job.childId && typeof subagents?.interrupt === 'function') {
+        try { subagents.interrupt(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
+      }
+      if (job.worktreeTop) {
+        plan.protectedPaths.add(job.worktreeTop)
+        const wtEntry = job.taskId ? plan.worktrees?.[job.taskId] : null
+        keptToRecord.push({
+          worktreePath: job.worktreeTop,
+          cwd: job.cwd || job.worktreeTop,
+          taskId: job.taskId,
+          sessionId: agent.session.id,
+          missionId: plan.id,
+          branch: wtEntry?.branch ?? null,
+          reason: 'giữ lại sau /mission rescue',
+          recordedAt: now(),
+        })
+      }
+      if (job.role === 'worker' && job.taskId) {
+        const task = (plan.tasks ?? []).find(t => t.id === job.taskId)
+        if (task && task.status === 'in_progress') {
+          task.status = 'failed'
+          task.lastSummary = 'Đã ngắt & giải cứu qua /mission rescue.'
+          await syncTeamTaskOnFinish(agent, task, false)
+        }
+      }
+      if (job.role === 'validator' && plan.phase === 'validating') {
+        plan.phase = 'executing'
+      }
+      untrackReadonlyChild(job.runId)
+      job.finished = true
+      job.state = 'stopped'
+      plan.jobs.delete(job)
+      if (job.leaseKey && leases.get(job.leaseKey) === job) leases.delete(job.leaseKey)
+      if (job.lockAcquired && job.worktreeTop) {
+        job.lockAcquired = false
+        await Promise.resolve(releaseLock(job.worktreeTop, { runId: job.runId, worktreeRoot: wtRoot })).catch(ignore)
+      }
+      rescued.push(`@${job.name} (${job.role}${job.taskId ? ` · ${job.taskId}` : ''})`)
     }
 
-    const missionId = token().slice(0, 8)
-    clearedSessions.delete(inv.agent.session.id)
-    missingSessions.delete(inv.agent.session.id)
-    const plan = {
-      id: missionId,
-      objective: text,
-      title: null,
-      summary: null,
-      goalId: null,
-      phase: 'planning',
-      paused: false,
-      approved: false,
-      epoch: 0,
-      validationCycle: 0,
-      validatedCycle: -1,
-      validationAttempts: 0,
-      maxValidationRounds: defaultMaxValidationRounds,
-      sealedWithWarning: false,
-      lastValidation: null,
-      pending: null,
-      tasks: [],
-      worktrees: {},
-      jobs: new Set(),
-      history: [],
-      createdAt: now(),
-      completedAt: null,
+    if (keptToRecord.length > 0) {
+      await store.recordKeptWorktrees(keptToRecord)
     }
-    plans.set(inv.agent, plan)
-    persist(inv.agent, plan)
-
-    try {
-      const msg = createUserMessage(kickoffMessageText(text), inv.attachments ?? [])
-      inv.agent.followup(msg)
-    } catch (error) {
-      plans.delete(inv.agent)
-      missingSessions.add(inv.agent.session.id)
-      store.remove(inv.agent.session.id)
-      return err(`Không gửi được yêu cầu khởi chạy Mission cho Lead: ${error?.message || 'kiểm tra model của phiên rồi thử lại.'}`)
-    }
-
-    const goalSync = syncGoalStart(inv.agent, plan)
-
-    const display = await resolveDisplayNames(ctx, [routesInfo.lead, routesInfo.worker, routesInfo.validator])
-    const goalLine = goalSync.attached
-      ? '• Goal UI: đã bật tự động trên thanh Goal của DSH WebUI (đồng bộ Pause/Resume/Edit/Complete).'
-      : goalSync.existing
-        ? '• Goal UI: phiên đang có sẵn Goal thủ công chưa đóng nên Mission giữ nguyên Goal đó (không ghi đè).'
-        : null
-    return ok([
-      `Đã khởi tạo Mission [${missionId}] trên WebUI!`,
-      `• Lead: ${formatRoute(routesInfo.lead, display)}${routesInfo.switchedLead ? ' (đã tự động chuyển phiên sang model Lead)' : ''}`,
-      `• Worker: ${formatRoute(routesInfo.worker, display)} (tối đa ${routesInfo.maxWorkers} song song)`,
-      `• Validator: ${formatRoute(routesInfo.validator, display)}`,
-      ...(goalLine ? [goalLine] : []),
-      'Lead đang khảo sát và sẽ hiển thị Thẻ Duyệt Kế Hoạch ngay trên khung chat để anh bấm duyệt.',
-    ].join('\n'))
+    plan.epoch++
+    persist(agent, plan)
+    const wtNote = keptToRecord.length ? ` Đã bảo toàn nguyên vẹn ${keptToRecord.length} worktree.` : ''
+    return ok(`Đã giải cứu và giải phóng ${rescued.length} tác vụ (${rescued.join(', ')}).${wtNote}`)
   }
 
   async function handle(inv) {
     const { agent, rawInput, signal } = inv
     if (closed || !signal || signal.aborted) return err('Mission đã đóng hoặc lệnh đã hủy.')
     if (!printable(rawInput) || rawInput.length > 12_000) return err('Lệnh quá dài hoặc chứa ký tự điều khiển.')
-    const line = rawInput.trim()
+    const line = stripBom(rawInput).trim()
 
     if (line === 'help') return ok(HELP)
     if (!rootIsLive(agent)) {
@@ -1595,12 +3234,12 @@ export function createController(
         '--- Cấu hình Model Mission ---',
         models.text,
         '',
-        'Lệnh nhanh: `/mission <mục tiêu>` | `/mission pause` | `/mission resume` | `/mission clear`',
+        'Lệnh nhanh: `/mission <mục tiêu>` | `/mission pause` | `/mission resume` | `/mission rescue` | `/mission clear` | `/mission worktrees` | `/mission gc`',
       ].join('\n'))
     }
 
-    const isCreateInput = /^plan\s/u.test(line)
-      || !/^(help|models|status|board|pause|resume|clear|start|confirm|plan)(?:\s|$)/u.test(line)
+    const COMMAND_HEAD_RE = /^(help|models|status|board|pause|resume|clear|rescue|worktrees|gc|start|confirm|plan)(?:\s|$)/u
+    const isCreateInput = /^plan\s/u.test(line) || !COMMAND_HEAD_RE.test(line)
     if (inv.attachments?.length && !isCreateInput) {
       return err('Tệp đính kèm chỉ đi kèm khi khởi tạo mục tiêu: `/mission <mục tiêu>`.')
     }
@@ -1612,6 +3251,75 @@ export function createController(
     }
 
     if (line === 'status') return ok(renderStatusReport(plan, agent))
+
+    if (line === 'worktrees') {
+      const kept = store.listKeptWorktrees()
+      if (kept.length === 0) {
+        return ok('Không có worktree nào đang được giữ lại (kept).')
+      }
+      const currentTime = now()
+      const rows = kept.map(entry => {
+        const ageDays = Math.max(0, Math.floor((currentTime - (entry.recordedAt ?? currentTime)) / (24 * 60 * 60 * 1000)))
+        const staleFlag = (currentTime - (entry.recordedAt ?? currentTime)) > STALE_KEPT_WORKTREE_MS
+          ? ' ⚠️ [cũ >7 ngày — cân nhắc kiểm tra hoặc dọn bằng /mission gc --prune-kept]'
+          : ''
+        return `• ${entry.taskId || '(task)'} (${entry.branch || 'detached'}) — ${entry.worktreePath} | ${entry.reason} (${ageDays} ngày)${staleFlag}`
+      })
+      return ok([
+        `Danh sách worktree đang giữ lại (${kept.length}):`,
+        ...rows,
+      ].join('\n'))
+    }
+
+    if (line === 'gc' || line === 'gc --prune-kept') {
+      const pruneKept = line === 'gc --prune-kept'
+      const cfg = safeConfigSnapshot()
+      const gcRes = store.pruneExpiredState({ stateTtlDays: cfg.stateTtlDays, now })
+      const lines = [
+        `Đã chạy dọn rác trạng thái (TTL ${cfg.stateTtlDays} ngày): xóa ${gcRes.prunedSessions.length} phiên cũ, ${gcRes.prunedReports.length} bản chụp báo cáo, ${gcRes.prunedTempFiles.length} tệp tạm.`,
+      ]
+      const kept = store.listKeptWorktrees()
+      const currentTime = now()
+      const stale = kept.filter(e => (currentTime - (e.recordedAt ?? currentTime)) > STALE_KEPT_WORKTREE_MS)
+
+      if (pruneKept) {
+        if (stale.length === 0) {
+          lines.push('Không có worktree kept nào cũ hơn 7 ngày để dọn.')
+        } else {
+          const rootCwd = cwdOf(agent)
+          const wtRoot = resolveWorktreeRoot(agent)
+          const protectedSet = plan ? getProtectedPaths(plan) : new Set()
+          let removedCount = 0
+          let stillKeptCount = 0
+          for (const entry of stale) {
+            if (!existsSync(entry.worktreePath)) {
+              await store.removeKeptWorktreeRecord(entry.worktreePath)
+              removedCount++
+              continue
+            }
+            if (rootCwd && wtRoot) {
+              const res = await cleanupMissionWorktrees(
+                rootCwd,
+                { [entry.taskId || 'kept']: { worktreeTop: entry.worktreePath, cwd: entry.cwd, branch: entry.branch } },
+                { worktreeRoot: wtRoot, protectedPaths: protectedSet },
+              )
+              if (res.removed.length > 0) {
+                await store.removeKeptWorktreeRecord(entry.worktreePath)
+                removedCount++
+              } else {
+                stillKeptCount++
+              }
+            } else {
+              stillKeptCount++
+            }
+          }
+          lines.push(`Dọn kept worktrees cũ >7 ngày: đã gỡ ${removedCount}, giữ lại ${stillKeptCount} (còn thay đổi chưa gộp hoặc đang được bảo vệ).`)
+        }
+      } else if (stale.length > 0) {
+        lines.push(`Hiện có ${stale.length} worktree kept cũ >7 ngày (dùng \`/mission gc --prune-kept\` để chủ động dọn những bản đã hợp nhất/không còn tồn tại).`)
+      }
+      return ok(lines.join('\n'))
+    }
 
     if (line === 'board') {
       const teams = ctx.get('agentTeams')
@@ -1626,11 +3334,26 @@ export function createController(
       if (!Array.isArray(tasks) || tasks.length === 0) {
         return ok('Bảng Shared tasks đang trống. Khi anh bấm [Duyệt & Chạy Mission] trên WebUI, các task sẽ tự động điền vào đây.')
       }
+      const statusById = new Map(tasks.map(t => [t.id, t.status]))
       const rows = tasks.slice(0, 60).map(task => {
         const owner = task.ownerName ? `@${task.ownerName}` : 'chưa gán'
-        const blocked = task.blockedBy?.length ? ` · chờ ${task.blockedBy.length}` : ''
+        let blockerBit = ''
+        if (task.status === 'pending') {
+          if (typeof task.ready === 'boolean') {
+            if (task.ready) {
+              blockerBit = ' · sẵn sàng'
+            } else {
+              const incomplete = (task.blockedBy ?? []).filter(dep => statusById.get(dep) !== 'completed').length
+                || (task.blockedBy?.length ?? 0)
+              if (incomplete > 0) blockerBit = ` · chờ ${incomplete}`
+            }
+          } else {
+            const incomplete = (task.blockedBy ?? []).filter(dep => statusById.get(dep) !== 'completed').length
+            if (incomplete > 0) blockerBit = ` · chờ ${incomplete}`
+          }
+        }
         const warn = task.writeScopeWarnings?.length ? ' · cảnh báo trùng scope' : ''
-        return `#${String(task.id).slice(0, 14)} [${task.status}] ${owner}${blocked}${warn} — ${String(task.subject).slice(0, 100)}`
+        return `#${String(task.id).slice(0, 14)} [${task.status}] ${owner}${blockerBit}${warn} — ${String(task.subject).slice(0, 100)}`
       })
       return ok([
         `Shared tasks (${tasks.length}):`,
@@ -1645,26 +3368,108 @@ export function createController(
       if (plan && plan.phase !== 'completed') {
         return err(`Đang có Mission chưa đóng ("${plan.objective.slice(0, 80)}"). Dùng /mission clear trước khi tạo Mission mới.`)
       }
-      if (plan && plan.phase === 'completed') await forget(agent, { deletePersisted: true })
       return beginPlanning(inv, objective)
     }
 
-    const commandLike = /^(help|models|status|board|pause|resume|clear|start|confirm|plan)(?:\s|$)/u.test(line)
+    const commandLike = COMMAND_HEAD_RE.test(line)
     if (!commandLike) {
       if (plan && plan.phase !== 'completed') {
         return err(`Mission hiện tại đang mở ("${plan.objective.slice(0, 80)}"). Dùng /mission clear trước khi bắt đầu Mission mới.`)
       }
-      if (plan && plan.phase === 'completed') await forget(agent, { deletePersisted: true })
       return beginPlanning(inv, line)
     }
 
     if (!plan) return usage('Chưa có Mission đang mở. Dùng `/mission <mục tiêu>` để bắt đầu.')
 
+    if (line === 'rescue') {
+      return handleRescue(agent, plan)
+    }
+
+    if (line === 'clear' || line === 'clear --force') {
+      const force = line === 'clear --force'
+      const { runningWorkers, runningValidators, stoppingUnconfirmed } = jobCountsOf(plan)
+      const runningTotal = runningWorkers + runningValidators
+
+      if (!force) {
+        if (stoppingUnconfirmed > 0) {
+          return err(
+            `Còn ${stoppingUnconfirmed} tác vụ ở trạng thái stopping-unconfirmed; từ chối /mission clear thường để tránh mất dữ liệu. `
+            + 'Hãy dùng `/mission rescue` để giải cứu hoặc `/mission clear --force` để tách phiên (giữ nguyên worktree).',
+          )
+        }
+        if (runningTotal > 0 || plan.dispatchingTasks.size > 0 || plan.validatingStarting) {
+          return err(`Còn ${runningTotal + plan.dispatchingTasks.size + (plan.validatingStarting ? 1 : 0)} Worker/Validator đang chạy; hãy đợi hoàn tất trước khi /mission clear (hoặc dùng /mission rescue).`)
+        }
+        const rootCwd = cwdOf(agent)
+        const wtRoot = resolveWorktreeRoot(agent)
+        const cleanup = rootCwd && Object.keys(plan.worktrees ?? {}).length > 0
+          ? await cleanupMissionWorktrees(rootCwd, plan.worktrees, {
+            worktreeRoot: wtRoot,
+            protectedPaths: getProtectedPaths(plan),
+          })
+          : { removed: [], kept: [] }
+        if (cleanup.kept.length > 0) {
+          await store.recordKeptWorktrees(cleanup.kept.map(k => ({
+            worktreePath: k.cwd,
+            cwd: k.cwd,
+            taskId: k.taskId,
+            sessionId: agent.session.id,
+            missionId: plan.id,
+            branch: k.branch,
+            reason: k.reason,
+            recordedAt: now(),
+          })))
+        }
+        syncGoalClear(agent, plan)
+        await forget(agent, { deletePersisted: true })
+        const wtMsg = cleanup.removed.length ? ` Đã dọn ${cleanup.removed.length} worktree tạm sạch.` : ''
+        const keptMsg = cleanup.kept.length ? ` Giữ lại ${cleanup.kept.length} worktree còn thay đổi chưa gộp.` : ''
+        return ok(`Đã xóa trạng thái Mission hiện tại.${wtMsg}${keptMsg}`)
+      }
+
+      // `/mission clear --force`: interrupt children, record ALL worktrees as kept (never delete), detach Goal & state.
+      const subagents = ctx.get('subagents')
+      for (const job of [...plan.jobs]) {
+        job.ctrl.abort()
+        if (job.childId && typeof subagents?.interrupt === 'function') {
+          try { subagents.interrupt(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
+        }
+      }
+      const allKept = Object.entries(plan.worktrees ?? {})
+        .map(([taskId, info]) => {
+          const wtPath = info?.worktreeTop || info?.cwd
+          if (!wtPath) return null
+          return {
+            worktreePath: wtPath,
+            cwd: info?.cwd || wtPath,
+            taskId,
+            sessionId: agent.session.id,
+            missionId: plan.id,
+            branch: info?.branch ?? null,
+            reason: 'giữ lại do /mission clear --force',
+            recordedAt: now(),
+          }
+        })
+        .filter(Boolean)
+      if (allKept.length > 0) {
+        await store.recordKeptWorktrees(allKept)
+      }
+      syncGoalClear(agent, plan)
+      await forget(agent, { deletePersisted: true, skipStopWait: true })
+      const keptNote = allKept.length ? ` Đã ghi nhận và bảo toàn ${allKept.length} worktree trong danh sách kept.` : ''
+      return ok(`Đã cưỡng bức đóng & tách trạng thái Mission hiện tại (--force).${keptNote}`)
+    }
+
+    // BUG-P1-05: Completed missions are immutable for pause/resume/start/confirm.
+    if (plan.phase === 'completed') {
+      return err('Mission này đã nghiệm thu và đóng. Dùng `/mission clear` hoặc `/mission <mục tiêu mới>` để mở Mission mới.')
+    }
+
     if (line === 'pause') {
       plan.paused = true
       plan.epoch++
       plan.pending = null
-      for (const job of plan.jobs) if (!job.activation) stopJob(job).catch(() => {})
+      for (const job of plan.jobs) if (!job.activation) stopJob(job, 'paused').catch(ignore)
       persist(agent, plan)
       syncGoalPause(agent, plan)
       return ok('Đã tạm dừng nhận việc mới và hủy mã xem trước. Các Worker/Validator đã khởi chạy vẫn chạy nốt lượt hiện tại.')
@@ -1672,24 +3477,10 @@ export function createController(
 
     if (line === 'resume') {
       plan.paused = false
+      plan.blockedReason = null
       persist(agent, plan)
       syncGoalResume(agent, plan)
       return ok('Đã mở lại cổng điều phối Mission. Không tự động khởi chạy lại việc cũ.')
-    }
-
-    if (line === 'clear') {
-      if (plan.jobs.size) {
-        return err(`Còn ${plan.jobs.size} Worker/Validator đang chạy; hãy đợi hoàn tất trước khi /mission clear.`)
-      }
-      const rootCwd = cwdOf(agent)
-      const cleanup = rootCwd
-        ? await cleanupMissionWorktrees(rootCwd, plan.worktrees)
-        : { removed: [], kept: [] }
-      syncGoalClear(agent, plan)
-      await forget(agent, { deletePersisted: true })
-      const wtMsg = cleanup.removed.length ? ` Đã dọn ${cleanup.removed.length} worktree tạm sạch.` : ''
-      const keptMsg = cleanup.kept.length ? ` Giữ lại ${cleanup.kept.length} worktree còn thay đổi chưa gộp.` : ''
-      return ok(`Đã xóa trạng thái Mission hiện tại.${wtMsg}${keptMsg}`)
     }
 
     if (plan.paused) return err('Mission đang tạm dừng. Dùng `/mission resume` để mở lại.')
@@ -1726,28 +3517,63 @@ export function createController(
       }
       plan.pending = null
       const epoch = ++plan.epoch
+      const startGen = plan.generation
       let ck
       try {
         ck = await preflightManual(inv, p.role, p.cwd)
       } catch (error) {
         return err(`Không thể xác nhận: ${error?.message || 'worktree hoặc cấu hình model đã thay đổi.'}`)
       }
-      if (!usable(agent, plan, signal) || plan.epoch !== epoch || now() >= p.until ||
-          ck.cwd !== p.cwd || ck.rootCwd !== p.rootCwd || keyOf(ck.route) !== keyOf(p.route)) {
+      if (!usable(agent, plan, signal) || plan.generation !== startGen || plan.epoch !== epoch || now() >= p.until
+          || ck.cwd !== p.cwd || ck.rootCwd !== p.rootCwd || keyOf(ck.route) !== keyOf(p.route)) {
         return err('Ngữ cảnh thư mục hoặc route model đã thay đổi; cần xem trước lại.')
       }
       if (!room(plan, p.role, ck.cwd, ck.maxWorkers, ck.mode)) {
         return err('Hết slot hoặc worktree đã bận. Cần xem trước lại.')
       }
-      const subName = makeSubagentName(p.role, 'manual', token().slice(0, 6))
+      const runId = `mn-${token()}`
+      const subName = makeSubagentName(p.role, 'manual')
       const leaseKey = ck.mode === 'worktree' ? ck.cwd : null
-      const job = { name: subName, role: p.role, mode: ck.mode, route: ck.route, cwd: ck.cwd, leaseKey, ctrl: new AbortController() }
+      let lockAcquired = false
+      const wtRoot = resolveWorktreeRoot(agent)
+      if (ck.mode === 'worktree' && existsSync(ck.cwd)) {
+        try {
+          await acquireLock(ck.cwd, { worktreeRoot: wtRoot, runId, missionId: plan.id })
+          lockAcquired = true
+        } catch (error) {
+          return err(`Không thể khóa worktree: ${error?.message || String(error)}`)
+        }
+      }
+
+      const job = {
+        runId,
+        name: subName,
+        role: p.role,
+        mode: ck.mode,
+        taskId: null,
+        route: ck.route,
+        cwd: ck.cwd,
+        worktreeTop: ck.mode === 'worktree' ? ck.cwd : null,
+        leaseKey,
+        lockAcquired,
+        state: 'running',
+        childId: null,
+        startedAt: now(),
+        deadlineMs: ck.timeoutMs,
+        timer: null,
+        ctrl: new AbortController(),
+        start: null,
+        activation: null,
+        stopping: null,
+        settled: null,
+        finished: false,
+      }
       plan.jobs.add(job)
       if (leaseKey) leases.set(leaseKey, job)
       const startSignal = AbortSignal.any([signal, job.ctrl.signal].filter(Boolean))
       job.start = Promise.resolve().then(() => {
         startSignal.throwIfAborted()
-        if (!usable(agent, plan, startSignal)) throw new Error('gate closed')
+        if (!usable(agent, plan, startSignal) || plan.generation !== startGen) throw new Error('gate closed')
         return dispatch(ctx, inv, {
           name: job.name,
           role: job.role,
@@ -1755,7 +3581,8 @@ export function createController(
           cwd: job.cwd,
           route: ck.route,
           prompt: p.prompt,
-          delivery: 'parent',
+          delivery: 'caller',
+          autoEnableTeams: ck.autoEnableTeams,
           signal: startSignal,
         })
       })
@@ -1765,18 +3592,50 @@ export function createController(
           throw new Error('Activation không hợp lệ.')
         }
         job.activation = activation
+        job.childId = activation.childId ?? null
         job.name = activation.name || subName
-        activation.result.then(
-          r => finish(agent, plan, job, summarize(r)),
-          () => finish(agent, plan, job, { reason: 'error', text: '' }),
-        )
-        if (!usable(agent, plan, startSignal) || job.stopping) {
-          await stopJob(job)
+        if (!usable(agent, plan, startSignal) || job.stopping || plan.generation !== startGen) {
+          const stopRes = await stopJob(job, 'gate-closed', ck.disposeGraceMs)
+          finish(agent, plan, job, { reason: 'aborted', text: '' }, {
+            terminalState: stopRes?.outcome === 'stopping-unconfirmed' ? 'stopping-unconfirmed' : 'stopped',
+          })
           return err('Cổng nhận việc đã đóng trong lúc khởi tạo; đã dừng activation.')
         }
+        trackReadonlyChild(job)
+        armJobDeadline(agent, plan, job, ck.timeoutMs, ck.disposeGraceMs)
+        persist(agent, plan)
+        job.settled = activation.result.then(
+          r => {
+            const sum = summarize(r)
+            const didFinish = finish(agent, plan, job, sum, { terminalState: 'settled' })
+            if (didFinish) {
+              enqueueLeadWake(agent, plan, {
+                role: job.role,
+                name: job.name,
+                taskId: null,
+                stopReason: sum.reason,
+                summary: sum.text,
+              }, { immediate: job.role === 'validator' || plan.jobs.size === 0 })
+            }
+          },
+          () => {
+            const didFinish = finish(agent, plan, job, { reason: 'error', text: '' }, { terminalState: 'settled' })
+            if (didFinish) {
+              enqueueLeadWake(agent, plan, {
+                role: job.role,
+                name: job.name,
+                taskId: null,
+                stopReason: 'error',
+                summary: '',
+              }, { immediate: job.role === 'validator' || plan.jobs.size === 0 })
+            }
+          },
+        ).catch(unhandled => {
+          ctx.logger?.warn?.(`Mission: lỗi cuối trên tác vụ thủ công @${job.name}: ${unhandled?.message || String(unhandled)}`)
+        })
         return ok(`Đã khởi chạy @${job.name}. Kết quả sẽ tự động gửi về đánh thức phiên Lead khi hoàn tất.`)
       } catch (error) {
-        finish(agent, plan, job, { reason: 'error', text: '' })
+        if (!job.finished) finish(agent, plan, job, { reason: 'error', text: '' }, { terminalState: 'stopped' })
         return err(`Không thể khởi chạy activation: ${error?.message || 'kiểm tra dịch vụ subagent, worktree và model.'}`)
       }
     }
@@ -1785,15 +3644,23 @@ export function createController(
   }
 
   return {
-    handler: inv => handle(inv).catch(error => err(`Mission gặp lỗi: ${error?.message || 'kiểm tra cấu hình vai trò và dịch vụ.'}`)),
+    handler: inv => handle(inv).catch(error => {
+      ctx.logger?.warn?.(`Mission command error: ${error?.stack || error?.message || String(error)}`)
+      return err(`Mission gặp lỗi: ${error?.message || 'kiểm tra cấu hình vai trò và dịch vụ.'}`)
+    }),
     isMissionLead,
+    checkToolGuard,
     renderPromptContext,
     proposePlan,
     dispatchTasks,
     runValidator,
     completeMission,
     onGoalChanged,
+    onSubagentEnd,
+    onAgentDisposed,
     getPlan,
+    getMissionView: agent => (agent?.session?.id ? (latestViews.get(agent.session.id) ?? null) : null),
+    flushStore: sessionId => store.flush(sessionId),
     forget,
     dispose,
   }
@@ -1804,7 +3671,7 @@ export function apply(ctx, config) {
   ctx.effect(() => ctx.commands.register({
     name: 'mission',
     description: 'Khởi chạy và điều phối Mission tự động trên WebUI (Lead · Worker · Validator)',
-    input: { hint: '[<mục tiêu> | pause | resume | clear | models | board]', attachments: true },
+    input: { hint: '[<mục tiêu> | plan | pause | resume | rescue | clear | worktrees | gc | models | board]', attachments: true },
     handler: control.handler,
   }), 'mission command')
 
@@ -1812,15 +3679,35 @@ export function apply(ctx, config) {
     control.onGoalChanged(payload)
   })
 
+  ctx.on('subagent/end', info => {
+    control.onSubagentEnd(info)
+  })
+
   ctx.on('agent/disposed', ({ agent }) => {
-    void control.forget(agent, { deletePersisted: false }).catch(() => {
+    void control.onAgentDisposed(agent).catch(() => {
       ctx.logger.warn('Mission: lỗi khi dừng activation lúc đóng phiên.')
     })
   })
 
-  // Register WebUI orchestration tools and prompt guidance synchronously once tools + systemPrompt compose.
+  // Register WebUI orchestration tools, tool guards, and prompt guidance once tools + systemPrompt compose.
   ctx.inject(['tools', 'systemPrompt'], toolCtx => {
     toolCtx.effect(() => registerMissionTools(toolCtx, control), 'mission orchestration tools')
+  })
+
+  // Optional server-side session projection (`mission`) for live WebUI state sync (OPT-07).
+  ctx.inject(['sessionProjections'], projCtx => {
+    if (typeof projCtx.sessionProjections?.register !== 'function') return
+    const registration = projCtx.sessionProjections.register(missionProjectionDefinition)
+    if (typeof registration?.catch === 'function') {
+      void registration.catch(error => {
+        ctx.logger?.warn?.(`Mission: không thể đăng ký session projection "${MISSION_PROJECTION_KEY}": ${error?.message || String(error)}`)
+      })
+    }
+    if (typeof registration === 'function') {
+      projCtx.effect(() => () => {
+        try { registration() } catch { /* ignore late disposal */ }
+      }, 'mission session projection')
+    }
   })
 
   // This plugin ships its own custom configuration UI row in client.js.

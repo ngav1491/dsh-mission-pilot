@@ -1,23 +1,37 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createRequire } from 'node:module'
-import { pathToFileURL } from 'node:url'
+import * as models from '../models.js'
 import {
   Config,
+  DEFAULT_AUTO_ENABLE_TEAMS,
+  DEFAULT_DISPOSE_GRACE_MS,
+  DEFAULT_STATE_TTL_DAYS,
+  DEFAULT_VALIDATOR_TIMEOUT_MS,
   DEFAULT_WORKERS,
+  DEFAULT_WORKER_TIMEOUT_MS,
   assertChildRouteAllowed,
+  currentSessionRoute,
   ensureMissionRoutes,
   inspectConfig,
   normalizeConfig,
   validateLiveConfig,
   validateLiveRoute,
 } from '../models.js'
+import { importHostModule } from '../schema.js'
 
 const root = { provider: 'p', model: 'root' }
 const worker = { provider: 'p', model: 'worker' }
 const validator = { provider: 'q', model: 'judge' }
 const config = { worker, validator }
 const agent = { options: {}, session: { requestHeader: () => ({ config: root }) } }
+
+const DEFAULT_EXTRAS = {
+  workerTimeoutMs: DEFAULT_WORKER_TIMEOUT_MS,
+  validatorTimeoutMs: DEFAULT_VALIDATOR_TIMEOUT_MS,
+  disposeGraceMs: DEFAULT_DISPOSE_GRACE_MS,
+  autoEnableTeams: DEFAULT_AUTO_ENABLE_TEAMS,
+  stateTtlDays: DEFAULT_STATE_TTL_DAYS,
+}
 
 function context(policy = [worker, validator], resolve = async route => route, target = agent) {
   const lookups = []
@@ -39,18 +53,32 @@ function context(policy = [worker, validator], resolve = async route => route, t
   return { lookups, services, get: key => services[key] }
 }
 
-test('actual DSH schema exposes editable volatile role objects with safe defaults and inheritance', () => {
+test('deprecated isRouteInSessionPolicy dead code has been removed', () => {
+  assert.equal('isRouteInSessionPolicy' in models, false)
+})
+
+test('actual DSH schema exposes editable volatile fields with safe defaults and inheritance', () => {
   const value = Config({})
   for (const key of ['lead', 'worker', 'validator']) {
     assert.equal(Config.dict[key].meta.volatile, true)
     assert.deepEqual(Object.keys(Config.dict[key].dict), ['provider', 'model', 'reasoningEffort'])
     assert.deepEqual(value[key].get(), {})
   }
-  assert.equal(Config.dict.maxWorkers.meta.volatile, true)
+  for (const key of ['maxWorkers', 'workerTimeoutMs', 'validatorTimeoutMs', 'disposeGraceMs', 'autoEnableTeams', 'stateTtlDays']) {
+    assert.equal(Config.dict[key].meta.volatile, true)
+  }
   assert.equal(DEFAULT_WORKERS, 2)
-  assert.deepEqual(inspectConfig(value), { lead: {}, worker: {}, validator: {}, maxWorkers: 2 })
-  assert.deepEqual(normalizeConfig(value), { lead: undefined, worker: undefined, validator: undefined, maxWorkers: 2 })
-  assert.deepEqual(normalizeConfig(Config(config)), { lead: undefined, worker, validator, maxWorkers: 2 })
+  assert.equal(DEFAULT_WORKER_TIMEOUT_MS, 1_200_000)
+  assert.equal(DEFAULT_VALIDATOR_TIMEOUT_MS, 600_000)
+  assert.equal(DEFAULT_DISPOSE_GRACE_MS, 15_000)
+  assert.equal(DEFAULT_AUTO_ENABLE_TEAMS, true)
+  assert.equal(DEFAULT_STATE_TTL_DAYS, 14)
+  assert.match(Config.dict.maxWorkers.meta.description, /1.*maxWorkers/)
+
+  assert.deepEqual(inspectConfig(value), { lead: {}, worker: {}, validator: {}, maxWorkers: 2, ...DEFAULT_EXTRAS })
+  assert.deepEqual(normalizeConfig(value), { lead: undefined, worker: undefined, validator: undefined, maxWorkers: 2, ...DEFAULT_EXTRAS })
+  assert.deepEqual(normalizeConfig(Config(config)), { lead: undefined, worker, validator, maxWorkers: 2, ...DEFAULT_EXTRAS })
+  assert.deepEqual(normalizeConfig({}), { lead: undefined, worker: undefined, validator: undefined, maxWorkers: 2, ...DEFAULT_EXTRAS })
 })
 
 test('worker bound is a true integer range in both schema and execution', () => {
@@ -59,6 +87,93 @@ test('worker bound is a true integer range in both schema and execution', () => 
     assert.throws(() => Config({ maxWorkers: count }))
     assert.throws(() => normalizeConfig({ ...config, maxWorkers: count }), /maxWorkers/)
   }
+})
+
+test('new runtime config fields validate defaults and bounds cleanly in both schema and execution', async () => {
+  const custom = {
+    ...config,
+    workerTimeoutMs: 0,
+    validatorTimeoutMs: 60_000,
+    disposeGraceMs: 120_000,
+    autoEnableTeams: false,
+    stateTtlDays: 0,
+  }
+  const normalized = normalizeConfig(Config(custom))
+  assert.equal(normalized.workerTimeoutMs, 0)
+  assert.equal(normalized.validatorTimeoutMs, 60_000)
+  assert.equal(normalized.disposeGraceMs, 120_000)
+  assert.equal(normalized.autoEnableTeams, false)
+  assert.equal(normalized.stateTtlDays, 0)
+
+  const upper = normalizeConfig(Config({
+    workerTimeoutMs: 7_200_000,
+    validatorTimeoutMs: 7_200_000,
+    disposeGraceMs: 5_000,
+    autoEnableTeams: true,
+    stateTtlDays: 365,
+  }))
+  assert.equal(upper.workerTimeoutMs, 7_200_000)
+  assert.equal(upper.validatorTimeoutMs, 7_200_000)
+  assert.equal(upper.disposeGraceMs, 5_000)
+  assert.equal(upper.autoEnableTeams, true)
+  assert.equal(upper.stateTtlDays, 365)
+
+  for (const bad of [-1, 1, 59_999, 7_200_001, 60_000.5, '60000', NaN, Infinity]) {
+    assert.throws(() => Config({ workerTimeoutMs: bad }))
+    assert.throws(() => normalizeConfig({ workerTimeoutMs: bad }), /workerTimeoutMs/)
+    assert.throws(() => Config({ validatorTimeoutMs: bad }))
+    assert.throws(() => normalizeConfig({ validatorTimeoutMs: bad }), /validatorTimeoutMs/)
+  }
+  assert.throws(() => normalizeConfig({ workerTimeoutMs: null }), /workerTimeoutMs/)
+  assert.throws(() => normalizeConfig({ validatorTimeoutMs: null }), /validatorTimeoutMs/)
+
+  for (const bad of [0, -1, 4_999, 120_001, 5_000.5, '15000', NaN, Infinity]) {
+    assert.throws(() => Config({ disposeGraceMs: bad }))
+    assert.throws(() => normalizeConfig({ disposeGraceMs: bad }), /disposeGraceMs/)
+  }
+  assert.throws(() => normalizeConfig({ disposeGraceMs: null }), /disposeGraceMs/)
+
+  for (const bad of ['true', 1, 0, {}]) {
+    assert.throws(() => Config({ autoEnableTeams: bad }))
+    assert.throws(() => normalizeConfig({ autoEnableTeams: bad }), /autoEnableTeams/)
+  }
+  assert.throws(() => normalizeConfig({ autoEnableTeams: null }), /autoEnableTeams/)
+
+  for (const bad of [-1, 366, 1.5, '14', NaN, Infinity]) {
+    assert.throws(() => Config({ stateTtlDays: bad }))
+    assert.throws(() => normalizeConfig({ stateTtlDays: bad }), /stateTtlDays/)
+  }
+  assert.throws(() => normalizeConfig({ stateTtlDays: null }), /stateTtlDays/)
+
+  const ctx = context([])
+  const live = await validateLiveConfig(ctx, Config(custom), agent)
+  assert.equal(live.workerTimeoutMs, 0)
+  assert.equal(live.validatorTimeoutMs, 60_000)
+  assert.equal(live.disposeGraceMs, 120_000)
+  assert.equal(live.autoEnableTeams, false)
+  assert.equal(live.stateTtlDays, 0)
+})
+
+test('explicit reasoningEffort: null is treated as omitted without throwing', async () => {
+  const normalized = normalizeConfig({
+    worker: { provider: 'p', model: 'worker', reasoningEffort: null },
+    validator: { provider: 'q', model: 'judge', reasoningEffort: '' },
+  })
+  assert.deepEqual(normalized.worker, { provider: 'p', model: 'worker' })
+  assert.deepEqual(normalized.validator, { provider: 'q', model: 'judge' })
+
+  const sessionWithNullEffort = {
+    options: {},
+    model: { current: () => ({ provider: 'p', model: 'root', reasoningEffort: null }) },
+    session: { requestHeader: () => ({ config: { ...root, reasoningEffort: null } }) },
+  }
+  assert.deepEqual(currentSessionRoute(sessionWithNullEffort), root)
+
+  const ctx = context([worker], async route => ({ ...route, reasoningEffort: null }), sessionWithNullEffort)
+  assert.deepEqual(
+    await validateLiveRoute(ctx, { ...worker, reasoningEffort: null }, sessionWithNullEffort),
+    worker,
+  )
 })
 
 test('malformed exact IDs, partial routes, unknown options and effort-only overrides are rejected', () => {
@@ -82,6 +197,11 @@ test('validateLiveConfig inherits omitted worker/validator from lead or current 
   assert.deepEqual(inherited.validator, root)
   assert.deepEqual(inherited.inherited, { lead: true, worker: true, validator: true })
   assert.equal(inherited.leadNeedsSwitch, false)
+  assert.equal(inherited.workerTimeoutMs, DEFAULT_WORKER_TIMEOUT_MS)
+  assert.equal(inherited.validatorTimeoutMs, DEFAULT_VALIDATOR_TIMEOUT_MS)
+  assert.equal(inherited.disposeGraceMs, DEFAULT_DISPOSE_GRACE_MS)
+  assert.equal(inherited.autoEnableTeams, DEFAULT_AUTO_ENABLE_TEAMS)
+  assert.equal(inherited.stateTtlDays, DEFAULT_STATE_TTL_DAYS)
 })
 
 test('ensureMissionRoutes automatically selects configured Lead model on the session', async () => {
@@ -102,6 +222,32 @@ test('ensureMissionRoutes automatically selects configured Lead model on the ses
   assert.deepEqual(resolved.lead, leadRoute)
   assert.deepEqual(resolved.worker, leadRoute)
   assert.deepEqual(resolved.validator, leadRoute)
+})
+
+test('ensureMissionRoutes throws a structured error when leadNeedsSwitch is true but agent.model.select is missing', async () => {
+  const leadRoute = { provider: 'q', model: 'lead-pro', reasoningEffort: 'high' }
+  const parentWithoutSelect = {
+    options: { ...root },
+    model: { current: () => root },
+    session: { requestHeader: () => ({ config: root }) },
+  }
+  const ctx = context([], async route => route, parentWithoutSelect)
+
+  await assert.rejects(
+    ensureMissionRoutes(ctx, Config({ lead: leadRoute }), parentWithoutSelect),
+    error => {
+      assert.equal(error.code, 'MISSION_LEAD_SWITCH_UNSUPPORTED')
+      assert.deepEqual(error.targetRoute, leadRoute)
+      assert.deepEqual(error.currentRoute, root)
+      assert.match(error.message, /agent\.model\.select/)
+      return true
+    },
+  )
+
+  // When configured lead already matches current session, no switch is required.
+  const sameResolved = await ensureMissionRoutes(ctx, Config({ lead: root }), parentWithoutSelect)
+  assert.equal(sameResolved.leadNeedsSwitch, false)
+  assert.equal(sameResolved.switchedLead, false)
 })
 
 test('Mission Pilot routes validate against live LLM runtime even when frozen session allowlist differs', async () => {
@@ -140,10 +286,8 @@ test('cancellation before or during a preflight prevents success', async () => {
 
 // Integration test using the installed DSH LlmRuntime and an offline adapter in an isolated Cordis context.
 test('actual host LlmRuntime validates provider-owned efforts per exact model', async t => {
-  const r = createRequire(import.meta.url)
-  const host = name => import(pathToFileURL(r.resolve(name, process.env.DSH_INSTALL_DIR ? { paths: [process.env.DSH_INSTALL_DIR] } : undefined)))
-  const { Context } = await host('@deepseek-ai/cordis')
-  const { LlmRuntime, LlmAdapter } = await host('@deepseek-ai/dsh-llm')
+  const { Context } = await importHostModule('@deepseek-ai/cordis')
+  const { LlmRuntime, LlmAdapter } = await importHostModule('@deepseek-ai/dsh-llm')
   const llm = new LlmRuntime(new Context())
   class LocalAdapter extends LlmAdapter {
     async resolveModel(provider, id) {

@@ -39,6 +39,8 @@ function harness(overrides = {}) {
     cwd: '/lead',
     route: workerRoute,
     llmOverride: undefined,
+    onResolveRoute: undefined,
+    onStartActivation: undefined,
     ...overrides,
   }
   const ctx = {
@@ -48,6 +50,9 @@ function harness(overrides = {}) {
         getProvider: () => ({ name: 'spawn', capabilities: { agentOptions: true, depthLimit: true } }),
         startActivation: async spec => {
           calls.push(spec)
+          if (typeof state.onStartActivation === 'function') {
+            await state.onStartActivation(spec, calls.length)
+          }
           return { name: spec.name, childId: 'child', result: Promise.resolve({ output: [], stopReason: 'completed' }), dispose: async () => {} }
         },
       }
@@ -58,7 +63,12 @@ function harness(overrides = {}) {
         ...(state.allowSetEnabled ? { setEnabled: async (_agent, enabled) => { state.teams = enabled; teamToggleCalls.push(enabled) } } : {}),
       }
       if (name === 'sessionProjections') return { stateOf: () => [] }
-      if (name === 'llm') return { resolveCallConfig: async route => ({ ...route, ...state.llmOverride }) }
+      if (name === 'llm') return {
+        resolveCallConfig: async route => {
+          if (typeof state.onResolveRoute === 'function') await state.onResolveRoute(state)
+          return { ...route, ...state.llmOverride }
+        },
+      }
       return undefined
     },
   }
@@ -71,28 +81,50 @@ export function spec(f, overrides = {}) {
     mode: 'worktree',
     route: workerRoute,
     prompt: 'Do one task.',
-    name: 'mw-task-1-abcdef',
+    name: 'mw-task-1-abcdef0123',
     cwd: f.worktree,
     signal: new AbortController().signal,
     ...overrides,
   }
 }
 
-test('makeSubagentName enforces dsh-subagent 32-char lowercase rules', () => {
-  const longName = makeSubagentName('worker', 'VERY_LONG_TASK_ID_WITH_SPACES_AND_SYMBOLS_123456', 'ABC999XYZ')
+test('makeSubagentName enforces dsh-subagent 32-char lowercase rules with 10-hex nonce and validator label', () => {
+  const longName = makeSubagentName('worker', 'VERY_LONG_TASK_ID_WITH_SPACES_AND_SYMBOLS_123456', 'ABC999XYZ123456')
   assert.ok(longName.length <= 32)
+  assert.match(longName, /^mw-[a-z0-9-]{1,18}-abc999xyz1$/)
   assert.match(longName, /^[a-z][a-z0-9-]{0,31}$/)
+
   const valName = makeSubagentName('validator', 'audit', '1234AB')
-  assert.equal(valName, 'mv-1234ab')
+  assert.equal(valName, 'mv-audit-1234ab')
+
+  const longValName = makeSubagentName('validator', 'VERY_LONG_VALIDATOR_ROUND_LABEL_999', '0123456789ABCDEF')
+  assert.ok(longValName.length <= 32)
+  assert.match(longValName, /^mv-[a-z0-9-]{1,18}-0123456789$/)
+
+  const autoNonce = makeSubagentName('validator', 'round-1')
+  assert.match(autoNonce, /^mv-round-1-[0-9a-f]{10}$/)
 })
 
-test('automatically enables Agent Teams when setEnabled exists, and rejects when unavailable', async () => {
+test('automatically enables Agent Teams when setEnabled exists, respects autoEnableTeams: false, and rejects when unavailable', async () => {
   const f = fixture()
   try {
     const ok = harness({ teams: false, allowSetEnabled: true, cwd: f.main })
     await dispatchRole(ok.ctx, { agent: ok.parent }, spec(f))
     assert.deepEqual(ok.teamToggleCalls, [true])
     assert.equal(ok.calls.length, 1)
+
+    const noAuto = harness({ teams: false, allowSetEnabled: true, cwd: f.main })
+    await assert.rejects(
+      dispatchRole(noAuto.ctx, { agent: noAuto.parent }, spec(f, { autoEnableTeams: false })),
+      /autoEnableTeams=false.*Enable agent teamwork/,
+    )
+    assert.deepEqual(noAuto.teamToggleCalls, [])
+    assert.equal(noAuto.calls.length, 0)
+
+    const noAutoAlreadyOn = harness({ teams: true, allowSetEnabled: true, cwd: f.main })
+    await dispatchRole(noAutoAlreadyOn.ctx, { agent: noAutoAlreadyOn.parent }, spec(f, { autoEnableTeams: false }))
+    assert.deepEqual(noAutoAlreadyOn.teamToggleCalls, [])
+    assert.equal(noAutoAlreadyOn.calls.length, 1)
 
     const fail = harness({ teams: false, allowSetEnabled: false, cwd: f.main })
     await assert.rejects(dispatchRole(fail.ctx, { agent: fail.parent }, spec(f)), /Enable agent teamwork/)
@@ -118,34 +150,156 @@ test('refuses when the route returned by preflight changed', async () => {
   } finally { rmSync(f.base, { recursive: true, force: true }) }
 })
 
-test('worktree mode refuses Lead checkout, while readonly worker & validator run directly on Lead cwd', async () => {
+test('worktree mode refuses Lead checkout and sibling-path prefix bypass, while allowing valid subdirs', async () => {
   const f = fixture()
   try {
+    const siblingEvil = `${f.worktree}-evil`
+    mkdirSync(siblingEvil)
+    const nestedSub = join(f.worktree, 'nested')
+    mkdirSync(nestedSub)
+
     const { ctx, parent, calls } = harness({ cwd: f.main })
     await assert.rejects(dispatchRole(ctx, { agent: parent }, spec(f, { mode: 'worktree', cwd: f.main })), /checkout của Lead/)
+    await assert.rejects(
+      dispatchRole(ctx, { agent: parent }, spec(f, { mode: 'worktree', worktreeTop: f.worktree, cwd: siblingEvil })),
+      /nằm ngoài worktree đã xác thực/,
+    )
     assert.equal(calls.length, 0)
 
+    // Valid subdirectory inside verified worktree succeeds.
+    await dispatchRole(ctx, { agent: parent }, spec(f, { mode: 'worktree', worktreeTop: f.worktree, cwd: nestedSub, name: 'mw-sub-01' }))
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].cwd, nestedSub)
+
     await dispatchRole(ctx, { agent: parent }, spec(f, { mode: 'readonly', cwd: f.main, name: 'mw-ro-01' }))
-    await dispatchRole(ctx, { agent: parent }, spec(f, { role: 'validator', cwd: f.main, name: 'mv-01' }))
-    assert.equal(calls.length, 2)
-    assert.equal(calls[0].cwd, f.main)
+    await dispatchRole(ctx, { agent: parent }, spec(f, { role: 'validator', cwd: f.main, name: 'mv-audit-01' }))
+    assert.equal(calls.length, 3)
     assert.equal(calls[1].cwd, f.main)
-    assert.equal(calls[0].delivery, 'parent')
-    assert.equal(calls[1].delivery, 'parent')
+    assert.equal(calls[2].cwd, f.main)
+    assert.equal(calls[1].delivery, 'caller')
+    assert.equal(calls[2].delivery, 'caller')
   } finally { rmSync(f.base, { recursive: true, force: true }) }
 })
 
-test('starts parent-delivery child with explicit route, cwd and depth cap', async () => {
+test('defaults delivery to caller, supports parent override, and forwards outputSchema', async () => {
   const f = fixture()
   try {
     const { ctx, parent, calls } = harness({ cwd: f.main })
     const activation = await dispatchRole(ctx, { agent: parent }, spec(f))
-    assert.equal(activation.name, 'mw-task-1-abcdef')
+    assert.equal(activation.name, 'mw-task-1-abcdef0123')
     assert.equal(calls.length, 1)
-    assert.equal(calls[0].delivery, 'parent')
+    assert.equal(calls[0].delivery, 'caller')
     assert.equal(calls[0].cwd, f.worktree)
     assert.equal(calls[0].maxDepth, 1)
     assert.deepEqual(calls[0].agentOptions, workerRoute)
     assert.ok(Object.hasOwn(calls[0].agentOptions, 'reasoningEffort'))
+    assert.equal(Object.hasOwn(calls[0], 'outputSchema'), false)
+
+    const validatorSchema = {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        verdict: { type: 'string', enum: ['PASS', 'PASS_WITH_NOTES', 'RETRY'] },
+        summary: { type: 'string' },
+      },
+      required: ['verdict', 'summary'],
+    }
+    await dispatchRole(ctx, { agent: parent }, spec(f, {
+      role: 'validator',
+      cwd: f.main,
+      name: 'mv-audit-0123456789',
+      delivery: 'parent',
+      outputSchema: validatorSchema,
+    }))
+    assert.equal(calls.length, 2)
+    assert.equal(calls[1].delivery, 'parent')
+    assert.deepEqual(calls[1].outputSchema, validatorSchema)
+
+    await assert.rejects(
+      dispatchRole(ctx, { agent: parent }, spec(f, { delivery: 'invalid' })),
+      /delivery/,
+    )
+    await assert.rejects(
+      dispatchRole(ctx, { agent: parent }, spec(f, { outputSchema: ['bad'] })),
+      /outputSchema/,
+    )
+  } finally { rmSync(f.base, { recursive: true, force: true }) }
+})
+
+test('retries up to 3 attempts with fresh nonce on DUPLICATE_AGENT_NAME and does not retry unrelated errors', async () => {
+  const f = fixture()
+  try {
+    const h = harness({
+      cwd: f.main,
+      onStartActivation: async (_spec, attempt) => {
+        if (attempt < 3) {
+          const err = new Error('Agent name already in use')
+          err.code = 'DUPLICATE_AGENT_NAME'
+          throw err
+        }
+      },
+    })
+    const activation = await dispatchRole(h.ctx, { agent: h.parent }, spec(f, { name: 'mw-task-1-aaaaaaaaaa' }))
+    assert.equal(h.calls.length, 3)
+    const names = h.calls.map(c => c.name)
+    assert.equal(new Set(names).size, 3)
+    assert.equal(activation.name, names[2])
+    assert.match(names[1], /^mw-task-1-[0-9a-f]{10}$/)
+    assert.match(names[2], /^mw-task-1-[0-9a-f]{10}$/)
+
+    // Fails after 3 consecutive DUPLICATE_AGENT_NAME errors.
+    const alwaysDup = harness({
+      cwd: f.main,
+      onStartActivation: async () => {
+        const err = new Error('DUPLICATE_AGENT_NAME')
+        err.code = 'DUPLICATE_AGENT_NAME'
+        throw err
+      },
+    })
+    await assert.rejects(
+      dispatchRole(alwaysDup.ctx, { agent: alwaysDup.parent }, spec(f)),
+      err => err?.code === 'DUPLICATE_AGENT_NAME',
+    )
+    assert.equal(alwaysDup.calls.length, 3)
+
+    // Non-duplicate error is NOT retried.
+    const otherErr = harness({
+      cwd: f.main,
+      onStartActivation: async () => {
+        const err = new Error('BACKEND_DOWN')
+        err.code = 'BACKEND_DOWN'
+        throw err
+      },
+    })
+    await assert.rejects(
+      dispatchRole(otherErr.ctx, { agent: otherErr.parent }, spec(f)),
+      err => err?.code === 'BACKEND_DOWN',
+    )
+    assert.equal(otherErr.calls.length, 1)
+  } finally { rmSync(f.base, { recursive: true, force: true }) }
+})
+
+test('re-checks live parent and teams enabled right before startActivation after awaits', async () => {
+  const f = fixture()
+  try {
+    const staleParent = harness({
+      cwd: f.main,
+      onResolveRoute: state => { state.live = null },
+    })
+    await assert.rejects(
+      dispatchRole(staleParent.ctx, { agent: staleParent.parent }, spec(f)),
+      /không còn hoạt động/,
+    )
+    assert.equal(staleParent.calls.length, 0)
+
+    const teamsTurnedOff = harness({
+      cwd: f.main,
+      onResolveRoute: state => { state.teams = false },
+    })
+    await assert.rejects(
+      dispatchRole(teamsTurnedOff.ctx, { agent: teamsTurnedOff.parent }, spec(f)),
+      /Agent Teams đã bị tắt/,
+    )
+    assert.equal(teamsTurnedOff.calls.length, 0)
   } finally { rmSync(f.base, { recursive: true, force: true }) }
 })

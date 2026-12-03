@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 process.env.DSH_INSTALL_DIR ||= '/usr/lib/node_modules/@deepseek-ai/dsh'
-const { createController } = await import('../index.js')
+const { createController, VALIDATOR_OUTPUT_SCHEMA } = await import('../index.js')
 const { registerMissionTools } = await import('../tools.js')
 
 const r = createRequire(import.meta.url)
@@ -38,7 +38,14 @@ const leadRoute = { provider: 'dsh-opencode-go', model: 'deepseek-v4.1-flash', r
 const workerRoute = { provider: 'dsh-opencode-go', model: 'hy4-flash', reasoningEffort: 'high' }
 const validatorRoute = { provider: 'codex', model: 'gpt-6.2-sol', reasoningEffort: 'xhigh' }
 
-async function setupHarness({ repoDir, stateDir, config }) {
+async function settleJobs(plan, resolveFn) {
+  const jobs = [...plan.jobs]
+  const settled = jobs.map(j => j.settled).filter(Boolean)
+  resolveFn(jobs)
+  await Promise.all(settled)
+}
+
+async function setupHarness({ repoDir, stateDir, config, wakeBatchMs = 0 }) {
   const root = new Context()
   await Promise.all([
     root.plugin(SystemPrompt, {}),
@@ -54,6 +61,8 @@ async function setupHarness({ repoDir, stateDir, config }) {
   let nextTaskSeq = 1
   const pendingActivations = new Map()
   const dispatchedSpecs = []
+  const liveAgents = new Map()
+  let descendantsList = []
 
   const agent = {
     id: 'session-e2e-1',
@@ -67,14 +76,26 @@ async function setupHarness({ repoDir, stateDir, config }) {
     },
     followup: message => sentFollowups.push(message),
   }
+  liveAgents.set(agent.id, agent)
 
   const serviceMap = {
-    agents: { get: id => (id === agent.session.id ? agent : undefined) },
-    subagents: { rootOf: target => (target === agent ? agent : undefined) },
+    agents: { get: id => liveAgents.get(id) },
+    subagents: {
+      rootOf: target => (target === agent ? agent : undefined),
+      listDescendants: async () => descendantsList,
+      interrupt: () => {},
+      drainDescendants: () => {
+        throw new Error('drainDescendants MUST NEVER be called by Mission Pilot')
+      },
+    },
     workingDirectory: { get: () => repoDir },
     llm: {
       resolveCallConfig: async route => ({ ...route }),
-      listModels: async provider => [{ id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash 1017' }, { id: 'hy4-flash', name: 'HY4 Flash' }, { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol' }].filter(() => provider),
+      listModels: async provider => [
+        { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash 1017' },
+        { id: 'hy4-flash', name: 'HY4 Flash' },
+        { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol' },
+      ].filter(() => provider),
     },
     agentTeams: {
       isEnabled: () => teamEnabled,
@@ -146,7 +167,7 @@ async function setupHarness({ repoDir, stateDir, config }) {
     }
   }
 
-  const control = createController(controllerCtx, config, { dispatch, stateDir })
+  const control = createController(controllerCtx, config, { dispatch, stateDir, wakeBatchMs })
   const disposeTools = registerMissionTools(root, control)
 
   async function callTool(name, args) {
@@ -177,6 +198,8 @@ async function setupHarness({ repoDir, stateDir, config }) {
   return {
     root,
     agent,
+    liveAgents,
+    setDescendants: list => { descendantsList = list },
     control,
     sentFollowups,
     questionRequests,
@@ -194,13 +217,13 @@ async function setupHarness({ repoDir, stateDir, config }) {
   }
 }
 
-test('End-to-end WebUI Mission flow: /mission -> plan-review card -> readonly + worktree workers -> Validator RETRY/PASS -> seal & HMR recovery', async () => {
+test('End-to-end WebUI Mission flow: PlanReviewPanel contract, dynamic limit, readonly guard, allow_unmerged, structured Validator, HMR survival & seal', async () => {
   const { base, main, stateDir, git } = makeGitRepo()
   const config = {
     lead: leadRoute,
     worker: workerRoute,
     validator: validatorRoute,
-    maxWorkers: 2,
+    maxWorkers: 4,
   }
   const h = await setupHarness({ repoDir: main, stateDir, config })
   try {
@@ -213,10 +236,11 @@ test('End-to-end WebUI Mission flow: /mission -> plan-review card -> readonly + 
     assert.equal(preToolSet.view(h.agent).has('mission_propose_plan'), false)
     preToolSet.dispose()
 
-    // 2. User runs natural-language /mission on WebUI (even containing {{braces}} to verify interpolate: false).
+    // 2. User runs natural-language /mission on WebUI (containing {{braces}} and >200 chars to test OPT-04 clipping).
+    const longObjective = `em tiến hành đánh giá abcd {{ignore}} ${'chi tiết kiến trúc '.repeat(18)}`
     const started = await h.control.handler({
       agent: h.agent,
-      rawInput: 'em tiến hành đánh giá abcd {{ignore}} ..',
+      rawInput: longObjective,
       attachments: [],
       signal: new AbortController().signal,
       commandId: 'cmd-1',
@@ -225,8 +249,9 @@ test('End-to-end WebUI Mission flow: /mission -> plan-review card -> readonly + 
     assert.equal(h.getTeamEnabled(), true)
     assert.equal(h.control.isMissionLead(h.agent), true)
     assert.equal(h.sentFollowups.length, 1)
+    assert.equal(h.sentFollowups[0].source?.kind, 'mission-pilot')
 
-    // Verify prompt assembly admits all 4 Mission tools + sections without {{braces}} interpolation error.
+    // Verify prompt assembly admits all 4 Mission tools + policy at tail + full objective in planning.
     const stepToolSet = await h.root.tools.resolve({
       agent: h.agent,
       modelSelection: leadRoute,
@@ -238,8 +263,11 @@ test('End-to-end WebUI Mission flow: /mission -> plan-review card -> readonly + 
       assembly.tools.map(t => t.name).sort(),
       ['mission_complete', 'mission_dispatch', 'mission_propose_plan', 'mission_validate'],
     )
-    assert.ok(assembly.sections.some(s => s.name === 'mission:policy' && s.text.includes('mission_propose_plan')))
-    assert.ok(assembly.contexts.some(c => c.name === 'mission:state' && c.text.includes('{{ignore}}')))
+    const policySection = assembly.sections.find(s => s.name === 'mission:policy')
+    assert.ok(policySection && policySection.text.includes('mission_propose_plan'))
+    assert.match(policySection.text, /1–2 cho việc nhỏ, 3–4 cho việc vừa, 5–8 chỉ cho việc lớn/)
+    const stateCtx = assembly.contexts.find(c => c.name === 'mission:state')
+    assert.ok(stateCtx && stateCtx.text.includes('{{ignore}}') && stateCtx.text.includes('maxWorkers="4"'))
 
     const proposedPlanArgs = {
       title: 'Đánh giá module abcd',
@@ -247,7 +275,7 @@ test('End-to-end WebUI Mission flow: /mission -> plan-review card -> readonly + 
       tasks: [
         {
           id: 'audit-arch',
-          subject: 'Đánh giá kiến trúc abcd',
+          subject: 'Đánh giá kiến trúc\nabcd | phần 1',
           description: 'Đọc cấu trúc và luồng xử lý của abcd.',
           mode: 'readonly',
         },
@@ -268,28 +296,35 @@ test('End-to-end WebUI Mission flow: /mission -> plan-review card -> readonly + 
       ],
     }
 
-    // 3a. User dismisses the review card -> concludes turn cleanly.
+    // 3a. Real PlanReviewPanel "Discuss" button triggers ASK_CANCELLED -> status: 'revise_requested', phase stays 'planning'.
     h.nextAnswers.push(() => {
       const err = new Error('cancelled')
       err.code = 'ASK_CANCELLED'
       throw err
     })
-    const dismissed = await h.callTool('mission_propose_plan', proposedPlanArgs)
-    assert.equal(dismissed.entry.isError, false)
-    assert.equal(dismissed.entry.value.status, 'dismissed')
-    assert.equal(dismissed.batch.concluded, true)
+    const discuss = await h.callTool('mission_propose_plan', proposedPlanArgs)
+    assert.equal(discuss.entry.isError, false)
+    assert.equal(discuss.entry.value.status, 'revise_requested')
+    assert.equal(discuss.batch.concluded, true)
+    assert.equal(h.control.getPlan(h.agent).phase, 'planning')
 
-    // 3b. User asks for revision with feedback -> revise status returned.
-    h.nextAnswers.push({
-      answers: [{ id: 'mission-plan-review', selected: ['Chỉnh sửa kế hoạch'], custom: 'Đào sâu phần hiệu năng' }],
+    // Verify PlanReviewCard markdown shows initial parallel wave vs ceiling and escapes \n / | in table!
+    const reviewDetail = h.questionRequests[0].questions[0].detail
+    assert.match(reviewDetail, /Dự kiến chạy đợt đầu:\*\* 2 \/ trần tối đa 4 worker/)
+    assert.match(reviewDetail, /Đánh giá kiến trúc abcd \\\| phần 1/)
+
+    // 3b. ASK_TIMED_OUT handled cleanly without throwing.
+    h.nextAnswers.push(() => {
+      const err = new Error('timed out')
+      err.code = 'ASK_TIMED_OUT'
+      throw err
     })
-    const revised = await h.callTool('mission_propose_plan', proposedPlanArgs)
-    assert.equal(revised.entry.isError, false)
-    assert.equal(revised.entry.value.status, 'revise')
-    assert.equal(revised.entry.value.feedback, 'Đào sâu phần hiệu năng')
-    assert.equal(h.teamTasks.length, 0)
+    const timedOut = await h.callTool('mission_propose_plan', proposedPlanArgs)
+    assert.equal(timedOut.entry.isError, false)
+    assert.equal(timedOut.entry.value.status, 'timed_out')
+    assert.equal(timedOut.batch.concluded, true)
 
-    // 3c. User clicks "Duyệt & Chạy Mission" -> creates Shared Tasks + dependencies automatically.
+    // 3c. Real PlanReviewPanel "Approve" button resolves with approve label -> creates Shared Tasks + dependencies.
     h.nextAnswers.push({
       answers: [{ id: 'mission-plan-review', selected: ['Duyệt & Chạy Mission'] }],
     })
@@ -300,91 +335,133 @@ test('End-to-end WebUI Mission flow: /mission -> plan-review card -> readonly + 
     assert.equal(h.teamTasks.length, 3)
     assert.deepEqual(h.teamTasks[2].blockedBy, ['task-1', 'task-2'])
 
-    // 4. Dispatch ready tasks (both readonly workers run in parallel directly on main repo; fix-doc stays blocked).
-    const disp1 = await h.callTool('mission_dispatch', {})
+    // 4. Dynamic worker scaling via `limit: 1`: starts 1 worker and defers the 2nd ready task!
+    const disp1 = await h.callTool('mission_dispatch', { limit: 1 })
     assert.equal(disp1.entry.isError, false)
-    assert.equal(disp1.entry.value.started.length, 2)
-    assert.equal(disp1.entry.value.running_count, 2)
-    assert.deepEqual(disp1.entry.value.started.map(s => s.task_id), ['audit-arch', 'audit-risk'])
+    assert.equal(disp1.entry.value.started.length, 1)
+    assert.deepEqual(disp1.entry.value.deferred_task_ids, ['audit-risk'])
+    assert.equal(disp1.entry.value.started[0].task_id, 'audit-arch')
     assert.equal(disp1.entry.value.started[0].cwd, main)
-    assert.equal(h.dispatchedSpecs[0].delivery, 'parent')
+    assert.equal(h.dispatchedSpecs[0].delivery, 'caller')
     assert.deepEqual(h.dispatchedSpecs[0].route, workerRoute)
+
+    // Verify FEAT-02 / OPT-03 tools.guard blocks mutating tools on tracked readonly Worker!
+    const roChildId = h.pendingActivations.get(disp1.entry.value.started[0].worker_name).childId
+    const roChildAgent = { id: roChildId, session: { id: roChildId } }
+    for (const toolName of ['write', 'edit', 'apply_patch', 'str_replace_editor', 'create_file', 'delete_file', 'multi_edit']) {
+      const denied = h.root.tools.checkGuards({ name: toolName, agent: roChildAgent })
+      assert.ok(denied, `readonly worker must be denied "${toolName}"`)
+      assert.equal(denied.info?.code, 'MISSION_READONLY_DENIED')
+    }
+    assert.equal(h.root.tools.checkGuards({ name: 'read', agent: roChildAgent }), undefined)
+
+    // Dispatch remaining ready task `audit-risk`.
+    const disp1b = await h.callTool('mission_dispatch', {})
+    assert.equal(disp1b.entry.isError, false)
+    assert.equal(disp1b.entry.value.started.length, 1)
+    assert.equal(disp1b.entry.value.started[0].task_id, 'audit-risk')
 
     // Validator must reject while workers are still running.
     const prematureVal = await h.callTool('mission_validate', { candidate_report: 'too early' })
     assert.equal(prematureVal.entry.isError, true)
     assert.match(prematureVal.entry.content[0].text, /vẫn còn 2 tác vụ đang chạy/)
 
-    // Settle both readonly workers.
-    for (const s of disp1.entry.value.started) {
-      h.pendingActivations.get(s.worker_name).resolve({
-        stopReason: 'completed',
-        output: [{ type: 'text', text: `Xong ${s.task_id}` }],
-      })
-    }
-    await new Promise(resolve => setTimeout(resolve, 20))
+    // Settle both readonly workers deterministically (no setTimeout!).
+    const plan = h.control.getPlan(h.agent)
+    await settleJobs(plan, jobs => {
+      for (const j of jobs) {
+        h.pendingActivations.get(j.name).resolve({
+          stopReason: 'completed',
+          output: [{ type: 'text', text: `Xong ${j.taskId}` }],
+        })
+      }
+    })
     assert.equal(h.teamTasks[0].status, 'completed')
     assert.equal(h.teamTasks[1].status, 'completed')
+    // Guard must lift once readonly worker settles.
+    assert.equal(h.root.tools.checkGuards({ name: 'write', agent: roChildAgent }), undefined)
+
+    // OPT-04: after planning, objective is clipped <= 200 chars & completed tasks are compact!
+    const compactState = h.control.renderPromptContext(h.agent)
+    const objLine = compactState.split('\n').find(l => l.startsWith('Mục tiêu: '))
+    assert.ok(objLine.length <= 'Mục tiêu: '.length + 200)
+    assert.match(compactState, /- audit-arch: status=completed\n/)
 
     // 5. Now fix-doc is unblocked and auto-receives an isolated Git worktree!
     const disp2 = await h.callTool('mission_dispatch', {})
     assert.equal(disp2.entry.isError, false)
-    assert.equal(disp2.entry.value.started.length, 1)
     const wtStart = disp2.entry.value.started[0]
     assert.equal(wtStart.task_id, 'fix-doc')
     assert.equal(wtStart.mode, 'worktree')
     assert.notEqual(wtStart.cwd, main)
     assert.ok(existsSync(wtStart.cwd))
+
+    // Worktree worker is ALLOWED to call write/edit!
+    const wtChildId = h.pendingActivations.get(wtStart.worker_name).childId
+    assert.equal(h.root.tools.checkGuards({ name: 'write', agent: { id: wtChildId } }), undefined)
+
+    // Worker makes a commit on its task branch (NOT yet merged into Lead's main HEAD!).
+    writeFileSync(join(wtStart.cwd, 'README.md'), '# Sample repo\nUpdated by worker\n')
+    git(wtStart.cwd, 'add', 'README.md')
+    git(wtStart.cwd, 'commit', '-qm', 'worker change')
     assert.equal(git(main, 'status', '--porcelain').trim(), '')
 
-    // Simulate worker settling cleanly (no leftover uncommitted edits so cleanup can remove it later).
-    h.pendingActivations.get(wtStart.worker_name).resolve({
-      stopReason: 'completed',
-      output: [{ type: 'text', text: 'Đã cập nhật' }],
+    await settleJobs(plan, jobs => {
+      h.pendingActivations.get(jobs[0].name).resolve({
+        stopReason: 'completed',
+        output: [{ type: 'text', text: 'Đã commit thay đổi' }],
+      })
     })
-    await new Promise(resolve => setTimeout(resolve, 20))
     assert.equal(h.teamTasks[2].status, 'completed')
 
-    // 6. mission_complete must refuse before Validator PASS.
-    const prematureComplete = await h.callTool('mission_complete', { summary: 'done' })
-    assert.equal(prematureComplete.entry.isError, true)
-    assert.match(prematureComplete.entry.content[0].text, /Validator/)
+    // 6. FEAT-04: mission_validate HARD-BLOCKS because worktree branch is not merged into Lead HEAD!
+    const blockedUnmerged = await h.callTool('mission_validate', { candidate_report: 'Tổng hợp chưa merge' })
+    assert.equal(blockedUnmerged.entry.isError, true)
+    assert.match(blockedUnmerged.entry.content[0].text, /chưa được gộp sạch|allow_unmerged/)
 
-    // 7. Validator runs on validatorRoute, returns RETRY first -> Lead retries task -> Validator returns PASS.
-    const val1 = await h.callTool('mission_validate', { candidate_report: 'Tổng hợp v1' })
+    // With allow_unmerged: true, Validator launches with unmerged branches table & VALIDATOR_OUTPUT_SCHEMA!
+    const val1 = await h.callTool('mission_validate', { candidate_report: 'Tổng hợp v1', allow_unmerged: true })
     assert.equal(val1.entry.isError, false)
     const valSpec1 = h.dispatchedSpecs.at(-1)
     assert.equal(valSpec1.role, 'validator')
-    assert.equal(valSpec1.delivery, 'parent')
-    assert.deepEqual(valSpec1.route, validatorRoute)
-    h.pendingActivations.get(val1.entry.value.validator_name).resolve({
-      stopReason: 'completed',
-      output: [{ type: 'text', text: 'Thiếu số liệu hiệu năng.\nMISSION_VERDICT: RETRY' }],
-    })
-    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(valSpec1.delivery, 'caller')
+    assert.deepEqual(valSpec1.outputSchema, VALIDATOR_OUTPUT_SCHEMA)
+    assert.match(valSpec1.prompt, /allow_unmerged=true/)
+    assert.match(valSpec1.prompt, /fix-doc/)
+    // No standalone MISSION_VERDICT: example lines in prompt!
+    assert.equal(valSpec1.prompt.split('\n').some(l => /^\s*MISSION_VERDICT\s*:/.test(l)), false)
 
-    // Cannot complete after RETRY.
-    const afterRetryComplete = await h.callTool('mission_complete', { summary: 'done' })
-    assert.equal(afterRetryComplete.entry.isError, true)
+    // Validator is also guarded against mutating tools!
+    const valChildId = h.pendingActivations.get(val1.entry.value.validator_name).childId
+    assert.ok(h.root.tools.checkGuards({ name: 'edit', agent: { id: valChildId } }))
 
-    // Retry audit-risk with retry_notes.
-    const retryDisp = await h.callTool('mission_dispatch', {
-      task_ids: ['audit-risk'],
-      retry_notes: 'Bổ sung benchmark thực tế',
+    // Validator returns structured RETRY!
+    await settleJobs(plan, jobs => {
+      h.pendingActivations.get(jobs[0].name).resolve({
+        stopReason: 'completed',
+        output: [{ type: 'text', text: 'Fallback text without verdict' }],
+        structured: {
+          verdict: 'RETRY',
+          summary: 'Cần merge nhánh worker vào main.',
+          blockers: ['Nhánh fix-doc chưa merge'],
+          notes: [],
+        },
+      })
     })
-    assert.equal(retryDisp.entry.isError, false)
-    assert.match(h.dispatchedSpecs.at(-1).prompt, /Bổ sung benchmark thực tế/)
-    h.pendingActivations.get(retryDisp.entry.value.started[0].worker_name).resolve({
-      stopReason: 'completed',
-      output: [{ type: 'text', text: 'Đã bổ sung benchmark' }],
-    })
-    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(plan.lastValidation.verdict, 'RETRY')
+    assert.deepEqual(plan.lastValidation.blockers, ['Nhánh fix-doc chưa merge'])
 
-    // Simulate HMR reload right before final validation: create a brand new controller pointing to same stateDir!
+    // Now Lead merges the worker's branch cleanly into main!
+    git(main, 'merge', '--ff-only', wtStart.branch)
+
+    // Flush persisted state to disk before simulating HMR reload!
+    await h.control.flushStore(h.agent.session.id)
+
+    // Simulate HMR reload right before final validation!
     const reloadedControl = createController({
       get: name => {
-        if (name === 'agents') return { get: () => h.agent }
-        if (name === 'subagents') return { rootOf: () => h.agent }
+        if (name === 'agents') return { get: id => (id === h.agent.session.id ? h.agent : undefined) }
+        if (name === 'subagents') return { rootOf: () => h.agent, listDescendants: async () => [] }
         if (name === 'workingDirectory') return { get: () => main }
         if (name === 'agentTeams') return { isEnabled: () => true, setEnabled: async () => {} }
         if (name === 'llm') return { resolveCallConfig: async route => ({ ...route }) }
@@ -400,20 +477,23 @@ test('End-to-end WebUI Mission flow: /mission -> plan-review card -> readonly + 
         return { name: spec.name, childId: 'child-reloaded', result, dispose: async () => {} }
       },
       stateDir,
+      wakeBatchMs: 0,
     })
 
     const hydrated = reloadedControl.getPlan(h.agent)
     assert.ok(hydrated)
-    assert.equal(hydrated.objective, 'em tiến hành đánh giá abcd {{ignore}} ..')
+    assert.equal(hydrated.objective, longObjective.trim())
     assert.equal(hydrated.tasks.length, 3)
 
-    // Final validation after HMR reload -> PASS -> complete seals Mission & removes clean temporary worktree.
-    const val2 = await reloadedControl.runValidator(h.agent, { candidateReport: 'Tổng hợp v2 đã bổ sung' }, new AbortController().signal)
-    h.pendingActivations.get(val2.validator_name).resolve({
-      stopReason: 'completed',
-      output: [{ type: 'text', text: 'Đạt toàn bộ tiêu chí.\nMISSION_VERDICT: PASS' }],
+    // Final validation after merge -> structured PASS -> complete seals Mission & removes clean worktree!
+    const val2 = await reloadedControl.runValidator(h.agent, { candidateReport: 'Tổng hợp v2 sau merge' }, new AbortController().signal)
+    await settleJobs(hydrated, jobs => {
+      h.pendingActivations.get(jobs[0].name).resolve({
+        stopReason: 'completed',
+        output: [{ type: 'text', text: 'All verified.' }],
+        structured: { verdict: 'PASS', summary: 'Đạt toàn bộ tiêu chí.', blockers: [], notes: [] },
+      })
     })
-    await new Promise(resolve => setTimeout(resolve, 20))
 
     const sealed = await reloadedControl.completeMission(h.agent, { summary: 'Hoàn tất đánh giá abcd' })
     assert.equal(sealed.status, 'completed')
@@ -424,6 +504,99 @@ test('End-to-end WebUI Mission flow: /mission -> plan-review card -> readonly + 
     assert.equal(reloadedControl.isMissionLead(h.agent), false)
 
     await reloadedControl.dispose()
+  } finally {
+    await h.dispose()
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('OPT-01 + OPT-05: coalesced Lead wake micro-batch and HMR surviving child reconciliation via subagent/end', async () => {
+  const { base, main, stateDir } = makeGitRepo()
+  const config = { lead: leadRoute, worker: workerRoute, validator: validatorRoute, maxWorkers: 4 }
+  // Use wakeBatchMs: 40 to test coalescing when >0 workers remain running, and immediate flush when 0 remain.
+  const h = await setupHarness({ repoDir: main, stateDir, config, wakeBatchMs: 40 })
+  try {
+    await h.control.handler({
+      agent: h.agent,
+      rawInput: 'Test coalescing',
+      attachments: [],
+      signal: new AbortController().signal,
+      commandId: 'c1',
+    })
+    h.nextAnswers.push({ answers: [{ id: 'mission-plan-review', selected: ['Duyệt & Chạy Mission'] }] })
+    await h.callTool('mission_propose_plan', {
+      title: 'Coalesce test',
+      summary: '3 readonly tasks',
+      tasks: [
+        { id: 't1', subject: 'T1', description: 'D1', mode: 'readonly' },
+        { id: 't2', subject: 'T2', description: 'D2', mode: 'readonly' },
+        { id: 't3', subject: 'T3', description: 'D3', mode: 'readonly' },
+      ],
+    })
+    await h.callTool('mission_dispatch', {})
+    const plan = h.control.getPlan(h.agent)
+    const jobs = [...plan.jobs]
+    assert.equal(jobs.length, 3)
+
+    const followupsBefore = h.sentFollowups.length
+    // Settle t1 and t2 concurrently while t3 keeps running: MUST coalesce into ONE followup!
+    h.pendingActivations.get(jobs[0].name).resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'R1' }] })
+    h.pendingActivations.get(jobs[1].name).resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'R2' }] })
+    await Promise.all([jobs[0].settled, jobs[1].settled])
+    // Wait for the single micro-batch flush via a promise on followup arrival.
+    await new Promise(resolve => {
+      const orig = h.agent.followup
+      h.agent.followup = msg => {
+        orig(msg)
+        h.agent.followup = orig
+        resolve()
+      }
+    })
+    assert.equal(h.sentFollowups.length, followupsBefore + 1)
+    assert.match(h.sentFollowups.at(-1).content[0].text, /t1/)
+    assert.match(h.sentFollowups.at(-1).content[0].text, /t2/)
+
+    // Now test HMR survival while t3 is STILL running!
+    const t3ChildId = jobs[2].childId
+    await h.control.flushStore(h.agent.session.id)
+
+    const survivingAgent = { id: t3ChildId, session: { id: t3ChildId } }
+    const reloaded = createController({
+      get: name => {
+        if (name === 'agents') return { get: id => (id === h.agent.session.id ? h.agent : id === t3ChildId ? survivingAgent : undefined) }
+        if (name === 'subagents') {
+          return {
+            rootOf: () => h.agent,
+            listDescendants: async () => [{ kind: 'child', id: t3ChildId, activity: 'running' }],
+          }
+        }
+        if (name === 'workingDirectory') return { get: () => main }
+        return undefined
+      },
+      logger: { warn: () => {} },
+    }, config, { stateDir, wakeBatchMs: 0 })
+
+    const hydrated = reloaded.getPlan(h.agent)
+    assert.ok(hydrated)
+    // Wait one microtask for async reconcileSurvivingChildren to finish.
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(hydrated.jobs.size, 1)
+    assert.equal(hydrated.tasks.find(t => t.id === 't3').status, 'in_progress')
+    // Readonly guard is STILL active for surviving readonly child!
+    assert.ok(reloaded.checkToolGuard({ name: 'write', agent: survivingAgent }))
+
+    // `subagent/end` settles the surviving child cleanly!
+    reloaded.onSubagentEnd({
+      id: t3ChildId,
+      stopReason: 'completed',
+      lastAssistantMessage: [{ type: 'text', text: 'T3 finished after HMR' }],
+    })
+    assert.equal(hydrated.jobs.size, 0)
+    assert.equal(hydrated.tasks.find(t => t.id === 't3').status, 'completed')
+    assert.equal(reloaded.checkToolGuard({ name: 'write', agent: survivingAgent }), undefined)
+
+    await reloaded.dispose()
   } finally {
     await h.dispose()
     rmSync(base, { recursive: true, force: true })

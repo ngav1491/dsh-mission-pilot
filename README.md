@@ -1,43 +1,70 @@
 # Mission pilot (`@local/dsh-mission-pilot`)
 
-Interactive WebUI Mission orchestration bundle for DeepSeek Harness (DSH): **Lead → Interactive Plan Review Card → Parallel Workers (`readonly` or auto-managed Git worktrees) → Independent Validator Gate → Seal & Cleanup**.
+Interactive WebUI Mission orchestration bundle for DeepSeek Harness (DSH): **Lead → Native Plan Review Card → Dynamic Parallel Workers (`readonly` or auto-managed Git worktrees) → Independent Validator Gate → Seal & Cleanup**.
+
+For full localized guides, see [docs/DETAIL.md](docs/DETAIL.md) (English) and [docs/DETAIL.vi.md](docs/DETAIL.vi.md) (Tiếng Việt).
 
 ## How it works on DSH WebUI
 
-1. Open a root session on your project directory in DSH WebUI and run:
+1. Open a root session on your workspace directory in DSH WebUI and run:
    ```
    /mission <any objective>
    ```
-2. Mission Pilot automatically enables **Agent Teams** for the root session, switches the Lead session to the configured `lead` route (if set), and starts Lead analysis.
-3. Lead inspects the codebase/scope and calls `mission_propose_plan`, presenting a native **Plan Review Card** (`userQuestions` with `plan-review` intent) directly inside the WebUI chat.
-4. Click **`Duyệt & Chạy Mission`** on the card:
-   - Shared tasks and dependencies are automatically created on the **Agent Teams** board.
-   - Read-only/evaluation tasks (`mode: "readonly"`) run directly in the workspace without creating unnecessary Git worktrees.
+   *(Or `/mission plan <objective>` when the objective starts with a reserved subcommand name.)*
+2. Mission Pilot automatically enables **Agent Teams** (when `autoEnableTeams` is `true`), switches the Lead session to the configured `lead` route (if set), attaches a synchronized **Goal UI** bar (without overwriting any existing user Goal), and starts Lead inspection.
+3. Lead inspects the scope and calls `mission_propose_plan`, presenting DSH's native **Plan Review Card** (`PlanReviewPanel` via `userQuestions` `plan-review` intent):
+   - Click **Approve** to accept the plan, populate the **Agent Teams** Shared Tasks board, and start execution.
+   - Click **Request changes** to dismiss the card and reply with requested edits directly in the regular chat composer *(DSH's `PlanReviewPanel` has no inline feedback box on the card itself)*.
+4. Lead dispatches ready tasks via `mission_dispatch`:
+   - `maxWorkers` (`1–8`, default `2`) is an **upper ceiling** — Lead dynamically scales between `1..maxWorkers` based on task complexity and can also pass `limit` (`1..maxWorkers`) on `mission_dispatch` to cap an individual wave.
+   - Read-only tasks (`mode: "readonly"`) run directly in the workspace without Git worktrees and are enforced read-only at runtime via DSH **`ToolsService.guard`**.
    - Code-editing tasks (`mode: "worktree"`) automatically receive isolated linked Git worktrees managed outside your checkout so `git status` stays clean.
-   - Workers run in parallel up to `maxWorkers` (`1..8`) using `delivery: 'parent'` so completed results automatically wake the Lead turn on WebUI.
-5. Once all Workers finish, Lead calls `mission_validate` to run an independent **Validator** subagent on the configured `validator` route.
-   - On `MISSION_VERDICT: RETRY`, Lead dispatches targeted follow-up fixes and re-validates.
-   - On `MISSION_VERDICT: PASS`, Lead calls `mission_complete` to seal the Mission, safely remove clean/merged temporary worktrees (preserving any with unmerged changes), and deliver the final verified report.
+5. Once all Workers finish, Lead calls `mission_validate` to run an independent **Validator** on the `validator` route (also guarded read-only via `ToolsService.guard`):
+   - Validator returns structured JSON output via DSH **`outputSchema`** with verdict `PASS`, `PASS_WITH_NOTES`, or `RETRY`.
+   - `PASS` and `PASS_WITH_NOTES` allow sealing without unnecessary retry loops; `RETRY` triggers targeted follow-up fixes.
+   - Validation is capped at **3 rounds** by default; hitting the cap triggers an interactive escalation card on `mission_complete` to either **seal with warning** or **grant 1 extra validation round**.
+6. `mission_complete` seals the Mission, removes clean/merged temporary worktrees (preserving any with unmerged changes), completes the synced Goal UI item, and delivers the final verified report.
+
+## WebUI Surfaces
+
+- **Input Dock (`MissionDock`)**: live phase badge, task progress (`done/total`), running Workers vs `maxWorkers`, validation rounds (`used/max`), and quick **Pause / Resume**, **Rescue**, and **Board** triggers.
+- **Mission Board (Right Sidebar & Session Header)**: live task list (status, mode, `@worker`, branch), last Validator verdict & summary, and kept-worktree notices.
+- **Session List Indicator**: compact dot badge on left-sidebar sessions with an active or paused Mission.
+- **`/mission` Command Menu**: searchable popup for `status`, `models`, `board`, `worktrees`, `pause`, `resume`, `rescue`, and `clear` (with built-in confirmation).
 
 ## Commands
 
 | Command | Behavior |
 |---|---|
-| `/mission <objective>` | Starts a new WebUI Mission with interactive plan review, Worker orchestration, and Validator gate. |
-| `/mission` | Shows the combined status overview, task progress, and live `lead` / `worker` / `validator` routes. |
-| `/mission models` | Shows configured role routes, `maxWorkers`, and live LLM preflight diagnostics. |
-| `/mission board` | Shows the current session's Agent Teams Shared Tasks board. |
-| `/mission pause` / `resume` | Pauses or resumes dispatching new Workers/Validators. |
-| `/mission clear` | Clears the current Mission state (when no child jobs are running) and cleans up clean temporary worktrees. |
+| `/mission <objective>` | Start a new WebUI Mission |
+| `/mission plan <objective>` | Explicitly start a new Mission (when objective starts with a subcommand keyword) |
+| `/mission` / `/mission status` | Show live phase, task progress, running Workers/Validators, validation rounds, and role routes |
+| `/mission models` | Show configured role routes, runtime settings, and live LLM preflight diagnostics |
+| `/mission board` | Show the current session's Agent Teams Shared Tasks board |
+| `/mission worktrees` | Inspect managed Git worktrees, branches, and unmerged changes |
+| `/mission pause` / `resume` | Pause or resume dispatching new Workers/Validators |
+| `/mission rescue` | Recover a Mission stuck in an unconfirmed stopping or orphaned state |
+| `/mission gc --prune-kept` | Garbage-collect stale managed worktrees (`--prune-kept` also removes preserved unmerged worktrees) |
+| `/mission clear` | Clear current Mission state and remove clean temporary worktrees |
+| `/mission clear --force` | Force-clear current Mission state even when active or stopping jobs must be aborted |
 
 ## Configuration (`Plugins → Mission pilot → Configure`)
 
-Provider, model, and reasoning effort dropdowns are populated live from `remote.session.modelCatalog()`:
+Provider, model, and reasoning effort dropdowns are populated live from `remote.session.modelCatalog()` with English & Vietnamese localization:
+
 - `lead` — optional; when set, `/mission <objective>` automatically switches the root session via `agent.model.select(...)`. Leave empty to keep the active session route.
 - `worker` — optional; model & reasoning effort for Workers (inherits from `lead` if omitted).
 - `validator` — optional; model & reasoning effort for the independent Validator (inherits from `lead` if omitted).
-- `maxWorkers` — integer `1..8` (default `2`).
+- `maxWorkers` — upper concurrency ceiling (`1–8`, default `2`); Lead dynamically chooses `1..maxWorkers`.
+- **Advanced (collapsible)**:
+  - `workerTimeoutMs` — per-Worker timeout in ms (`60,000–7,200,000`, default `1,200,000`; `0` disables).
+  - `validatorTimeoutMs` — per-Validator timeout in ms (`60,000–7,200,000`, default `600,000`; `0` disables).
+  - `disposeGraceMs` — shutdown grace period in ms (`5,000–120,000`, default `15,000`).
+  - `autoEnableTeams` — auto-enable Agent Teams on start/dispatch (default `true`).
+  - `stateTtlDays` — retention days for completed Mission state files (`0–365`, default `14`; `0` disables).
 
-## Persistence across HMR reloads
+## Storage, Persistence & Requirements
 
-Mission plans, task progress, and validation results are persisted per session under `~/.dsh/storages/mission-pilot/sessions/`, surviving plugin HMR reloads when updating model configuration mid-mission.
+- **Storage (`DSH_HOME`)**: Persisted per session under `$DSH_HOME/storages/mission-pilot/sessions/` (default `~/.dsh/storages/mission-pilot/sessions/`) and managed worktrees under `$DSH_HOME/storages/mission-pilot/worktrees/`. Open Mission state survives plugin HMR reloads.
+- **Git ≥ 2.36**: Required for `mode: "worktree"` tasks (along with at least one HEAD commit). `mode: "readonly"` tasks do not require Git.
+- **Host-side `git` execution**: Managed worktree creation, inspection, and cleanup run `git` on the DSH Host process outside child subagent sandboxes.
