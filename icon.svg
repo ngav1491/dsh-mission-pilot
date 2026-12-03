@@ -1,0 +1,17 @@
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M10.5 9.5H25.5C26.6 9.5 27.5 10.4 27.5 11.5V26.5C27.5 27.6 26.6 28.5 25.5 28.5H10.5C9.4 28.5 8.5 27.6 8.5 26.5V11.5C8.5 10.4 9.4 9.5 10.5 9.5Z" fill="url(#mission-panel)" fill-opacity="0.18" stroke="url(#mission-ink)" stroke-width="1.8"/>
+  <path d="M14 7.5H22C22.8 7.5 23.5 8.2 23.5 9V11.5H12.5V9C12.5 8.2 13.2 7.5 14 7.5Z" fill="url(#mission-ink)"/>
+  <path d="M13 16H18" stroke="url(#mission-ink)" stroke-width="1.8" stroke-linecap="round"/>
+  <path d="M13 20.5H16.5" stroke="url(#mission-ink)" stroke-width="1.8" stroke-linecap="round"/>
+  <path d="M18.5 21.5L20.8 23.8L24.8 18.8" stroke="url(#mission-ink)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <defs>
+    <linearGradient id="mission-ink" x1="8.5" y1="7.5" x2="27.5" y2="28.5" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#6C8CFF"/>
+      <stop offset="1" stop-color="#3FA9B8"/>
+    </linearGradient>
+    <linearGradient id="mission-panel" x1="8.5" y1="9.5" x2="27.5" y2="28.5" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#6C8CFF"/>
+      <stop offset="1" stop-color="#3FA9B8"/>
+    </linearGradient>
+  </defs>
+</svg>

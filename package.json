@@ -1,0 +1,45 @@
+{
+  "name": "@local/dsh-mission-pilot",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "WebUI Mission orchestration for DSH: /mission with interactive plan review card, parallel Worker execution (readonly or auto Git worktrees), independent Validator gate, and per-role model routing.",
+  "engines": {
+    "dsh": "^0.2.2-rc.5"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "tools.js",
+    "state.js",
+    "dispatch.js",
+    "models.js",
+    "schema.js",
+    "worktree.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "test"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  }
+}

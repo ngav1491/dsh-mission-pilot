@@ -1,0 +1,318 @@
+// Model-facing Mission orchestration tools and prompt guidance for the Lead session.
+// Admitted exclusively to the live root Lead session while an active Mission is open;
+// Worker and Validator subagents never see or execute these tools.
+import { importHostModule } from './schema.js'
+
+const { defineTool } = await importHostModule('@deepseek-ai/dsh-tools')
+
+export const MISSION_PROPOSE_PLAN = 'mission_propose_plan'
+export const MISSION_DISPATCH = 'mission_dispatch'
+export const MISSION_VALIDATE = 'mission_validate'
+export const MISSION_COMPLETE = 'mission_complete'
+
+const MISSION_POLICY = `Chế độ DSH Mission đang hoạt động trên phiên Lead này.
+
+Quy trình điều phối bắt buộc trên WebUI:
+1. LẬP KẾ HOẠCH (phase = planning):
+   - Khảo sát nhanh phạm vi liên quan bằng các công cụ đọc (glob, grep, read). Không tự sửa file dự án trước khi kế hoạch được duyệt.
+   - Chia mục tiêu thành 1–8 task rõ ràng, độc lập:
+     * Dùng mode = "readonly" cho mọi task phân tích, đánh giá, rà soát, kiểm tra mà không sửa tệp dự án (có thể bỏ qua mode nếu không có write_scopes, hệ thống sẽ tự mặc định "readonly").
+     * Dùng mode = "worktree" cho các task cần tạo/sửa tệp mã nguồn trong Git repository, kèm write_scopes tách biệt và blocked_by (nếu có phụ thuộc thứ tự).
+   - Gọi công cụ \`mission_propose_plan\` để hiển thị Thẻ Duyệt Kế Hoạch trực tiếp trên giao diện WebUI cho người dùng bấm duyệt. Không yêu cầu người dùng gõ lệnh CLI thủ công.
+   - Nếu người dùng chọn chỉnh sửa kèm góp ý (status = "revise"), hãy cập nhật kế hoạch theo góp ý và gọi lại \`mission_propose_plan\`.
+
+2. THỰC THI DÀN WORKER (phase = executing):
+   - Ngay khi \`mission_propose_plan\` trả về approved = true, gọi \`mission_dispatch\` để khởi chạy song song các task sẵn sàng (tối đa theo maxWorkers). Hệ thống tự quản lý bảng Shared Tasks và tự tạo Git worktree cô lập cho các task mode = "worktree".
+   - Sau khi gọi \`mission_dispatch\`, nếu chỉ còn chờ các Worker đang chạy hoàn tất, hãy KẾT THÚC LƯỢT NGAY (không lặp kiểm tra trạng thái, không ngủ chờ). Khi mỗi Worker hoàn thành, hệ thống sẽ tự gửi báo cáo vào phiên Lead và đánh thức bạn ở lượt tiếp theo.
+   - Khi được đánh thức mà vẫn còn Worker khác đang chạy (runningJobs > 0):
+     * Nếu có task mới vừa mở khóa phụ thuộc (ready) và còn slot trống, gọi \`mission_dispatch\` cho task đó rồi kết thúc lượt.
+     * Nếu chưa có task mới cần chạy, hãy kết thúc lượt ngắn gọn để chờ nốt các Worker còn lại hoàn tất; TUYỆT ĐỐI KHÔNG gọi \`mission_validate\` hoặc kết luận sớm khi vẫn còn Worker đang chạy.
+   - Khi tất cả task đã hoàn thành (runningJobs = 0):
+     * Nếu có task mode = "worktree" tạo commit/thay đổi, hãy kiểm tra \`git diff\` / test và tích hợp sạch vào nhánh làm việc của Lead trước khi kiểm định.
+
+3. CỔNG KIỂM ĐỊNH ĐỘC LẬP (Validator Gate) & CHỐNG XUNG ĐỘT:
+   - Khi mọi task đã hoàn thành và runningJobs = 0, BẮT BUỘC gọi \`mission_validate\` kèm \`candidate_report\` (hoặc \`report_path\` tới tệp báo cáo đầy đủ; hệ thống tự tạo bản chụp snapshot bất biến cho Validator), rồi kết thúc lượt chờ Validator trả biên bản.
+   - Trong lúc Validator đang chạy (phase = validating / runningJobs > 0), nếu có tin nhắn đánh thức giữa chừng: TUYỆT ĐỐI KHÔNG sửa tệp báo cáo ứng viên và KHÔNG gọi \`mission_validate\` hay \`mission_dispatch\` — hãy kết thúc lượt ngay để chờ biên bản kết thúc của Validator.
+   - Khi Validator trả kết quả về:
+     * Nếu verdict là PASS hoặc PASS_WITH_NOTES: áp dụng nhanh các lưu ý nhỏ (nếu có) vào câu trả lời cuối, gọi \`mission_complete\` để đóng (seal) Mission, rồi trình bày báo cáo tổng hợp cuối cùng rõ ràng cho người dùng.
+     * Nếu verdict là RETRY và chưa chạm trần số vòng kiểm định: chỉ sửa/chạy lại đúng các phần có lỗi nghiêm trọng (blocker) rồi gọi \`mission_validate\` lại.
+     * Nếu đã chạm trần số vòng kiểm định (validationAttempts >= maxValidationRounds) mà vẫn chưa PASS: TUYỆT ĐỐI KHÔNG tự ý bỏ cổng đóng và kết thúc lượt — hãy gọi \`mission_complete\` để hệ thống bật thẻ tương tác xin người dùng chọn "Chấp nhận & Đóng Mission (kèm cảnh báo)" hoặc "Chạy thêm 1 vòng kiểm định".
+
+4. ĐỒNG BỘ THANH GOAL TRÊN UI:
+   - Thanh Goal trên DSH WebUI được Mission Pilot tự động tạo, tạm dừng/tiếp tục và đóng khi gọi \`mission_complete\`.
+   - TUYỆT ĐỐI KHÔNG tự gọi \`create_goal\` hoặc \`update_goal\` thủ công trong khi Mission đang mở.`
+
+/**
+ * Synchronously register Mission prompt guidance, live state context, and Lead orchestration tools.
+ * @param {any} toolCtx Cordis context with `tools` and `systemPrompt` available
+ * @param {ReturnType<import('./index.js').createController>} control
+ * @returns {() => void} cleanup disposer
+ */
+export function registerMissionTools(toolCtx, control) {
+  const disposePolicy = toolCtx.systemPrompt.section({
+    name: 'mission:policy',
+    order: 650,
+    interpolate: false,
+    text: context => (context?.agent && control.isMissionLead(context.agent) ? MISSION_POLICY : ''),
+  })
+
+  const disposeContext = toolCtx.systemPrompt.context({
+    name: 'mission:state',
+    order: 650,
+    interpolate: false,
+    required: true,
+    text: context => (context?.agent && control.isMissionLead(context.agent)
+      ? control.renderPromptContext(context.agent)
+      : ''),
+  })
+
+  const whenLead = ({ agent }) => control.isMissionLead(agent)
+
+  const proposePlanTool = defineTool({
+    name: MISSION_PROPOSE_PLAN,
+    description: 'Hiển thị Thẻ Duyệt Kế Hoạch Mission tương tác trên DSH WebUI để người dùng bấm duyệt, và tự động khởi tạo bảng Shared Tasks khi được duyệt.',
+    parameters: {
+      title: {
+        type: 'string',
+        required: true,
+        description: 'Tiêu đề ngắn gọn của Mission (ví dụ: "Đánh giá kiến trúc & hiệu năng module abcd").',
+      },
+      summary: {
+        type: 'string',
+        required: true,
+        description: 'Tóm tắt kết quả khảo sát nhanh hiện trạng và chiến lược chia việc.',
+      },
+      tasks: {
+        type: 'array',
+        required: true,
+        description: 'Danh sách từ 1 đến 16 gói công việc (task) của Mission.',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            id: {
+              type: 'string',
+              required: true,
+              description: 'Mã ngắn duy nhất của task (chữ thường/số/gạch ngang, ví dụ: "task-1", "audit-core").',
+            },
+            subject: {
+              type: 'string',
+              required: true,
+              description: 'Tên ngắn gọn của task (tối đa 180 ký tự).',
+            },
+            description: {
+              type: 'string',
+              required: true,
+              description: 'Mô tả chi tiết phạm vi, yêu cầu thực hiện và tiêu chí nghiệm thu kiểm chứng được.',
+            },
+            mode: {
+              type: 'string',
+              enum: ['readonly', 'worktree'],
+              description: 'Tùy chọn: "readonly" cho tác vụ chỉ đọc/phân tích/đánh giá; "worktree" cho tác vụ sửa/tạo file trong Git repository. Nếu bỏ trống, hệ thống tự mặc định "worktree" khi có write_scopes và "readonly" khi không có.',
+            },
+            write_scopes: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Danh sách đường dẫn tương đối trong workspace dự kiến sửa đổi (bỏ qua hoặc để trống nếu mode="readonly").',
+            },
+            blocked_by: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Danh sách ID các task trong kế hoạch này phải hoàn thành trước khi task này chạy.',
+            },
+          },
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          status: { type: 'string', required: true, enum: ['approved', 'revise', 'dismissed'] },
+          approved: { type: 'boolean', required: true },
+          ready_task_ids: { type: 'array', required: true, items: { type: 'string' } },
+          feedback: { type: 'string', required: true },
+          message: { type: 'string', required: true },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.message }],
+    },
+    presentCall: args => ({
+      card: 'generic',
+      title: `Kế hoạch Mission: ${args.title}`,
+      kind: 'other',
+      content: [{
+        type: 'text',
+        text: `${args.summary}\n\nSố lượng task: ${args.tasks.length} (${args.tasks.map(t => `${t.id} [${t.mode || (t.write_scopes?.length ? 'worktree' : 'readonly')}]`).join(', ')})`,
+      }],
+    }),
+    presentResult: (_args, result) => ({
+      card: 'generic',
+      title: 'Duyệt kế hoạch Mission',
+      content: result.content,
+    }),
+    async execute(args, exec) {
+      if (!exec.agent) throw new Error('mission_propose_plan yêu cầu phiên Agent hợp lệ.')
+      return control.proposePlan(exec.agent, args, exec)
+    },
+  })
+
+  const dispatchTool = defineTool({
+    name: MISSION_DISPATCH,
+    description: 'Khởi chạy song song các Worker subagent cho các task đã được duyệt (tự động dùng model Worker đã cấu hình và tự động chuẩn bị Git worktree nếu mode="worktree").',
+    parameters: {
+      task_ids: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Danh sách ID task muốn khởi chạy ngay. Bỏ trống để hệ thống tự chọn tất cả task sẵn sàng (ready) theo giới hạn maxWorkers.',
+      },
+      retry_notes: {
+        type: 'string',
+        description: 'Ghi chú bổ sung cho Worker khi chạy lại task theo yêu cầu của Validator.',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          started: {
+            type: 'array',
+            required: true,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                task_id: { type: 'string', required: true },
+                worker_name: { type: 'string', required: true },
+                mode: { type: 'string', required: true },
+                cwd: { type: 'string', required: true },
+                branch: { type: 'string', required: true },
+              },
+            },
+          },
+          deferred_task_ids: { type: 'array', required: true, items: { type: 'string' } },
+          running_count: { type: 'integer', required: true },
+          message: { type: 'string', required: true },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.message }],
+    },
+    presentCall: args => ({
+      card: 'generic',
+      title: args.task_ids?.length
+        ? `Điều phối Worker: ${args.task_ids.join(', ')}`
+        : 'Điều phối các Worker sẵn sàng',
+      kind: 'execute',
+    }),
+    async execute(args, exec) {
+      if (!exec.agent) throw new Error('mission_dispatch yêu cầu phiên Agent hợp lệ.')
+      return control.dispatchTasks(exec.agent, {
+        taskIds: args.task_ids,
+        retryNotes: args.retry_notes,
+      }, exec.signal)
+    },
+  })
+
+  const validateTool = defineTool({
+    name: MISSION_VALIDATE,
+    description: 'Khởi chạy Validator subagent độc lập (dùng model Validator đã cấu hình) sau khi toàn bộ Worker hoàn tất để kiểm định kết quả và bằng chứng. Hỗ trợ truyền trực tiếp candidate_report hoặc đường dẫn tệp report_path (hệ thống tự tạo bản chụp snapshot bất biến).',
+    parameters: {
+      candidate_report: {
+        type: 'string',
+        description: 'Bản tổng hợp kết quả từ các Worker, bằng chứng tệp/dòng lệnh, kết quả test và thay đổi đã tích hợp. Có thể bỏ trống nếu đã truyền report_path.',
+      },
+      report_path: {
+        type: 'string',
+        description: 'Tùy chọn: đường dẫn tuyệt đối tới tệp báo cáo ứng viên đầy đủ (hệ thống tự sao chép sang snapshot bất biến riêng của Mission để Validator đối chiếu mà không lo bị ghi đè).',
+      },
+      focus_areas: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Các điểm rủi ro hoặc tiêu chí nghiệm thu trọng tâm cần Validator soi kỹ.',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          validator_name: { type: 'string', required: true },
+          model: { type: 'string', required: true },
+          cwd: { type: 'string', required: true },
+          snapshot_path: { type: 'string' },
+          validation_round: { type: 'integer', required: true },
+          max_validation_rounds: { type: 'integer', required: true },
+          message: { type: 'string', required: true },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.message }],
+    },
+    presentCall: args => ({
+      card: 'generic',
+      title: args.report_path
+        ? `Khởi chạy Validator kiểm định (${args.report_path})`
+        : 'Khởi chạy Validator kiểm định độc lập',
+      kind: 'execute',
+    }),
+    async execute(args, exec) {
+      if (!exec.agent) throw new Error('mission_validate yêu cầu phiên Agent hợp lệ.')
+      return control.runValidator(exec.agent, {
+        candidateReport: args.candidate_report,
+        reportPath: args.report_path,
+        focusAreas: args.focus_areas,
+      }, exec.signal)
+    },
+  })
+
+  const completeTool = defineTool({
+    name: MISSION_COMPLETE,
+    description: 'Đóng (seal) Mission sau khi Validator đã xác nhận PASS / PASS_WITH_NOTES và dọn dẹp các Git worktree tạm. Nếu đã chạm trần số vòng kiểm định mà vẫn chưa PASS, công cụ sẽ mở thẻ tương tác để người dùng quyết định chấp nhận đóng có cảnh báo hoặc chạy thêm 1 vòng.',
+    parameters: {
+      summary: {
+        type: 'string',
+        required: true,
+        description: 'Tóm tắt kết quả hoàn thành Mission để lưu vào hồ sơ phiên.',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          status: { type: 'string', required: true, enum: ['completed', 'continue', 'paused_at_limit'] },
+          validator_verdict: { type: 'string', required: true },
+          removed_worktrees: { type: 'integer', required: true },
+          kept_worktrees: { type: 'integer', required: true },
+          message: { type: 'string', required: true },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.message }],
+    },
+    presentCall: () => ({
+      card: 'generic',
+      title: 'Nghiệm thu & Đóng Mission (Seal)',
+      kind: 'other',
+    }),
+    async execute(args, exec) {
+      if (!exec.agent) throw new Error('mission_complete yêu cầu phiên Agent hợp lệ.')
+      return control.completeMission(exec.agent, { summary: args.summary }, exec)
+    },
+  })
+
+  const disposers = [
+    disposePolicy,
+    disposeContext,
+    toolCtx.tools.register(proposePlanTool, { when: whenLead }),
+    toolCtx.tools.register(dispatchTool, { when: whenLead }),
+    toolCtx.tools.register(validateTool, { when: whenLead }),
+    toolCtx.tools.register(completeTool, { when: whenLead }),
+  ]
+
+  return () => {
+    for (const dispose of [...disposers].reverse()) {
+      try { dispose?.() } catch { /* ignore late disposal */ }
+    }
+  }
+}

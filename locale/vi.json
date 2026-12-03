@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Mission pilot",
+    "description": "Điều phối Mission tương tác trên DSH WebUI: lập kế hoạch kèm thẻ duyệt trực quan, chạy song song Worker (readonly hoặc tự tạo Git worktree), và kiểm định độc lập qua Validator theo model riêng từng vai trò.",
+    "detail": "docs/DETAIL.md"
+  }
+}

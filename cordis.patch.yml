@@ -1,0 +1,7 @@
+# Mission Pilot bundle layer. The row is ordinary: disable it here or in
+# Plugins to stop /mission and its configuration form without touching the
+# rest of the profile.
+- insert:
+    - id: local-dsh-mission-pilot
+      name: '@local/dsh-mission-pilot'
+      config: {}
