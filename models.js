@@ -18,6 +18,9 @@ const CONFIG_FIELDS = [
   'disposeGraceMs',
   'autoEnableTeams',
   'stateTtlDays',
+  'validatorMode',
+  'scrutinyValidator',
+  'userTestingValidator',
 ]
 
 export const DEFAULT_WORKERS = 2
@@ -27,6 +30,8 @@ export const DEFAULT_REVIEW_TIMEOUT_MS = 1_800_000
 export const DEFAULT_DISPOSE_GRACE_MS = 15_000
 export const DEFAULT_AUTO_ENABLE_TEAMS = true
 export const DEFAULT_STATE_TTL_DAYS = 14
+export const DEFAULT_VALIDATOR_MODE = 'dual'
+export const VALIDATOR_MODES = Object.freeze(['dual', 'single'])
 
 const MIN_TIMEOUT_MS = 60_000
 const MAX_TIMEOUT_MS = 7_200_000
@@ -71,6 +76,11 @@ export const Config = z.object({
     'Cách chia Worker: "weighted" = chia theo tỉ lệ weight (mặc định); "priority" = lấp đầy quota từng bậc theo thứ tự ưu tiên.',
   ).volatile(),
   validator: role('Validator: model cho validator kiểm định độc lập (để trống sẽ kế thừa model của Lead).'),
+  validatorMode: z.union([z.const('dual'), z.const('single')]).default(DEFAULT_VALIDATOR_MODE).description(
+    'Chế độ kiểm định: "dual" = Scrutiny (rá soát mã/diff) + User Testing (kiểm chứng hành vi), "single" = chỉ một Validator như trước. Mặc định "dual".',
+  ).volatile(),
+  scrutinyValidator: role('Scrutiny Validator (tuỳ chọn): model rà soát mã nguồn/diff. Để trống sẽ kế thừa model Validator chính.'),
+  userTestingValidator: role('User Testing Validator (tuỳ chọn): model kiểm chứng hành vi black-box. Để trống sẽ kế thừa model Validator chính.'),
   maxWorkers: z.natural().min(1).max(8).default(DEFAULT_WORKERS)
     .description('Trần số worker chạy đồng thời tối đa (1–8, mặc định 2). Lead tự quyết định số worker phù hợp từ 1 đến maxWorkers cho từng Mission.').volatile(),
   workerTimeoutMs: timeoutField(
@@ -201,6 +211,15 @@ function readPoolMode(raw) {
   return value
 }
 
+function readValidatorMode(raw) {
+  const value = unwrap(raw)
+  if (value === undefined || value === null || value === '') return DEFAULT_VALIDATOR_MODE
+  if (typeof value !== 'string' || !VALIDATOR_MODES.includes(value)) {
+    throw new Error(`validatorMode must be one of: ${VALIDATOR_MODES.join(', ')}`)
+  }
+  return value
+}
+
 /** Snapshot the live form, including unfinished routes, for read-only display. */
 export function inspectConfig(config = {}) {
   fields(config, CONFIG_FIELDS, 'Mission configuration')
@@ -209,6 +228,11 @@ export function inspectConfig(config = {}) {
     const value = unwrap(config[name])
     result[name] = readRoute(value === undefined ? {} : value, name, true)
   }
+  for (const name of ['scrutinyValidator', 'userTestingValidator']) {
+    const value = unwrap(config[name])
+    result[name] = readRoute(value === undefined || value === null ? {} : value, name, true)
+  }
+  const validatorMode = readValidatorMode(config.validatorMode)
   const workerPool = readWorkerPool(config.workerPool)
   const workerPoolMode = readPoolMode(config.workerPoolMode)
   const maxWorkers = readIntegerRange(unwrap(config.maxWorkers), DEFAULT_WORKERS, 1, 8, 'maxWorkers')
@@ -235,6 +259,7 @@ export function inspectConfig(config = {}) {
     disposeGraceMs,
     autoEnableTeams,
     stateTtlDays,
+    validatorMode,
   }
 }
 
@@ -244,6 +269,9 @@ export function normalizeConfig(config = {}) {
     lead,
     worker,
     validator,
+    scrutinyValidator,
+    userTestingValidator,
+    validatorMode,
     workerPool,
     workerPoolMode,
     maxWorkers,
@@ -258,6 +286,9 @@ export function normalizeConfig(config = {}) {
     lead: Object.keys(lead).length ? readRoute(lead, 'lead') : undefined,
     worker: Object.keys(worker).length ? readRoute(worker, 'worker') : undefined,
     validator: Object.keys(validator).length ? readRoute(validator, 'validator') : undefined,
+    scrutinyValidator: Object.keys(scrutinyValidator).length ? readRoute(scrutinyValidator, 'scrutinyValidator') : undefined,
+    userTestingValidator: Object.keys(userTestingValidator).length ? readRoute(userTestingValidator, 'userTestingValidator') : undefined,
+    validatorMode,
     workerPool,
     workerPoolMode,
     maxWorkers,
@@ -368,6 +399,9 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     lead: configuredLead,
     worker: configuredWorker,
     validator: configuredValidator,
+    scrutinyValidator: configuredScrutiny,
+    userTestingValidator: configuredUserTesting,
+    validatorMode,
     workerPool: configuredPool,
     workerPoolMode,
     maxWorkers,
@@ -393,6 +427,14 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
   }
   const lead = await resolveRole('Lead', targetLead)
   const validator = configuredValidator ? await resolveRole('Validator', configuredValidator) : { ...lead }
+  // Optional independent validator overrides. Both inherit the single Validator
+  // route by default, keeping one predictable "validator" route for reviewers.
+  const scrutinyValidator = configuredScrutiny
+    ? await resolveRole('Scrutiny Validator', configuredScrutiny)
+    : { ...validator }
+  const userTestingValidator = configuredUserTesting
+    ? await resolveRole('User Testing Validator', configuredUserTesting)
+    : { ...validator }
 
   const poolConfigured = configuredPool.length > 0
   let worker
@@ -476,10 +518,33 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
   }
 
   const leadNeedsSwitch = Boolean(configuredLead) && !sameFullRoute(sessionRoute, lead)
+  // Non-blocking independence warning: if a validator shares a primary Worker
+  // route, self-review bias is possible. The mission still runs.
+  const validatorRoutes = [
+    { kind: 'validator', route: validator },
+    { kind: 'scrutiny', route: scrutinyValidator },
+    { kind: 'user_testing', route: userTestingValidator },
+  ]
+  const validatorIndependenceWarnings = []
+  for (const entry of validatorRoutes) {
+    const collision = workerPool.find(tier => sameRoute(entry.route, tier))
+    if (collision) {
+      validatorIndependenceWarnings.push({
+        validator: entry.kind,
+        model: `${collision.provider}/${collision.model}`,
+        message: `Validator (${entry.kind}) đang dùng cùng model với Worker Pool (${collision.provider}/${collision.model}); nên chọn model khác để giảm thiên lệch tự đánh giá.`,
+      })
+    }
+  }
   return {
     lead,
     worker,
     validator,
+    scrutinyValidator,
+    userTestingValidator,
+    validatorMode,
+    validatorSameAsWorker: validatorIndependenceWarnings.length > 0,
+    validatorIndependenceWarnings,
     workerPool,
     workerPoolConfigured: poolConfigured,
     workerPoolMode,
@@ -498,6 +563,8 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
       // A configured pool supplies the Worker route, so it is not “inherited”.
       worker: poolConfigured ? false : !configuredWorker,
       validator: !configuredValidator,
+      scrutinyValidator: !configuredScrutiny,
+      userTestingValidator: !configuredUserTesting,
     },
   }
 }

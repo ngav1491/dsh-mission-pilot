@@ -249,6 +249,7 @@ async function setupHarness({
     lead: leadRoute,
     worker: workerRoute,
     validator: validatorRoute,
+    validatorMode: 'single',
     maxWorkers: 4,
     ...configOverrides,
   }
@@ -1162,7 +1163,7 @@ test('Validator timeout, HMR validator survival + stopJob interrupt, worker/vali
         return undefined
       },
       logger: { warn: () => {} },
-    }, { lead: leadRoute, worker: workerRoute, validator: validatorRoute, maxWorkers: 2 }, { stateDir: hmrStateDir, wakeBatchMs: 0 })
+    }, { lead: leadRoute, worker: workerRoute, validator: validatorRoute, validatorMode: 'single', maxWorkers: 2 }, { stateDir: hmrStateDir, wakeBatchMs: 0 })
 
     // Sub-case A: onSubagentEnd settles HMR-surviving validator cleanly with PASS!
     const cA = makeHmrControl()

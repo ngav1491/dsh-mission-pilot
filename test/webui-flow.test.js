@@ -240,6 +240,7 @@ test('End-to-end WebUI Mission flow: PlanReviewPanel contract, dynamic limit, re
     lead: leadRoute,
     worker: workerRoute,
     validator: validatorRoute,
+    validatorMode: 'single',
     maxWorkers: 4,
   }
   const h = await setupHarness({ repoDir: main, stateDir, config })
@@ -278,7 +279,7 @@ test('End-to-end WebUI Mission flow: PlanReviewPanel contract, dynamic limit, re
     stepToolSet.dispose()
     assert.deepEqual(
       assembly.tools.map(t => t.name).sort(),
-      ['mission_complete', 'mission_dispatch', 'mission_integrate', 'mission_propose_plan', 'mission_validate'],
+      ['mission_add_fix_tasks', 'mission_complete', 'mission_dispatch', 'mission_integrate', 'mission_propose_plan', 'mission_validate'],
     )
     const policySection = assembly.sections.find(s => s.name === 'mission:policy')
     assert.ok(policySection && policySection.text.includes('mission_propose_plan'))
@@ -549,7 +550,7 @@ test('Worker Pool splits a dispatch wave across priority tiers and projects each
     { provider: 'qwencode', model: 'deepseek', weight: 2 },
     { provider: 'codex', model: 'gpt-6.1-terra', weight: 2 },
   ]
-  const config = { lead: leadRoute, worker: workerRoute, validator: validatorRoute, maxWorkers: 6, workerPool: pool, workerPoolMode: 'weighted' }
+  const config = { lead: leadRoute, worker: workerRoute, validator: validatorRoute, validatorMode: 'single', maxWorkers: 6, workerPool: pool, workerPoolMode: 'weighted' }
   const h = await setupHarness({ repoDir: main, stateDir, config })
   try {
     const started = await h.control.handler({
@@ -641,7 +642,7 @@ test('Worker Pool fails over on route/model rejection but not on worktree errors
   const h = await setupHarness({
     repoDir: main,
     stateDir,
-    config: { lead: leadRoute, worker: workerRoute, validator: validatorRoute, maxWorkers: 1, workerPool: pool, workerPoolMode: 'priority' },
+    config: { lead: leadRoute, worker: workerRoute, validator: validatorRoute, validatorMode: 'single', maxWorkers: 1, workerPool: pool, workerPoolMode: 'priority' },
     beforeDispatch: spec => {
       attempts.push(spec.route.model)
       return spec.route.model === 'hy4-flash' ? new Error('model provider rejected this route') : null
@@ -693,7 +694,7 @@ test('Worker Pool fails over on route/model rejection but not on worktree errors
   const h2 = await setupHarness({
     repoDir: main2,
     stateDir: stateDir2,
-    config: { lead: leadRoute, worker: workerRoute, validator: validatorRoute, maxWorkers: 1, workerPool: pool, workerPoolMode: 'priority' },
+    config: { lead: leadRoute, worker: workerRoute, validator: validatorRoute, validatorMode: 'single', maxWorkers: 1, workerPool: pool, workerPoolMode: 'priority' },
     beforeDispatch: spec => {
       worktreeAttempts.push(spec.route.model)
       return new Error('thư mục thực thi nằm ngoài worktree đã xác thực')
@@ -728,7 +729,7 @@ test('Worker Pool fails over on route/model rejection but not on worktree errors
 
 test('OPT-01 + OPT-05: coalesced Lead wake micro-batch and HMR surviving child reconciliation via subagent/end', async () => {
   const { base, main, stateDir } = makeGitRepo()
-  const config = { lead: leadRoute, worker: workerRoute, validator: validatorRoute, maxWorkers: 4 }
+  const config = { lead: leadRoute, worker: workerRoute, validator: validatorRoute, validatorMode: 'single', maxWorkers: 4 }
   // Use wakeBatchMs: 40 to test coalescing when >0 workers remain running, and immediate flush when 0 remain.
   const h = await setupHarness({ repoDir: main, stateDir, config, wakeBatchMs: 40 })
   try {
@@ -821,7 +822,7 @@ test('OPT-01 + OPT-05: coalesced Lead wake micro-batch and HMR surviving child r
 
 test('Plan review hardening: bounded wait and stale inFlightReview self-heal', async t => {
   const { base, main, stateDir } = makeGitRepo()
-  const config = { lead: leadRoute, worker: workerRoute, validator: validatorRoute, maxWorkers: 2, reviewTimeoutMs: 60_000 }
+  const config = { lead: leadRoute, worker: workerRoute, validator: validatorRoute, validatorMode: 'single', maxWorkers: 2, reviewTimeoutMs: 60_000 }
   const h = await setupHarness({ repoDir: main, stateDir, config })
   const planArgs = {
     title: 'Bounded review',
@@ -891,7 +892,7 @@ test('Plan review hardening: bounded wait and stale inFlightReview self-heal', a
 
 test('Plan approval hardening: durable approval despite board failure and actionable route preflight', async () => {
   const { base, main, stateDir } = makeGitRepo()
-  const config = { lead: leadRoute, worker: workerRoute, validator: validatorRoute, maxWorkers: 2 }
+  const config = { lead: leadRoute, worker: workerRoute, validator: validatorRoute, validatorMode: 'single', maxWorkers: 2 }
   const h = await setupHarness({ repoDir: main, stateDir, config })
   const planArgs = {
     title: 'Durable approval',

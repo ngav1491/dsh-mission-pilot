@@ -1,0 +1,403 @@
+// Externalized Mission directory (P1-3): plan.md, validation-contract.md,
+// tasks.json, knowledge.md and reports/.
+//
+// Workers and Validators read these files instead of receiving every detail
+// inline, and the Lead/Scrutiny pair appends durable knowledge across waves.
+// Writes are atomic, directories are 0o700 and files 0o600.
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { dirname, join } from 'node:path'
+import { sanitizeFileKey } from './state.js'
+import { sortedMilestones, milestoneProgress, assertionSummary } from './contract.js'
+
+export const MISSION_DIR_NAME = 'mission'
+export const MAX_KNOWLEDGE_BYTES = 64 * 1024
+export const ARTIFACT_FILES = Object.freeze({
+  plan: 'plan.md',
+  contract: 'validation-contract.md',
+  tasks: 'tasks.json',
+  knowledge: 'knowledge.md',
+  reports: 'reports',
+})
+
+const DIR_MODE = 0o700
+const FILE_MODE = 0o600
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function cell(value) {
+  return String(value ?? '').replace(/\r?\n/gu, ' ').replaceAll('|', '\\|').trim()
+}
+
+function formatTime(value) {
+  if (typeof value === 'string' && value) return value
+  if (typeof value === 'number' && Number.isFinite(value)) return new Date(value).toISOString()
+  return '—'
+}
+
+/** Canonical mission artifact directory for one session. */
+export function missionArtifactDir(stateDir, sessionId) {
+  if (typeof stateDir !== 'string' || !stateDir.trim() || typeof sessionId !== 'string' || !sessionId) return null
+  return join(stateDir, 'sessions', sanitizeFileKey(sessionId), MISSION_DIR_NAME)
+}
+
+function atomicWriteSync(filePath, content) {
+  mkdirSync(dirname(filePath), { recursive: true, mode: DIR_MODE })
+  const temp = `${filePath}.${randomBytes(6).toString('hex')}.tmp`
+  try {
+    writeFileSync(temp, content, { encoding: 'utf8', mode: FILE_MODE, flag: 'wx' })
+    renameSync(temp, filePath)
+    chmodSync(filePath, FILE_MODE)
+  } catch (error) {
+    try { rmSync(temp, { force: true }) } catch { /* best-effort temp cleanup */ }
+    throw error
+  }
+}
+
+export function renderPlanMarkdown(plan) {
+  const title = String(plan?.title || plan?.objective || 'Mission')
+  const lines = [
+    `# Kế hoạch Mission: ${title}`,
+    '',
+    `- **Mission ID:** \`${plan?.id ?? '—'}\``,
+    `- **Phase:** \`${plan?.phase ?? '—'}\``,
+    `- **Approved:** ${plan?.approved ? 'yes' : 'no'}`,
+    `- **Approved at:** ${formatTime(plan?.approvedAt)}`,
+    `- **Plan version:** ${plan?.planVersion ?? 0}`,
+    `- **Plan hash:** ${plan?.planHash ? `\`${plan.planHash}\`` : '—'}`,
+    '',
+    '## Objective',
+    '',
+    String(plan?.objective ?? ''),
+    '',
+  ]
+  if (plan?.summary) lines.push('## Survey & strategy', '', String(plan.summary), '')
+  const milestones = sortedMilestones(plan)
+  const tasks = Array.isArray(plan?.tasks) ? plan.tasks : []
+  if (milestones.length > 0) {
+    lines.push('## Milestones', '', '| ID | Title | Order | Status | Tasks done |', '|---|---|---|---|---|')
+    const progress = milestoneProgress(plan)
+    for (const milestone of milestones) {
+      const entry = progress.find(item => item.id === milestone.id) ?? { completed: 0, total: 0 }
+      lines.push(`| \`${cell(milestone.id)}\` | ${cell(milestone.title)} | ${milestone.order ?? 0} | ${cell(milestone.status)} | ${entry.completed}/${entry.total} |`)
+    }
+    lines.push('')
+  }
+  lines.push('## Tasks', '', '| ID | Milestone | Subject | Mode | Depends on | Write scopes | Assertions |', '|---|---|---|---|---|---|---|')
+  for (const task of tasks) {
+    const deps = Array.isArray(task.blockedBy) && task.blockedBy.length ? task.blockedBy.map(dep => `\`${cell(dep)}\``).join(', ') : '—'
+    const scopes = Array.isArray(task.writeScopes) && task.writeScopes.length ? task.writeScopes.map(scope => `\`${cell(scope)}\``).join(', ') : '—'
+    const assertions = Array.isArray(task.assertionIds) && task.assertionIds.length ? task.assertionIds.map(id => `\`${cell(id)}\``).join(', ') : '—'
+    lines.push(`| \`${cell(task.id)}\` | \`${cell(task.milestoneId ?? 'M1')}\` | ${cell(task.subject)} | ${cell(task.mode)} | ${deps} | ${scopes} | ${assertions} |`)
+  }
+  lines.push('', '## Task details')
+  for (const task of tasks) {
+    lines.push('', `### \`${cell(task.id)}\` — ${cell(task.subject)}`, '', String(task.description ?? ''))
+    if (Array.isArray(task.fixForAssertions) && task.fixForAssertions.length > 0) {
+      lines.push('', `_Fix task for assertions: ${task.fixForAssertions.map(id => `\`${cell(id)}\``).join(', ')}_`)
+    }
+  }
+  return `${lines.join('\n').trim()}\n`
+}
+
+export function renderValidationContractMarkdown(plan) {
+  const assertions = Array.isArray(plan?.validationContract) ? plan.validationContract : []
+  const summary = assertionSummary(plan)
+  const lines = [
+    '# Validation Contract',
+    '',
+    `- **Mission ID:** \`${plan?.id ?? '—'}\``,
+    `- **Plan hash:** ${plan?.planHash ? `\`${plan.planHash}\`` : '—'}`,
+    `- **Updated:** ${formatTime(Date.now())}`,
+    '',
+  ]
+  if (assertions.length === 0) {
+    lines.push('_Mission này không khai báo assertion nào; Validator chỉ xác nhận tiêu chí task._', '')
+    return `${lines.join('\n').trim()}\n`
+  }
+  lines.push('| ID | Milestone | Verifier | Required | Status |', '|---|---|---|---|---|')
+  for (const assertion of assertions) {
+    const entry = summary.find(item => item.id === assertion.id) ?? {}
+    lines.push(`| \`${cell(assertion.id)}\` | \`${cell(assertion.milestoneId)}\` | ${cell(assertion.verifier)} | ${assertion.required !== false ? 'yes' : 'no'} | ${cell(entry.status ?? 'pending')} |`)
+  }
+  lines.push('')
+  for (const assertion of assertions) {
+    const entry = summary.find(item => item.id === assertion.id) ?? {}
+    lines.push(`## \`${cell(assertion.id)}\``, '', String(assertion.description ?? ''))
+    if (assertion.verifyHint) lines.push('', `**Verify hint:** ${assertion.verifyHint}`)
+    lines.push('', `- **Milestone:** \`${cell(assertion.milestoneId)}\``, `- **Verifier:** \`${cell(assertion.verifier)}\``)
+    lines.push(`- **Status:** \`${cell(entry.status ?? 'pending')}\``)
+    if (entry.evidence) lines.push('- **Latest evidence:**', '', `> ${String(entry.evidence).replace(/\r?\n/gu, '\n> ')}`)
+    lines.push('')
+  }
+  return `${lines.join('\n').trim()}\n`
+}
+
+export function renderTasksJson(plan) {
+  const payload = {
+    version: 1,
+    missionId: plan?.id ?? null,
+    updatedAt: new Date().toISOString(),
+    phase: plan?.phase ?? null,
+    approved: Boolean(plan?.approved),
+    planHash: plan?.planHash ?? null,
+    validatedHeadSha: plan?.validatedHeadSha ?? null,
+    milestones: sortedMilestones(plan).map(milestone => ({
+      id: milestone.id,
+      title: milestone.title,
+      order: milestone.order ?? 0,
+      status: milestone.status ?? 'pending',
+    })),
+    tasks: (Array.isArray(plan?.tasks) ? plan.tasks : []).map(task => ({
+      id: task.id,
+      subject: task.subject,
+      status: task.status,
+      mode: task.mode,
+      milestoneId: task.milestoneId ?? 'M1',
+      assertionIds: Array.isArray(task.assertionIds) ? task.assertionIds : [],
+      origin: task.origin ?? 'plan',
+      fixForAssertions: Array.isArray(task.fixForAssertions) ? task.fixForAssertions : [],
+      blockedBy: Array.isArray(task.blockedBy) ? task.blockedBy : [],
+      writeScopes: Array.isArray(task.writeScopes) ? task.writeScopes : [],
+      workerName: task.workerName ?? null,
+      branch: task.branch ?? null,
+      attempts: task.attempts ?? 0,
+      commit: task.gitSummary?.head ?? null,
+      integrationStatus: task.integrationStatus ?? null,
+      integratedHead: task.integratedHead ?? null,
+      conflictFiles: Array.isArray(task.conflictFiles) ? task.conflictFiles : [],
+      changedFiles: Array.isArray(task.changedFiles) ? task.changedFiles : [],
+      lastSummary: task.lastSummary ?? null,
+    })),
+    integration: plan?.integration
+      ? {
+        branch: plan.integration.branch ?? null,
+        headSha: plan.integration.headSha ?? null,
+        worktreePath: plan.integration.worktreePath ?? null,
+        baseHead: plan.integration.baseHead ?? null,
+        conflicts: Object.keys(plan.integration.conflicts ?? {}),
+      }
+      : null,
+    validation: {
+      roundsUsed: plan?.roundsUsed ?? 0,
+      attemptsRun: plan?.attemptsRun ?? 0,
+      maxValidationRounds: plan?.maxValidationRounds ?? 3,
+      lastVerdict: plan?.lastValidation?.verdict ?? null,
+      milestoneValidations: isPlainObject(plan?.milestoneValidations) ? plan.milestoneValidations : {},
+    },
+    knowledgeFile: ARTIFACT_FILES.knowledge,
+  }
+  return `${JSON.stringify(payload, null, 2)}\n`
+}
+
+function knowledgeHeader() {
+  return [
+    '# Mission Knowledge',
+    '',
+    'Shared architectural notes, pitfalls, conventions and verification tips. Newest entries appear last.',
+    '',
+  ].join('\n')
+}
+
+export function renderKnowledgeMarkdown(entries = []) {
+  const sections = entries
+    .map(entry => String(entry ?? '').trim())
+    .filter(Boolean)
+  return `${knowledgeHeader()}${sections.map(section => `${section}\n`).join('\n')}`.trimEnd() + '\n'
+}
+
+/**
+ * Append notes to knowledge.md and trim the oldest sections until the file fits
+ * the 64 KB cap. Never leaves a partially-written file.
+ */
+export function appendKnowledgeEntries(existing, notes, { source = 'lead', at = Date.now() } = {}) {
+  const list = (Array.isArray(notes) ? notes : [notes])
+    .map(note => String(note ?? '').trim())
+    .filter(Boolean)
+  if (list.length === 0) return existing
+  const body = existing && existing.trim() ? existing.trimEnd() : knowledgeHeader().trimEnd()
+  const stamp = new Date(at).toISOString()
+  const section = [
+    `## ${stamp} — ${source}`,
+    '',
+    ...list.map(note => `- ${note.replace(/\r?\n/gu, '\n  ')}`),
+  ].join('\n')
+  let sections = `${body}\n\n${section}\n`
+  // Parse top-level sections, keep the header and drop oldest until under cap.
+  const splitSections = text => {
+    const parts = text.split(/\n(?=## )/u)
+    return { header: parts.shift() ?? knowledgeHeader(), sections: parts }
+  }
+  let parsed = splitSections(sections)
+  while (Buffer.byteLength(sections, 'utf8') > MAX_KNOWLEDGE_BYTES && parsed.sections.length > 1) {
+    parsed.sections.shift()
+    sections = `${parsed.header}\n\n${parsed.sections.join('\n').replace(/\s+$/u, '')}\n`
+    parsed = splitSections(sections)
+  }
+  if (Buffer.byteLength(sections, 'utf8') > MAX_KNOWLEDGE_BYTES && parsed.sections.length === 1) {
+    const single = parsed.sections[0]
+    const slice = Buffer.from(single, 'utf8').subarray(0, MAX_KNOWLEDGE_BYTES - 256).toString('utf8')
+    sections = `${parsed.header}\n\n${slice.trimEnd()}\n`
+  }
+  return sections
+}
+
+export function readKnowledgeFile(dir) {
+  if (!dir) return ''
+  try {
+    return readFileSync(join(dir, ARTIFACT_FILES.knowledge), 'utf8')
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Create the artifact manager for one live session. All methods are best-effort:
+ * artifact I/O must never break Mission orchestration.
+ */
+export function createMissionArtifacts({ stateDir, sessionId, now = Date.now, logger = null } = {}) {
+  const dir = missionArtifactDir(stateDir, sessionId)
+  const reportsDir = dir ? join(dir, ARTIFACT_FILES.reports) : null
+
+  const warn = (message, error) => {
+    try { logger?.warn?.(`Mission artifacts: ${message}${error ? `: ${error?.message || String(error)}` : ''}`) } catch { /* ignore logger */ }
+  }
+
+  const ensureDirs = () => {
+    if (!dir) return false
+    mkdirSync(dir, { recursive: true, mode: DIR_MODE })
+    mkdirSync(reportsDir, { recursive: true, mode: DIR_MODE })
+    return true
+  }
+
+  const write = (name, content) => {
+    if (!dir) return false
+    try {
+      atomicWriteSync(join(dir, name), content)
+      return true
+    } catch (error) {
+      warn(`không ghi được ${name}`, error)
+      return false
+    }
+  }
+
+  return {
+    dir,
+    reportsDir,
+    sessionId,
+    exists: () => Boolean(dir && existsSync(dir)),
+    ensure() {
+      try {
+        if (!ensureDirs()) return false
+        const knowledgePath = join(dir, ARTIFACT_FILES.knowledge)
+        if (!existsSync(knowledgePath)) atomicWriteSync(knowledgePath, knowledgeHeader())
+        return true
+      } catch (error) {
+        warn('không tạo được thư mục mission', error)
+        return false
+      }
+    },
+    syncPlan(plan) {
+      try {
+        if (!ensureDirs()) return false
+        write(ARTIFACT_FILES.plan, renderPlanMarkdown(plan))
+        write(ARTIFACT_FILES.contract, renderValidationContractMarkdown(plan))
+        write(ARTIFACT_FILES.tasks, renderTasksJson(plan))
+        return true
+      } catch (error) {
+        warn('không đồng bộ plan/tasks', error)
+        return false
+      }
+    },
+    syncValidation(plan) {
+      try {
+        if (!ensureDirs()) return false
+        write(ARTIFACT_FILES.contract, renderValidationContractMarkdown(plan))
+        write(ARTIFACT_FILES.tasks, renderTasksJson(plan))
+        return true
+      } catch (error) {
+        warn('không đồng bộ validation contract', error)
+        return false
+      }
+    },
+    appendKnowledge(notes, meta = {}) {
+      try {
+        if (!ensureDirs()) return false
+        const current = readKnowledgeFile(dir)
+        const next = appendKnowledgeEntries(current || knowledgeHeader(), notes, { at: now(), ...meta })
+        atomicWriteSync(join(dir, ARTIFACT_FILES.knowledge), next)
+        return true
+      } catch (error) {
+        warn('không ghi được knowledge.md', error)
+        return false
+      }
+    },
+    read(name) {
+      if (!dir) return null
+      try {
+        return readFileSync(join(dir, name), 'utf8')
+      } catch {
+        return null
+      }
+    },
+    /** Mirror an immutable report snapshot into the mission reports/ directory. */
+    mirrorReport({ kind = 'candidate', runId = null, sourcePath = null, content = null } = {}) {
+      try {
+        if (!ensureDirs()) return null
+        const safeRun = String(runId ?? now()).replace(/[^a-zA-Z0-9._-]/gu, '_').slice(0, 80)
+        const target = join(reportsDir, `${String(kind).replace(/[^a-zA-Z0-9_-]/gu, '_')}-${safeRun}.md`)
+        if (existsSync(target)) return target
+        if (typeof content === 'string') {
+          writeFileSync(target, content, { encoding: 'utf8', mode: FILE_MODE, flag: 'wx' })
+        } else if (sourcePath && existsSync(sourcePath)) {
+          copyFileSync(sourcePath, target)
+          chmodSync(target, FILE_MODE)
+        } else {
+          return null
+        }
+        return target
+      } catch (error) {
+        warn('không sao chép được report', error)
+        return null
+      }
+    },
+    size(name) {
+      if (!dir) return 0
+      try { return statSync(join(dir, name)).size } catch { return 0 }
+    },
+    remove() {
+      if (!dir) return false
+      try {
+        rmSync(dir, { recursive: true, force: true })
+        return true
+      } catch (error) {
+        warn('không xoá được thư mục mission', error)
+        return false
+      }
+    },
+  }
+}
+
+/** Remove the mission artifact directory for a session (used by clear/TTL GC). */
+export function removeMissionArtifacts(stateDir, sessionId) {
+  const dir = missionArtifactDir(stateDir, sessionId)
+  if (!dir) return false
+  try {
+    rmSync(dir, { recursive: true, force: true })
+    return true
+  } catch {
+    return false
+  }
+}

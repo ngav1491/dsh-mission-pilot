@@ -119,6 +119,46 @@ export async function resolveGitHead(cwd) {
 }
 
 // ---------------------------------------------------------------------------
+// User Testing checkout integrity (P1-2)
+// ---------------------------------------------------------------------------
+
+/**
+ * List tracked-file mutations in a worktree. Untracked (`??`) files are ignored:
+ * User Testing may legitimately create caches, logs or build output, but it must
+ * never modify tracked source. Fails closed when `git status` is unavailable.
+ */
+export async function inspectUserTestingMutations(worktreePath) {
+  const res = await runGit(worktreePath, ['status', '--porcelain', '-z'], { allowFailure: true })
+  if (!res.ok) {
+    return { ok: false, clean: false, trackedMutations: [], error: res.stderr || 'git status failed' }
+  }
+  const tokens = res.stdout.split('\0')
+  const trackedMutations = []
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]
+    if (!token || token.length < 4) continue
+    const status = token.slice(0, 2)
+    if (status === '??' || status === '!!') continue
+    const file = token.slice(3)
+    trackedMutations.push({ status, file })
+    if (status.includes('R') || status.includes('C')) i++ // rename/copy consumes the old path
+  }
+  return { ok: trackedMutations.length === 0, clean: trackedMutations.length === 0, trackedMutations }
+}
+
+/**
+ * Restore an integration worktree to the validated HEAD after User Testing
+ * mutated tracked files. Host-side countermeasure: User Testing itself is denied
+ * destructive Git commands by the guard.
+ */
+export async function restoreUserTestingWorktree(worktreePath, headSha = null) {
+  const target = typeof headSha === 'string' && headSha.trim() ? headSha.trim() : 'HEAD'
+  const reset = await runGit(worktreePath, ['reset', '--hard', target], { allowFailure: true })
+  const clean = await runGit(worktreePath, ['clean', '-fd'], { allowFailure: true })
+  return { ok: reset.ok && clean.ok, head: await resolveGitHead(worktreePath) }
+}
+
+// ---------------------------------------------------------------------------
 // write_scopes enforcement (P0-7)
 // ---------------------------------------------------------------------------
 

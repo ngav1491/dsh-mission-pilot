@@ -20,6 +20,7 @@ import { importHostModule } from './schema.js'
 export const SCHEMA_VERSION = 3
 export const DEFAULT_MAX_VALIDATION_ROUNDS = 3
 export const MAX_HISTORY_ENTRIES = 40
+export const MAX_VALIDATION_HISTORY = 30
 export const MAX_SNAPSHOT_BYTES = 512 * 1024
 
 export const VALID_PHASES = Object.freeze(['planning', 'executing', 'validating', 'completed'])
@@ -350,6 +351,127 @@ function normalizeTaskRoute(raw) {
   return route
 }
 
+function normalizeOptionalStringArray(value, max = 256) {
+  return Array.isArray(value)
+    ? value.filter(item => typeof item === 'string' && item.trim()).map(item => item.trim()).slice(0, max)
+    : []
+}
+
+function normalizeMilestoneEntry(raw, index) {
+  if (!isPlainObject(raw)) return null
+  const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : null
+  if (!id) return null
+  return {
+    id,
+    title: typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim().slice(0, 180) : id,
+    description: typeof raw.description === 'string' ? raw.description.slice(0, 4_000) : '',
+    order: Number.isInteger(raw.order) && raw.order >= 0 ? raw.order : index,
+    status: ['pending', 'active', 'validated', 'failed'].includes(raw.status) ? raw.status : (index === 0 ? 'active' : 'pending'),
+  }
+}
+
+function normalizeAssertionEntry(raw) {
+  if (!isPlainObject(raw)) return null
+  const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : null
+  if (!id) return null
+  return {
+    id,
+    description: typeof raw.description === 'string' ? raw.description.slice(0, 4_000) : '',
+    milestoneId: typeof raw.milestoneId === 'string' && raw.milestoneId.trim() ? raw.milestoneId.trim() : 'M1',
+    verifyHint: typeof raw.verifyHint === 'string' ? raw.verifyHint.slice(0, 2_000) : '',
+    required: raw.required !== false,
+    verifier: ['scrutiny', 'user_testing', 'both'].includes(raw.verifier) ? raw.verifier : 'both',
+  }
+}
+
+function normalizeAssertionResultEntry(raw) {
+  if (!isPlainObject(raw)) return null
+  if (typeof raw.id !== 'string' || !raw.id.trim()) return null
+  if (!['pass', 'fail', 'blocked'].includes(raw.status)) return null
+  if (typeof raw.evidence !== 'string' || !raw.evidence.trim()) return null
+  return { id: raw.id.trim(), status: raw.status, evidence: raw.evidence.slice(0, 4_000) }
+}
+
+function normalizeMilestoneValidationRecord(raw) {
+  if (!isPlainObject(raw)) return null
+  const kind = value => (isPlainObject(value)
+    ? {
+      verdict: typeof value.verdict === 'string' ? value.verdict : null,
+      passed: Boolean(value.passed),
+      skipped: Boolean(value.skipped),
+      summary: typeof value.summary === 'string' ? value.summary.slice(0, 4_000) : '',
+      assertionResults: Array.isArray(value.assertionResults)
+        ? value.assertionResults.map(normalizeAssertionResultEntry).filter(Boolean)
+        : [],
+      at: Number.isFinite(value.at) ? value.at : null,
+      headSha: typeof value.headSha === 'string' ? value.headSha : null,
+      planHash: typeof value.planHash === 'string' ? value.planHash : null,
+      ...(typeof value.error === 'string' ? { error: value.error.slice(0, 2_000) } : {}),
+    }
+    : null)
+  return {
+    status: ['pending', 'validated', 'failed'].includes(raw.status) ? raw.status : 'pending',
+    validatedAt: Number.isFinite(raw.validatedAt) ? raw.validatedAt : null,
+    validatedHeadSha: typeof raw.validatedHeadSha === 'string' ? raw.validatedHeadSha : null,
+    validatedPlanHash: typeof raw.validatedPlanHash === 'string' ? raw.validatedPlanHash : null,
+    updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt : null,
+    assertionResults: Array.isArray(raw.assertionResults)
+      ? raw.assertionResults.map(normalizeAssertionResultEntry).filter(Boolean)
+      : [],
+    scrutiny: kind(raw.scrutiny),
+    user_testing: kind(raw.user_testing),
+    ...(kind(raw.single) ? { single: kind(raw.single) } : {}),
+  }
+}
+
+function normalizeValidationContractState(raw) {
+  if (!isPlainObject(raw)) return {}
+  return Object.fromEntries(
+    Object.entries(raw)
+      .map(([id, record]) => {
+        const normalized = normalizeMilestoneValidationRecord(record)
+        return normalized ? [id, normalized] : null
+      })
+      .filter(Boolean),
+  )
+}
+
+function normalizeValidationHistoryEntry(raw) {
+  if (!isPlainObject(raw)) return null
+  return {
+    kind: typeof raw.kind === 'string' ? raw.kind : null,
+    verdict: typeof raw.verdict === 'string' ? raw.verdict : null,
+    milestoneId: typeof raw.milestoneId === 'string' ? raw.milestoneId : null,
+    round: Number.isInteger(raw.round) ? raw.round : null,
+    attempt: Number.isInteger(raw.attempt) ? raw.attempt : null,
+    headSha: typeof raw.headSha === 'string' ? raw.headSha : null,
+    planHash: typeof raw.planHash === 'string' ? raw.planHash : null,
+    stopReason: typeof raw.stopReason === 'string' ? raw.stopReason : null,
+    summary: typeof raw.summary === 'string' ? raw.summary.slice(0, 2_000) : '',
+    assertionResults: Array.isArray(raw.assertionResults)
+      ? raw.assertionResults.map(normalizeAssertionResultEntry).filter(Boolean)
+      : [],
+    at: Number.isFinite(raw.at) ? raw.at : null,
+  }
+}
+
+function normalizeValidatorSideState(raw) {
+  if (!isPlainObject(raw)) return null
+  return {
+    verdict: typeof raw.verdict === 'string' ? raw.verdict : null,
+    milestoneId: typeof raw.milestoneId === 'string' ? raw.milestoneId : null,
+    summary: typeof raw.summary === 'string' ? raw.summary.slice(0, 2_000) : '',
+    round: Number.isInteger(raw.round) ? raw.round : null,
+    attempt: Number.isInteger(raw.attempt) ? raw.attempt : null,
+    headSha: typeof raw.headSha === 'string' ? raw.headSha : null,
+    planHash: typeof raw.planHash === 'string' ? raw.planHash : null,
+    assertionResults: Array.isArray(raw.assertionResults)
+      ? raw.assertionResults.map(normalizeAssertionResultEntry).filter(Boolean)
+      : [],
+    at: Number.isFinite(raw.at) ? raw.at : null,
+  }
+}
+
 function normalizeKeptWorktreeEntry(entry, now) {
   if (!isPlainObject(entry)) return null
   const worktreePath = String(entry.worktreePath ?? entry.cwd ?? '').trim()
@@ -435,6 +557,10 @@ export function validateSnapshotTasks(rawTasks) {
       writeScopes: Array.isArray(task.writeScopes)
         ? task.writeScopes.filter(s => typeof s === 'string')
         : [],
+      milestoneId: typeof task.milestoneId === 'string' && task.milestoneId.trim() ? task.milestoneId.trim() : 'M1',
+      assertionIds: normalizeOptionalStringArray(task.assertionIds),
+      origin: task.origin === 'fix' ? 'fix' : 'plan',
+      fixForAssertions: normalizeOptionalStringArray(task.fixForAssertions),
       route: normalizeTaskRoute(task.route),
     }
     byId.set(id, entry)
@@ -647,6 +773,19 @@ export function migrateSnapshot(raw, { now = Date.now } = {}) {
     pendingReapproval: Boolean(current.pendingReapproval),
     lastValidationDiagnostic: Boolean(current.lastValidationDiagnostic),
     integration: normalizeIntegrationState(current.integration),
+    milestones: Array.isArray(current.milestones)
+      ? current.milestones.map(normalizeMilestoneEntry).filter(Boolean).slice(0, 32)
+      : [],
+    validationContract: Array.isArray(current.validationContract)
+      ? current.validationContract.map(normalizeAssertionEntry).filter(Boolean).slice(0, 256)
+      : [],
+    milestoneValidations: normalizeValidationContractState(current.milestoneValidations),
+    validationHistory: Array.isArray(current.validationHistory)
+      ? current.validationHistory.map(normalizeValidationHistoryEntry).filter(Boolean).slice(-MAX_VALIDATION_HISTORY)
+      : [],
+    scrutinyValidation: normalizeValidatorSideState(current.scrutinyValidation),
+    userTestingValidation: normalizeValidatorSideState(current.userTestingValidation),
+    artifactsDir: typeof current.artifactsDir === 'string' ? current.artifactsDir : null,
     validatedHeadSha: typeof current.validatedHeadSha === 'string' ? current.validatedHeadSha : null,
     validatedPlanHash: typeof current.validatedPlanHash === 'string' ? current.validatedPlanHash : null,
     validationCycle: Number.isInteger(current.validationCycle) ? current.validationCycle : 0,
@@ -726,6 +865,19 @@ export function serializePlan(plan, { now = Date.now } = {}) {
     pendingReapproval: Boolean(plan.pendingReapproval),
     lastValidationDiagnostic: Boolean(plan.lastValidationDiagnostic),
     integration: normalizeIntegrationState(plan.integration),
+    milestones: Array.isArray(plan.milestones)
+      ? plan.milestones.map(normalizeMilestoneEntry).filter(Boolean).slice(0, 32)
+      : [],
+    validationContract: Array.isArray(plan.validationContract)
+      ? plan.validationContract.map(normalizeAssertionEntry).filter(Boolean).slice(0, 256)
+      : [],
+    milestoneValidations: normalizeValidationContractState(plan.milestoneValidations),
+    validationHistory: Array.isArray(plan.validationHistory)
+      ? plan.validationHistory.map(normalizeValidationHistoryEntry).filter(Boolean).slice(-MAX_VALIDATION_HISTORY)
+      : [],
+    scrutinyValidation: normalizeValidatorSideState(plan.scrutinyValidation),
+    userTestingValidation: normalizeValidatorSideState(plan.userTestingValidation),
+    artifactsDir: typeof plan.artifactsDir === 'string' ? plan.artifactsDir : null,
     validatedHeadSha: typeof plan.validatedHeadSha === 'string' ? plan.validatedHeadSha : null,
     validatedPlanHash: typeof plan.validatedPlanHash === 'string' ? plan.validatedPlanHash : null,
     validationCycle: Number.isInteger(plan.validationCycle) ? plan.validationCycle : 0,
@@ -822,6 +974,20 @@ export function hydratePlan(snapshot, { now = Date.now } = {}) {
     pendingReapproval: migrated.pendingReapproval,
     lastValidationDiagnostic: migrated.lastValidationDiagnostic,
     integration: migrated.integration ? normalizeIntegrationState(migrated.integration) : null,
+    milestones: migrated.milestones.map(m => ({ ...m })),
+    validationContract: migrated.validationContract.map(a => ({ ...a })),
+    milestoneValidations: Object.fromEntries(
+      Object.entries(migrated.milestoneValidations).map(([id, record]) => [id, {
+        ...record,
+        assertionResults: record.assertionResults.map(item => ({ ...item })),
+        scrutiny: record.scrutiny ? { ...record.scrutiny, assertionResults: record.scrutiny.assertionResults.map(item => ({ ...item })) } : null,
+        user_testing: record.user_testing ? { ...record.user_testing, assertionResults: record.user_testing.assertionResults.map(item => ({ ...item })) } : null,
+      }]),
+    ),
+    validationHistory: migrated.validationHistory.map(entry => ({ ...entry, assertionResults: entry.assertionResults.map(item => ({ ...item })) })),
+    scrutinyValidation: migrated.scrutinyValidation ? { ...migrated.scrutinyValidation } : null,
+    userTestingValidation: migrated.userTestingValidation ? { ...migrated.userTestingValidation } : null,
+    artifactsDir: migrated.artifactsDir ?? null,
     validatedHeadSha: migrated.validatedHeadSha ?? null,
     validatedPlanHash: migrated.validatedPlanHash ?? null,
     epoch: 0,
@@ -1041,9 +1207,10 @@ export function pruneExpiredState(stateDirOrOptions, maybeOptions = {}) {
   const prunedSessions = []
   const prunedReports = []
   const prunedTempFiles = []
+  const prunedMissionDirs = []
 
   if (typeof stateDir !== 'string' || !stateDir.trim() || !existsSync(stateDir)) {
-    return { prunedSessions, prunedReports, prunedTempFiles }
+    return { prunedSessions, prunedReports, prunedTempFiles, prunedMissionDirs }
   }
 
   const stateTtlDays = typeof opts.stateTtlDays === 'number' && opts.stateTtlDays >= 0 ? opts.stateTtlDays : 14
@@ -1127,13 +1294,23 @@ export function pruneExpiredState(stateDirOrOptions, maybeOptions = {}) {
           const removedReports = removeSessionReportFiles(reportsDir, parsed.sessionId)
           prunedReports.push(...removedReports)
         }
+        // Keep the externalized mission directory lifecycle bound to the state file.
+        const missionDir = join(sessionsDir, entry.slice(0, -'.json'.length), 'mission')
+        try {
+          if (existsSync(missionDir)) {
+            rmSync(missionDir, { recursive: true, force: true })
+            prunedMissionDirs.push(missionDir)
+          }
+        } catch {
+          /* Best-effort artifact GC. */
+        }
       } catch {
         // Best-effort GC.
       }
     }
   }
 
-  return { prunedSessions, prunedReports, prunedTempFiles }
+  return { prunedSessions, prunedReports, prunedTempFiles, prunedMissionDirs }
 }
 
 // ---------------------------------------------------------------------------
@@ -1176,7 +1353,7 @@ export function createMissionStore(stateDir, options = {}) {
         throw makeStateError('STATE_DIR_MISSING', 'Cannot write report snapshot when stateDir is null.')
       },
       removeReportSnapshots: () => {},
-      pruneExpiredState: () => ({ prunedSessions: [], prunedReports: [], prunedTempFiles: [] }),
+      pruneExpiredState: () => ({ prunedSessions: [], prunedReports: [], prunedTempFiles: [], prunedMissionDirs: [] }),
       recordKeptWorktrees: async entries => {
         const list = (Array.isArray(entries) ? entries : [])
           .map(e => normalizeKeptWorktreeEntry(e, now))
@@ -1609,6 +1786,7 @@ export function createMissionStore(stateDir, options = {}) {
           try { rmSync(p, { force: true }) } catch { /* ignore */ }
         }
       }
+      try { rmSync(join(sessionsDir, key, 'mission'), { recursive: true, force: true }) } catch { /* ignore */ }
       removeReportSnapshots(sessionId)
     }
 

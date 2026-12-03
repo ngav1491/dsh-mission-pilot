@@ -1,0 +1,782 @@
+// Factory-style milestones, validation contracts, assertion-level evidence and
+// milestone-aware planning gates.
+//
+// Everything in this module is pure and synchronous so the same rules apply to
+// plan proposals, task dispatch, validation settlement, fix tasks and the
+// externalized mission artifacts. No DSH host APIs are touched here.
+import { createHash } from 'node:crypto'
+
+export const DEFAULT_MILESTONE_ID = 'M1'
+export const MAX_MILESTONES = 32
+export const MAX_ASSERTIONS = 256
+export const MAX_MISSION_TASKS_TOTAL = 32
+export const MAX_FIX_TASKS_PER_REQUEST = 16
+
+export const MILESTONE_STATUSES = Object.freeze(['pending', 'active', 'validated', 'failed'])
+export const ASSERTION_STATUSES = Object.freeze(['pass', 'fail', 'blocked'])
+export const ASSERTION_VERIFIERS = Object.freeze(['scrutiny', 'user_testing', 'both'])
+
+const MILESTONE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/u
+const ASSERTION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/u
+const TASK_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/u
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** Deterministic JSON: object keys sorted, arrays kept in order. */
+export function canonicalStringify(value) {
+  if (Array.isArray(value)) return `[${value.map(item => canonicalStringify(item)).join(',')}]`
+  if (isPlainObject(value)) {
+    return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonicalStringify(value[key])}`).join(',')}}`
+  }
+  return JSON.stringify(value)
+}
+
+function text(value, label, { max = 12_000, required = false } = {}) {
+  const raw = typeof value === 'string' ? value.trim() : ''
+  if (required && !raw) throw new Error(`${label} không được rỗng.`)
+  if (raw.length > max) throw new Error(`${label} vượt quá ${max.toLocaleString('vi-VN')} ký tự.`)
+  return raw
+}
+
+function exactId(value, label, regex, max) {
+  const raw = String(value ?? '').trim()
+  if (!raw || !regex.test(raw)) {
+    throw new Error(`${label} "${raw || '(rỗng)'}" không hợp lệ (tối đa ${max} ký tự chữ/số/gạch nối).`)
+  }
+  return raw
+}
+
+/**
+ * Normalize repo-relative write scopes. Repo-wide markers (`*`, `.`) are kept so
+ * scope enforcement can treat them as whole-repository declarations.
+ */
+export function sanitizeWriteScopes(scopes) {
+  if (!Array.isArray(scopes)) return []
+  const seen = new Set()
+  const clean = []
+  for (const raw of scopes) {
+    if (typeof raw !== 'string') continue
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    if (trimmed === '*' || trimmed === '.' || trimmed === './') {
+      if (!seen.has(trimmed)) {
+        seen.add(trimmed)
+        clean.push(trimmed)
+      }
+      continue
+    }
+    if (trimmed.startsWith('/') || trimmed.startsWith('\\') || /^[a-zA-Z]:/u.test(trimmed)) continue
+    const normalized = trimmed
+      .replaceAll('\\', '/')
+      .replace(/^(?:\.\/)+/u, '')
+      .replace(/\/+$/u, '')
+    if (!normalized || normalized.startsWith('/') || /^[a-zA-Z]:/u.test(normalized)) continue
+    const parts = normalized.split('/')
+    if (parts.some(seg => !seg || seg === '.' || seg === '..')) continue
+    if (!seen.has(normalized)) {
+      seen.add(normalized)
+      clean.push(normalized)
+    }
+  }
+  return clean
+}
+
+/**
+ * Normalize declared milestones. Omitting milestones synthesizes a single
+ * default `M1` so small missions remain 100% backward compatible.
+ */
+export function normalizeMilestones(raw) {
+  const list = raw === undefined || raw === null ? [] : raw
+  if (!Array.isArray(list)) throw new Error('milestones phải là một mảng (có thể bỏ trống).')
+  if (list.length > MAX_MILESTONES) throw new Error(`Kế hoạch hỗ trợ tối đa ${MAX_MILESTONES} milestone.`)
+  if (list.length === 0) {
+    return [{ id: DEFAULT_MILESTONE_ID, title: 'Default Milestone', description: '', order: 0, status: 'active' }]
+  }
+  const seen = new Set()
+  return list.map((item, index) => {
+    if (!isPlainObject(item)) throw new Error(`Milestone tại vị trí ${index} phải là một object.`)
+    const id = exactId(item.id, 'Milestone ID', MILESTONE_ID_RE, 48)
+    if (seen.has(id)) throw new Error(`Trùng lặp Milestone ID "${id}".`)
+    seen.add(id)
+    return {
+      id,
+      title: text(item.title, `Tiêu đề milestone "${id}"`, { max: 180, required: true }),
+      description: text(item.description, `Mô tả milestone "${id}"`, { max: 4_000 }),
+      order: index,
+      status: index === 0 ? 'active' : 'pending',
+    }
+  })
+}
+
+/**
+ * Normalize the validation contract (assertions). Each assertion is testable,
+ * bounded and maps to exactly one milestone.
+ */
+export function normalizeValidationContract(raw, milestones) {
+  const list = raw === undefined || raw === null ? [] : raw
+  if (!Array.isArray(list)) throw new Error('assertions phải là một mảng (có thể bỏ trống).')
+  if (list.length > MAX_ASSERTIONS) throw new Error(`Hợp đồng kiểm định hỗ trợ tối đa ${MAX_ASSERTIONS} assertion.`)
+  const milestoneIds = new Set(milestones.map(m => m.id))
+  const defaultMilestone = milestones[0]?.id ?? DEFAULT_MILESTONE_ID
+  const seen = new Set()
+  return list.map((item, index) => {
+    if (!isPlainObject(item)) throw new Error(`Assertion tại vị trí ${index} phải là một object.`)
+    const id = exactId(item.id, 'Assertion ID', ASSERTION_ID_RE, 64)
+    if (seen.has(id)) throw new Error(`Trùng lặp Assertion ID "${id}".`)
+    seen.add(id)
+    const milestoneId = item.milestone_id === undefined || item.milestone_id === null || item.milestone_id === ''
+      ? defaultMilestone
+      : String(item.milestone_id).trim()
+    if (!milestoneIds.has(milestoneId)) {
+      throw new Error(`Assertion "${id}" tham chiếu milestone "${milestoneId}" không tồn tại.`)
+    }
+    const verifier = item.verifier === undefined || item.verifier === null || item.verifier === ''
+      ? 'both'
+      : String(item.verifier)
+    if (!ASSERTION_VERIFIERS.includes(verifier)) {
+      throw new Error(`Assertion "${id}" có verifier "${verifier}" không hợp lệ (chỉ nhận: ${ASSERTION_VERIFIERS.join(', ')}).`)
+    }
+    if (item.required !== undefined && typeof item.required !== 'boolean') {
+      throw new Error(`Assertion "${id}" có required phải là boolean khi được khai báo.`)
+    }
+    return {
+      id,
+      description: text(item.description, `Mô tả assertion "${id}"`, { max: 4_000, required: true }),
+      milestoneId,
+      verifyHint: text(item.verify_hint ?? item.verifyHint, `verify_hint của assertion "${id}"`, { max: 2_000 }),
+      required: item.required !== false,
+      verifier,
+    }
+  })
+}
+
+function normalizePlanTask(item, milestones, assertions) {
+  const id = exactId(item?.id, 'Task ID', TASK_ID_RE, 48)
+  const milestoneIds = new Set(milestones.map(m => m.id))
+  const defaultMilestone = milestones[0]?.id ?? DEFAULT_MILESTONE_ID
+  const milestoneId = item?.milestone_id === undefined || item?.milestone_id === null || item?.milestone_id === ''
+    ? defaultMilestone
+    : String(item.milestone_id).trim()
+  if (!milestoneIds.has(milestoneId)) {
+    throw new Error(`Task "${id}" tham chiếu milestone "${milestoneId}" không tồn tại trong kế hoạch.`)
+  }
+  const subject = text(item?.subject, `Tiêu đề task "${id}"`, { max: 180, required: true })
+  const description = text(item?.description, `Mô tả task "${id}"`, { max: 12_000, required: true })
+  const rawScopes = sanitizeWriteScopes(item?.write_scopes)
+  const rawMode = item?.mode === undefined || item?.mode === null || item?.mode === ''
+    ? (rawScopes.length > 0 ? 'worktree' : 'readonly')
+    : item.mode
+  const mode = rawMode === 'readonly' ? 'readonly' : rawMode === 'worktree' ? 'worktree' : null
+  if (!mode) throw new Error(`Task "${id}" phải khai báo mode là "readonly" hoặc "worktree".`)
+  const writeScopes = mode === 'readonly' ? [] : rawScopes
+  const blockedBy = Array.isArray(item?.blocked_by)
+    ? [...new Set(item.blocked_by.map(dep => String(dep ?? '').trim()).filter(Boolean))]
+    : []
+  const rawAssertions = Array.isArray(item?.assertion_ids) ? item.assertion_ids : []
+  const assertionIds = [...new Set(rawAssertions.map(value => String(value ?? '').trim()).filter(Boolean))]
+  for (const assertionId of assertionIds) {
+    const assertion = assertions.find(entry => entry.id === assertionId)
+    if (!assertion) throw new Error(`Task "${id}" tham chiếu assertion "${assertionId}" không có trong validation contract.`)
+    if (assertion.milestoneId !== milestoneId) {
+      throw new Error(`Task "${id}" (milestone ${milestoneId}) không thể nhận assertion "${assertionId}" của milestone ${assertion.milestoneId}.`)
+    }
+  }
+  return {
+    id,
+    subject,
+    description,
+    mode,
+    writeScopes,
+    blockedBy,
+    milestoneId,
+    assertionIds,
+    origin: 'plan',
+    fixForAssertions: [],
+    teamTaskId: null,
+    status: 'pending',
+    workerName: null,
+    worktree: null,
+    branch: null,
+    attempts: 0,
+    lastSummary: null,
+    gitSummary: null,
+  }
+}
+
+/**
+ * Normalize a full proposed plan (tasks + milestones + assertions) with strict
+ * reference, cycle, milestone-DAG order and write-scope-overlap validation.
+ * The milestone DAG rule: a task may depend on tasks from an earlier milestone
+ * (or its own), never on a later milestone.
+ */
+export function normalizePlanContract({ tasks: rawTasks, milestones: rawMilestones, assertions: rawAssertions } = {}) {
+  if (!Array.isArray(rawTasks) || rawTasks.length < 1) {
+    throw new Error('Kế hoạch Mission cần ít nhất 1 task.')
+  }
+  if (rawTasks.length > MAX_MISSION_TASKS_TOTAL) {
+    throw new Error(`Kế hoạch Mission hỗ trợ tối đa ${MAX_MISSION_TASKS_TOTAL} task (bao gồm fix task).`)
+  }
+  const milestones = normalizeMilestones(rawMilestones)
+  const validationContract = normalizeValidationContract(rawAssertions, milestones)
+  const tasks = rawTasks.map(item => normalizePlanTask(item, milestones, validationContract))
+
+  const byId = new Map()
+  for (const task of tasks) {
+    if (byId.has(task.id)) throw new Error(`Trùng lặp Task ID "${task.id}" trong kế hoạch.`)
+    byId.set(task.id, task)
+  }
+
+  const orderOf = new Map(milestones.map(m => [m.id, m.order]))
+  for (const task of tasks) {
+    for (const dep of task.blockedBy) {
+      if (dep === task.id) throw new Error(`Task "${task.id}" không thể tự phụ thuộc vào chính nó.`)
+      const dependency = byId.get(dep)
+      if (!dependency) throw new Error(`Task "${task.id}" khai báo blocked_by "${dep}" không tồn tại trong kế hoạch.`)
+      if ((orderOf.get(dependency.milestoneId) ?? 0) > (orderOf.get(task.milestoneId) ?? 0)) {
+        throw new Error(
+          `Task "${task.id}" thuộc milestone ${task.milestoneId} không thể phụ thuộc vào task "${dep}" `
+          + `của milestone ${dependency.milestoneId} (milestone sau). Thứ tự milestone chỉ được tiến tới.`,
+        )
+      }
+    }
+  }
+
+  // Detect dependency cycles via DFS coloring (0 = unvisited, 1 = visiting, 2 = visited).
+  const color = new Map()
+  const visit = id => {
+    const state = color.get(id) ?? 0
+    if (state === 1) throw new Error(`Phát hiện vòng lặp phụ thuộc (cycle) tại task "${id}".`)
+    if (state === 2) return
+    color.set(id, 1)
+    for (const dep of byId.get(id).blockedBy) visit(dep)
+    color.set(id, 2)
+  }
+  for (const task of tasks) visit(task.id)
+
+  // Write-scope concurrency only matters inside one milestone: milestones run
+  // strictly one after another (k+1 waits for k to be validated).
+  const conflicts = []
+  for (const milestone of milestones) {
+    const group = tasks.filter(task => task.milestoneId === milestone.id)
+    if (group.length > 1) conflicts.push(...findOverlaps(group))
+  }
+  if (conflicts.length > 0) throw new Error(describeOverlaps(conflicts))
+
+  return { tasks, milestones, validationContract }
+}
+
+// Local copies of integration.js scope-overlap logic keep contract.js free of
+// filesystem/Git imports (and therefore trivially unit-testable).
+function normalizeScopePath(raw) {
+  if (typeof raw !== 'string') return null
+  let value = raw.trim().replaceAll('\\', '/')
+  if (!value) return null
+  if (value === '.' || value === '*' || value === './') return ''
+  value = value.replace(/^(?:\.\/)+/u, '').replace(/\/+$/u, '')
+  if (!value) return ''
+  if (value.startsWith('/') || /^[a-zA-Z]:/u.test(value)) return null
+  const parts = value.split('/')
+  if (parts.some(part => !part || part === '.' || part === '..')) return null
+  return value
+}
+
+function scopesOverlap(a, b) {
+  const left = normalizeScopePath(a)
+  const right = normalizeScopePath(b)
+  if (left === null || right === null) return false
+  if (left === '' || right === '') return true
+  return left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`)
+}
+
+function transitiveDependencies(tasks, taskId) {
+  const byId = new Map(tasks.map(task => [task.id, task]))
+  const seen = new Set()
+  const stack = [...(byId.get(taskId)?.blockedBy ?? [])]
+  while (stack.length > 0) {
+    const dep = stack.pop()
+    if (seen.has(dep) || !byId.has(dep)) continue
+    seen.add(dep)
+    stack.push(...(byId.get(dep)?.blockedBy ?? []))
+  }
+  return seen
+}
+
+function findOverlaps(tasks) {
+  const worktree = tasks.filter(task =>
+    task.mode === 'worktree' && Array.isArray(task.writeScopes) && task.writeScopes.length > 0)
+  const conflicts = []
+  for (let i = 0; i < worktree.length; i++) {
+    for (let j = i + 1; j < worktree.length; j++) {
+      const left = worktree[i]
+      const right = worktree[j]
+      const leftDeps = transitiveDependencies(tasks, left.id)
+      const rightDeps = transitiveDependencies(tasks, right.id)
+      if (leftDeps.has(right.id) || rightDeps.has(left.id)) continue
+      const overlapping = []
+      for (const a of left.writeScopes) {
+        for (const b of right.writeScopes) {
+          if (scopesOverlap(a, b)) overlapping.push(b)
+        }
+      }
+      if (overlapping.length > 0) {
+        conflicts.push({ left: left.id, right: right.id, leftScopes: [...left.writeScopes], rightScopes: [...overlapping] })
+      }
+    }
+  }
+  return conflicts
+}
+
+export function describeOverlaps(conflicts) {
+  const lines = conflicts.map(c =>
+    `- Task "${c.left}" (${c.leftScopes.join(', ')}) và Task "${c.right}" (${c.rightScopes.join(', ')}) cùng sửa chung phạm vi.`)
+  return [
+    'Kế hoạch có các task worktree chạy song song nhưng phạm vi sửa file (write_scopes) chồng lấn:',
+    ...lines,
+    'Hãy tách phạm vi rõ ràng, thêm blocked_by để chạy tuần tự, hoặc gộp hai task lại.',
+  ].join('\n')
+}
+
+/** Canonical payload bound by `planHash` (objective + milestones + contract + tasks). */
+export function contractPayload(plan) {
+  return {
+    objective: String(plan?.objective ?? ''),
+    milestones: Array.isArray(plan?.milestones)
+      ? [...plan.milestones]
+        .sort((left, right) => (left.order ?? 0) - (right.order ?? 0))
+        .map(milestone => ({
+          id: String(milestone?.id ?? ''),
+          title: String(milestone?.title ?? ''),
+          description: String(milestone?.description ?? ''),
+          order: Number.isInteger(milestone?.order) ? milestone.order : 0,
+        }))
+      : [],
+    validationContract: Array.isArray(plan?.validationContract)
+      ? [...plan.validationContract]
+        .sort((left, right) => String(left.id).localeCompare(String(right.id)))
+        .map(assertion => ({
+          id: String(assertion?.id ?? ''),
+          description: String(assertion?.description ?? ''),
+          milestoneId: String(assertion?.milestoneId ?? ''),
+          verifyHint: String(assertion?.verifyHint ?? ''),
+          required: assertion?.required !== false,
+          verifier: String(assertion?.verifier ?? 'both'),
+        }))
+      : [],
+    tasks: Array.isArray(plan?.tasks)
+      ? plan.tasks.map(task => ({
+        id: String(task?.id ?? ''),
+        subject: String(task?.subject ?? ''),
+        description: String(task?.description ?? ''),
+        mode: String(task?.mode ?? ''),
+        milestoneId: String(task?.milestoneId ?? DEFAULT_MILESTONE_ID),
+        writeScopes: Array.isArray(task?.writeScopes) ? [...task.writeScopes].map(String).sort() : [],
+        blockedBy: Array.isArray(task?.blockedBy) ? [...task.blockedBy].map(String).sort() : [],
+        assertionIds: Array.isArray(task?.assertionIds) ? [...task.assertionIds].map(String).sort() : [],
+      }))
+      : [],
+  }
+}
+
+export function planHashPayloadString(plan) {
+  return canonicalStringify(contractPayload(plan))
+}
+
+/** Canonical SHA-256 binding of an approved plan (objective + contract + tasks). */
+export function computePlanHash(plan) {
+  return createHash('sha256').update(planHashPayloadString(plan)).digest('hex')
+}
+
+// ---------------------------------------------------------------------------
+// Milestone progression & assertion evidence
+// ---------------------------------------------------------------------------
+
+export function milestoneOf(plan, milestoneId) {
+  return (plan?.milestones ?? []).find(m => m.id === milestoneId) ?? null
+}
+
+export function sortedMilestones(plan) {
+  return [...(plan?.milestones ?? [])].sort((left, right) => (left.order ?? 0) - (right.order ?? 0))
+}
+
+function milestoneValidationRecord(plan, milestoneId) {
+  const map = isPlainObject(plan?.milestoneValidations) ? plan.milestoneValidations : {}
+  return isPlainObject(map[milestoneId]) ? map[milestoneId] : null
+}
+
+/** True when every earlier milestone already has a validated record. */
+export function isMilestoneUnlocked(plan, milestoneId) {
+  const milestones = sortedMilestones(plan)
+  // Legacy snapshots (tasks only, no milestones) stay fully dispatchable.
+  if (milestones.length === 0) return true
+  const index = milestones.findIndex(m => m.id === milestoneId)
+  if (index < 0) return false
+  return milestones.slice(0, index).every(earlier => milestoneValidationRecord(plan, earlier.id)?.status === 'validated')
+}
+
+/** Milestone progression gate used by `readyTasksOf` and dispatch. */
+export function isMilestoneDispatchable(plan, milestoneId) {
+  return isMilestoneUnlocked(plan, milestoneId)
+}
+
+export function milestoneProgress(plan) {
+  const tasks = Array.isArray(plan?.tasks) ? plan.tasks : []
+  return sortedMilestones(plan).map(milestone => {
+    const group = tasks.filter(task => (task.milestoneId ?? DEFAULT_MILESTONE_ID) === milestone.id)
+    const completed = group.filter(task => task.status === 'completed').length
+    const record = milestoneValidationRecord(plan, milestone.id)
+    return {
+      id: milestone.id,
+      title: milestone.title,
+      order: milestone.order,
+      status: record?.status === 'validated' ? 'validated' : (milestone.status ?? 'pending'),
+      total: group.length,
+      completed,
+      allTasksCompleted: group.length > 0 && completed === group.length,
+      validatedAt: record?.validatedAt ?? null,
+      validatedHeadSha: record?.validatedHeadSha ?? null,
+      scrutiny: record?.scrutiny ?? null,
+      userTesting: record?.userTesting ?? null,
+      assertionResults: Array.isArray(record?.assertionResults) ? record.assertionResults : [],
+    }
+  })
+}
+
+/**
+ * The validation target a plain `mission_validate` call defaults to: the first
+ * unvalidated milestone whose own tasks are complete. Returns `null` once every
+ * milestone is validated (final cumulative mission validation).
+ */
+export function defaultValidationMilestoneId(plan) {
+  for (const milestone of sortedMilestones(plan)) {
+    const record = milestoneValidationRecord(plan, milestone.id)
+    if (record?.status === 'validated') continue
+    const group = (plan?.tasks ?? []).filter(task => (task.milestoneId ?? DEFAULT_MILESTONE_ID) === milestone.id)
+    const allDone = group.length > 0 && group.every(task => task.status === 'completed')
+    if (allDone) return milestone.id
+  }
+  return null
+}
+
+export function assertionsFor(plan, { milestoneId = null, verifier = null } = {}) {
+  return (plan?.validationContract ?? []).filter(assertion => {
+    if (milestoneId !== null && assertion.milestoneId !== milestoneId) return false
+    if (verifier !== null && assertion.verifier !== 'both' && assertion.verifier !== verifier) return false
+    return true
+  })
+}
+
+export function requiredAssertionsFor(plan, { milestoneId = null, verifier = null } = {}) {
+  return assertionsFor(plan, { milestoneId, verifier }).filter(assertion => assertion.required !== false)
+}
+
+/**
+ * Fail-closed assertion evidence evaluator.
+ *
+ * Rejects: non-array results, duplicate IDs, unknown IDs (outside the approved
+ * contract for this milestone+verifier), missing required assertions and any
+ * result without concrete non-empty evidence text.
+ */
+export function validateAssertionResults({ plan, milestoneId = null, verifier = null, results } = {}) {
+  const raw = results === undefined || results === null ? [] : results
+  if (!Array.isArray(raw)) {
+    return { ok: false, errors: ['assertion_results phải là một mảng (có thể rỗng khi hợp đồng không có assertion).'], results: [] }
+  }
+  const allowed = assertionsFor(plan, { milestoneId, verifier })
+  const allowedById = new Map(allowed.map(assertion => [assertion.id, assertion]))
+  const required = allowed.filter(assertion => assertion.required !== false)
+  const seen = new Set()
+  const errors = []
+  const normalized = []
+  for (const item of raw) {
+    if (!isPlainObject(item)) {
+      errors.push('Mỗi assertion_results phải là object { id, status, evidence }.')
+      continue
+    }
+    const id = String(item.id ?? '').trim()
+    if (!id) {
+      errors.push('assertion_results có mục thiếu id.')
+      continue
+    }
+    if (seen.has(id)) {
+      errors.push(`assertion_results có ID trùng lặp "${id}".`)
+      continue
+    }
+    seen.add(id)
+    if (!allowedById.has(id)) {
+      errors.push(`assertion_results chứa assertion "${id}" không thuộc hợp đồng đã duyệt cho milestone/verifier này.`)
+      continue
+    }
+    const status = String(item.status ?? '').trim()
+    if (!ASSERTION_STATUSES.includes(status)) {
+      errors.push(`Assertion "${id}" có status "${status}" không hợp lệ (pass|fail|blocked).`)
+      continue
+    }
+    const evidence = typeof item.evidence === 'string' ? item.evidence.trim() : ''
+    if (!evidence) {
+      errors.push(`Assertion "${id}" thiếu evidence cụ thể (không được rỗng).`)
+      continue
+    }
+    normalized.push({ id, status, evidence: evidence.slice(0, 4_000) })
+  }
+  for (const assertion of required) {
+    if (!seen.has(assertion.id)) {
+      errors.push(`Thiếu kết quả cho assertion bắt buộc "${assertion.id}": ${assertion.description}`)
+    }
+  }
+  return { ok: errors.length === 0, errors, results: normalized }
+}
+
+export function assertionSummary(plan, { milestoneId = null } = {}) {
+  const assertions = assertionsFor(plan, { milestoneId })
+  const results = []
+  const records = isPlainObject(plan?.milestoneValidations) ? plan.milestoneValidations : {}
+  for (const milestone of sortedMilestones(plan)) {
+    if (milestoneId !== null && milestone.id !== milestoneId) continue
+    const record = records[milestone.id]
+    if (Array.isArray(record?.assertionResults)) results.push(...record.assertionResults)
+  }
+  const byId = new Map()
+  for (const result of results) byId.set(result.id, result)
+  return assertions.map(assertion => ({
+    id: assertion.id,
+    milestoneId: assertion.milestoneId,
+    description: assertion.description,
+    required: assertion.required !== false,
+    verifier: assertion.verifier,
+    status: byId.get(assertion.id)?.status ?? 'pending',
+    evidence: byId.get(assertion.id)?.evidence ?? '',
+  }))
+}
+
+/**
+ * Record one validator kind's result for a milestone. A milestone becomes
+ * `validated` only when every required validator kind has passed AND the
+ * assertion evidence evaluator accepted the submitted results.
+ */
+export function recordMilestoneValidation(plan, milestoneId, {
+  kind,
+  verdict = null,
+  assertionResults = [],
+  at = Date.now(),
+  headSha = null,
+  planHash = null,
+  summary = '',
+  skipped = false,
+  error = null,
+} = {}) {
+  if (!isPlainObject(plan.milestoneValidations)) plan.milestoneValidations = {}
+  const previous = isPlainObject(plan.milestoneValidations[milestoneId]) ? plan.milestoneValidations[milestoneId] : {}
+  const normalizedKind = kind === 'single' ? 'scrutiny' : kind
+  const entry = {
+    verdict,
+    passed: verdict === 'PASS' || verdict === 'PASS_WITH_NOTES',
+    skipped: Boolean(skipped),
+    summary: String(summary ?? '').slice(0, 4_000),
+    assertionResults: Array.isArray(assertionResults) ? assertionResults : [],
+    at,
+    headSha,
+    planHash,
+    ...(error ? { error: String(error).slice(0, 2_000) } : {}),
+  }
+  const record = {
+    ...previous,
+    [normalizedKind]: entry,
+    validatedHeadSha: headSha,
+    validatedPlanHash: planHash,
+    assertionResults: mergeAssertionResults(
+      previous.assertionResults,
+      entry.assertionResults,
+    ),
+    updatedAt: at,
+  }
+  const requiredKinds = plan.validationMode === 'single' ? ['scrutiny'] : ['scrutiny', 'user_testing']
+  const kindsPassed = requiredKinds.every(required => {
+    const entry = record[required]
+    return entry?.passed === true
+      && (entry.headSha ?? null) === (headSha ?? null)
+      && (entry.planHash ?? null) === (planHash ?? null)
+  })
+  const assertionPass = record.assertionResults.every(item => item.status === 'pass')
+  record.status = kindsPassed && assertionPass && verdict !== 'ERROR' ? 'validated' : (verdict === 'ERROR' ? 'failed' : 'pending')
+  if (record.status === 'validated') record.validatedAt = at
+  plan.milestoneValidations[milestoneId] = record
+  syncMilestoneStatuses(plan)
+  return record
+}
+
+function mergeAssertionResults(previous, next) {
+  const byId = new Map()
+  for (const item of Array.isArray(previous) ? previous : []) byId.set(item.id, item)
+  for (const item of Array.isArray(next) ? next : []) byId.set(item.id, item)
+  return [...byId.values()]
+}
+
+export function syncMilestoneStatuses(plan) {
+  if (!Array.isArray(plan?.milestones)) return plan?.milestones
+  const records = isPlainObject(plan.milestoneValidations) ? plan.milestoneValidations : {}
+  let previousValidated = true
+  for (const milestone of sortedMilestones(plan)) {
+    const record = records[milestone.id]
+    if (record?.status === 'validated') {
+      milestone.status = 'validated'
+    } else if (record?.status === 'failed') {
+      milestone.status = 'failed'
+      previousValidated = false
+    } else if (previousValidated) {
+      milestone.status = 'active'
+      previousValidated = false
+    } else {
+      milestone.status = 'pending'
+      previousValidated = false
+    }
+  }
+  return plan.milestones
+}
+
+/**
+ * Cumulative final acceptance: every milestone must be validated on the latest
+ * integrated head and every required assertion across all milestones must have
+ * passed. Earlier progress is a receipt, never a waiver for a regression.
+ */
+export function evaluateFinalAcceptance(plan, { headSha = null, planHash = null } = {}) {
+  const errors = []
+  const milestones = sortedMilestones(plan)
+  if (milestones.length === 0) {
+    errors.push('Mission không có milestone nào để nghiệm thu.')
+    return { ok: false, errors }
+  }
+  const records = isPlainObject(plan?.milestoneValidations) ? plan.milestoneValidations : {}
+  let lastHead = null
+  for (const milestone of milestones) {
+    const record = records[milestone.id]
+    if (!record || record.status !== 'validated') {
+      errors.push(`Milestone ${milestone.id} chưa được cả hai validator xác nhận.`)
+      continue
+    }
+    if (record.validatedHeadSha && headSha && record.validatedHeadSha !== headSha) {
+      errors.push(
+        `Milestone ${milestone.id} được xác nhận trên ${String(record.validatedHeadSha).slice(0, 12)} `
+        + `nhưng HEAD tích hợp hiện tại là ${String(headSha).slice(0, 12)}; phải kiểm định lại.`,
+      )
+    }
+    if (record.validatedPlanHash && planHash && record.validatedPlanHash !== planHash) {
+      errors.push(`Milestone ${milestone.id} được xác nhận trên planHash cũ; phải kiểm định lại.`)
+    }
+    lastHead = record.validatedHeadSha ?? lastHead
+  }
+  for (const assertion of requiredAssertionsFor(plan)) {
+    const record = records[assertion.milestoneId]
+    const result = (record?.assertionResults ?? []).find(item => item.id === assertion.id)
+    if (!result) {
+      errors.push(`Assertion bắt buộc "${assertion.id}" chưa có bằng chứng.`)
+    } else if (result.status !== 'pass') {
+      errors.push(`Assertion bắt buộc "${assertion.id}" hiện là "${result.status}", không phải pass.`)
+    }
+  }
+  return { ok: errors.length === 0, errors }
+}
+
+/**
+ * Append targeted fix tasks linked to failed assertions inside their milestone.
+ * Enforces the absolute task cap (32 including fixes), scope overlap inside the
+ * milestone, and resets that milestone's validation record so fixes cannot be
+ * sealed without re-validation.
+ */
+export function appendFixTasks(plan, rawTasks, { at = Date.now() } = {}) {
+  const list = Array.isArray(rawTasks) ? rawTasks : []
+  if (list.length === 0) throw new Error('mission_add_fix_tasks cần ít nhất 1 fix task.')
+  if (list.length > MAX_FIX_TASKS_PER_REQUEST) {
+    throw new Error(`Mỗi lần chỉ được thêm tối đa ${MAX_FIX_TASKS_PER_REQUEST} fix task.`)
+  }
+  const existing = Array.isArray(plan?.tasks) ? plan.tasks : []
+  const projected = existing.length + list.length
+  if (projected > MAX_MISSION_TASKS_TOTAL) {
+    throw new Error(`Tổng số task vượt trần ${MAX_MISSION_TASKS_TOTAL} (hiện ${existing.length} + ${list.length} fix).`)
+  }
+  const milestones = Array.isArray(plan?.milestones) ? plan.milestones : []
+  const milestoneIds = new Set(milestones.map(m => m.id))
+  const assertions = Array.isArray(plan?.validationContract) ? plan.validationContract : []
+  const failedAssertions = new Set()
+  const records = isPlainObject(plan?.milestoneValidations) ? plan.milestoneValidations : {}
+  for (const record of Object.values(records)) {
+    for (const result of Array.isArray(record?.assertionResults) ? record.assertionResults : []) {
+      if (result.status === 'fail' || result.status === 'blocked') failedAssertions.add(result.id)
+    }
+  }
+  for (const result of Array.isArray(plan?.lastValidation?.assertionResults) ? plan.lastValidation.assertionResults : []) {
+    if (result.status === 'fail' || result.status === 'blocked') failedAssertions.add(result.id)
+  }
+  const byId = new Map(existing.map(task => [task.id, task]))
+  const added = []
+  for (const item of list) {
+    const id = exactId(item?.id, 'Fix task ID', TASK_ID_RE, 48)
+    if (byId.has(id)) throw new Error(`Fix task ID "${id}" đã tồn tại trong Mission.`)
+    const assertionIds = Array.isArray(item?.assertion_ids)
+      ? [...new Set(item.assertion_ids.map(value => String(value ?? '').trim()).filter(Boolean))]
+      : []
+    if (assertionIds.length === 0) throw new Error(`Fix task "${id}" phải liên kết ít nhất một assertion_ids bị fail.`)
+    const resolvedAssertions = assertionIds.map(assertionId => {
+      const assertion = assertions.find(entry => entry.id === assertionId)
+      if (!assertion) throw new Error(`Fix task "${id}" tham chiếu assertion "${assertionId}" không tồn tại.`)
+      if (failedAssertions.size > 0 && !failedAssertions.has(assertionId)) {
+        throw new Error(`Fix task "${id}" chỉ được liên kết assertion đang fail/blocked; "${assertionId}" không nằm trong danh sách lỗi.`)
+      }
+      return assertion
+    })
+    const assertionMilestones = new Set(resolvedAssertions.map(assertion => assertion.milestoneId))
+    if (assertionMilestones.size > 1) {
+      throw new Error(`Fix task "${id}" gắn assertion thuộc nhiều milestone; hãy tách thành nhiều fix task.`)
+    }
+    const milestoneId = item?.milestone_id === undefined || item?.milestone_id === null || item?.milestone_id === ''
+      ? [...assertionMilestones][0]
+      : String(item.milestone_id).trim()
+    if (!milestoneIds.has(milestoneId)) throw new Error(`Fix task "${id}" tham chiếu milestone "${milestoneId}" không tồn tại.`)
+    if ([...assertionMilestones][0] !== milestoneId) {
+      throw new Error(`Fix task "${id}" phải nằm trong milestone ${[...assertionMilestones][0]} của assertion bị lỗi.`)
+    }
+    const task = normalizePlanTask({ ...item, milestone_id: milestoneId }, milestones, assertions)
+    task.assertionIds = assertionIds
+    task.origin = 'fix'
+    task.fixForAssertions = assertionIds
+    added.push(task)
+    byId.set(id, task)
+  }
+  // Scope overlap among the projected (not-completed) tasks of the same milestone.
+  const milestoneGroups = new Map()
+  for (const task of [...existing.filter(task => task.status !== 'completed'), ...added]) {
+    const key = task.milestoneId ?? DEFAULT_MILESTONE_ID
+    if (!milestoneGroups.has(key)) milestoneGroups.set(key, [])
+    milestoneGroups.get(key).push(task)
+  }
+  for (const group of milestoneGroups.values()) {
+    const conflicts = findOverlaps(group)
+    if (conflicts.length > 0) throw new Error(describeOverlaps(conflicts))
+  }
+  plan.tasks = [...existing, ...added]
+  for (const milestoneId of new Set(added.map(task => task.milestoneId))) {
+    if (isPlainObject(plan.milestoneValidations)) delete plan.milestoneValidations[milestoneId]
+  }
+  if (!isPlainObject(plan.milestoneValidations)) plan.milestoneValidations = {}
+  syncMilestoneStatuses(plan)
+  plan.validatedCycle = -1
+  plan.validatedHeadSha = null
+  plan.validatedPlanHash = null
+  plan.validationCycle = (Number.isInteger(plan.validationCycle) ? plan.validationCycle : 0) + 1
+  plan.planHash = computePlanHash(plan)
+  plan.planVersion = (Number.isInteger(plan.planVersion) ? plan.planVersion : 0) + 1
+  plan.updatedAt = at
+  if (!Array.isArray(plan.history)) plan.history = []
+  plan.history.push({
+    role: 'lead',
+    kind: 'fix_tasks_added',
+    taskIds: added.map(task => task.id),
+    assertionIds: [...new Set(added.flatMap(task => task.fixForAssertions))],
+    at,
+    summary: `Thêm ${added.length} fix task cho assertion bị lỗi.`,
+  })
+  return added
+}
+
+

@@ -8,6 +8,7 @@ const {
   MISSION_DISPATCH,
   MISSION_INTEGRATE,
   MISSION_VALIDATE,
+  MISSION_ADD_FIX_TASKS,
   MISSION_COMPLETE,
   MAX_MISSION_TASKS,
 } = await import('../tools.js')
@@ -152,6 +153,7 @@ test('apply registers /mission, orchestration tools, guard, projection, policy o
     MISSION_DISPATCH,
     MISSION_INTEGRATE,
     MISSION_VALIDATE,
+    MISSION_ADD_FIX_TASKS,
     MISSION_COMPLETE,
   ])
   assert.equal(h.guards.length, 1)
@@ -192,7 +194,7 @@ test('Cordis ctx.inject defers optional settings and sessionProjections without 
   apply(h.ctx, config)
 
   assert.equal(h.commands.length, 1)
-  assert.equal(h.tools.length, 5)
+  assert.equal(h.tools.length, 6)
   assert.equal(h.configured.length, 0)
   assert.equal(h.projections.length, 0)
 
@@ -206,7 +208,7 @@ test('Cordis ctx.inject defers optional settings and sessionProjections without 
   assert.deepEqual(h.configured[0].policy, { auto: false })
 })
 
-test('T-03: tools.js presentCall and presentResult render safely for all 5 Mission tools', () => {
+test('T-03: tools.js presentCall and presentResult render safely for all 6 Mission tools', () => {
   assert.equal(MAX_MISSION_TASKS, 16)
   const h = harness()
   apply(h.ctx, config)
@@ -226,8 +228,8 @@ test('T-03: tools.js presentCall and presentResult render safely for all 5 Missi
   assert.match(proposeCall.title, /Kiểm toán API/)
   // The call card must carry the full plan (mirrors DSH's `exit_plan_mode`), so the
   // user can read it even when the sidebar plan preview is unavailable.
-  assert.match(proposeCall.content[0].text, /^\| `t1` \| S1 \| readonly \|/m)
-  assert.match(proposeCall.content[0].text, /^\| `t2` \| S2 \| worktree \|/m)
+  assert.match(proposeCall.content[0].text, /^\| `t1` \| `M1` \| S1 \| readonly \|/m)
+  assert.match(proposeCall.content[0].text, /^\| `t2` \| `M1` \| S2 \| worktree \|/m)
   assert.match(proposeCall.content[0].text, /#### `t1` — S1/)
   assert.match(proposeCall.content[0].text, /#### `t2` — S2/)
 

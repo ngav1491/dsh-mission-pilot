@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readFileSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import {
@@ -29,20 +29,50 @@ import { importHostModule } from './schema.js'
 import {
   INTEGRATION_TASK_STATUS,
   checkTaskScopeDiff,
-  describeWriteScopeConflicts,
   ensureIntegrationWorktree,
-  findWriteScopeOverlaps,
   inspectMissionIntegration,
+  inspectUserTestingMutations,
   isCommitAncestor,
   mergeTaskBranch,
   resolveGitHead,
   resolveGitRev,
+  restoreUserTestingWorktree,
   retireIntegrationWorktree,
   topologicalTaskOrder,
 } from './integration.js'
 import {
+  DEFAULT_MILESTONE_ID,
+  appendFixTasks,
+  assertionSummary,
+  computePlanHash,
+  defaultValidationMilestoneId,
+  evaluateFinalAcceptance,
+  isMilestoneDispatchable,
+  milestoneOf,
+  milestoneProgress,
+  normalizePlanContract,
+  recordMilestoneValidation,
+  requiredAssertionsFor,
+  sanitizeWriteScopes,
+  sortedMilestones,
+  syncMilestoneStatuses,
+  validateAssertionResults,
+} from './contract.js'
+import {
+  VALIDATOR_OUTPUT_SCHEMA,
+  appendValidationHistory,
+  combineValidatorResults,
+  isPassingValidatorVerdict,
+  makeValidationHistoryEntry,
+  parseStructuredValidatorResult,
+  resolveValidatorRoutes,
+  selectValidatorKinds,
+} from './validation.js'
+import { createMissionArtifacts } from './artifacts.js'
+import {
   DEFAULT_MAX_VALIDATION_ROUNDS,
   MAX_HISTORY_ENTRIES,
+  MAX_VALIDATION_HISTORY,
   createMissionStore,
   defaultStorageRoot,
   hydratePlan,
@@ -55,33 +85,21 @@ import {
   checkGoalTool,
   checkPlanningTool,
   checkReadonlyTool,
+  checkUserTestingTool,
 } from './guard.js'
 
 const llmHost = await importHostModule('@deepseek-ai/dsh-llm')
 const sessionHost = await importHostModule('@deepseek-ai/dsh-session').catch(() => null)
 
 export { Config } from './models.js'
+export { VALIDATOR_OUTPUT_SCHEMA } from './validation.js'
+export { computePlanHash, sanitizeWriteScopes } from './contract.js'
 export const name = 'mission-pilot'
 export const inject = ['commands']
 
 export const MISSION_PROJECTION_KEY = 'mission'
 export const MISSION_RECORD_TYPE = 'plugin:mission-pilot/state'
 export const MISSION_GOAL_MAX_ROUNDS = 48
-
-export const VALIDATOR_OUTPUT_SCHEMA = Object.freeze({
-  type: 'object',
-  properties: {
-    verdict: { type: 'string', enum: ['PASS', 'PASS_WITH_NOTES', 'RETRY'] },
-    summary: { type: 'string' },
-    blockers: { type: 'array', items: { type: 'string' } },
-    notes: { type: 'array', items: { type: 'string' } },
-  },
-  required: ['verdict', 'summary'],
-  additionalProperties: false,
-})
-
-const VALIDATOR_VERDICTS = new Set(['PASS', 'PASS_WITH_NOTES', 'RETRY'])
-const ALLOWED_VALIDATOR_STRUCTURED_KEYS = new Set(['verdict', 'summary', 'blockers', 'notes'])
 
 const APPROVE_LABEL = 'Duyệt & Chạy Mission'
 const REVISE_LABEL = 'Chỉnh sửa kế hoạch'
@@ -195,35 +213,24 @@ function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-/** Deterministic JSON: object keys sorted, arrays kept in order. */
-function canonicalStringify(value) {
-  if (Array.isArray(value)) return `[${value.map(item => canonicalStringify(item)).join(',')}]`
-  if (isPlainObject(value)) {
-    return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonicalStringify(value[key])}`).join(',')}}`
-  }
-  return JSON.stringify(value)
-}
-
 /**
- * Canonical SHA-256 binding of an approved plan. Includes only the human-
- * reviewed fields (objective + task definitions), with deterministic key and
- * scope ordering, so an approved revision can be audited and re-checked.
+ * Backward-compatible milestone hydration for in-memory plans created before
+ * Wave C (or by tests) that only carry tasks.
  */
-export function computePlanHash(plan) {
-  const payload = {
-    objective: String(plan?.objective ?? ''),
-    tasks: Array.isArray(plan?.tasks)
-      ? plan.tasks.map(task => ({
-        id: String(task?.id ?? ''),
-        subject: String(task?.subject ?? ''),
-        description: String(task?.description ?? ''),
-        mode: String(task?.mode ?? ''),
-        writeScopes: Array.isArray(task?.writeScopes) ? [...task.writeScopes].map(String).sort() : [],
-        blockedBy: Array.isArray(task?.blockedBy) ? [...task.blockedBy].map(String).sort() : [],
-      }))
-      : [],
+function ensureLegacyMilestones(plan) {
+  if (!plan || !Array.isArray(plan.tasks)) return plan
+  if (!Array.isArray(plan.milestones)) plan.milestones = []
+  if (plan.milestones.length === 0 && plan.tasks.length > 0) {
+    plan.milestones = [{ id: DEFAULT_MILESTONE_ID, title: 'Default Milestone', description: '', order: 0, status: 'active' }]
   }
-  return createHash('sha256').update(canonicalStringify(payload)).digest('hex')
+  for (const task of plan.tasks) {
+    if (!task.milestoneId) task.milestoneId = DEFAULT_MILESTONE_ID
+    if (!Array.isArray(task.assertionIds)) task.assertionIds = []
+    if (!task.origin) task.origin = 'plan'
+    if (!Array.isArray(task.fixForAssertions)) task.fixForAssertions = []
+  }
+  if (plan.milestones.length > 0) syncMilestoneStatuses(plan)
+  return plan
 }
 
 function boundedSetAdd(set, key, maxEntries = MAX_SESSION_CACHE_ENTRIES) {
@@ -307,120 +314,7 @@ function createMissionMessage(text, summary, attachments = []) {
   })
 }
 
-export function sanitizeWriteScopes(scopes) {
-  if (!Array.isArray(scopes)) return []
-  const seen = new Set()
-  const clean = []
-  for (const raw of scopes) {
-    if (typeof raw !== 'string') continue
-    const trimmed = raw.trim()
-    if (!trimmed) continue
-    // Repo-wide markers (`*` / `.`) stay declared so P0-7 can treat them as
-    // "whole repository" rather than silently dropping them.
-    if (trimmed === '*' || trimmed === '.' || trimmed === './') {
-      if (!seen.has(trimmed)) {
-        seen.add(trimmed)
-        clean.push(trimmed)
-      }
-      continue
-    }
-    // Reject absolute POSIX/UNC paths and Windows drive paths BEFORE stripping leading ./
-    if (trimmed.startsWith('/') || trimmed.startsWith('\\') || /^[a-zA-Z]:/u.test(trimmed)) continue
-    const normalized = trimmed
-      .replaceAll('\\', '/')
-      .replace(/^(?:\.\/)+/u, '')
-      .replace(/\/+$/u, '')
-    if (!normalized || normalized.startsWith('/') || /^[a-zA-Z]:/u.test(normalized)) continue
-    const parts = normalized.split('/')
-    if (parts.some(seg => !seg || seg === '.' || seg === '..')) continue
-    if (!seen.has(normalized)) {
-      seen.add(normalized)
-      clean.push(normalized)
-    }
-  }
-  return clean
-}
-
-function validateProposedTasks(rawTasks) {
-  if (!Array.isArray(rawTasks) || rawTasks.length < 1 || rawTasks.length > MAX_MISSION_TASKS) {
-    throw new Error(`Kế hoạch Mission cần từ 1 đến ${MAX_MISSION_TASKS} task.`)
-  }
-  const byId = new Map()
-  const normalized = []
-  for (const item of rawTasks) {
-    const id = String(item?.id ?? '').trim()
-    if (!id || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/.test(id)) {
-      throw new Error(`Task ID "${id}" không hợp lệ (chỉ dùng chữ cái, số, gạch ngang/dưới, dài 1–48 ký tự).`)
-    }
-    if (byId.has(id)) throw new Error(`Trùng lặp Task ID "${id}" trong kế hoạch.`)
-    const subject = String(item?.subject ?? '').trim()
-    if (!subject || subject.length > 180) {
-      throw new Error(`Tiêu đề của task "${id}" không được rỗng và tối đa 180 ký tự.`)
-    }
-    const description = String(item?.description ?? '').trim()
-    if (!description || description.length > 12_000) {
-      throw new Error(`Mô tả của task "${id}" không được rỗng và tối đa 12.000 ký tự.`)
-    }
-    const rawScopes = sanitizeWriteScopes(item?.write_scopes)
-    const rawMode = item?.mode === undefined || item?.mode === null || item?.mode === ''
-      ? (rawScopes.length > 0 ? 'worktree' : 'readonly')
-      : item.mode
-    const mode = rawMode === 'readonly' ? 'readonly' : rawMode === 'worktree' ? 'worktree' : null
-    if (!mode) throw new Error(`Task "${id}" phải khai báo mode là "readonly" hoặc "worktree".`)
-    const writeScopes = mode === 'readonly' ? [] : rawScopes
-    const blockedBy = Array.isArray(item?.blocked_by)
-      ? [...new Set(item.blocked_by.map(dep => String(dep ?? '').trim()).filter(Boolean))]
-      : []
-    const entry = {
-      id,
-      subject,
-      description,
-      mode,
-      writeScopes,
-      blockedBy,
-      teamTaskId: null,
-      status: 'pending',
-      workerName: null,
-      worktree: null,
-      branch: null,
-      attempts: 0,
-      lastSummary: null,
-      gitSummary: null,
-    }
-    byId.set(id, entry)
-    normalized.push(entry)
-  }
-
-  for (const task of normalized) {
-    for (const dep of task.blockedBy) {
-      if (dep === task.id) throw new Error(`Task "${task.id}" không thể tự phụ thuộc vào chính nó.`)
-      if (!byId.has(dep)) throw new Error(`Task "${task.id}" khai báo blocked_by "${dep}" không tồn tại trong kế hoạch.`)
-    }
-  }
-
-  // Detect dependency cycles via DFS coloring (0 = unvisited, 1 = visiting, 2 = visited).
-  const color = new Map()
-  const visit = id => {
-    const state = color.get(id) ?? 0
-    if (state === 1) throw new Error(`Phát hiện vòng lặp phụ thuộc (cycle) tại task "${id}".`)
-    if (state === 2) return
-    color.set(id, 1)
-    for (const dep of byId.get(id).blockedBy) visit(dep)
-    color.set(id, 2)
-  }
-  for (const task of normalized) visit(task.id)
-
-  // P0-7: reject concurrent worktree tasks whose declared write_scopes overlap.
-  // Tasks that omit write_scopes stay permissive for backward compatibility.
-  const scopeConflicts = findWriteScopeOverlaps(normalized)
-  if (scopeConflicts.length > 0) {
-    throw new Error(describeWriteScopeConflicts(scopeConflicts))
-  }
-
-  return normalized
-}
-
-function buildPlanReviewMarkdown({ title, objective, summary, tasks, live, displayNames }) {
+function buildPlanReviewMarkdown({ title, objective, summary, tasks, milestones = [], validationContract = [], live, displayNames }) {
   const initialReady = tasks.filter(t => t.blockedBy.length === 0).length
   const firstWave = Math.min(initialReady, live.maxWorkers)
   const lines = [
@@ -443,19 +337,45 @@ function buildPlanReviewMarkdown({ title, objective, summary, tasks, live, displ
         `- **Dự kiến chạy đợt đầu:** ${firstWave} / trần tối đa ${live.maxWorkers} worker`,
       ]),
     `- **Validator:** \`${formatRoute(live.validator, displayNames)}\` *(kiểm định độc lập)*`,
+    `- **Chế độ kiểm định:** \`${live.validatorMode ?? 'dual'}\``
+      + (live.validatorMode === 'single'
+        ? ' *(chỉ Scrutiny)*'
+        : ` — Scrutiny: \`${formatRoute(live.scrutinyValidator ?? live.validator, displayNames)}\`; User Testing: \`${formatRoute(live.userTestingValidator ?? live.validator, displayNames)}\``),
+    ...(live.validatorSameAsWorker
+      ? ['- ⚠️ Validator đang dùng cùng model với một bậc Worker Pool; nên đổi để giảm thiên lệch tự đánh giá.']
+      : []),
     '',
     '### Tóm tắt khảo sát & chiến lược',
     summary,
     '',
-    '### Danh sách gói công việc (Tasks)',
-    '| ID | Công việc | Chế độ | Phụ thuộc | Phạm vi sửa file |',
-    '|---|---|---|---|---|',
   ]
+  if (milestones.length > 0 && !(milestones.length === 1 && milestones[0].id === DEFAULT_MILESTONE_ID)) {
+    lines.push('### Milestones', '| ID | Tiêu đề | Mô tả |', '|---|---|---|')
+    for (const milestone of milestones) {
+      lines.push(`| \`${escapeMarkdownCell(milestone.id)}\` | ${escapeMarkdownCell(milestone.title)} | ${escapeMarkdownCell(milestone.description ?? '')} |`)
+    }
+    lines.push('')
+  }
+  if (validationContract.length > 0) {
+    lines.push('### Validation Contract (assertions)', '| ID | Milestone | Verifier | Bắt buộc | Hành vi |', '|---|---|---|---|---|')
+    for (const assertion of validationContract) {
+      lines.push(
+        `| \`${escapeMarkdownCell(assertion.id)}\` | \`${escapeMarkdownCell(assertion.milestoneId)}\` | ${assertion.verifier} | `
+        + `${assertion.required !== false ? 'có' : 'không'} | ${escapeMarkdownCell(assertion.description)} |`,
+      )
+    }
+    lines.push('')
+  }
+  lines.push(
+    '### Danh sách gói công việc (Tasks)',
+    '| ID | Milestone | Công việc | Chế độ | Phụ thuộc | Phạm vi sửa file |',
+    '|---|---|---|---|---|---|',
+  )
   for (const t of tasks) {
     const modeLabel = t.mode === 'readonly' ? 'Chỉ đọc (`readonly`)' : 'Git Worktree (`worktree`)'
     const deps = t.blockedBy.length ? t.blockedBy.map(d => `\`${escapeMarkdownCell(d)}\``).join(', ') : '—'
     const scopes = t.writeScopes.length ? t.writeScopes.map(s => `\`${escapeMarkdownCell(s)}\``).join(', ') : '—'
-    lines.push(`| \`${escapeMarkdownCell(t.id)}\` | ${escapeMarkdownCell(t.subject)} | ${modeLabel} | ${deps} | ${scopes} |`)
+    lines.push(`| \`${escapeMarkdownCell(t.id)}\` | \`${escapeMarkdownCell(t.milestoneId ?? DEFAULT_MILESTONE_ID)}\` | ${escapeMarkdownCell(t.subject)} | ${modeLabel} | ${deps} | ${scopes} |`)
   }
   lines.push('', '### Chi tiết tiêu chí nghiệm thu từng Task')
   for (const t of tasks) {
@@ -690,27 +610,6 @@ export function parseValidatorVerdict(text, stopReason = 'completed') {
   return lastLineVerdict
 }
 
-function parseStructuredValidatorResult(structured) {
-  if (!isPlainObject(structured)) return null
-  for (const key of Object.keys(structured)) {
-    if (!ALLOWED_VALIDATOR_STRUCTURED_KEYS.has(key)) return null
-  }
-  if (typeof structured.verdict !== 'string' || !VALIDATOR_VERDICTS.has(structured.verdict)) return null
-  if (typeof structured.summary !== 'string') return null
-  if (structured.blockers !== undefined) {
-    if (!Array.isArray(structured.blockers) || !structured.blockers.every(item => typeof item === 'string')) return null
-  }
-  if (structured.notes !== undefined) {
-    if (!Array.isArray(structured.notes) || !structured.notes.every(item => typeof item === 'string')) return null
-  }
-  return {
-    verdict: structured.verdict,
-    summary: structured.summary.trim(),
-    blockers: Array.isArray(structured.blockers) ? structured.blockers.map(s => s.trim()).filter(Boolean) : [],
-    notes: Array.isArray(structured.notes) ? structured.notes.map(s => s.trim()).filter(Boolean) : [],
-  }
-}
-
 function extractValidatorOutcome(res) {
   const sum = summarize(res)
   if (sum.reason !== 'completed') {
@@ -721,6 +620,8 @@ function extractValidatorOutcome(res) {
       summaryText: sum.text,
       blockers: [],
       notes: [],
+      assertionResults: [],
+      knowledgeNotes: [],
     }
   }
   const structured = parseStructuredValidatorResult(res?.structured)
@@ -741,6 +642,8 @@ function extractValidatorOutcome(res) {
       summaryText,
       blockers: structured.blockers,
       notes: structured.notes,
+      assertionResults: structured.assertionResults,
+      knowledgeNotes: structured.knowledgeNotes,
     }
   }
   const verdict = parseValidatorVerdict(sum.fullText, sum.reason)
@@ -751,6 +654,8 @@ function extractValidatorOutcome(res) {
     summaryText: sum.text,
     blockers: [],
     notes: [],
+    assertionResults: [],
+    knowledgeNotes: [],
   }
 }
 
@@ -903,6 +808,38 @@ export function createController(
     ? stateDir
     : (typeof ctx?.effect === 'function' ? defaultStorageRoot(ctx) : null)
   const store = createMissionStore(resolvedStateDir, { logger: ctx?.logger, now })
+  const artifactsBySession = new Map()
+
+  function artifactsFor(sessionId) {
+    if (!store.stateDir || !sessionId) return null
+    let artifacts = artifactsBySession.get(sessionId)
+    if (!artifacts) {
+      artifacts = createMissionArtifacts({ stateDir: store.stateDir, sessionId, now, logger: ctx?.logger })
+      artifactsBySession.set(sessionId, artifacts)
+    }
+    return artifacts
+  }
+
+  /** Best-effort artifact sync; never allowed to break orchestration. */
+  function syncMissionArtifacts(agent, plan, kind = 'plan') {
+    try {
+      const artifacts = artifactsFor(agent?.session?.id)
+      if (!artifacts || !plan) return
+      plan.artifactsDir = artifacts.dir
+      if (kind === 'validation') artifacts.syncValidation(plan)
+      else artifacts.syncPlan(plan)
+    } catch (error) {
+      ctx.logger?.warn?.(`Mission: đồng bộ mission artifacts thất bại: ${error?.message || String(error)}`)
+    }
+  }
+
+  function removeSessionArtifacts(sessionId) {
+    const artifacts = artifactsBySession.get(sessionId)
+    if (artifacts) {
+      artifacts.remove()
+      artifactsBySession.delete(sessionId)
+    }
+  }
 
   const plans = new Map() // Keyed by exact live root Agent instance.
   const sessionGenerations = new Map() // sessionId -> monotonic integer generation.
@@ -944,6 +881,9 @@ export function createController(
         disposeGraceMs: 15_000,
         autoEnableTeams: true,
         stateTtlDays: 14,
+        validatorMode: 'dual',
+        scrutinyValidator: {},
+        userTestingValidator: {},
       }
     }
   }
@@ -1012,11 +952,31 @@ export function createController(
     if (!Number.isInteger(plan.planVersion) || plan.planVersion < 0) plan.planVersion = 0
     if (plan.pendingReapproval === undefined) plan.pendingReapproval = false
     if (plan.lastValidationDiagnostic === undefined) plan.lastValidationDiagnostic = false
+    if (!Array.isArray(plan.milestones)) plan.milestones = []
+    if (!Array.isArray(plan.validationContract)) plan.validationContract = []
+    if (!isPlainObject(plan.milestoneValidations)) plan.milestoneValidations = {}
+    if (!Array.isArray(plan.validationHistory)) plan.validationHistory = []
+    if (plan.scrutinyValidation === undefined) plan.scrutinyValidation = null
+    if (plan.userTestingValidation === undefined) plan.userTestingValidation = null
+    if (plan.artifactsDir === undefined) plan.artifactsDir = null
+    if (plan.validationMode === undefined) plan.validationMode = 'dual'
+    // Backward compatibility: pre-Wave-C snapshots have tasks but no milestones.
+    if (plan.milestones.length === 0 && plan.tasks.length > 0) {
+      plan.milestones = [{ id: DEFAULT_MILESTONE_ID, title: 'Default Milestone', description: '', order: 0, status: 'active' }]
+    }
+    for (const task of plan.tasks) {
+      if (!task.milestoneId) task.milestoneId = DEFAULT_MILESTONE_ID
+      if (!Array.isArray(task.assertionIds)) task.assertionIds = []
+      if (!task.origin) task.origin = 'plan'
+      if (!Array.isArray(task.fixForAssertions)) task.fixForAssertions = []
+    }
+    if (plan.milestones.length > 0) syncMilestoneStatuses(plan)
     return plan
   }
 
   function buildMissionWireView(plan) {
     if (!plan) return null
+    ensureLegacyMilestones(plan)
     const cfg = safeConfigSnapshot()
     const { runningWorkers, runningValidators, stoppingUnconfirmed } = jobCountsOf(plan)
     return {
@@ -1049,6 +1009,10 @@ export function createController(
         subject: t.subject,
         status: t.status,
         mode: t.mode,
+        milestoneId: t.milestoneId ?? DEFAULT_MILESTONE_ID,
+        assertionIds: Array.isArray(t.assertionIds) ? [...t.assertionIds] : [],
+        origin: t.origin ?? 'plan',
+        fixForAssertions: Array.isArray(t.fixForAssertions) ? [...t.fixForAssertions] : [],
         workerName: t.workerName ?? null,
         branch: t.branch ?? null,
         integrationStatus: t.integrationStatus ?? null,
@@ -1076,6 +1040,24 @@ export function createController(
         : null,
       validatedHeadSha: plan.validatedHeadSha ?? null,
       validatedPlanHash: plan.validatedPlanHash ?? null,
+      milestones: milestoneProgress(plan),
+      validationContract: (() => {
+        const summary = new Map(assertionSummary(plan).map(entry => [entry.id, entry]))
+        return (plan.validationContract ?? []).map(assertion => ({
+          id: assertion.id,
+          description: assertion.description,
+          milestoneId: assertion.milestoneId,
+          verifyHint: assertion.verifyHint ?? '',
+          required: assertion.required !== false,
+          verifier: assertion.verifier ?? 'both',
+          status: summary.get(assertion.id)?.status ?? 'pending',
+          evidence: summary.get(assertion.id)?.evidence ?? '',
+        }))
+      })(),
+      validationHistory: (plan.validationHistory ?? []).slice(-MAX_VALIDATION_HISTORY),
+      scrutinyValidation: plan.scrutinyValidation ?? null,
+      userTestingValidation: plan.userTestingValidation ?? null,
+      artifactsDir: plan.artifactsDir ?? null,
       keptWorktreesCount: store.listKeptWorktrees().length,
       updatedAt: now(),
     }
@@ -1108,15 +1090,19 @@ export function createController(
   }
 
   function trackReadonlyChild(job) {
-    if (job.role === 'validator' || job.mode === 'readonly') {
+    if (job.role === 'validator' || job.mode === 'readonly' || job.validatorKind === 'user_testing') {
       const allowedRoots = []
       if (typeof job.cwd === 'string' && job.cwd) allowedRoots.push(job.cwd)
       if (typeof store.reportsDir === 'string' && store.reportsDir) allowedRoots.push(store.reportsDir)
+      const artifacts = artifactsFor(job.sessionId ?? job.agentSessionId ?? null)
+      if (artifacts?.dir) allowedRoots.push(artifacts.dir)
       readonlyChildren.set(job.runId, {
         childId: job.childId ?? null,
         name: job.name,
         role: job.role,
         allowedRoots,
+        validatorKind: job.validatorKind ?? null,
+        integrationWorktree: job.integrationWorktree ?? null,
       })
     }
   }
@@ -1151,6 +1137,15 @@ export function createController(
     }
     const tracked = findReadonlyChild(exec.agent)
     if (tracked) {
+      const plan = getPlan(exec.agent)
+      if (tracked.validatorKind === 'user_testing') {
+        const integrationWorktree = tracked.integrationWorktree
+          ?? (plan?.integration?.worktreePath && existsSync(plan.integration.worktreePath) ? plan.integration.worktreePath : null)
+        return checkUserTestingTool(exec.name, exec.arguments, {
+          allowedRoots: tracked.allowedRoots,
+          integrationWorktree,
+        })
+      }
       // Fail closed for a tracked read-only child: even if tools.guard was
       // installed after spawn, the child may only use the allowlist.
       return checkReadonlyTool(exec.name, exec.arguments, { allowedRoots: tracked.allowedRoots })
@@ -1236,6 +1231,7 @@ export function createController(
         lockAcquired: Boolean(entry.worktreeTop),
         state: entry.state === 'stopping-unconfirmed' ? 'stopping-unconfirmed' : 'running',
         childId: cid,
+        sessionId: agent.session.id,
         startedAt: entry.startedAt ?? now(),
         deadlineMs: 0,
         timer: null,
@@ -1893,6 +1889,11 @@ export function createController(
         finish(agent, plan, job, { reason: 'timeout', text: timeoutMsg }, {
           terminalState: unconfirmed ? 'stopping-unconfirmed' : 'stopped',
         })
+        if (typeof job.onTimeout === 'function') {
+          try { job.onTimeout() } catch (error) {
+            ctx.logger?.warn?.(`Mission: lỗi xử lý timeout Validator: ${error?.message || String(error)}`)
+          }
+        }
         enqueueLeadWake(agent, plan, {
           role: job.role,
           name: job.name,
@@ -1916,6 +1917,7 @@ export function createController(
       boundedSetAdd(missingSessions, sessionId)
       unsupportedVersionSessions.delete(sessionId)
       store.remove(sessionId)
+      removeSessionArtifacts(sessionId)
       publishProjection(agent, null)
     }
     if (!plan) return Promise.resolve()
@@ -1994,6 +1996,7 @@ export function createController(
     return plan.tasks.filter(task =>
       (task.status === 'pending' || task.status === 'failed')
       && !plan.dispatchingTasks?.has(task.id)
+      && isMilestoneDispatchable(plan, task.milestoneId ?? DEFAULT_MILESTONE_ID)
       && task.blockedBy.every(depId => byId.get(depId)?.status === 'completed'))
   }
 
@@ -2023,6 +2026,20 @@ export function createController(
     const roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? 0
     const attemptsRun = plan.attemptsRun ?? roundsUsed
     const maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
+    const milestoneLines = milestoneProgress(plan).map(milestone =>
+      `- ${milestone.id} [${milestone.status}] ${milestone.completed}/${milestone.total} — ${milestone.title}`
+      + `${milestone.scrutiny?.verdict ? ` scrutiny=${milestone.scrutiny.verdict}` : ''}`
+      + `${milestone.userTesting?.verdict ? ` user_testing=${milestone.userTesting.verdict}` : ''}`)
+    const failedAssertions = requiredAssertionsFor(plan).filter(assertion => {
+      const record = plan.milestoneValidations?.[assertion.milestoneId]
+      const result = (record?.assertionResults ?? []).find(item => item.id === assertion.id)
+      return result && result.status !== 'pass'
+    })
+    const assertionLine = (plan.validationContract ?? []).length > 0
+      ? `Validation contract: ${(plan.validationContract ?? []).length} assertion`
+        + `${failedAssertions.length ? `; đang lỗi: ${failedAssertions.map(a => a.id).join(', ')}` : ''}`
+        + `${plan.artifactsDir ? `; artifacts: ${plan.artifactsDir}` : ''}`
+      : null
     const passedCurrent = plan.validatedCycle === plan.validationCycle
       && isPassingVerdict(plan.lastValidation?.verdict)
       && !plan.lastValidationDiagnostic
@@ -2046,6 +2063,8 @@ export function createController(
       `Mục tiêu: ${objectiveLine}`,
       `Đang chạy (${runningWorkers} worker / trần ${maxWorkers}, ${runningValidators} validator${stoppingUnconfirmed ? `, ${stoppingUnconfirmed} stopping-unconfirmed` : ''}): ${running.length ? running.join(', ') : 'không có'}`,
       taskLines.length ? `Tasks (${plan.tasks.length}):\n${taskLines.join('\n')}` : 'Tasks: chưa lập kế hoạch (hãy gọi mission_propose_plan)',
+      milestoneLines.length ? `Milestones (${milestoneLines.length}):\n${milestoneLines.join('\n')}` : null,
+      assertionLine,
       validationLine,
       ...(integrationLine ? [integrationLine] : []),
       ...(limitAlert ? [limitAlert] : []),
@@ -2063,6 +2082,7 @@ export function createController(
 
     await withPlanLock(sessionId, async () => {
       plan = getPlan(agent)
+      ensureLegacyMilestones(plan)
       if (!plan || plan.phase === 'completed') throw new Error('Chưa có Mission đang mở trên phiên này.')
       if (plan.approved) throw new Error('Kế hoạch Mission đã được duyệt; hãy gọi mission_dispatch hoặc mission_validate.')
       if (plan.paused) throw new Error('Mission đang tạm dừng (/mission pause). Hãy mở lại bằng /mission resume trước.')
@@ -2090,7 +2110,11 @@ export function createController(
       if (!title || title.length > 200) throw new Error('Tiêu đề kế hoạch không được rỗng và tối đa 200 ký tự.')
       if (!summary || summary.length > 8000) throw new Error('Tóm tắt khảo sát không được rỗng và tối đa 8.000 ký tự.')
 
-      const tasks = validateProposedTasks(args?.tasks)
+      const { tasks, milestones, validationContract } = normalizePlanContract({
+        tasks: args?.tasks,
+        milestones: args?.milestones,
+        assertions: args?.assertions,
+      })
       if (tasks.some(t => t.mode === 'worktree')) {
         const rootCwd = cwdOf(agent)
         const repo = await inspectGitRepo(rootCwd)
@@ -2124,6 +2148,8 @@ export function createController(
         objective: plan.objective,
         summary,
         tasks,
+        milestones,
+        validationContract,
         live,
         displayNames,
       })
@@ -2250,13 +2276,27 @@ export function createController(
         plan.title = title
         plan.summary = summary
         plan.tasks = tasks
-        plan.planHash = computePlanHash({ objective: plan.objective, tasks })
+        plan.milestones = milestones
+        plan.validationContract = validationContract
+        plan.milestoneValidations = {}
+        plan.validationHistory = []
+        plan.scrutinyValidation = null
+        plan.userTestingValidation = null
+        plan.validationMode = live.validatorMode ?? 'dual'
+        syncMilestoneStatuses(plan)
+        plan.planHash = computePlanHash({ objective: plan.objective, tasks, milestones, validationContract })
         plan.approvedAt = new Date(now()).toISOString()
         plan.planVersion = (Number.isInteger(plan.planVersion) ? plan.planVersion : 0) + 1
         plan.pendingReapproval = false
         plan.approved = true
         plan.phase = 'executing'
         plan.validationCycle++
+        const artifacts = artifactsFor(sessionId)
+        if (artifacts) {
+          artifacts.ensure()
+          plan.artifactsDir = artifacts.dir
+          artifacts.syncPlan(plan)
+        }
         persist(agent, plan)
       })
 
@@ -2381,7 +2421,14 @@ export function createController(
   }
 
   function markIntegrationAdvanced(plan, nextHead) {
+    const previousHead = plan.integration?.headSha ?? null
     plan.integration.headSha = nextHead
+    if (nextHead && previousHead && previousHead !== nextHead) {
+      // Any new integrated commit invalidates milestone receipts: cumulative
+      // final acceptance must be proven on the latest head, not waived.
+      plan.milestoneValidations = {}
+      syncMilestoneStatuses(plan)
+    }
     if (plan.validatedHeadSha && plan.validatedHeadSha !== nextHead) {
       // A prior PASS no longer describes the integrated tree.
       plan.validatedCycle = -1
@@ -2565,6 +2612,7 @@ export function createController(
         })).catch(ignore)
       }
       if (integration) persist(agent, plan)
+      syncMissionArtifacts(agent, plan, 'plan')
     }
 
     return {
@@ -2638,6 +2686,7 @@ export function createController(
     let plan
     await withPlanLock(sessionId, async () => {
       plan = getPlan(agent)
+      ensureLegacyMilestones(plan)
       if (!plan || !plan.approved) throw new Error('Kế hoạch Mission chưa được duyệt.')
       if (plan.phase === 'completed') throw new Error('Mission này đã đóng.')
       if (plan.paused) throw new Error('Mission đang tạm dừng (/mission pause).')
@@ -2715,6 +2764,7 @@ export function createController(
 
     await withPlanLock(sessionId, async () => {
       plan = getPlan(agent)
+      ensureLegacyMilestones(plan)
       if (!plan || !plan.approved) throw new Error('Kế hoạch Mission chưa được duyệt. Hãy gọi mission_propose_plan trước.')
       if (plan.phase === 'completed') throw new Error('Mission này đã nghiệm thu và đóng.')
       if (plan.paused) throw new Error('Mission đang tạm dừng (/mission pause).')
@@ -2733,6 +2783,12 @@ export function createController(
           if (!t) throw new Error(`Không tìm thấy task "${id}" trong kế hoạch Mission.`)
           if (t.status === 'in_progress' || plan.dispatchingTasks.has(id)) {
             throw new Error(`Task "${id}" đang có Worker thực thi hoặc đang được khởi tạo (${t.workerName || 'starting'}).`)
+          }
+          if (!isMilestoneDispatchable(plan, t.milestoneId ?? DEFAULT_MILESTONE_ID)) {
+            throw new Error(
+              `Task "${id}" thuộc milestone ${t.milestoneId ?? DEFAULT_MILESTONE_ID} chưa được mở: `
+              + 'milestone trước đó phải hoàn tất và được cả hai validator xác nhận trước khi dispatch milestone kế tiếp.',
+            )
           }
           const unmet = t.blockedBy.filter(dep => byId.get(dep)?.status !== 'completed')
           if (unmet.length > 0) {
@@ -2971,6 +3027,7 @@ export function createController(
           lockAcquired,
           state: 'running',
           childId: null,
+          sessionId,
           startedAt: now(),
           deadlineMs: live.workerTimeoutMs,
           timer: null,
@@ -3098,6 +3155,7 @@ export function createController(
               task.status = okRun ? 'completed' : 'failed'
               task.lastSummary = sum.text
               await syncTeamTaskOnFinish(agent, task, okRun)
+              syncMissionArtifacts(agent, plan, 'plan')
             } catch (handlerErr) {
               ctx.logger?.warn?.(`Mission: lỗi xử lý kết quả Worker @${job.name}: ${handlerErr?.message || String(handlerErr)}`)
               task.status = 'failed'
@@ -3201,31 +3259,48 @@ export function createController(
     }
   }
 
-  async function runValidator(agent, { candidateReport, reportPath, focusAreas, allowUnmerged = false } = {}, signal) {
+  async function runValidator(agent, {
+    candidateReport,
+    reportPath,
+    focusAreas,
+    allowUnmerged = false,
+    milestoneId = null,
+    validatorKind = null,
+  } = {}, signal) {
     if (!rootIsLive(agent)) throw new Error('Chỉ phiên Lead gốc mới được gọi Validator.')
     const sessionId = agent.session.id
     let plan
     let startGen
     let roundsUsed
     let maxRounds
+    let targetMilestoneId = null
+    let live = null
+    let kindPlan = null
+    let attemptAtStart = null
+    let validationTarget = null
+    let validatorCwd = null
+    let integrationWorktree = null
+    let snapshotPath = null
+    let snapshotSha256 = null
+    let cycleAtStart = null
+    let nextRound = null
+    let round = null
 
     await withPlanLock(sessionId, async () => {
       plan = getPlan(agent)
+      ensureLegacyMilestones(plan)
       if (!plan || !plan.approved) throw new Error('Kế hoạch Mission chưa được duyệt.')
       if (plan.phase === 'completed') throw new Error('Mission này đã đóng.')
       if (plan.paused) throw new Error('Mission đang tạm dừng (/mission pause).')
       if (plan.completing) throw new Error('Mission đang trong quá trình đóng (seal).')
-      if (plan.validatingStarting) throw new Error('Validator đang được khởi tạo; không thể gọi đồng thời.')
+      if (plan.validatingStarting || [...plan.jobs].some(job => job.role === 'validator')) {
+        throw new Error('Validator đang được khởi tạo/chạy; không thể gọi đồng thời.')
+      }
       if (plan.jobs.size > 0 || plan.dispatchingTasks.size > 0) {
         const names = [...plan.jobs].map(j => j.name).join(', ')
         const total = plan.jobs.size + plan.dispatchingTasks.size
         throw new Error(`Không thể chạy Validator khi vẫn còn ${total} tác vụ đang chạy (${names || [...plan.dispatchingTasks].join(', ')}). Hãy đợi tất cả Worker hoàn tất trước.`)
       }
-      const incomplete = (plan.tasks ?? []).filter(t => t.status !== 'completed')
-      if (incomplete.length > 0) {
-        throw new Error(`Chưa thể kiểm định: còn ${incomplete.length} task chưa hoàn tất (${incomplete.map(t => `${t.id}:${t.status}`).join(', ')}).`)
-      }
-
       roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? 0
       maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
       const attemptsRun = plan.attemptsRun ?? roundsUsed
@@ -3235,12 +3310,39 @@ export function createController(
           + 'Mọi verdict ERROR/timeout đều tính vào trần này. Hãy gọi mission_complete ngay để hiển thị thẻ quyết định cho người dùng chọn "Chấp nhận & Đóng Mission (kèm cảnh báo)" hoặc "Chạy thêm 1 vòng kiểm định".',
         )
       }
+
+      const milestones = sortedMilestones(plan)
+      if (milestones.length === 0) throw new Error('Mission chưa có milestone nào; hãy lập kế hoạch lại.')
+      if (milestoneId !== null && milestoneId !== undefined && milestoneId !== '') {
+        const requested = String(milestoneId).trim()
+        if (!milestones.some(m => m.id === requested)) {
+          throw new Error(`Milestone "${requested}" không tồn tại trong kế hoạch Mission.`)
+        }
+        targetMilestoneId = requested
+      } else {
+        targetMilestoneId = defaultValidationMilestoneId(plan)
+        if (!targetMilestoneId) {
+          throw new Error(
+            'Không còn milestone nào sẵn sàng kiểm định: mọi milestone đã validated hoặc milestone kế tiếp chưa hoàn tất task. '
+            + 'Hãy dispatch/hoàn tất task của milestone hiện tại, hoặc gọi mission_complete nếu tất cả đã validated.',
+          )
+        }
+      }
+      const targetRecord = plan.milestoneValidations?.[targetMilestoneId]
+      if (targetRecord?.status === 'validated') {
+        throw new Error(`Milestone ${targetMilestoneId} đã được cả hai validator xác nhận; không cần chạy lại.`)
+      }
+      const targetTasks = (plan.tasks ?? []).filter(task => (task.milestoneId ?? DEFAULT_MILESTONE_ID) === targetMilestoneId)
+      if (targetTasks.length === 0) throw new Error(`Milestone ${targetMilestoneId} không có task nào để kiểm định.`)
+      const incomplete = targetTasks.filter(task => task.status !== 'completed')
+      if (incomplete.length > 0) {
+        throw new Error(`Chưa thể kiểm định milestone ${targetMilestoneId}: còn ${incomplete.length} task chưa hoàn tất (${incomplete.map(t => `${t.id}:${t.status}`).join(', ')}).`)
+      }
       plan.validatingStarting = true
       startGen = plan.generation
+      cycleAtStart = plan.validationCycle
     })
 
-    let job = null
-    let attemptAtStart = null
     try {
       const inlineReport = typeof candidateReport === 'string' ? candidateReport.trim() : ''
       const rawReportPath = typeof reportPath === 'string' ? reportPath.trim() : ''
@@ -3271,20 +3373,32 @@ export function createController(
       if (!usable(agent, plan, signal) || plan.generation !== startGen) {
         throw new Error('Mission đã đóng hoặc tạm dừng trước khi khởi chạy Validator.')
       }
-      const live = await validateLiveConfig(ctx, config, agent, signal)
+      live = await validateLiveConfig(ctx, config, agent, signal)
       if (!usable(agent, plan, signal) || plan.generation !== startGen) {
         throw new Error('Mission đã đóng hoặc tạm dừng trước khi khởi chạy Validator.')
       }
+      const routes = resolveValidatorRoutes(live)
+      const selected = selectValidatorKinds(routes.mode, validatorKind)
+      if (selected.warning) ctx.logger?.warn?.(`Mission: ${selected.warning}`)
+      kindPlan = {
+        mode: routes.mode,
+        requested: validatorKind ?? (routes.mode === 'dual' ? 'both' : 'single'),
+        kinds: selected.kinds,
+        routes: {
+          scrutiny: routes.scrutiny,
+          user_testing: routes.userTesting,
+        },
+      }
+      plan.validationMode = routes.mode
+
       const rootCwd = cwdOf(agent)
       if (!isAbsolute(rootCwd ?? '')) throw new Error('Không xác định được thư mục làm việc của Lead.')
       requireGuardForReadonly('Validator chế độ chỉ đọc')
 
-      // P0-1/P0-6: Validator must see the integrated tree. When every completed
-      // worktree task is integrated (or already merged into Lead HEAD), run on the
-      // mission integration worktree and bind the PASS to its exact HEAD.
+      // P0-1/P0-6: prefer the integrated tree when every completed worktree task
+      // is integrated (or already merged into Lead HEAD).
       let unmergedWorktrees = []
-      let validatorCwd = rootCwd
-      let validationTarget = null
+      validatorCwd = rootCwd
       const completedWorktreeTasks = (plan.tasks ?? []).filter(t => t.mode === 'worktree' && t.status === 'completed')
       if (completedWorktreeTasks.length > 0) {
         const entries = completedWorktreeTasks.map(t => ({
@@ -3316,6 +3430,7 @@ export function createController(
             unmergedWorktrees = integrationCheck.blocked
           } else {
             validatorCwd = plan.integration.worktreePath
+            integrationWorktree = plan.integration.worktreePath
             validationTarget = {
               headSha: integrationCheck.integrationHead,
               worktreePath: plan.integration.worktreePath,
@@ -3357,9 +3472,9 @@ export function createController(
         }
         : null
 
-      // P0-5: reserve the attempt durably BEFORE spawning. A crash/HMR during
-      // validation can never refund it, and ERROR/timeout verdicts consume the
-      // same budget as completed rounds.
+      // P0-5: reserve exactly ONE attempt per `mission_validate` round. Both
+      // Scrutiny and User Testing run inside that attempt, so maxValidationRounds
+      // still means N full dual rounds before escalation.
       await withPlanLock(sessionId, async () => {
         if (closed || !rootIsLive(agent) || !isCurrentPlan(agent, plan) || plan.generation !== startGen
           || plan.phase === 'completed' || plan.paused) {
@@ -3375,16 +3490,13 @@ export function createController(
         }
         plan.attemptsRun = currentAttempts + 1
         attemptAtStart = plan.attemptsRun
-        // Diagnostic runs (allow_unmerged) can never authorize an ordinary seal.
         plan.lastValidationDiagnostic = Boolean(allowUnmerged)
         await persist(agent, plan)
       })
       roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? roundsUsed
-      const nextRound = roundsUsed + 1
+      nextRound = roundsUsed + 1
+
       const runId = `val-${token()}`
-      let snapshotPath = null
-      let snapshotSha256 = null
-      // BUG-P0-02: Write immutable snapshot; let failures throw and abort runValidator (NEVER fall back to sourceReportPath).
       if (rawReportPath) {
         const snap = store.writeReportSnapshot(sessionId, {
           runId,
@@ -3401,9 +3513,13 @@ export function createController(
         snapshotPath = snap.path
         snapshotSha256 = snap.sha256
       }
+      if (snapshotPath) {
+        try { artifactsFor(sessionId)?.mirrorReport({ kind: 'candidate', runId, sourcePath: snapshotPath }) } catch { /* best-effort */ }
+      }
 
-      const validatorName = makeSubagentName('validator', 'audit')
-      const prompt = buildValidatorPrompt(
+      const milestone = milestoneOf(plan, targetMilestoneId)
+      const contractAssertions = requiredAssertionsFor(plan, { milestoneId: targetMilestoneId })
+      const basePrompt = buildValidatorPrompt(
         plan,
         {
           inlineReport: snapshotPath && !rawReportPath && inlineReport.length > SNAPSHOT_INLINE_THRESHOLD
@@ -3417,202 +3533,491 @@ export function createController(
         },
         focusAreas,
       )
-      const cycleAtStart = plan.validationCycle
-      job = {
-        runId,
-        name: validatorName,
-        role: 'validator',
-        mode: 'readonly',
-        taskId: null,
-        route: live.validator,
-        cwd: validatorCwd,
-        targetHeadSha: validationTarget.headSha ?? null,
-        targetHeadSource: validationTarget.source,
-        worktreeTop: null,
-        leaseKey: null,
-        lockAcquired: false,
-        state: 'running',
-        childId: null,
-        startedAt: now(),
-        deadlineMs: live.validatorTimeoutMs,
-        snapshotPath,
-        timer: null,
-        ctrl: new AbortController(),
-        start: null,
-        activation: null,
-        stopping: null,
-        settled: null,
-        finished: false,
-      }
-      plan.jobs.add(job)
-      plan.phase = 'validating'
-      persist(agent, plan)
 
-      const startSignal = AbortSignal.any([signal, job.ctrl.signal].filter(Boolean))
-      job.start = Promise.resolve().then(() => {
-        startSignal.throwIfAborted()
-        if (!usable(agent, plan, startSignal) || plan.generation !== startGen) {
-          throw new Error('Cổng Mission đã đóng trước khi khởi chạy Validator.')
+      const artifactsDir = plan.artifactsDir ?? artifactsFor(sessionId)?.dir ?? null
+      const buildKindPrompt = kind => {
+        const assertions = contractAssertions.filter(assertion =>
+          assertion.verifier === kind || assertion.verifier === 'both')
+        const assertionBlock = assertions.length > 0
+          ? [
+            '',
+            `ASSERTION EVIDENCE REQUIRED FOR ${kind.toUpperCase()} (milestone ${targetMilestoneId} — ${milestone?.title ?? ''}):`,
+            ...assertions.map(assertion =>
+              `- \`${assertion.id}\`${assertion.required !== false ? ' [required]' : ''}: ${assertion.description}`
+              + `${assertion.verifyHint ? `\n  verify hint: ${assertion.verifyHint}` : ''}`),
+            'Return `assertion_results` = [{ id, status: "pass" | "fail" | "blocked", evidence }] with concrete observed evidence for every required assertion. Missing/duplicate/unknown IDs or empty evidence are rejected (fail-closed).',
+          ].join('\n')
+          : '\nThis mission/milestone declares no assertions for this validator; return `assertion_results: []` and still record concrete verification evidence in summary.'
+        const kindBlock = kind === 'scrutiny'
+          ? [
+            '',
+            'SCRUTINY VALIDATOR (read-only code/diff audit):',
+            '- You are the code-quality and contract-coverage reviewer. Inspect diffs, scope compliance, regressions, tests and the approved validation contract.',
+            '- You may read the mission artifacts directory and the integrated worktree. Shell and file mutations are blocked.',
+            '- Report optional durable `knowledge_notes` (architectural notes, pitfalls, conventions, verification tips) for knowledge.md.',
+          ].join('\n')
+          : [
+            '',
+            'USER TESTING VALIDATOR (black-box behavioral verification):',
+            `- Verify behavior like a real user inside the isolated integration worktree${integrationWorktree ? ` \`${integrationWorktree}\`` : ' (no integration worktree exists; strict read-only fallback applies)'}.`,
+            '- You may run bounded read-only verification commands (`bash`/`pwsh` only; `git commit/push/reset/checkout/clean`, file writes and remote commands are blocked).',
+            '- Never edit tracked source files. Host verifies `git status --porcelain` afterwards and fails the round if tracked files changed.',
+            '- Evidence must be concrete observed behavior (command + output, UI state, status codes), not a restatement of the claim.',
+            '- Report optional durable `knowledge_notes` for knowledge.md.',
+          ].join('\n')
+        const artifactBlock = artifactsDir
+          ? `\nMISSION ARTIFACTS: \`${artifactsDir}\` (plan.md, validation-contract.md, tasks.json, knowledge.md, reports/). Read them directly.`
+          : ''
+        const composed = `${basePrompt}\n${kindBlock}\n${assertionBlock}${artifactBlock}`
+        return composed.length <= MAX_DISPATCH_PROMPT_CHARS
+          ? composed
+          : clipText(composed, MAX_DISPATCH_PROMPT_CHARS)
+      }
+
+      const roundState = {
+        finalized: false,
+        results: {},
+        jobs: {},
+        kinds: kindPlan.kinds,
+        mode: kindPlan.mode,
+        requested: kindPlan.requested,
+        milestoneId: targetMilestoneId,
+      }
+      round = roundState
+
+      const mergeSideAssertions = () => {
+        const byId = new Map()
+        for (const result of Object.values(roundState.results)) {
+          for (const item of Array.isArray(result?.assertionResults) ? result.assertionResults : []) {
+            byId.set(item.id, item)
+          }
         }
-        return dispatch(ctx, { agent }, {
-          role: 'validator',
-          mode: 'readonly',
-          route: live.validator,
-          prompt,
-          name: validatorName,
-          label: 'Mission · validator',
-          cwd: validatorCwd,
-          delivery: 'caller',
-          outputSchema: VALIDATOR_OUTPUT_SCHEMA,
-          autoEnableTeams: live.autoEnableTeams,
-          signal: startSignal,
-        })
-      })
-
-      const activation = await job.start
-      if (!activation || typeof activation.dispose !== 'function' || typeof activation.result?.then !== 'function') {
-        throw new Error('Dịch vụ subagent trả về Validator activation không hợp lệ.')
-      }
-      job.activation = activation
-      job.childId = activation.childId ?? null
-      job.name = activation.name || validatorName
-
-      // Check gate BEFORE mutating attemptsRun or attaching `.then` (BUG-P1-03).
-      if (!usable(agent, plan, startSignal) || job.stopping || plan.generation !== startGen) {
-        const stopRes = await stopJob(job, 'gate-closed', live.disposeGraceMs)
-        if (plan.phase === 'validating') plan.phase = 'executing'
-        finish(agent, plan, job, { reason: 'aborted', text: 'Mission đóng trong lúc khởi tạo Validator.' }, {
-          terminalState: stopRes?.outcome === 'stopping-unconfirmed' ? 'stopping-unconfirmed' : 'stopped',
-        })
-        throw new Error('Mission đã tạm dừng/đóng trong lúc khởi tạo Validator.')
+        return [...byId.values()]
       }
 
-      trackReadonlyChild(job)
-      armJobDeadline(agent, plan, job, live.validatorTimeoutMs, live.disposeGraceMs)
-      persist(agent, plan)
+      const recordKind = (kind, outcome) => {
+        const side = {
+          kind,
+          verdict: outcome.verdict ?? null,
+          summary: outcome.summaryText ?? '',
+          assertionResults: outcome.assertionResults ?? [],
+          at: now(),
+          headSha: validationTarget.headSha ?? null,
+          planHash: plan.planHash ?? null,
+          skipped: Boolean(outcome.skipped),
+          ...(outcome.error ? { error: outcome.error } : {}),
+        }
+        if (kind === 'user_testing') plan.userTestingValidation = side
+        else plan.scrutinyValidation = side
+        recordMilestoneValidation(plan, targetMilestoneId, {
+          kind,
+          verdict: outcome.verdict ?? null,
+          assertionResults: outcome.assertionResults ?? [],
+          at: now(),
+          headSha: validationTarget.headSha ?? null,
+          planHash: plan.planHash ?? null,
+          summary: outcome.summaryText ?? '',
+          skipped: Boolean(outcome.skipped),
+          error: outcome.error ?? null,
+        })
+        appendValidationHistory(plan, makeValidationHistoryEntry({
+          kind,
+          verdict: outcome.verdict ?? null,
+          milestoneId: targetMilestoneId,
+          round: nextRound,
+          attempt: attemptAtStart,
+          headSha: validationTarget.headSha ?? null,
+          planHash: plan.planHash ?? null,
+          assertionResults: outcome.assertionResults ?? [],
+          summary: outcome.summaryText ?? '',
+          at: now(),
+          stopReason: outcome.stopReason ?? 'completed',
+        }))
+        if (Array.isArray(outcome.knowledgeNotes) && outcome.knowledgeNotes.length > 0) {
+          artifactsFor(sessionId)?.appendKnowledge(outcome.knowledgeNotes, { source: `validator:${kind}` })
+        }
+      }
 
-      job.settled = activation.result.then(
-        res => {
-          if (job.finished || job.terminalSettled) return
-          let outcome = { sum: { reason: 'error', text: '' }, verdict: 'ERROR', summaryText: '', blockers: [], notes: [] }
+      const finishRound = () => {
+        if (roundState.finalized) return
+        roundState.finalized = true
+        try {
+          const combined = combineValidatorResults({
+            mode: roundState.mode,
+            kinds: Object.keys(roundState.results).filter(kind => !roundState.results[kind]?.skipped),
+            results: roundState.results,
+          })
+          // ERROR/timeout consumes the attempt (reserved before spawn) but not a
+          // verdict round; RETRY/PASS_WITH_NOTES/PASS each count as one round.
+          if (combined.verdict !== 'ERROR') {
+            plan.roundsUsed = (plan.roundsUsed ?? 0) + 1
+            plan.validationAttempts = plan.roundsUsed
+          }
+          const record = plan.milestoneValidations?.[targetMilestoneId]
+          const milestoneValidated = record?.status === 'validated'
+          const allPassed = isPassingValidatorVerdict(combined.verdict) && milestoneValidated
+          const diagnostic = Boolean(allowUnmerged)
+          if (allPassed && !diagnostic && plan.validationCycle === cycleAtStart) {
+            plan.validatedCycle = cycleAtStart
+            plan.validatedHeadSha = validationTarget.headSha ?? null
+            plan.validatedPlanHash = plan.planHash ?? null
+          } else {
+            plan.validatedCycle = -1
+          }
+          syncMilestoneStatuses(plan)
+          const sideSummaries = Object.entries(roundState.results).map(([kind, result]) =>
+            `[${kind}] ${result.verdict ?? 'SKIPPED'} — ${clipText(result.summaryText ?? '', 800)}`)
+          const combinedSummary = Object.keys(roundState.results).length === 1
+            ? clipText(roundState.results[Object.keys(roundState.results)[0]]?.summaryText ?? '', 2_000)
+            : sideSummaries.join('\n\n').slice(0, 2_000)
+          const blockers = Object.values(roundState.results).flatMap(result => result.blockers ?? [])
+          const notes = Object.values(roundState.results).flatMap(result => result.notes ?? [])
+          plan.lastValidation = {
+            validatorName: Object.values(roundState.results).map(result => result.name).filter(Boolean).join(' + ')
+              || 'validator',
+            validatorKind: roundState.mode === 'single' ? 'single' : roundState.requested,
+            milestoneId: targetMilestoneId,
+            stopReason: combined.verdict === 'ERROR' ? 'error' : 'completed',
+            verdict: combined.verdict,
+            summary: combinedSummary,
+            blockers: [...new Set(blockers)].slice(0, 40),
+            notes: [...new Set(notes)].slice(0, 40),
+            assertionResults: mergeSideAssertions(),
+            cycle: cycleAtStart,
+            round: plan.roundsUsed,
+            attempt: attemptAtStart,
+            snapshotPath: snapshotPath ?? null,
+            snapshotSha256: snapshotSha256 ?? null,
+            validatedHeadSha: validationTarget.headSha ?? null,
+            validatedPlanHash: plan.planHash ?? null,
+            at: now(),
+          }
+          if (plan.phase === 'validating') plan.phase = 'executing'
+          plan.validatingStarting = false
+          persist(agent, plan)
+          syncMissionArtifacts(agent, plan, 'validation')
+          if (snapshotPath) {
+            try { artifactsFor(sessionId)?.mirrorReport({ kind: 'validator', runId, sourcePath: snapshotPath }) } catch { /* best-effort */ }
+          }
+          enqueueLeadWake(agent, plan, {
+            role: 'validator',
+            name: plan.lastValidation.validatorName,
+            taskId: null,
+            stopReason: plan.lastValidation.stopReason,
+            verdict: combined.verdict,
+            summary: plan.lastValidation.summary,
+            blockers: plan.lastValidation.blockers,
+            notes: plan.lastValidation.notes,
+            milestoneId: targetMilestoneId,
+            validatorKinds: Object.keys(roundState.results),
+          }, { immediate: true })
+        } catch (error) {
+          ctx.logger?.warn?.(`Mission: lỗi tổng hợp kết quả Validator: ${error?.message || String(error)}`)
+          plan.validatingStarting = false
+          if (plan.phase === 'validating') plan.phase = 'executing'
+          persist(agent, plan)
+        }
+      }
+
+      const settleKind = async (kind, outcome) => {
+        if (roundState.finalized || roundState.results[kind]) return
+        roundState.results[kind] = outcome
+        recordKind(kind, outcome)
+        const job = roundState.jobs[kind]
+        if (job && !job.finished) {
+          finish(agent, plan, job, { reason: outcome.stopReason ?? 'completed', text: outcome.summaryText ?? '' }, {
+            terminalState: 'settled',
+          })
+        }
+        const passing = isPassingValidatorVerdict(outcome.verdict)
+        const index = roundState.kinds.indexOf(kind)
+        const nextKind = index >= 0 ? roundState.kinds[index + 1] : undefined
+        if (!passing && nextKind) {
+          // Fail fast: don't burn User Testing tokens after a failed Scrutiny,
+          // unless the Lead explicitly requested `validator_kind: "user_testing"`.
+          plan.userTestingValidation = {
+            kind: 'user_testing',
+            verdict: null,
+            skipped: true,
+            summary: `Bỏ qua User Testing vì Scrutiny trả ${outcome.verdict ?? 'ERROR'}.`,
+            assertionResults: [],
+            at: now(),
+            headSha: validationTarget.headSha ?? null,
+            planHash: plan.planHash ?? null,
+          }
+          return finishRound()
+        }
+        if (nextKind) {
           try {
-            outcome = extractValidatorOutcome(res)
-            if (outcome.verdict !== 'ERROR') {
-              plan.roundsUsed = (plan.roundsUsed ?? 0) + 1
-              plan.validationAttempts = plan.roundsUsed
-            }
-            plan.lastValidation = {
-              validatorName: job.name,
-              stopReason: outcome.sum.reason,
-              verdict: outcome.verdict,
-              summary: outcome.summaryText,
-              blockers: outcome.blockers,
-              notes: outcome.notes,
-              cycle: cycleAtStart,
-              round: outcome.verdict !== 'ERROR' ? plan.roundsUsed : (plan.roundsUsed ?? 0),
-              attempt: attemptAtStart,
-              snapshotPath: snapshotPath ?? null,
-              snapshotSha256: snapshotSha256 ?? null,
-              validatedHeadSha: job.targetHeadSha ?? null,
-              validatedPlanHash: plan.planHash ?? null,
-              at: now(),
-            }
-            if (isPassingVerdict(outcome.verdict) && plan.validationCycle === cycleAtStart) {
-              plan.validatedCycle = cycleAtStart
-              // Bind the PASS verdict to the exact integrated tree + approved plan.
-              plan.validatedHeadSha = job.targetHeadSha ?? null
-              plan.validatedPlanHash = plan.planHash ?? null
-            }
-            if (plan.phase === 'validating') plan.phase = 'executing'
-          } catch (handlerErr) {
-            ctx.logger?.warn?.(`Mission: lỗi xử lý kết quả Validator @${job.name}: ${handlerErr?.message || String(handlerErr)}`)
-            plan.lastValidation = {
-              validatorName: job.name,
-              stopReason: 'error',
+            await startKind(nextKind)
+            return
+          } catch (error) {
+            ctx.logger?.warn?.(`Mission: không khởi chạy được ${nextKind} validator: ${error?.message || String(error)}`)
+            roundState.results[nextKind] = {
               verdict: 'ERROR',
-              summary: handlerErr?.message || '',
+              summaryText: error?.message ? String(error.message) : String(error),
+              assertionResults: [],
               blockers: [],
               notes: [],
-              cycle: cycleAtStart,
-              round: plan.roundsUsed ?? 0,
-              attempt: attemptAtStart,
-              snapshotPath: snapshotPath ?? null,
-              at: now(),
+              stopReason: 'error',
+              name: nextKind,
             }
-            if (plan.phase === 'validating') plan.phase = 'executing'
-          } finally {
-            const didFinish = finish(agent, plan, job, outcome.sum, { terminalState: 'settled' })
-            if (didFinish) {
-              enqueueLeadWake(agent, plan, {
-                role: 'validator',
-                name: job.name,
-                taskId: null,
-                stopReason: outcome.sum.reason,
-                verdict: outcome.verdict,
-                summary: outcome.summaryText,
-                blockers: outcome.blockers,
-                notes: outcome.notes,
-              }, { immediate: true })
-            }
+            recordKind(nextKind, roundState.results[nextKind])
+            return finishRound()
           }
-        },
-        errReason => {
-          if (job.finished || job.terminalSettled) return
-          const msg = errReason?.message ? String(errReason.message) : ''
-          try {
-            if (!job.finished) {
-              plan.lastValidation = {
-                validatorName: job.name,
-                stopReason: 'error',
+        }
+        return finishRound()
+      }
+
+      const startKind = async kind => {
+        if (!usable(agent, plan, signal) || plan.generation !== startGen) {
+          throw new Error('Mission đã đóng hoặc tạm dừng trước khi khởi chạy Validator.')
+        }
+        const route = kind === 'user_testing' ? kindPlan.routes.user_testing : kindPlan.routes.scrutiny
+        const kindCwd = kind === 'user_testing' ? validatorCwd : validatorCwd
+        const userTestingIsolated = kind === 'user_testing' && validationTarget.source === 'integration'
+        const prompt = buildKindPrompt(kind)
+        const name = makeSubagentName('validator', kind === 'user_testing' ? 'user-testing' : 'audit')
+        const job = {
+          runId: `${runId}-${kind}`,
+          name,
+          role: 'validator',
+          mode: 'readonly',
+          validatorKind: kind,
+          taskId: null,
+          route,
+          cwd: kindCwd,
+          integrationWorktree: userTestingIsolated ? integrationWorktree : null,
+          targetHeadSha: validationTarget.headSha ?? null,
+          targetHeadSource: validationTarget.source,
+          milestoneId: targetMilestoneId,
+          worktreeTop: null,
+          leaseKey: null,
+          lockAcquired: false,
+          state: 'running',
+          childId: null,
+          sessionId,
+          startedAt: now(),
+          deadlineMs: live.validatorTimeoutMs,
+          snapshotPath,
+          timer: null,
+          ctrl: new AbortController(),
+          start: null,
+          activation: null,
+          stopping: null,
+          settled: null,
+          finished: false,
+        }
+        roundState.jobs[kind] = job
+        plan.jobs.add(job)
+        plan.phase = 'validating'
+        persist(agent, plan)
+
+        const startSignal = AbortSignal.any([signal, job.ctrl.signal].filter(Boolean))
+        job.start = Promise.resolve().then(() => {
+          startSignal.throwIfAborted()
+          if (!usable(agent, plan, startSignal) || plan.generation !== startGen) {
+            throw new Error('Cổng Mission đã đóng trước khi khởi chạy Validator.')
+          }
+          return dispatch(ctx, { agent }, {
+            role: 'validator',
+            mode: 'readonly',
+            route,
+            prompt,
+            name,
+            label: `Mission · validator · ${kind}`,
+            cwd: kindCwd,
+            delivery: 'caller',
+            outputSchema: VALIDATOR_OUTPUT_SCHEMA,
+            autoEnableTeams: live.autoEnableTeams,
+            signal: startSignal,
+          })
+        })
+
+        const activation = await job.start
+        if (!activation || typeof activation.dispose !== 'function' || typeof activation.result?.then !== 'function') {
+          throw new Error('Dịch vụ subagent trả về Validator activation không hợp lệ.')
+        }
+        job.activation = activation
+        job.childId = activation.childId ?? null
+        job.name = activation.name || name
+
+        if (!usable(agent, plan, startSignal) || job.stopping || plan.generation !== startGen) {
+          const stopRes = await stopJob(job, 'gate-closed', live.disposeGraceMs)
+          finish(agent, plan, job, { reason: 'aborted', text: 'Mission đóng trong lúc khởi tạo Validator.' }, {
+            terminalState: stopRes?.outcome === 'stopping-unconfirmed' ? 'stopping-unconfirmed' : 'stopped',
+          })
+          if (plan.phase === 'validating') plan.phase = 'executing'
+          throw new Error('Mission đã tạm dừng/đóng trong lúc khởi tạo Validator.')
+        }
+
+        trackReadonlyChild(job)
+        armJobDeadline(agent, plan, job, live.validatorTimeoutMs, live.disposeGraceMs)
+        job.onTimeout = () => {
+          if (roundState.finalized || roundState.results[kind]?.verdict) return
+          void settleKind(kind, {
+            verdict: 'ERROR',
+            summaryText: `Validator ${kind} vượt quá giới hạn thời gian (${Math.round(live.validatorTimeoutMs / 1000)}s).`,
+            assertionResults: [],
+            blockers: [`${kind} timeout`],
+            notes: [],
+            stopReason: 'timeout',
+            name: job.name,
+          })
+        }
+        persist(agent, plan)
+
+        job.settled = activation.result.then(
+          async res => {
+            if (job.finished || job.terminalSettled) return
+            let outcome
+            try {
+              outcome = extractValidatorOutcome(res)
+              outcome.name = job.name
+              outcome.stopReason = outcome.sum.reason
+            } catch (error) {
+              outcome = {
                 verdict: 'ERROR',
-                summary: msg,
+                summaryText: error?.message ? String(error.message) : String(error),
+                assertionResults: [],
                 blockers: [],
                 notes: [],
-                cycle: cycleAtStart,
-                round: plan.roundsUsed ?? 0,
-                attempt: attemptAtStart,
-                snapshotPath: snapshotPath ?? null,
-                at: now(),
-              }
-              if (plan.phase === 'validating') plan.phase = 'executing'
-            }
-          } finally {
-            const didFinish = finish(agent, plan, job, { reason: 'error', text: msg }, { terminalState: 'settled' })
-            if (didFinish) {
-              enqueueLeadWake(agent, plan, {
-                role: 'validator',
-                name: job.name,
-                taskId: null,
                 stopReason: 'error',
-                verdict: 'ERROR',
-                summary: msg,
-              }, { immediate: true })
+                name: job.name,
+              }
             }
-          }
-        },
-      ).catch(unhandled => {
-        ctx.logger?.warn?.(`Mission: ngoại lệ cuối trên Validator @${job.name}: ${unhandled?.message || String(unhandled)}`)
-      })
+            try {
+              // Host-side integrity check for black-box User Testing.
+              if (kind === 'user_testing' && userTestingIsolated) {
+                const mutations = await inspectUserTestingMutations(validatorCwd).catch(error => ({
+                  ok: false,
+                  clean: false,
+                  trackedMutations: [],
+                  error: error?.message || String(error),
+                }))
+                if (!mutations.ok) {
+                  const files = (mutations.trackedMutations ?? []).map(item => `${item.status} ${item.file}`).join(', ')
+                  const detail = mutations.clean === false
+                    ? `User Testing đã thay đổi tệp tracked trong integration worktree: ${files || mutations.error || 'không rõ'}.`
+                    : `Không xác minh được trạng thái checkout sau User Testing: ${mutations.error || 'git status lỗi'}.`
+                  await restoreUserTestingWorktree(validatorCwd, validationTarget.headSha).catch(() => {})
+                  outcome = {
+                    ...outcome,
+                    verdict: 'RETRY',
+                    blockers: [...(outcome.blockers ?? []), detail, 'Integration worktree đã được khôi phục về HEAD đã kiểm định.'],
+                    summaryText: `${outcome.summaryText ?? ''}\n\n[FAIL-CLOSED] ${detail}`.trim(),
+                  }
+                }
+              }
+              // Fail-closed assertion evidence evaluator.
+              const verifier = kind === 'user_testing' ? 'user_testing' : 'scrutiny'
+              const evaluation = validateAssertionResults({
+                plan,
+                milestoneId: targetMilestoneId,
+                verifier,
+                results: outcome.assertionResults ?? [],
+              })
+              if (!evaluation.ok) {
+                const detail = evaluation.errors.slice(0, 20).join('; ')
+                outcome = {
+                  ...outcome,
+                  verdict: isPassingValidatorVerdict(outcome.verdict) ? 'RETRY' : outcome.verdict,
+                  blockers: [...(outcome.blockers ?? []), ...evaluation.errors].slice(0, 40),
+                  summaryText: `${outcome.summaryText ?? ''}\n\n[ASSERTION EVIDENCE FAIL-CLOSED] ${detail}`.trim(),
+                }
+              }
+              outcome.assertionResults = evaluation.results
+            } catch (error) {
+              outcome = {
+                verdict: 'ERROR',
+                summaryText: error?.message ? String(error.message) : String(error),
+                assertionResults: [],
+                blockers: [],
+                notes: [],
+                stopReason: 'error',
+                name: job.name,
+              }
+            }
+            await settleKind(kind, outcome)
+          },
+          async errReason => {
+            if (job.finished || job.terminalSettled) return
+            const msg = errReason?.message ? String(errReason.message) : ''
+            await settleKind(kind, {
+              verdict: 'ERROR',
+              summaryText: msg,
+              assertionResults: [],
+              blockers: [],
+              notes: [],
+              stopReason: 'error',
+              name: job.name,
+            })
+          },
+        ).catch(unhandled => {
+          ctx.logger?.warn?.(`Mission: ngoại lệ cuối trên Validator @${job.name}: ${unhandled?.message || String(unhandled)}`)
+        })
+        return job
+      }
 
-      const routeStr = formatRoute(live.validator)
-      const snapNote = snapshotPath ? ` (bản chụp snapshot bất biến: ${snapshotPath})` : ''
+      const firstJob = await startKind(kindPlan.kinds[0])
       return {
-        validator_name: job.name,
-        model: routeStr,
+        validator_name: firstJob?.name ?? 'validator',
+        model: kindPlan.kinds.map(kind => formatRoute(kindPlan.routes[kind])).join(' + '),
         cwd: validatorCwd,
         ...(snapshotPath ? { snapshot_path: snapshotPath } : {}),
         validation_round: nextRound,
         max_validation_rounds: maxRounds,
-        message: `Đã khởi chạy Validator độc lập @${job.name} (${routeStr}, vòng ${nextRound}/${maxRounds})${snapNote} trên ${validationTarget.source === 'integration' ? `integration worktree ${validatorCwd}` : 'workspace của Lead'}. Hãy kết thúc lượt hiện tại và KHÔNG chỉnh sửa tệp báo cáo trong lúc chờ; biên bản kiểm định sẽ tự động gửi về đánh thức phiên Lead khi hoàn tất.`,
+        milestone_id: targetMilestoneId,
+        validator_kinds: kindPlan.kinds,
+        message: `Đã khởi chạy ${kindPlan.kinds.map(kind => kind === 'user_testing' ? 'User Testing' : 'Scrutiny').join(' + ')} Validator (vòng ${nextRound}/${maxRounds}) cho milestone ${targetMilestoneId}`
+          + `${snapshotPath ? ` (bản chụp snapshot bất biến: ${snapshotPath})` : ''}`
+          + ` trên ${validationTarget.source === 'integration' ? `integration worktree ${validatorCwd}` : 'workspace của Lead'}. `
+          + 'Hãy kết thúc lượt hiện tại và KHÔNG chỉnh sửa tệp báo cáo trong lúc chờ; biên bản kiểm định sẽ tự động gửi về đánh thức phiên Lead khi hoàn tất.',
       }
     } catch (error) {
-      if (plan && plan.phase === 'validating') plan.phase = 'executing'
-      if (job && !job.finished) {
-        finish(agent, plan, job, { reason: 'error', text: error?.message ?? '' }, { terminalState: 'stopped' })
+      if (plan) {
+        plan.validatingStarting = false
+        if (plan.phase === 'validating') plan.phase = 'executing'
+        if (round?.jobs) {
+          for (const job of Object.values(round.jobs)) {
+            if (!job.finished) finish(agent, plan, job, { reason: 'error', text: error?.message ?? '' }, { terminalState: 'stopped' })
+          }
+        }
+        persist(agent, plan)
       }
       throw error
-    } finally {
-      if (plan) plan.validatingStarting = false
+    }
+  }
+
+  async function addFixTasks(agent, { tasks } = {}) {
+    if (!rootIsLive(agent)) throw new Error('Chỉ phiên Lead gốc mới được thêm fix task Mission.')
+    const sessionId = agent.session.id
+    let plan
+    let added = []
+    await withPlanLock(sessionId, async () => {
+      plan = getPlan(agent)
+      ensureLegacyMilestones(plan)
+      if (!plan || !plan.approved) throw new Error('Kế hoạch Mission chưa được duyệt.')
+      if (plan.phase === 'completed') throw new Error('Mission này đã đóng.')
+      if (plan.paused) throw new Error('Mission đang tạm dừng (/mission pause).')
+      if (plan.completing) throw new Error('Mission đang trong quá trình đóng (seal).')
+      if (plan.jobs.size > 0 || plan.dispatchingTasks.size > 0 || plan.validatingStarting) {
+        throw new Error('Vẫn còn Worker/Validator đang chạy; hãy đợi hoàn tất rồi mới thêm fix task.')
+      }
+      added = appendFixTasks(plan, tasks, { at: now() })
+      syncMissionArtifacts(agent, plan, 'plan')
+      await persist(agent, plan)
+    })
+    const readyIds = new Set(readyTasksOf(plan).map(task => task.id))
+    return {
+      added: added.map(task => ({
+        task_id: task.id,
+        milestone_id: task.milestoneId,
+        assertion_ids: [...task.assertionIds],
+        mode: task.mode,
+      })),
+      ready_task_ids: added.filter(task => readyIds.has(task.id)).map(task => task.id),
+      message: `Đã thêm ${added.length} fix task (${added.map(task => task.id).join(', ')}). Milestone tương ứng đã được reset để bắt buộc validate lại sau khi fix task hoàn tất; hãy gọi mission_dispatch cho các task sẵn sàng.`,
     }
   }
 
@@ -3626,6 +4031,7 @@ export function createController(
 
     await withPlanLock(sessionId, async () => {
       plan = getPlan(agent)
+      ensureLegacyMilestones(plan)
       if (!plan || !plan.approved) throw new Error('Chưa có Mission đã duyệt để đóng.')
       if (plan.phase === 'completed') throw new Error('Mission này đã được đóng trước đó.')
       if (plan.paused) throw new Error('Mission đang tạm dừng (/mission pause). Hãy mở lại trước khi đóng.')
@@ -3644,8 +4050,19 @@ export function createController(
     })
 
     try {
+      const milestones = sortedMilestones(plan)
+      const missingMilestones = milestones.filter(milestone =>
+        plan.milestoneValidations?.[milestone.id]?.status !== 'validated')
+      const budgetExhausted = (plan.attemptsRun ?? 0) >= (plan.maxValidationRounds ?? defaultMaxValidationRounds)
+        || (plan.roundsUsed ?? 0) >= (plan.maxValidationRounds ?? defaultMaxValidationRounds)
+      if (milestones.length > 0 && missingMilestones.length > 0 && !budgetExhausted) {
+        throw new Error(
+          `Chưa thể đóng Mission: ${missingMilestones.length} milestone chưa được cả hai validator xác nhận `
+          + `(${missingMilestones.map(m => m.id).join(', ')}). Hãy chạy mission_validate cho từng milestone còn lại trước khi seal.`,
+        )
+      }
       const passed = plan.validatedCycle === plan.validationCycle
-        && isPassingVerdict(plan.lastValidation?.verdict)
+        && isPassingValidatorVerdict(plan.lastValidation?.verdict)
         && !plan.lastValidationDiagnostic
       let sealedWithWarning = false
       let finalVerdict = plan.lastValidation?.verdict ?? 'PASS'
@@ -3669,6 +4086,21 @@ export function createController(
           throw new Error(
             `Mã nguồn đã thay đổi sau lần kiểm định PASS: validatedHeadSha=${String(plan.validatedHeadSha).slice(0, 12)} nhưng HEAD hiện tại=${String(current.headSha).slice(0, 12)} (${current.source}). `
             + 'PASS cũ không còn hiệu lực; hãy chạy mission_validate lại trên cây đã tích hợp trước khi đóng Mission.',
+          )
+        }
+        // Cumulative final acceptance: earlier milestone receipts are NOT
+        // waivers. Every required assertion must pass on the latest head.
+        const finalAcceptance = evaluateFinalAcceptance(plan, {
+          headSha: current.headSha ?? null,
+          planHash: plan.planHash ?? null,
+        })
+        if (!finalAcceptance.ok) {
+          plan.validatedCycle = -1
+          persist(agent, plan)
+          throw new Error(
+            'Cumulative final acceptance thất bại; không thể seal Mission:\n'
+            + finalAcceptance.errors.slice(0, 20).map(line => `- ${line}`).join('\n')
+            + '\nHãy chạy mission_validate lại các milestone bị ảnh hưởng (hoặc thêm fix task) trước khi đóng.',
           )
         }
       }
@@ -3859,6 +4291,7 @@ export function createController(
           ? `${baseSummary}${baseSummary ? '\n\n' : ''}[Ghi chú cảnh báo từ người dùng]: ${warningNote}`
           : baseSummary
         persist(agent, plan)
+        syncMissionArtifacts(agent, plan, 'validation')
       })
       syncGoalComplete(agent, plan)
 
@@ -4067,6 +4500,14 @@ export function createController(
           validationInterrupted: false,
           sealedWithWarning: false,
           lastValidation: null,
+          milestones: [],
+          validationContract: [],
+          milestoneValidations: {},
+          validationHistory: [],
+          scrutinyValidation: null,
+          userTestingValidation: null,
+          artifactsDir: null,
+          validationMode: 'dual',
           pending: null,
           inFlightReview: false,
           completing: false,
@@ -4084,6 +4525,11 @@ export function createController(
           completedAt: null,
         }
         plans.set(inv.agent, plan)
+        const artifacts = artifactsFor(sessionId)
+        if (artifacts) {
+          artifacts.ensure()
+          plan.artifactsDir = artifacts.dir
+        }
         persist(inv.agent, plan)
       })
       if (createdErr) return createdErr
@@ -4190,6 +4636,12 @@ export function createController(
 
     if (keptToRecord.length > 0) {
       await store.recordKeptWorktrees(keptToRecord)
+    }
+    if (plan.validatingStarting) plan.validatingStarting = false
+    for (const job of [...plan.jobs]) {
+      if (job.role === 'validator' && typeof job.onTimeout === 'function') {
+        try { job.onTimeout() } catch { /* best-effort settlement */ }
+      }
     }
     plan.epoch++
     persist(agent, plan)
@@ -4500,6 +4952,7 @@ export function createController(
     dispatchTasks,
     integrateTasks,
     runValidator,
+    addFixTasks,
     completeMission,
     onGoalChanged,
     onSubagentEnd,

@@ -153,6 +153,7 @@ const baseConfig = {
   lead: leadRoute,
   worker: workerRoute,
   validator: validatorRoute,
+  validatorMode: 'single',
   maxWorkers: 4,
 }
 

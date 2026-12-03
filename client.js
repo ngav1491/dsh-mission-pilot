@@ -20,6 +20,7 @@ window.__ModuleLoader__.load({
       disposeGraceMs: 15_000,
       autoEnableTeams: true,
       stateTtlDays: 14,
+      validatorMode: 'dual',
     })
 
     const MIN_TIMEOUT_MS = 60_000
@@ -52,10 +53,21 @@ window.__ModuleLoader__.load({
       'role.worker.hint': 'Model used for parallel Workers. Leave empty to inherit the Lead model.',
       'role.validator.title': 'Validator',
       'role.validator.hint': 'Model used for the independent Validator gate. Leave empty to inherit the Lead model.',
+      'role.scrutinyValidator.title': 'Scrutiny Validator (optional override)',
+      'role.scrutinyValidator.hint': 'Read-only code/diff audit model. Leave empty to inherit the primary Validator route.',
+      'role.userTestingValidator.title': 'User Testing Validator (optional override)',
+      'role.userTestingValidator.hint': 'Black-box behavioral verification model. Leave empty to inherit the primary Validator route.',
+      'validatorMode.title': 'Validator mode',
+      'validatorMode.label': 'validatorMode',
+      'validatorMode.hint': 'Dual runs Scrutiny (read-only audit) then User Testing (isolated black-box), and a milestone passes only when both pass. Single keeps one Validator.',
+      'validatorMode.dual': 'Dual — Scrutiny + User Testing',
+      'validatorMode.single': 'Single validator',
+      'validatorMode.overrides': 'These optional routes only apply when Validator mode is Dual; empty inherits the primary Validator route.',
       'field.provider.label': 'Provider',
       'field.provider.hint': 'Populated live from active DSH LLM adapters.',
       'field.provider.inheritSession': '— Inherit active session model —',
       'field.provider.inheritLead': '— Inherit Lead model —',
+      'field.provider.inheritValidator': '— Inherit primary Validator route —',
       'field.provider.missing': '{id} (no longer in catalog)',
       'field.model.label': 'Model',
       'field.model.hint': 'Model owned by the selected provider.',
@@ -153,6 +165,16 @@ window.__ModuleLoader__.load({
       'board.noTasks': 'Plan not yet approved — no tasks created.',
       'board.validationHeading': 'Last Validator verdict',
       'board.noValidation': 'No validation run yet.',
+      'board.milestonesHeading': 'Milestones ({count})',
+      'board.noMilestones': 'No milestones recorded yet.',
+      'board.milestoneTasks': '{done}/{total} tasks',
+      'board.assertionsHeading': 'Validation contract ({count})',
+      'board.noAssertions': 'No contract assertions declared (Validator confirms task criteria).',
+      'board.assertionRequired': 'required',
+      'board.validator.scrutiny': 'Scrutiny',
+      'board.validator.userTesting': 'User Testing',
+      'board.validator.skipped': 'skipped',
+      'board.validator.pending': 'not run',
       'board.keptWorktrees': '{count} kept worktree(s) with unmerged changes',
       'board.stoppingWarning': 'Stopping unconfirmed child activation(s) — use Rescue if stuck.',
       'board.headerLabel': 'Mission {done}/{total}',
@@ -208,10 +230,21 @@ window.__ModuleLoader__.load({
       'role.worker.hint': 'Model dùng cho dàn worker chạy song song. Để trống sẽ kế thừa model của Lead.',
       'role.validator.title': 'Validator',
       'role.validator.hint': 'Model dùng cho validator kiểm định độc lập. Để trống sẽ kế thừa model của Lead.',
+      'role.scrutinyValidator.title': 'Scrutiny Validator (tuỳ chọn)',
+      'role.scrutinyValidator.hint': 'Model rà soát mã/diff chỉ đọc. Để trống sẽ kế thừa route Validator chính.',
+      'role.userTestingValidator.title': 'User Testing Validator (tuỳ chọn)',
+      'role.userTestingValidator.hint': 'Model kiểm chứng hành vi black-box. Để trống sẽ kế thừa route Validator chính.',
+      'validatorMode.title': 'Chế độ kiểm định',
+      'validatorMode.label': 'validatorMode',
+      'validatorMode.hint': 'Dual chạy Scrutiny (rá soát chỉ đọc) rồi User Testing (black-box trong integration worktree); milestone chỉ đạt khi cả hai pass. Single chỉ dùng một Validator.',
+      'validatorMode.dual': 'Dual — Scrutiny + User Testing',
+      'validatorMode.single': 'Một Validator',
+      'validatorMode.overrides': 'Hai route tuỳ chọn chỉ áp dụng ở chế độ Dual; để trống sẽ kế thừa route Validator chính.',
       'field.provider.label': 'Provider',
       'field.provider.hint': 'Danh sách lấy trực tiếp từ các adapter đang hoạt động trong DSH.',
       'field.provider.inheritSession': '— Kế thừa model của phiên —',
       'field.provider.inheritLead': '— Kế thừa model của Lead —',
+      'field.provider.inheritValidator': '— Kế thừa route Validator chính —',
       'field.provider.missing': '{id} (không còn trong danh sách)',
       'field.model.label': 'Model',
       'field.model.hint': 'Model thuộc provider đã chọn.',
@@ -309,6 +342,16 @@ window.__ModuleLoader__.load({
       'board.noTasks': 'Chưa duyệt kế hoạch — chưa tạo task nào.',
       'board.validationHeading': 'Kết luận Validator gần nhất',
       'board.noValidation': 'Chưa chạy vòng kiểm định nào.',
+      'board.milestonesHeading': 'Milestones ({count})',
+      'board.noMilestones': 'Chưa ghi nhận milestone nào.',
+      'board.milestoneTasks': '{done}/{total} task',
+      'board.assertionsHeading': 'Validation contract ({count})',
+      'board.noAssertions': 'Mission không khai báo assertion; Validator xác nhận tiêu chí task.',
+      'board.assertionRequired': 'bắt buộc',
+      'board.validator.scrutiny': 'Scrutiny',
+      'board.validator.userTesting': 'User Testing',
+      'board.validator.skipped': 'bỏ qua',
+      'board.validator.pending': 'chưa chạy',
       'board.keptWorktrees': 'Đang giữ {count} worktree còn thay đổi chưa gộp',
       'board.stoppingWarning': 'Có subagent đang dừng chưa xác nhận — dùng Cứu hộ nếu bị treo.',
       'board.headerLabel': 'Mission {done}/{total}',
@@ -551,6 +594,9 @@ window.__ModuleLoader__.load({
     function toDraft(value) {
       const draft = {}
       for (const role of ROLES) draft[role] = readRoute(value, role)
+      draft.scrutinyValidator = readRoute(value, 'scrutinyValidator')
+      draft.userTestingValidator = readRoute(value, 'userTestingValidator')
+      draft.validatorMode = value && value.validatorMode === 'single' ? 'single' : 'dual'
       draft.workerPool = readPool(value)
       draft.workerPoolMode = value && value.workerPoolMode === 'priority' ? 'priority' : 'weighted'
       draft.maxWorkers = String(readInt(value, 'maxWorkers', DEFAULTS.maxWorkers))
@@ -609,6 +655,12 @@ window.__ModuleLoader__.load({
         return { provider, model: modelId, effort, label }
       }
       for (const role of ROLES) {
+        const route = draft?.[role]
+        if (!route) continue
+        const bad = check(role, route)
+        if (bad) return t('error.unsupportedEffort', { role, effort: bad.effort, provider: bad.provider, model: bad.model })
+      }
+      for (const role of ['scrutinyValidator', 'userTestingValidator']) {
         const route = draft?.[role]
         if (!route) continue
         const bad = check(role, route)
@@ -749,6 +801,32 @@ window.__ModuleLoader__.load({
         ops.push(effort
           ? { op: 'set', path: [role, 'reasoningEffort'], value: effort }
           : { op: 'unset', path: [role, 'reasoningEffort'] })
+      }
+
+      for (const role of ['scrutinyValidator', 'userTestingValidator']) {
+        const route = draft[role] ?? { provider: '', model: '', reasoningEffort: '' }
+        const provider = String(route.provider ?? '').trim()
+        const model = String(route.model ?? '').trim()
+        const effort = String(route.reasoningEffort ?? '').trim()
+        if ((provider || model || effort) && (!provider || !model)) {
+          throw new Error(t('error.routeIncomplete', { role }))
+        }
+        if (baseDraft && sameRouteDraft(route, baseDraft[role])) continue
+        if (!provider && !model && !effort) {
+          ops.push({ op: 'unset', path: [role] })
+          continue
+        }
+        ops.push({ op: 'set', path: [role, 'provider'], value: provider })
+        ops.push({ op: 'set', path: [role, 'model'], value: model })
+        ops.push(effort
+          ? { op: 'set', path: [role, 'reasoningEffort'], value: effort }
+          : { op: 'unset', path: [role, 'reasoningEffort'] })
+      }
+
+      const validatorMode = draft.validatorMode === 'single' ? 'single' : 'dual'
+      const baseValidatorMode = baseDraft?.validatorMode === 'single' ? 'single' : 'dual'
+      if (!baseDraft || validatorMode !== baseValidatorMode) {
+        ops.push({ op: 'set', path: ['validatorMode'], value: validatorMode })
       }
 
       const pool = normalizePoolDraft(draft, t)
@@ -975,7 +1053,11 @@ window.__ModuleLoader__.load({
           disabled,
           onChange: value => onProvider(role, value),
         },
-          h('option', { value: '' }, role === 'lead' ? t('field.provider.inheritSession') : t('field.provider.inheritLead')),
+          h('option', { value: '' }, role === 'lead'
+            ? t('field.provider.inheritSession')
+            : (role === 'scrutinyValidator' || role === 'userTestingValidator'
+              ? t('field.provider.inheritValidator')
+              : t('field.provider.inheritLead'))),
           ...providers.map(provider => h('option', { key: provider.id, value: provider.id }, provider.name || provider.id)),
           ...storedProviderMissing
             ? [h('option', { key: `missing-${route.provider}`, value: route.provider }, t('field.provider.missing', { id: route.provider }))]
@@ -1319,6 +1401,44 @@ window.__ModuleLoader__.load({
           note: role === 'worker' && poolActive ? t('pool.overridesWorker') : null,
           t,
         })),
+        h('section', { style: S.section, key: 'validatorMode' },
+          h('p', { style: S.title }, t('validatorMode.title')),
+          h(Choice, {
+            id: 'mp-validator-mode',
+            label: t('validatorMode.label'),
+            hint: t('validatorMode.hint'),
+            value: draft.validatorMode,
+            disabled: readonly,
+            onChange: value => stageEdit(current => ({ ...current, validatorMode: value })),
+          },
+            h('option', { value: 'dual' }, t('validatorMode.dual')),
+            h('option', { value: 'single' }, t('validatorMode.single'))),
+          draft.validatorMode === 'dual'
+            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+              h('p', { style: S.note }, t('validatorMode.overrides')),
+              h(RoleSection, {
+                role: 'scrutinyValidator',
+                draft,
+                catalog,
+                disabled: readonly,
+                onProvider,
+                onModel,
+                onEffort,
+                note: null,
+                t,
+              }),
+              h(RoleSection, {
+                role: 'userTestingValidator',
+                draft,
+                catalog,
+                disabled: readonly,
+                onProvider,
+                onModel,
+                onEffort,
+                note: null,
+                t,
+              }))
+            : null),
         h('section', { style: S.section, key: 'workerPool' },
           h('p', { style: S.title }, t('pool.title')),
           h('p', { style: S.note }, t('pool.hint')),
@@ -1670,6 +1790,34 @@ window.__ModuleLoader__.load({
             ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('dock.validators', { running: runningValidators }))
             : null,
           h('span', { style: S.pill }, t('dock.validation', { used: roundsUsed, max: maxValidationRounds }))),
+        Array.isArray(mission.milestones) && mission.milestones.length > 0
+          ? h('section', { style: S.section },
+            h('p', { style: S.title }, t('board.milestonesHeading', { count: mission.milestones.length })),
+            h('ul', { style: S.taskList },
+              ...mission.milestones.map(milestone => h('li', { key: milestone.id, style: S.taskCard },
+                h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                  h('strong', { style: { fontSize: '12px' } }, `${milestone.id} — ${milestone.title || ''}`),
+                  h('span', { style: milestone.status === 'validated' ? { ...S.pill, ...S.pillSuccess } : milestone.status === 'failed' ? { ...S.pill, ...S.pillError } : S.pill }, String(milestone.status || 'pending'))),
+                h('div', { style: S.row },
+                  h('span', { style: S.pill }, t('board.milestoneTasks', { done: Number(milestone.completed ?? 0), total: Number(milestone.total ?? 0) })),
+                  h('span', { style: verdictPillStyle(milestone.scrutiny?.verdict) },
+                    `${t('board.validator.scrutiny')}: ${milestone.scrutiny?.verdict || t('board.validator.pending')}`),
+                  h('span', { style: verdictPillStyle(milestone.userTesting?.verdict) },
+                    `${t('board.validator.userTesting')}: ${milestone.userTesting?.verdict || (milestone.userTesting?.skipped ? t('board.validator.skipped') : t('board.validator.pending'))}`))))))
+          : null,
+        Array.isArray(mission.validationContract) && mission.validationContract.length > 0
+          ? h('section', { style: S.section },
+            h('p', { style: S.title }, t('board.assertionsHeading', { count: mission.validationContract.length })),
+            h('ul', { style: S.taskList },
+              ...mission.validationContract.map(assertion => h('li', { key: assertion.id, style: S.taskCard },
+                h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                  h('strong', { style: { fontSize: '12px' } }, `${assertion.id} — ${assertion.description || ''}`),
+                  h('span', { style: S.pill }, String(assertion.verifier || 'both'))),
+                h('div', { style: S.row },
+                  h('span', { style: S.pill }, `${assertion.milestoneId || 'M1'}`),
+                  assertion.required !== false ? h('span', { style: S.pill }, t('board.assertionRequired')) : null,
+                  h('span', { style: assertion.status === 'fail' || assertion.status === 'blocked' ? { ...S.pill, ...S.pillError } : assertion.status === 'pass' ? { ...S.pill, ...S.pillSuccess } : S.pill }, String(assertion.status || 'pending')))))))
+          : null,
         mission.stoppingUnconfirmed
           ? h('p', { style: S.warnNotice, role: 'alert' }, t('board.stoppingWarning'))
           : null,
@@ -1728,6 +1876,13 @@ window.__ModuleLoader__.load({
                 mission.lastValidation.validatorName
                   ? h('span', { style: S.note }, `@${mission.lastValidation.validatorName}`)
                   : null),
+              mission.scrutinyValidation || mission.userTestingValidation
+                ? h('div', { style: S.row },
+                  h('span', { style: verdictPillStyle(mission.scrutinyValidation?.verdict) },
+                    `${t('board.validator.scrutiny')}: ${mission.scrutinyValidation?.verdict || t('board.validator.pending')}`),
+                  h('span', { style: verdictPillStyle(mission.userTestingValidation?.verdict) },
+                    `${t('board.validator.userTesting')}: ${mission.userTestingValidation?.verdict || (mission.userTestingValidation?.skipped ? t('board.validator.skipped') : t('board.validator.pending'))}`))
+                : null,
               mission.lastValidation.summary
                 ? h('p', { style: S.note }, mission.lastValidation.summary)
                 : null)

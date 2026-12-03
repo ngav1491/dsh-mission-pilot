@@ -218,6 +218,94 @@ export function checkReadonlyTool(toolName, args, { allowedRoots = [] } = {}) {
 }
 
 /**
+ * Shell tools permitted for the User Testing Validator when it runs inside the
+ * mission integration worktree.
+ */
+export const USER_TESTING_SHELL_TOOLS = Object.freeze(new Set(['bash', 'pwsh']))
+
+/**
+ * Commands that would mutate the checkout or cross the isolation boundary are
+ * rejected even though the validator runs in a writable worktree. The list
+ * stays deliberately conservative: only verification commands are in scope.
+ */
+export const USER_TESTING_DENIED_COMMAND_RE = new RegExp([
+  String.raw`\bgit\s+(?:push|commit|reset|checkout|switch|clean|merge|rebase|cherry-pick|revert|stash|add|tag|remote|worktree|update-ref|config|filter-branch|branch\s+-[dD])\b`,
+  String.raw`\brm\s+-[a-zA-Z]*[rR][a-zA-Z]*f?`,
+  String.raw`\b(?:sudo|su|chmod|chown|chgrp|mount|umount)\b`,
+  String.raw`\b(?:cp|mv|mkdir|rmdir|touch|truncate|dd|ln|tee)\b`,
+  String.raw`\bsed\s+-i`,
+  String.raw`\bperl\s+-[a-zA-Z]*i`,
+  String.raw`\b(?:npm|yarn|pnpm)\s+(?:install|i|add|remove|uninstall)\b`,
+  String.raw`\bpip3?\s+install\b`,
+  String.raw`\b(?:curl|wget)\b[^\n]*(?:-o|-O)\b`,
+  String.raw`>{1,2}\s*[^\s&|]`,
+].join('|'), 'iu')
+
+function shellCommandOf(args) {
+  if (!args || typeof args !== 'object') return null
+  for (const key of ['command', 'cmd', 'script', 'commandLine', 'input']) {
+    const value = args[key]
+    if (typeof value === 'string' && value.trim()) return value
+    if (Array.isArray(value) && value.every(item => typeof item === 'string')) return value.join(' ')
+  }
+  return null
+}
+
+/**
+ * Policy for the User Testing Validator (P1-2):
+ *  - file-editing/writing, delegation, Goal and unknown tools are blocked;
+ *  - read-only inspection is allowed with the same containment as Scrutiny;
+ *  - `bash`/`pwsh` are allowed only inside an isolated integration worktree and
+ *    only when the command does not mutate the checkout or cross the boundary.
+ * When no integration worktree exists the strict read-only profile applies.
+ * @returns {{reason: string, info: {name: string, code: string}}|undefined}
+ */
+export function checkUserTestingTool(toolName, args, { allowedRoots = [], integrationWorktree = null } = {}) {
+  if (!integrationWorktree) {
+    return checkReadonlyTool(toolName, args, { allowedRoots })
+  }
+  if (READONLY_DENIED_TOOLS.has(toolName) && !USER_TESTING_SHELL_TOOLS.has(toolName)) {
+    return denial(
+      `Mission từ chối: User Testing Validator không được sử dụng công cụ thay đổi hệ thống "${toolName}". `
+      + 'Chỉ đọc, khảo sát và lệnh kiểm chứng trong integration worktree mới được phép.',
+      'MissionUserTestingGuardError',
+      'MISSION_USER_TESTING_DENIED',
+    )
+  }
+  if (READONLY_ALLOWED_TOOLS.has(toolName)) {
+    const pathReason = checkReadonlyPathArgs(toolName, args, allowedRoots)
+    if (pathReason) {
+      return denial(pathReason, 'MissionUserTestingPathGuardError', 'MISSION_USER_TESTING_PATH_DENIED')
+    }
+    return undefined
+  }
+  if (USER_TESTING_SHELL_TOOLS.has(toolName)) {
+    const command = shellCommandOf(args)
+    if (!command) {
+      return denial(
+        `Mission từ chối "${toolName}": User Testing Validator chỉ được chạy lệnh kiểm chứng có thể kiểm tra được nội dung.`,
+        'MissionUserTestingShellGuardError',
+        'MISSION_USER_TESTING_SHELL_UNVERIFIABLE',
+      )
+    }
+    if (USER_TESTING_DENIED_COMMAND_RE.test(command)) {
+      return denial(
+        `Mission từ chối "${toolName}": lệnh "${command.slice(0, 160)}" có thể thay đổi mã nguồn, Git hoặc vượt phạm vi integration worktree. `
+        + 'User Testing chỉ được chạy lệnh kiểm chứng không sửa checkout.',
+        'MissionUserTestingShellGuardError',
+        'MISSION_USER_TESTING_COMMAND_DENIED',
+      )
+    }
+    return undefined
+  }
+  return denial(
+    `Mission từ chối: User Testing Validator không được phép sử dụng công cụ "${toolName}".`,
+    'MissionUserTestingGuardError',
+    'MISSION_USER_TESTING_DENIED',
+  )
+}
+
+/**
  * Policy for the Lead while a plan is still being drafted (phase=planning and
  * not approved): mutating file/shell/delegation tools are blocked so the Lead
  * cannot silently change code before the human approves the plan.

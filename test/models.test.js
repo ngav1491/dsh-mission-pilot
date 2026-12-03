@@ -35,6 +35,7 @@ const DEFAULT_EXTRAS = {
   disposeGraceMs: DEFAULT_DISPOSE_GRACE_MS,
   autoEnableTeams: DEFAULT_AUTO_ENABLE_TEAMS,
   stateTtlDays: DEFAULT_STATE_TTL_DAYS,
+  validatorMode: 'dual',
 }
 
 function context(policy = [worker, validator], resolve = async route => route, target = agent) {
@@ -68,7 +69,7 @@ test('actual DSH schema exposes editable volatile fields with safe defaults and 
     assert.deepEqual(Object.keys(Config.dict[key].dict), ['provider', 'model', 'reasoningEffort'])
     assert.deepEqual(value[key].get(), {})
   }
-  for (const key of ['maxWorkers', 'workerTimeoutMs', 'validatorTimeoutMs', 'reviewTimeoutMs', 'disposeGraceMs', 'autoEnableTeams', 'stateTtlDays', 'workerPool', 'workerPoolMode']) {
+  for (const key of ['maxWorkers', 'workerTimeoutMs', 'validatorTimeoutMs', 'reviewTimeoutMs', 'disposeGraceMs', 'autoEnableTeams', 'stateTtlDays', 'workerPool', 'workerPoolMode', 'validatorMode', 'scrutinyValidator', 'userTestingValidator']) {
     assert.equal(Config.dict[key].meta.volatile, true)
   }
   assert.deepEqual(value.workerPool.get(), [])
@@ -82,10 +83,10 @@ test('actual DSH schema exposes editable volatile fields with safe defaults and 
   assert.equal(DEFAULT_STATE_TTL_DAYS, 14)
   assert.match(Config.dict.maxWorkers.meta.description, /1.*maxWorkers/)
 
-  assert.deepEqual(inspectConfig(value), { lead: {}, worker: {}, validator: {}, maxWorkers: 2, ...DEFAULT_EXTRAS })
-  assert.deepEqual(normalizeConfig(value), { lead: undefined, worker: undefined, validator: undefined, maxWorkers: 2, ...DEFAULT_EXTRAS })
-  assert.deepEqual(normalizeConfig(Config(config)), { lead: undefined, worker, validator, maxWorkers: 2, ...DEFAULT_EXTRAS })
-  assert.deepEqual(normalizeConfig({}), { lead: undefined, worker: undefined, validator: undefined, maxWorkers: 2, ...DEFAULT_EXTRAS })
+  assert.deepEqual(inspectConfig(value), { lead: {}, worker: {}, validator: {}, scrutinyValidator: {}, userTestingValidator: {}, maxWorkers: 2, ...DEFAULT_EXTRAS })
+  assert.deepEqual(normalizeConfig(value), { lead: undefined, worker: undefined, validator: undefined, scrutinyValidator: undefined, userTestingValidator: undefined, maxWorkers: 2, ...DEFAULT_EXTRAS })
+  assert.deepEqual(normalizeConfig(Config(config)), { lead: undefined, worker, validator, scrutinyValidator: undefined, userTestingValidator: undefined, maxWorkers: 2, ...DEFAULT_EXTRAS })
+  assert.deepEqual(normalizeConfig({}), { lead: undefined, worker: undefined, validator: undefined, scrutinyValidator: undefined, userTestingValidator: undefined, maxWorkers: 2, ...DEFAULT_EXTRAS })
 })
 
 test('worker bound is a true integer range in both schema and execution', () => {
@@ -213,7 +214,16 @@ test('validateLiveConfig inherits omitted worker/validator from lead or current 
   assert.deepEqual(inherited.lead, root)
   assert.deepEqual(inherited.worker, root)
   assert.deepEqual(inherited.validator, root)
-  assert.deepEqual(inherited.inherited, { lead: true, worker: true, validator: true })
+  assert.deepEqual(inherited.scrutinyValidator, root)
+  assert.deepEqual(inherited.userTestingValidator, root)
+  assert.equal(inherited.validatorMode, 'dual')
+  assert.deepEqual(inherited.inherited, {
+    lead: true,
+    worker: true,
+    validator: true,
+    scrutinyValidator: true,
+    userTestingValidator: true,
+  })
   assert.equal(inherited.leadNeedsSwitch, false)
   assert.equal(inherited.workerTimeoutMs, DEFAULT_WORKER_TIMEOUT_MS)
   assert.equal(inherited.validatorTimeoutMs, DEFAULT_VALIDATOR_TIMEOUT_MS)
