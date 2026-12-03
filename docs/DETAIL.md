@@ -21,6 +21,7 @@
    - **Reading the full plan**: the card summarises the plan (title + objective); **View full plan** opens DSH's temporary plan-review preview, rendered from the same markdown Mission sends. Mission intentionally omits `intent.callId`, because DSH only resolves a `callId` through `exit_plan_mode` submitted plans — anything else would show "This plan was not found". The complete task table is also embedded in the `mission_propose_plan` tool card in the transcript.
 4. **Dynamic Parallel Workers (`1..maxWorkers`) & Read-Only Guard**:
    - Lead dispatches ready tasks via `mission_dispatch`. `maxWorkers` (`1–8`, default `2`) is an **upper ceiling** — Lead dynamically chooses how many Workers (`1..maxWorkers`) to run based on task complexity and dependencies, and can also pass an explicit `limit` option (`1..maxWorkers`) on `mission_dispatch` to throttle a wave.
+   - **Worker Pool (prioritized multi-model)**: when `workerPool` has entries, each dispatched Worker is assigned to a tier by array priority and the configured `weighted`/`priority` allocation (`#1 opencode/hy4-flash ×3 · #2 qwencode/deepseek ×2 · #3 gpt/gpt-6.1-terra ×2` for an 8-worker wave). A route/model/provider rejection marks that tier degraded for the Mission and retries the task on the next healthy tier; user aborts and worktree errors never fail over. Each task stores its assigned route, shown in the Board and projection.
    - **Read-only tasks (`mode: "readonly"`)** run directly in the workspace without creating a Git worktree and are mechanically enforced as read-only at runtime via DSH **`ToolsService.guard`** (preventing mutating file writes).
    - **Code-editing tasks (`mode: "worktree"`)** automatically receive isolated linked Git worktrees managed outside your main checkout so parallel Workers never clobber each other or dirty your main `git status`.
 5. **Independent Validator Gate (`outputSchema`, `PASS_WITH_NOTES`, 3-Round Cap)**:
@@ -63,7 +64,9 @@ Model dropdowns are populated live from `remote.session.modelCatalog()` and stay
 | Field | Description |
 |---|---|
 | `lead` | Optional. Leave empty to keep the current session model; when set, `/mission <objective>` switches the Lead session automatically. |
-| `worker` | Optional. Model & reasoning effort for parallel Workers (inherits from `lead` if empty). |
+| `worker` | Optional fallback. Model & reasoning effort for parallel Workers when `workerPool` is empty (inherits from `lead` if empty). |
+| `workerPool` | Optional ordered Worker model tiers (`provider`, `model`, optional `reasoningEffort`, `weight` `0–32`). Array order is priority; `0` pauses a tier. Empty `[]` preserves the single `worker`/`lead` behavior. |
+| `workerPoolMode` | `weighted` (default) distributes slots proportionally to weight with Largest Remainder + priority tie-break; `priority` fills each tier quota in order and distributes overflow proportionally. |
 | `validator` | Optional. Model & reasoning effort for the independent Validator (inherits from `lead` if empty). |
 | `maxWorkers` | Upper concurrency ceiling (`1–8`, default `2`). Lead dynamically chooses `1..maxWorkers` per Mission. |
 

@@ -91,6 +91,47 @@ function makePlan(overrides = {}) {
   }
 }
 
+test('task.route is optional, strictly validated, and preserved across serialize/migrate/hydrate', () => {
+  const route = { provider: 'opencode', model: 'hy4-flash', reasoningEffort: 'high', priority: 2 }
+  const plan = makePlan({ tasks: [makeTask({ route })] })
+  const snapshot = serializePlan(plan, { now: () => 1_700_000_000_000 })
+  assert.deepEqual(snapshot.tasks[0].route, route)
+
+  const migrated = migrateSnapshot(snapshot, { now: () => 1_700_000_000_000 })
+  assert.deepEqual(migrated.tasks[0].route, route)
+  const hydrated = hydratePlan(snapshot, { now: () => 1_700_000_000_000 })
+  assert.deepEqual(hydrated.tasks[0].route, route)
+
+  // Missing and explicit null routes stay backward compatible with old v3 snapshots.
+  const absent = migrateSnapshot({
+    ...serializePlan(makePlan(), { now: () => 1 }),
+    tasks: [makeTask()],
+  }, { now: () => 1 })
+  assert.equal(absent.tasks[0].route, null)
+  const nullRoute = migrateSnapshot({
+    ...serializePlan(makePlan(), { now: () => 1 }),
+    tasks: [makeTask({ route: null })],
+  }, { now: () => 1 })
+  assert.equal(nullRoute.tasks[0].route, null)
+
+  for (const bad of [
+    'route',
+    [],
+    { provider: 'p' },
+    { model: 'm' },
+    { provider: ' ', model: 'm' },
+    { provider: 'p', model: 'm', priority: 0 },
+    { provider: 'p', model: 'm', priority: 1.5 },
+    { provider: 'p', model: 'm', extra: true },
+    { provider: 'p', model: 'm', reasoningEffort: 12 },
+  ]) {
+    assert.throws(() => migrateSnapshot({
+      ...serializePlan(makePlan(), { now: () => 1 }),
+      tasks: [makeTask({ route: bad })],
+    }, { now: () => 1 }), /route/)
+  }
+})
+
 test('atomic save sets 0o700/0o600 permissions, writes .bak, serializes concurrent saves, and leaves no .tmp', async () => {
   const stateDir = makeTempDir()
   try {

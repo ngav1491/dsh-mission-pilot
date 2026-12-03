@@ -10,6 +10,7 @@ import { pathToFileURL } from 'node:url'
 process.env.DSH_INSTALL_DIR ||= '/usr/lib/node_modules/@deepseek-ai/dsh'
 const { createController, VALIDATOR_OUTPUT_SCHEMA } = await import('../index.js')
 const { registerMissionTools } = await import('../tools.js')
+const { computePoolAllocation, routeKey } = await import('../pool.js')
 
 const r = createRequire(import.meta.url)
 const hostImport = name => import(pathToFileURL(r.resolve(name, { paths: [process.env.DSH_INSTALL_DIR] })))
@@ -45,7 +46,7 @@ async function settleJobs(plan, resolveFn) {
   await Promise.all(settled)
 }
 
-async function setupHarness({ repoDir, stateDir, config, wakeBatchMs = 0 }) {
+async function setupHarness({ repoDir, stateDir, config, wakeBatchMs = 0, beforeDispatch, resolveFailure = null }) {
   const root = new Context()
   await Promise.all([
     root.plugin(SystemPrompt, {}),
@@ -61,10 +62,11 @@ async function setupHarness({ repoDir, stateDir, config, wakeBatchMs = 0 }) {
   let nextTaskSeq = 1
   const pendingActivations = new Map()
   const dispatchedSpecs = []
+  const warnings = []
   const liveAgents = new Map()
   let descendantsList = []
   let createTaskFailure = null
-  let resolveFailure = null
+  let routeFailure = resolveFailure
 
   const agent = {
     id: 'session-e2e-1',
@@ -93,7 +95,7 @@ async function setupHarness({ repoDir, stateDir, config, wakeBatchMs = 0 }) {
     workingDirectory: { get: () => repoDir },
     llm: {
       resolveCallConfig: async route => {
-        const failure = resolveFailure ? resolveFailure(route) : undefined
+        const failure = routeFailure ? routeFailure(route) : undefined
         if (failure) throw new Error(failure)
         return { ...route }
       },
@@ -153,11 +155,15 @@ async function setupHarness({ repoDir, stateDir, config, wakeBatchMs = 0 }) {
 
   const controllerCtx = {
     get: name => serviceMap[name] ?? root.get(name),
-    logger: { warn: () => {} },
+    logger: { warn: message => warnings.push(message) },
     effect: () => () => {},
   }
 
   const dispatch = async (_ctx, _inv, spec) => {
+    if (typeof beforeDispatch === 'function') {
+      const failure = await beforeDispatch(spec, dispatchedSpecs)
+      if (failure) throw failure
+    }
     dispatchedSpecs.push(spec)
     let resolveResult, rejectResult
     const result = new Promise((resolve, reject) => {
@@ -213,11 +219,13 @@ async function setupHarness({ repoDir, stateDir, config, wakeBatchMs = 0 }) {
     nextAnswers,
     teamTasks,
     dispatchedSpecs,
+    warnings,
     pendingActivations,
     callTool,
     getTeamEnabled: () => teamEnabled,
     setCreateTaskFailure: failure => { createTaskFailure = failure },
-    setResolveFailure: fn => { resolveFailure = fn },
+    setRouteFailure: fn => { routeFailure = fn },
+    setResolveFailure: fn => { routeFailure = fn },
     dispose: async () => {
       disposeTools()
       await control.dispose()
@@ -406,7 +414,7 @@ test('End-to-end WebUI Mission flow: PlanReviewPanel contract, dynamic limit, re
     const compactState = h.control.renderPromptContext(h.agent)
     const objLine = compactState.split('\n').find(l => l.startsWith('Mục tiêu: '))
     assert.ok(objLine.length <= 'Mục tiêu: '.length + 200)
-    assert.match(compactState, /- audit-arch: status=completed\n/)
+    assert.match(compactState, /- audit-arch: status=completed model=dsh-opencode-go\/hy4-flash@high\n/)
 
     // 5. Now fix-doc is unblocked and auto-receives an isolated Git worktree!
     const disp2 = await h.callTool('mission_dispatch', {})
@@ -528,6 +536,190 @@ test('End-to-end WebUI Mission flow: PlanReviewPanel contract, dynamic limit, re
   } finally {
     await h.dispose()
     rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('Worker Pool splits a dispatch wave across priority tiers and projects each task route', async () => {
+  const { base, main, stateDir } = makeGitRepo()
+  const pool = [
+    { provider: 'dsh-opencode-go', model: 'hy4-flash', weight: 3 },
+    { provider: 'qwencode', model: 'deepseek', weight: 2 },
+    { provider: 'codex', model: 'gpt-6.1-terra', weight: 2 },
+  ]
+  const config = { lead: leadRoute, worker: workerRoute, validator: validatorRoute, maxWorkers: 6, workerPool: pool, workerPoolMode: 'weighted' }
+  const h = await setupHarness({ repoDir: main, stateDir, config })
+  try {
+    const started = await h.control.handler({
+      agent: h.agent,
+      rawInput: 'Chia việc theo Worker Pool',
+      attachments: [],
+      signal: new AbortController().signal,
+      commandId: 'pool-start',
+    })
+    assert.equal(started.kind, 'success')
+    assert.match(started.text, /Worker Pool \(weighted\): 3 bậc/)
+    assert.match(started.text, /Phân bổ dự kiến \(6 worker\)/)
+
+    h.nextAnswers.push({
+      answers: [{ id: 'mission-plan-review', selected: ['Duyệt & Chạy Mission'] }],
+    })
+    const approved = await h.callTool('mission_propose_plan', {
+      title: 'Pool allocation',
+      summary: 'Six independent read-only tasks.',
+      tasks: Array.from({ length: 6 }, (_, index) => ({
+        id: `pool-${index + 1}`,
+        subject: `Pool task ${index + 1}`,
+        description: 'Read-only allocation check.',
+        mode: 'readonly',
+      })),
+    })
+    assert.equal(approved.entry.value.approved, true)
+
+    // The review card already shows the prioritized pool and projected wave.
+    const detail = h.questionRequests[0].questions[0].detail
+    assert.match(detail, /Worker Pool:\*\* chế độ `weighted`/)
+    assert.match(detail, /#1 `dsh-opencode-go \/ hy4-flash/)
+    assert.match(detail, /Phân bổ dự kiến \(6 worker\)/)
+
+    const dispatched = await h.callTool('mission_dispatch', { limit: 6 })
+    assert.equal(dispatched.entry.isError, false)
+    assert.equal(dispatched.entry.value.started.length, 6)
+
+    const expected = computePoolAllocation(
+      pool.map((tier, index) => ({ ...tier, priority: index + 1 })),
+      6,
+      'weighted',
+    )
+    const counts = [1, 2, 3].map(priority =>
+      dispatched.entry.value.started.filter(task => task.priority === priority).length)
+    assert.deepEqual(counts, expected)
+    const expectedModels = pool
+      .flatMap((tier, index) => Array(expected[index]).fill(`${tier.provider}/${tier.model}`))
+      .sort()
+    assert.deepEqual(dispatched.entry.value.started.map(task => task.model).sort(), expectedModels)
+    assert.equal(h.dispatchedSpecs.length, 6)
+    assert.deepEqual(
+      h.dispatchedSpecs.map(spec => routeKey(spec.route)).sort(),
+      dispatched.entry.value.started.map(task => task.model).sort(),
+    )
+
+    const plan = h.control.getPlan(h.agent)
+    for (const task of plan.tasks) {
+      assert.ok(task.route)
+      assert.ok(task.route.provider)
+      assert.ok(task.route.model)
+      assert.ok(Number.isInteger(task.route.priority))
+    }
+    const view = h.control.getMissionView(h.agent)
+    assert.equal(view.tasks.length, 6)
+    assert.ok(view.tasks.every(task => task.route && task.route.model))
+
+    await settleJobs(plan, jobs => {
+      for (const job of jobs) {
+        h.pendingActivations.get(job.name).resolve({
+          stopReason: 'completed',
+          output: [{ type: 'text', text: `Done ${job.taskId}` }],
+        })
+      }
+    })
+  } finally {
+    await h.dispose()
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('Worker Pool fails over on route/model rejection but not on worktree errors', async () => {
+  const { base, main, stateDir } = makeGitRepo()
+  const pool = [
+    { provider: 'dsh-opencode-go', model: 'hy4-flash', weight: 1 },
+    { provider: 'dsh-opencode-go', model: 'deepseek-v4.1-flash', weight: 1 },
+  ]
+  const attempts = []
+  const h = await setupHarness({
+    repoDir: main,
+    stateDir,
+    config: { lead: leadRoute, worker: workerRoute, validator: validatorRoute, maxWorkers: 1, workerPool: pool, workerPoolMode: 'priority' },
+    beforeDispatch: spec => {
+      attempts.push(spec.route.model)
+      return spec.route.model === 'hy4-flash' ? new Error('model provider rejected this route') : null
+    },
+  })
+  try {
+    await h.control.handler({
+      agent: h.agent,
+      rawInput: 'Failover mission',
+      attachments: [],
+      signal: new AbortController().signal,
+      commandId: 'failover-start',
+    })
+    const planArgs = {
+      title: 'Failover',
+      summary: 'One task to exercise tier failover.',
+      tasks: [{ id: 'fo-1', subject: 'Failover task', description: 'Read only.', mode: 'readonly' }],
+    }
+    h.nextAnswers.push({ answers: [{ id: 'mission-plan-review', selected: ['Duyệt & Chạy Mission'] }] })
+    await h.callTool('mission_propose_plan', planArgs)
+
+    const dispatched = await h.callTool('mission_dispatch', {})
+    assert.equal(dispatched.entry.isError, false)
+    assert.deepEqual(attempts, ['hy4-flash', 'deepseek-v4.1-flash'])
+    assert.equal(dispatched.entry.value.started[0].model, 'dsh-opencode-go/deepseek-v4.1-flash')
+    const plan = h.control.getPlan(h.agent)
+    assert.deepEqual(plan.tasks[0].route, {
+      provider: 'dsh-opencode-go',
+      model: 'deepseek-v4.1-flash',
+      priority: 2,
+    })
+    assert.ok(plan.poolDegraded['dsh-opencode-go/hy4-flash'])
+    assert.match(plan.poolDegraded['dsh-opencode-go/hy4-flash'].reason, /provider rejected/)
+    assert.ok(h.warnings.some(message => /degraded/.test(message)))
+
+    await settleJobs(plan, jobs => {
+      for (const job of jobs) {
+        h.pendingActivations.get(job.name).resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'ok' }] })
+      }
+    })
+  } finally {
+    await h.dispose()
+    rmSync(base, { recursive: true, force: true })
+  }
+
+  // A worktree-style failure must surface without consuming a second tier.
+  const { base: base2, main: main2, stateDir: stateDir2 } = makeGitRepo()
+  const worktreeAttempts = []
+  const h2 = await setupHarness({
+    repoDir: main2,
+    stateDir: stateDir2,
+    config: { lead: leadRoute, worker: workerRoute, validator: validatorRoute, maxWorkers: 1, workerPool: pool, workerPoolMode: 'priority' },
+    beforeDispatch: spec => {
+      worktreeAttempts.push(spec.route.model)
+      return new Error('thư mục thực thi nằm ngoài worktree đã xác thực')
+    },
+  })
+  try {
+    await h2.control.handler({
+      agent: h2.agent,
+      rawInput: 'No failover mission',
+      attachments: [],
+      signal: new AbortController().signal,
+      commandId: 'nofo-start',
+    })
+    const planArgs = {
+      title: 'No failover',
+      summary: 'One worktree failure must not retry another tier.',
+      tasks: [{ id: 'nf-1', subject: 'No failover task', description: 'Worktree task.', mode: 'readonly' }],
+    }
+    h2.nextAnswers.push({ answers: [{ id: 'mission-plan-review', selected: ['Duyệt & Chạy Mission'] }] })
+    await h2.callTool('mission_propose_plan', planArgs)
+
+    const failed = await h2.callTool('mission_dispatch', {})
+    assert.equal(failed.entry.isError, true)
+    assert.match(failed.entry.content[0].text, /worktree/)
+    assert.deepEqual(worktreeAttempts, ['hy4-flash'])
+    assert.deepEqual(h2.control.getPlan(h2.agent).poolDegraded ?? {}, {})
+  } finally {
+    await h2.dispose()
+    rmSync(base2, { recursive: true, force: true })
   }
 })
 

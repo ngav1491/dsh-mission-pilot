@@ -346,6 +346,29 @@ test('BUG-P2-03: printable allows ZWJ emoji and BOM while blocking BiDi override
   await h.control.dispose()
 })
 
+test('/mission models shows the prioritized Worker Pool, warnings, and projected distribution', async () => {
+  const { control, invoke } = harness({
+    config: {
+      workerPool: [
+        { provider: 'dsh-opencode-go', model: 'hy4-flash', weight: 3 },
+        { provider: 'qwencode', model: 'deepseek', weight: 2 },
+        { provider: 'codex', model: 'gpt-6.1-terra', weight: 2 },
+      ],
+      workerPoolMode: 'priority',
+      maxWorkers: 8,
+    },
+  })
+  const res = await control.handler(invoke('models'))
+  assert.equal(res.kind, 'success')
+  assert.match(res.text, /Worker Pool: chế độ priority/)
+  assert.match(res.text, /#1 dsh-opencode-go \/ hy4-flash \(mặc định\) — weight 3 \[OK\]/)
+  assert.match(res.text, /#2 qwencode \/ deepseek \(mặc định\) — weight 2 \[OK\]/)
+  assert.match(res.text, /#3 codex \/ gpt-6\.1-terra \(mặc định\) — weight 2 \[OK\]/)
+  assert.match(res.text, /Phân bổ dự kiến \(8 worker\): #1 .*hy4-flash.*×4 · #2 .*deepseek.*×2 · #3 .*gpt-6\.1-terra.*×2/)
+  assert.match(res.text, /Preflight: SẴN SÀNG/)
+  await control.dispose()
+})
+
 test('commands edge paths: rescue when idle, models/preflight error, attachments guard, invalid confirm rejection, onAgentDisposed, and handler error logging', async () => {
   const { control, invoke, agent, warnings } = harness({
     config: { maxWorkers: 2 },

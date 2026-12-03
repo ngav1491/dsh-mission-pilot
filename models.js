@@ -2,11 +2,15 @@
 // The running DSH installation owns the schema runtime; schema.js locates it
 // via Host resolution / anchors.
 import { schemastery as z } from './schema.js'
+import { MAX_POOL_TIERS, MAX_POOL_WEIGHT, POOL_MODES, routeKey } from './pool.js'
 
 export const ROLES = Object.freeze(['lead', 'worker', 'validator'])
 const ROUTE_FIELDS = ['provider', 'model', 'reasoningEffort']
+const POOL_TIER_FIELDS = [...ROUTE_FIELDS, 'weight']
 const CONFIG_FIELDS = [
   ...ROLES,
+  'workerPool',
+  'workerPoolMode',
   'maxWorkers',
   'workerTimeoutMs',
   'validatorTimeoutMs',
@@ -41,6 +45,14 @@ const role = description => z.object({
   reasoningEffort: id().description('Optional effort ID advertised by this exact model. Omit for the model default.'),
 }).default({}).description(description).volatile()
 
+const poolTier = z.object({
+  provider: id().required().description('Exact DSH provider ID for this Worker pool tier.'),
+  model: id().required().description('Exact model ID owned by that provider.'),
+  reasoningEffort: id().description('Optional effort ID advertised by this exact model. Omit for the model default.'),
+  weight: z.natural().min(0).max(MAX_POOL_WEIGHT).default(1)
+    .description('Priority quota/weight (0–32). In weighted mode it is a relative share; in priority mode it is the tier quota. 0 pauses this tier.'),
+}).description('One prioritized Worker model tier. Array order is priority order (#1 first).')
+
 const timeoutField = (defaultValue, description) => z.union([
   z.const(0),
   z.natural().min(MIN_TIMEOUT_MS).max(MAX_TIMEOUT_MS),
@@ -51,7 +63,13 @@ const timeoutField = (defaultValue, description) => z.union([
 // fields to DSH Settings.
 export const Config = z.object({
   lead: role('Lead: để trống để dùng model hiện tại của phiên, hoặc chọn model để tự động chuyển phiên Lead khi bắt đầu Mission.'),
-  worker: role('Worker: model cho các worker thực thi song song (để trống sẽ kế thừa model của Lead).'),
+  worker: role('Worker: model dự phòng cho các worker thực thi song song khi Worker Pool để trống (để trống sẽ kế thừa model của Lead).'),
+  workerPool: z.array(poolTier).default([]).description(
+    'Danh sách model Worker theo thứ tự ưu tiên (#1 trước). Mỗi bậc có provider/model/effort và weight (0–32; 0 = tạm dừng bậc đó). Để trống [] sẽ dùng đúng một route Worker/Lead như cũ.',
+  ).volatile(),
+  workerPoolMode: z.union([z.const('weighted'), z.const('priority')]).default('weighted').description(
+    'Cách chia Worker: "weighted" = chia theo tỉ lệ weight (mặc định); "priority" = lấp đầy quota từng bậc theo thứ tự ưu tiên.',
+  ).volatile(),
   validator: role('Validator: model cho validator kiểm định độc lập (để trống sẽ kế thừa model của Lead).'),
   maxWorkers: z.natural().min(1).max(8).default(DEFAULT_WORKERS)
     .description('Trần số worker chạy đồng thời tối đa (1–8, mặc định 2). Lead tự quyết định số worker phù hợp từ 1 đến maxWorkers cho từng Mission.').volatile(),
@@ -143,6 +161,46 @@ function readRoute(value, label, partial = false) {
   return route
 }
 
+function readPoolWeight(raw, label) {
+  const value = raw === undefined ? 1 : raw
+  if (!Number.isSafeInteger(value) || value < 0 || value > MAX_POOL_WEIGHT) {
+    throw new Error(`${label} must be an integer from 0 to ${MAX_POOL_WEIGHT}`)
+  }
+  return value
+}
+
+function readPoolTier(value, label) {
+  fields(value, POOL_TIER_FIELDS, label)
+  const route = {}
+  for (const key of ROUTE_FIELDS) {
+    if (Object.hasOwn(value, key) && value[key] !== undefined && value[key] !== null && value[key] !== '') {
+      route[key] = identifier(value[key], `${label}.${key}`)
+    }
+  }
+  if (!route.provider || !route.model) throw new Error(`${label} requires both provider and model`)
+  return { ...route, weight: readPoolWeight(value.weight, `${label}.weight`) }
+}
+
+/** Validate and normalize the prioritized Worker Pool (array order = priority). */
+export function readWorkerPool(raw, label = 'workerPool') {
+  const value = unwrap(raw)
+  if (value === undefined || value === null) return []
+  if (!Array.isArray(value)) throw new Error(`${label} must be an array of model tiers`)
+  if (value.length > MAX_POOL_TIERS) {
+    throw new Error(`${label} supports at most ${MAX_POOL_TIERS} tiers`)
+  }
+  return value.map((tier, index) => readPoolTier(tier, `${label}[${index}]`))
+}
+
+function readPoolMode(raw) {
+  const value = unwrap(raw)
+  if (value === undefined || value === null) return 'weighted'
+  if (typeof value !== 'string' || !POOL_MODES.includes(value)) {
+    throw new Error(`workerPoolMode must be one of: ${POOL_MODES.join(', ')}`)
+  }
+  return value
+}
+
 /** Snapshot the live form, including unfinished routes, for read-only display. */
 export function inspectConfig(config = {}) {
   fields(config, CONFIG_FIELDS, 'Mission configuration')
@@ -151,6 +209,8 @@ export function inspectConfig(config = {}) {
     const value = unwrap(config[name])
     result[name] = readRoute(value === undefined ? {} : value, name, true)
   }
+  const workerPool = readWorkerPool(config.workerPool)
+  const workerPoolMode = readPoolMode(config.workerPoolMode)
   const maxWorkers = readIntegerRange(unwrap(config.maxWorkers), DEFAULT_WORKERS, 1, 8, 'maxWorkers')
   const workerTimeoutMs = readTimeoutMs(unwrap(config.workerTimeoutMs), DEFAULT_WORKER_TIMEOUT_MS, 'workerTimeoutMs')
   const validatorTimeoutMs = readTimeoutMs(unwrap(config.validatorTimeoutMs), DEFAULT_VALIDATOR_TIMEOUT_MS, 'validatorTimeoutMs')
@@ -166,6 +226,8 @@ export function inspectConfig(config = {}) {
   const stateTtlDays = readIntegerRange(unwrap(config.stateTtlDays), DEFAULT_STATE_TTL_DAYS, 0, MAX_STATE_TTL_DAYS, 'stateTtlDays')
   return {
     ...result,
+    workerPool,
+    workerPoolMode,
     maxWorkers,
     workerTimeoutMs,
     validatorTimeoutMs,
@@ -182,6 +244,8 @@ export function normalizeConfig(config = {}) {
     lead,
     worker,
     validator,
+    workerPool,
+    workerPoolMode,
     maxWorkers,
     workerTimeoutMs,
     validatorTimeoutMs,
@@ -194,6 +258,8 @@ export function normalizeConfig(config = {}) {
     lead: Object.keys(lead).length ? readRoute(lead, 'lead') : undefined,
     worker: Object.keys(worker).length ? readRoute(worker, 'worker') : undefined,
     validator: Object.keys(validator).length ? readRoute(validator, 'validator') : undefined,
+    workerPool,
+    workerPoolMode,
     maxWorkers,
     workerTimeoutMs,
     validatorTimeoutMs,
@@ -302,6 +368,8 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     lead: configuredLead,
     worker: configuredWorker,
     validator: configuredValidator,
+    workerPool: configuredPool,
+    workerPoolMode,
     maxWorkers,
     workerTimeoutMs,
     validatorTimeoutMs,
@@ -324,13 +392,98 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     }
   }
   const lead = await resolveRole('Lead', targetLead)
-  const worker = configuredWorker ? await resolveRole('Worker', configuredWorker) : { ...lead }
   const validator = configuredValidator ? await resolveRole('Validator', configuredValidator) : { ...lead }
+
+  const poolConfigured = configuredPool.length > 0
+  let worker
+  let workerPool
+  let workerPoolWarnings = []
+
+  if (!poolConfigured) {
+    // Backward compatibility: one Worker route exactly as before (`worker || lead`).
+    worker = configuredWorker ? await resolveRole('Worker', configuredWorker) : { ...lead }
+    workerPool = [{
+      ...worker,
+      weight: 1,
+      priority: 1,
+      source: configuredWorker ? 'worker' : 'lead',
+    }]
+  } else {
+    const enabled = configuredPool
+      .map((tier, index) => ({ tier, priority: index + 1 }))
+      .filter(({ tier }) => tier.weight > 0)
+    if (enabled.length === 0) {
+      throw new Error(
+        'Worker Pool đã cấu hình nhưng tất cả các bậc đều có weight = 0 nên không có model Worker nào khả dụng. '
+        + 'Hãy đặt weight ≥ 1 cho ít nhất một bậc trong Settings → Plugins → Mission Pilot (hoặc xoá toàn bộ Worker Pool để quay lại route Worker đơn).',
+      )
+    }
+
+    // Preflight every enabled tier independently: one stale/offline tier must
+    // never suppress the plan card or crash the whole mission.
+    const settled = await Promise.allSettled(enabled.map(async ({ tier, priority }) => {
+      const route = {
+        provider: tier.provider,
+        model: tier.model,
+        ...(tier.reasoningEffort === undefined ? {} : { reasoningEffort: tier.reasoningEffort }),
+      }
+      const resolved = await resolveRoute(ctx, route, signal)
+      return {
+        ...resolved,
+        weight: tier.weight,
+        priority,
+        source: 'pool',
+      }
+    }))
+    signal?.throwIfAborted()
+
+    const healthy = []
+    settled.forEach((result, index) => {
+      const { tier, priority } = enabled[index]
+      if (result.status === 'fulfilled') {
+        healthy.push(result.value)
+        return
+      }
+      const detail = result.reason?.message || String(result.reason)
+      workerPoolWarnings.push({
+        priority,
+        route: routeKey(tier) || formatRoute(tier),
+        error: detail,
+      })
+      ctx?.logger?.warn?.(
+        `Mission: Worker Pool #${priority} (${routeKey(tier) || formatRoute(tier)}) bị bỏ qua vì preflight lỗi: ${detail}`,
+      )
+    })
+
+    if (healthy.length === 0) {
+      const details = workerPoolWarnings
+        .map(warning => `#${warning.priority} ${warning.route}: ${warning.error}`)
+        .join('; ')
+      throw new Error(
+        `Không có model Worker nào trong Worker Pool khả dụng: ${details}. `
+        + 'Hãy chạy /mission models hoặc sửa Worker Pool trong Settings → Plugins → Mission Pilot.',
+      )
+    }
+
+    healthy.sort((left, right) => left.priority - right.priority)
+    workerPool = healthy
+    const first = healthy[0]
+    worker = {
+      provider: first.provider,
+      model: first.model,
+      ...(first.reasoningEffort === undefined ? {} : { reasoningEffort: first.reasoningEffort }),
+    }
+  }
+
   const leadNeedsSwitch = Boolean(configuredLead) && !sameFullRoute(sessionRoute, lead)
   return {
     lead,
     worker,
     validator,
+    workerPool,
+    workerPoolConfigured: poolConfigured,
+    workerPoolMode,
+    workerPoolWarnings,
     maxWorkers,
     workerTimeoutMs,
     validatorTimeoutMs,
@@ -342,7 +495,8 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     leadNeedsSwitch,
     inherited: {
       lead: !configuredLead,
-      worker: !configuredWorker,
+      // A configured pool supplies the Worker route, so it is not “inherited”.
+      worker: poolConfigured ? false : !configuredWorker,
       validator: !configuredValidator,
     },
   }

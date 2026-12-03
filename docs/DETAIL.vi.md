@@ -21,6 +21,7 @@
    - **Xem toàn bộ kế hoạch**: thẻ duyệt chỉ tóm tắt (tiêu đề + mục tiêu); nút **View full plan** mở bản xem trước tạm thời của DSH, dựng từ chính markdown Mission gửi. Mission cố ý **không** gửi `intent.callId`, vì DSH chỉ tra `callId` cho kế hoạch nộp qua `exit_plan_mode` — trường hợp khác sẽ hiện "This plan was not found". Bảng task đầy đủ cũng được nhúng trong thẻ tool `mission_propose_plan` ở transcript.
 4. **Dàn Worker song song co giãn động (`1..maxWorkers`) & Bảo vệ chỉ đọc**:
    - Lead điều phối các task sẵn sàng qua `mission_dispatch`. `maxWorkers` (`1–8`, mặc định `2`) là **giới hạn trần** — Lead tự quyết định chạy từ `1` đến `maxWorkers` Worker dựa trên độ phức tạp và đồ thị phụ thuộc, đồng thời có thể truyền tham số `limit` (`1..maxWorkers`) trên `mission_dispatch` để giới hạn số Worker cho từng đợt.
+   - **Worker Pool (đa model theo ưu tiên)**: khi `workerPool` có bậc, mỗi Worker được cấp phát vào một bậc theo thứ tự ưu tiên và cách chia `weighted`/`priority` đã cấu hình (ví dụ đợt 8 worker: `#1 opencode/hy4-flash ×3 · #2 qwencode/deepseek ×3 · #3 gpt/gpt-6.1-terra ×2`). Nếu route/model/provider bị từ chối, bậc đó bị đánh dấu degraded cho Mission và task tự chuyển sang bậc kế tiếp còn khỏe; lỗi worktree hoặc người dùng hủy **không** kích hoạt failover. Mỗi task lưu route đã nhận và hiển thị trên Bảng Mission cùng projection.
    - **Task chỉ đọc (`mode: "readonly"`)** chạy trực tiếp trong workspace mà không cần tạo Git worktree và được ép chỉ đọc ở tầng runtime thông qua **`ToolsService.guard`** của DSH (chặn các công cụ ghi/sửa tệp).
    - **Task sửa mã nguồn (`mode: "worktree"`)** được tự động cấp phát **Git worktree liên kết cô lập** nằm ngoài thư mục checkout chính để các Worker chạy song song không ghi đè nhau và giữ `git status` luôn sạch.
 5. **Cổng kiểm định Validator độc lập (`outputSchema`, `PASS_WITH_NOTES`, trần 3 vòng)**:
@@ -63,7 +64,9 @@ Danh sách provider, model và mức suy luận được nạp trực tiếp t�
 | Trường | Ý nghĩa |
 |---|---|
 | `lead` | Tùy chọn. Để trống để giữ nguyên model hiện tại của phiên; nếu chọn, `/mission <mục tiêu>` sẽ tự chuyển phiên Lead sang model này. |
-| `worker` | Tùy chọn. Model và mức suy luận cho dàn Worker song song (để trống sẽ kế thừa từ `lead`). |
+| `worker` | Tùy chọn dự phòng. Model và mức suy luận cho dàn Worker song song khi `workerPool` rỗng (để trống sẽ kế thừa từ `lead`). |
+| `workerPool` | Danh sách bậc model Worker có thứ tự ưu tiên (`provider`, `model`, `reasoningEffort` tùy chọn, `weight` `0–32`). Thứ tự mảng là thứ tự ưu tiên; `0` tạm dừng bậc. Để rỗng `[]` giữ nguyên hành vi một route `worker`/`lead`. |
+| `workerPoolMode` | `weighted` (mặc định) chia slot theo tỉ lệ weight bằng Largest Remainder + ưu tiên khi hòa; `priority` lấp đầy quota từng bậc theo thứ tự rồi chia phần vượt quá theo tỉ lệ. |
 | `validator` | Tùy chọn. Model và mức suy luận cho Validator kiểm định độc lập (để trống sẽ kế thừa từ `lead`). |
 | `maxWorkers` | Trần số Worker chạy đồng thời (`1–8`, mặc định `2`). Lead tự động chọn từ `1` đến `maxWorkers` theo độ phức tạp từng Mission. |
 

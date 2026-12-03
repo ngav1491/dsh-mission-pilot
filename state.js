@@ -277,6 +277,42 @@ function normalizeActiveJob(job, now) {
   }
 }
 
+/**
+ * Optional per-task Worker route `{ provider, model, reasoningEffort?, priority }`.
+ * Older v3 snapshots have no route; `null`/`undefined` stays backward compatible.
+ */
+function normalizeTaskRoute(raw) {
+  if (raw === undefined || raw === null) return null
+  if (!isPlainObject(raw)) {
+    throw makeStateError('INVALID_SNAPSHOT', 'Task route must be a non-null object when present.')
+  }
+  const allowed = new Set(['provider', 'model', 'reasoningEffort', 'priority'])
+  for (const key of Object.keys(raw)) {
+    if (!allowed.has(key)) {
+      throw makeStateError('INVALID_SNAPSHOT', `Task route contains unknown field "${key}".`)
+    }
+  }
+  const provider = typeof raw.provider === 'string' ? raw.provider.trim() : ''
+  const model = typeof raw.model === 'string' ? raw.model.trim() : ''
+  if (!provider || !model) {
+    throw makeStateError('INVALID_SNAPSHOT', 'Task route requires non-empty provider and model.')
+  }
+  const route = { provider, model }
+  if (raw.reasoningEffort !== undefined && raw.reasoningEffort !== null && raw.reasoningEffort !== '') {
+    if (typeof raw.reasoningEffort !== 'string' || !raw.reasoningEffort.trim()) {
+      throw makeStateError('INVALID_SNAPSHOT', 'Task route reasoningEffort must be a non-empty string when present.')
+    }
+    route.reasoningEffort = raw.reasoningEffort.trim()
+  }
+  if (raw.priority !== undefined) {
+    if (!Number.isInteger(raw.priority) || raw.priority < 1) {
+      throw makeStateError('INVALID_SNAPSHOT', 'Task route priority must be a positive integer when present.')
+    }
+    route.priority = raw.priority
+  }
+  return route
+}
+
 function normalizeKeptWorktreeEntry(entry, now) {
   if (!isPlainObject(entry)) return null
   const worktreePath = String(entry.worktreePath ?? entry.cwd ?? '').trim()
@@ -362,6 +398,7 @@ export function validateSnapshotTasks(rawTasks) {
       writeScopes: Array.isArray(task.writeScopes)
         ? task.writeScopes.filter(s => typeof s === 'string')
         : [],
+      route: normalizeTaskRoute(task.route),
     }
     byId.set(id, entry)
     normalized.push(entry)

@@ -258,6 +258,8 @@ export function registerMissionTools(toolCtx, control) {
                 mode: { type: 'string', required: true },
                 cwd: { type: 'string', required: true },
                 branch: { type: 'string', required: true },
+                model: { type: 'string', required: true },
+                priority: { type: 'integer' },
               },
             },
           },

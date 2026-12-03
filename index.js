@@ -11,6 +11,11 @@ import {
 } from './models.js'
 import { MAX_DISPATCH_PROMPT_CHARS, dispatchRole, makeSubagentName } from './dispatch.js'
 import {
+  computePoolAllocation,
+  pickNextPoolTier,
+  routeKey,
+} from './pool.js'
+import {
   acquireWorktreeLock,
   cleanupMissionWorktrees,
   ensureTaskWorktree,
@@ -125,6 +130,65 @@ export function printable(s) {
 
 function stripBom(s) {
   return String(s ?? '').replace(/\ufeff/gu, '')
+}
+
+const ROUTE_FAILURE_RE = /route|model|provider|effort|adapter|resolveCallConfig|NO_ADAPTER|UNSUPPORTED_REASONING_EFFORT|không nhất quán|không khả dụng/iu
+const NON_ROUTE_FAILURE_RE = /worktree|thư mục|\bgit\b|DUPLICATE_AGENT_NAME|abort|hủy|tạm dừng|đã đóng|chỉ cấp việc từ phiên gốc|không còn hoạt động|Agent Teams|autoEnableTeams/iu
+
+/**
+ * Distinguish a route/model/provider rejection (safe to fail over to another
+ * pool tier) from worktree, abort, gate, duplicate-name, or policy failures
+ * (must surface or be handled by the caller unchanged).
+ */
+function isRouteSelectionFailure(error) {
+  if (!error) return false
+  if (error.code === 'ABORT_ERR' || error.name === 'AbortError') return false
+  if (['NO_ADAPTER', 'UNSUPPORTED_REASONING_EFFORT', 'INVALID_MODEL', 'MODEL_NOT_FOUND', 'MODEL_UNAVAILABLE'].includes(error.code)) {
+    return true
+  }
+  const message = String(error.message ?? '')
+  if (!message || NON_ROUTE_FAILURE_RE.test(message)) return false
+  return ROUTE_FAILURE_RE.test(message)
+}
+
+function poolTierModel(tier) {
+  if (!tier?.provider || !tier?.model) return 'chưa cấu hình'
+  return `${tier.provider}/${tier.model}${tier.reasoningEffort ? `@${tier.reasoningEffort}` : ''}`
+}
+
+function tierRoute(tier) {
+  return {
+    provider: tier.provider,
+    model: tier.model,
+    ...(tier.reasoningEffort === undefined ? {} : { reasoningEffort: tier.reasoningEffort }),
+  }
+}
+
+/** `#1 provider/model ×3 · #2 …` preview used in plan review, models and status. */
+function poolDistributionLabel(pool = [], slots = 0, mode = 'weighted') {
+  const counts = computePoolAllocation(pool, slots, mode)
+  const parts = []
+  pool.forEach((tier, index) => {
+    if (counts[index] <= 0) return
+    parts.push(`#${tier.priority ?? index + 1} ${poolTierModel(tier)} ×${counts[index]}`)
+  })
+  return parts.length ? parts.join(' · ') : 'không có Worker khả dụng'
+}
+
+function markPoolTierDegraded(ctx, plan, tier, error, at = Date.now()) {
+  const key = routeKey(tier)
+  if (!key) return
+  if (!isPlainObject(plan.poolDegraded)) plan.poolDegraded = {}
+  if (plan.poolDegraded[key]) return
+  plan.poolDegraded[key] = {
+    priority: tier.priority ?? null,
+    route: key,
+    reason: error?.message ? String(error.message) : String(error),
+    at,
+  }
+  ctx.logger?.warn?.(
+    `Mission: Worker Pool #${tier.priority ?? '?'} (${key}) bị đánh dấu degraded cho Mission này: ${plan.poolDegraded[key].reason}`,
+  )
 }
 
 function isPlainObject(value) {
@@ -319,8 +383,18 @@ function buildPlanReviewMarkdown({ title, objective, summary, tasks, live, displ
     '',
     '### Cấu hình thực thi Mission',
     `- **Lead:** \`${formatRoute(live.lead, displayNames)}\``,
-    `- **Worker:** \`${formatRoute(live.worker, displayNames)}\` *(tối đa ${live.maxWorkers} worker song song)*`,
-    `- **Dự kiến chạy đợt đầu:** ${firstWave} / trần tối đa ${live.maxWorkers} worker`,
+    ...(live.workerPoolConfigured
+      ? [
+        `- **Worker Pool:** chế độ \`${live.workerPoolMode}\` — tối đa ${live.maxWorkers} worker song song`,
+        ...live.workerPool.map(tier =>
+          `  - #${tier.priority} \`${formatRoute(tier, displayNames)}\` — weight ${tier.weight}`),
+        ...(live.workerPoolWarnings ?? []).map(w => `  - ⚠️ #${w.priority} \`${w.route}\` không khả dụng: ${w.error}`),
+        `- **Phân bổ dự kiến (${firstWave} worker):** ${poolDistributionLabel(live.workerPool, firstWave, live.workerPoolMode)}`,
+      ]
+      : [
+        `- **Worker:** \`${formatRoute(live.worker, displayNames)}\` *(tối đa ${live.maxWorkers} worker song song)*`,
+        `- **Dự kiến chạy đợt đầu:** ${firstWave} / trần tối đa ${live.maxWorkers} worker`,
+      ]),
     `- **Validator:** \`${formatRoute(live.validator, displayNames)}\` *(kiểm định độc lập)*`,
     '',
     '### Tóm tắt khảo sát & chiến lược',
@@ -804,6 +878,8 @@ export function createController(
       return inspectConfig(config)
     } catch {
       return {
+        workerPool: [],
+        workerPoolMode: 'weighted',
         maxWorkers: 2,
         workerTimeoutMs: 1_200_000,
         validatorTimeoutMs: 600_000,
@@ -862,6 +938,7 @@ export function createController(
     if (!Array.isArray(plan.keptWorktrees)) plan.keptWorktrees = []
     if (!Array.isArray(plan.history)) plan.history = []
     if (!isPlainObject(plan.worktrees)) plan.worktrees = {}
+    if (!isPlainObject(plan.poolDegraded)) plan.poolDegraded = {}
     if (!Number.isInteger(plan.roundsUsed)) plan.roundsUsed = Number.isInteger(plan.validationAttempts) ? plan.validationAttempts : 0
     if (!Number.isInteger(plan.attemptsRun)) plan.attemptsRun = Number.isInteger(plan.validationAttempts) ? plan.validationAttempts : 0
     if (!Number.isInteger(plan.validationAttempts)) plan.validationAttempts = plan.roundsUsed
@@ -909,6 +986,14 @@ export function createController(
         mode: t.mode,
         workerName: t.workerName ?? null,
         branch: t.branch ?? null,
+        route: t.route
+          ? {
+            provider: t.route.provider,
+            model: t.route.model,
+            ...(t.route.reasoningEffort === undefined ? {} : { reasoningEffort: t.route.reasoningEffort }),
+            ...(t.route.priority === undefined ? {} : { priority: t.route.priority }),
+          }
+          : null,
       })),
       keptWorktreesCount: store.listKeptWorktrees().length,
       updatedAt: now(),
@@ -1493,7 +1578,7 @@ export function createController(
         const gitBit = ev.branch
           ? ` [branch=${ev.branch}${ev.commits ? `, ${ev.commits} commit` : ''}${ev.dirtyCount ? `, ${ev.dirtyCount} dirty` : ''}]`
           : ''
-        lines.push(`- Worker @${ev.name}${ev.taskId ? ` (task ${ev.taskId})` : ''}: ${ev.stopReason}${gitBit}`)
+        lines.push(`- Worker @${ev.name}${ev.taskId ? ` (task ${ev.taskId})` : ''}: ${ev.stopReason}${ev.model ? ` [model=${ev.model}]` : ''}${gitBit}`)
         if (ev.summary) lines.push(`  Tóm tắt: ${clipText(ev.summary, 1000)}`)
       }
     }
@@ -1787,15 +1872,16 @@ export function createController(
     const running = [...plan.jobs].map(j => `${j.name} (${j.role}${j.taskId ? ` · ${j.taskId}` : ''}${j.state === 'stopping-unconfirmed' ? ' · stopping-unconfirmed' : ''})`)
 
     const taskLines = (plan.tasks ?? []).map(t => {
+      const model = t.route ? ` model=${poolTierModel(t.route)}` : ''
       if (t.status === 'completed') {
         const branch = t.branch ? ` branch=${t.branch}` : ''
         const sha = t.gitSummary?.head ? ` sha=${t.gitSummary.head.slice(0, 10)}` : ''
-        return `  - ${t.id}: status=completed${branch}${sha}`
+        return `  - ${t.id}: status=completed${model}${branch}${sha}`
       }
       const deps = t.blockedBy?.length ? ` blockedBy=[${t.blockedBy.join(',')}]` : ''
       const branch = t.branch ? ` branch=${t.branch}` : ''
       const worker = t.workerName ? ` worker=${t.workerName}` : ''
-      return `  - ${t.id}: status=${t.status} mode=${t.mode}${deps}${worker}${branch} — ${t.subject}`
+      return `  - ${t.id}: status=${t.status} mode=${t.mode}${model}${deps}${worker}${branch} — ${t.subject}`
     })
 
     const roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? 0
@@ -2191,12 +2277,48 @@ export function createController(
     const failed = []
     let bumpedCycle = false
 
+    // Worker Pool bookkeeping for this wave.
+    const poolMode = live.workerPoolMode ?? 'weighted'
+    const inFlightCounts = new Map()
+    for (const runningJob of plan.jobs) {
+      if (runningJob.role !== 'worker') continue
+      const key = routeKey(runningJob.route)
+      if (!key) continue
+      inFlightCounts.set(key, (inFlightCounts.get(key) ?? 0) + 1)
+    }
+    const cumulativeCounts = new Map()
+    for (const knownTask of plan.tasks ?? []) {
+      const key = routeKey(knownTask.route)
+      if (!key) continue
+      cumulativeCounts.set(key, (cumulativeCounts.get(key) ?? 0) + 1)
+    }
+    const inFlightWorkers = [...plan.jobs].filter(runningJob => runningJob.role === 'worker').length
+    const effectiveSlots = Math.max(1, Math.min(live.maxWorkers, inFlightWorkers + toStart.length))
+    const healthyPoolTiers = () => (live.workerPool ?? []).map(tier => ({
+      ...tier,
+      degraded: Boolean(plan.poolDegraded?.[routeKey(tier)]),
+    }))
+    const nextPoolTier = () => pickNextPoolTier({
+      tiers: healthyPoolTiers(),
+      totalSlots: effectiveSlots,
+      mode: poolMode,
+      inFlightCounts,
+      cumulativeCounts,
+    })
+    const consumeSlot = tier => {
+      const key = routeKey(tier)
+      if (!key) return
+      inFlightCounts.set(key, (inFlightCounts.get(key) ?? 0) + 1)
+      cumulativeCounts.set(key, (cumulativeCounts.get(key) ?? 0) + 1)
+    }
+
     for (const task of toStart) {
       let wtInfo = null
       let targetCwd = rootCwd
       let leaseKey = null
       let lockAcquired = false
       let job = null
+      let assignedTier = null
       const runId = `wk-${token()}`
       const wtRoot = resolveWorktreeRoot(agent)
       const prevSnapshot = {
@@ -2205,6 +2327,7 @@ export function createController(
         worktree: task.worktree,
         branch: task.branch,
         attempts: task.attempts,
+        route: task.route,
       }
 
       const rollbackTaskFields = () => {
@@ -2213,6 +2336,7 @@ export function createController(
         task.worktree = prevSnapshot.worktree
         task.branch = prevSnapshot.branch
         task.attempts = prevSnapshot.attempts
+        task.route = prevSnapshot.route
       }
 
       try {
@@ -2259,6 +2383,15 @@ export function createController(
           plan.worktrees[task.id] = wtInfo
         }
 
+        assignedTier = nextPoolTier()
+        if (!assignedTier) {
+          throw new Error(
+            'Worker Pool không còn model nào khả dụng (tất cả đã bị đánh dấu degraded hoặc weight = 0). '
+            + 'Hãy chạy /mission models, sửa Worker Pool trong Settings → Plugins → Mission Pilot, rồi thử lại.',
+          )
+        }
+        consumeSlot(assignedTier)
+
         const workerName = makeSubagentName('worker', task.id)
         const prompt = buildWorkerPrompt(plan, task, wtInfo, retryNotes)
         job = {
@@ -2267,7 +2400,7 @@ export function createController(
           role: 'worker',
           mode: task.mode,
           taskId: task.id,
-          route: live.worker,
+          route: tierRoute(assignedTier),
           cwd: targetCwd,
           worktreeTop: wtInfo?.worktreeTop ?? null,
           leaseKey,
@@ -2288,24 +2421,55 @@ export function createController(
         if (leaseKey) leases.set(leaseKey, job)
 
         const startSignal = AbortSignal.any([signal, job.ctrl.signal].filter(Boolean))
-        job.start = Promise.resolve().then(() => {
+        job.start = Promise.resolve().then(async () => {
           startSignal.throwIfAborted()
           if (!usable(agent, plan, startSignal) || plan.generation !== startGen) {
             throw new Error('Cổng Mission đã đóng trước khi khởi chạy Worker.')
           }
-          return dispatch(ctx, { agent }, {
-            role: 'worker',
-            mode: task.mode,
-            route: live.worker,
-            prompt,
-            name: workerName,
-            label: `Mission · ${task.id}`,
-            cwd: targetCwd,
-            worktreeTop: wtInfo?.worktreeTop,
-            delivery: 'caller',
-            autoEnableTeams: live.autoEnableTeams,
-            signal: startSignal,
-          })
+
+          let candidate = assignedTier
+          let lastRouteError = null
+          const tried = new Set()
+          while (candidate) {
+            const key = routeKey(candidate)
+            if (tried.has(key)) break
+            tried.add(key)
+            startSignal.throwIfAborted()
+            try {
+              const activation = await dispatch(ctx, { agent }, {
+                role: 'worker',
+                mode: task.mode,
+                route: tierRoute(candidate),
+                prompt,
+                name: workerName,
+                label: `Mission · ${task.id}`,
+                cwd: targetCwd,
+                worktreeTop: wtInfo?.worktreeTop,
+                delivery: 'caller',
+                autoEnableTeams: live.autoEnableTeams,
+                signal: startSignal,
+              })
+              job.route = {
+                ...tierRoute(candidate),
+                ...(candidate.priority === undefined ? {} : { priority: candidate.priority }),
+              }
+              return activation
+            } catch (error) {
+              // Only route/model/provider rejections are failover-eligible; user
+              // aborts, worktree problems, gate closures and duplicate names are
+              // real failures that must surface unchanged.
+              if (startSignal.aborted || !isRouteSelectionFailure(error)) throw error
+              lastRouteError = error
+              markPoolTierDegraded(ctx, plan, candidate, error, now())
+              candidate = nextPoolTier()
+              if (candidate) consumeSlot(candidate)
+            }
+          }
+
+          const detail = lastRouteError?.message ? String(lastRouteError.message) : 'không rõ lỗi route'
+          throw new Error(
+            `Không thể khởi chạy Worker trên bất kỳ model nào còn khả dụng trong Worker Pool. Lỗi route cuối: ${detail}`,
+          )
         })
 
         const activation = await job.start
@@ -2330,6 +2494,7 @@ export function createController(
         task.workerName = job.name
         task.worktree = targetCwd
         task.branch = wtInfo?.branch ?? null
+        task.route = job.route ? { ...job.route } : null
         task.attempts = (task.attempts ?? 0) + 1
         plan.phase = 'executing'
         if (!bumpedCycle) {
@@ -2367,6 +2532,7 @@ export function createController(
                   taskId: task.id,
                   stopReason: sum.reason,
                   summary: sum.text,
+                  model: poolTierModel(job.route),
                   branch: task.gitSummary?.branch ?? task.branch ?? null,
                   commits: task.gitSummary?.commits?.length ?? 0,
                   dirtyCount: task.gitSummary?.dirtyFiles?.length ?? 0,
@@ -2393,6 +2559,7 @@ export function createController(
                   taskId: task.id,
                   stopReason: 'error',
                   summary: msg,
+                  model: poolTierModel(job.route),
                 }, { immediate: plan.jobs.size === 0 })
               }
             }
@@ -2407,6 +2574,8 @@ export function createController(
           mode: task.mode,
           cwd: targetCwd,
           branch: wtInfo?.branch ?? '(workspace)',
+          model: poolTierModel(job.route),
+          ...(job.route?.priority === undefined ? {} : { priority: job.route.priority }),
         })
       } catch (error) {
         rollbackTaskFields()
@@ -3010,6 +3179,23 @@ export function createController(
       }
       return `${role}: ${Object.keys(cfg[role]).length ? formatRoute(cfg[role]) : 'kế thừa mặc định'}`
     })
+    if (cfg.workerPool.length > 0 || live?.workerPoolConfigured) {
+      const pool = live?.workerPoolConfigured ? live.workerPool : cfg.workerPool
+      const mode = live?.workerPoolConfigured ? live.workerPoolMode : cfg.workerPoolMode
+      lines.push(`Worker Pool: chế độ ${mode} — ${pool.length} bậc`)
+      pool.forEach((tier, index) => {
+        lines.push(`  #${tier.priority ?? index + 1} ${formatRoute(tier, display)} — weight ${tier.weight ?? 1} [${live?.workerPoolConfigured ? 'OK' : 'chưa preflight'}]`)
+      })
+      if (live?.workerPoolConfigured) {
+        for (const warning of live.workerPoolWarnings ?? []) {
+          lines.push(`  #${warning.priority} ${warning.route} — DEGRADED: ${warning.error}`)
+        }
+      }
+      lines.push(
+        `  Phân bổ dự kiến (${cfg.maxWorkers} worker): `
+        + poolDistributionLabel(pool, cfg.maxWorkers, mode),
+      )
+    }
     lines.push(
       `maxWorkers: ${cfg.maxWorkers} (Lead tự chọn 1–${cfg.maxWorkers} worker song song theo độ phức tạp)`,
       `autoEnableTeams: ${cfg.autoEnableTeams} | workerTimeoutMs: ${cfg.workerTimeoutMs} | validatorTimeoutMs: ${cfg.validatorTimeoutMs} | disposeGraceMs: ${cfg.disposeGraceMs} | stateTtlDays: ${cfg.stateTtlDays}`,
@@ -3054,9 +3240,17 @@ export function createController(
       ...(liveGoal ? [`Goal UI: ${liveGoal.phase} (${liveGoal.activation}) — ${liveGoal.objective}`] : []),
       taskProgress,
       ...(plan.tasks ?? []).map(t =>
-        `  • [${t.status}] ${t.id} (${t.mode}${t.workerName ? ` · @${t.workerName}` : ''}${t.branch ? ` · ${t.branch}` : ''}) — ${t.subject}`),
+        `  • [${t.status}] ${t.id} (${t.mode}${t.route ? ` · ${poolTierModel(t.route)}` : ''}${t.workerName ? ` · @${t.workerName}` : ''}${t.branch ? ` · ${t.branch}` : ''}) — ${t.subject}`),
       runningSummary,
       ...[...plan.jobs].map(j => `  • @${j.name} (${j.role}${j.state !== 'running' ? ` · ${j.state}` : ''} · ${formatRoute(j.route)}) — ${j.cwd}`),
+      ...(isPlainObject(plan.poolDegraded) && Object.keys(plan.poolDegraded).length > 0
+        ? [`Worker Pool degraded: ${Object.values(plan.poolDegraded)
+          .map(d => `#${d.priority ?? '?'} ${d.route} (${d.reason})`)
+          .join('; ')}`]
+        : []),
+      ...(cfg.workerPool.length > 0
+        ? [`Worker Pool: chế độ ${cfg.workerPoolMode} · ${poolDistributionLabel(cfg.workerPool, cfg.maxWorkers, cfg.workerPoolMode)}`]
+        : []),
       ...(plan.lastValidation || roundsUsed > 0 || attemptsRun > 0
         ? [`Kiểm định (${roundsUsed}/${maxRounds} vòng · ${attemptsRun} lượt chạy)${plan.lastValidation ? ` — gần nhất (@${plan.lastValidation.validatorName}): ${plan.lastValidation.verdict}` : ''}`]
         : []),
@@ -3206,7 +3400,16 @@ export function createController(
       return ok([
         `Đã khởi tạo Mission [${plan.id}] trên WebUI!`,
         `• Lead: ${formatRoute(routesInfo.lead, display)}${routesInfo.switchedLead ? ' (đã tự động chuyển phiên sang model Lead)' : ''}`,
-        `• Worker: ${formatRoute(routesInfo.worker, display)} (trần ${routesInfo.maxWorkers} song song — Lead tự chọn 1–${routesInfo.maxWorkers})`,
+        ...(routesInfo.workerPoolConfigured
+          ? [
+            `• Worker Pool (${routesInfo.workerPoolMode}): ${routesInfo.workerPool.length} bậc — trần ${routesInfo.maxWorkers} song song`,
+            ...routesInfo.workerPool.map(tier =>
+              `   #${tier.priority} ${formatRoute(tier, display)} — weight ${tier.weight}`),
+            ...(routesInfo.workerPoolWarnings ?? []).map(w =>
+              `   ⚠️ #${w.priority} ${w.route} không khả dụng: ${w.error}`),
+            `   Phân bổ dự kiến (${routesInfo.maxWorkers} worker): ${poolDistributionLabel(routesInfo.workerPool, routesInfo.maxWorkers, routesInfo.workerPoolMode)}`,
+          ]
+          : [`• Worker: ${formatRoute(routesInfo.worker, display)} (trần ${routesInfo.maxWorkers} song song — Lead tự chọn 1–${routesInfo.maxWorkers})`]),
         `• Validator: ${formatRoute(routesInfo.validator, display)}`,
         ...(goalLine ? [goalLine] : []),
         'Lead đang khảo sát và sẽ hiển thị Thẻ Duyệt Kế Hoạch ngay trên khung chat để anh bấm duyệt.',

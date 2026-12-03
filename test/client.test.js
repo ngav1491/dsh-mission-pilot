@@ -428,6 +428,184 @@ test('toDraft & operations handle defaults, validation, and minimal changed-fiel
   assert.throws(() => operations({ ...base, lead: { provider: 'deepseek', model: '', reasoningEffort: '' } }, base), /provider and model/)
 })
 
+test('toDraft/operations normalize prioritized Worker Pool drafts and emit wholesale mutations', () => {
+  const { React } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { toDraft, operations, computePoolAllocation, poolPreview, createLocalTranslator } = mod.__internals
+
+  const base = toDraft({})
+  assert.equal(base.workerPool.length, 0)
+  assert.equal(base.workerPoolMode, 'weighted')
+
+  const draft = {
+    ...base,
+    workerPool: [
+      { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'high', weight: '3' },
+      { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: '', weight: '0' },
+    ],
+    workerPoolMode: 'priority',
+  }
+  assert.deepEqual(plain(operations(draft, base)), [
+    {
+      op: 'set',
+      path: ['workerPool'],
+      value: [
+        { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'high', weight: 3 },
+        { provider: 'deepseek', model: 'deepseek-chat', weight: 0 },
+      ],
+    },
+    { op: 'set', path: ['workerPoolMode'], value: 'priority' },
+  ])
+
+  const savedPool = toDraft({
+    workerPool: [
+      { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'high', weight: 3 },
+      { provider: 'deepseek', model: 'deepseek-chat', weight: 0 },
+    ],
+    workerPoolMode: 'priority',
+  })
+  assert.deepEqual(plain(operations(savedPool, savedPool)), [])
+
+  assert.throws(() => operations({
+    ...base,
+    workerPool: [{ provider: '', model: 'm', weight: '1' }],
+  }, base), /priority #1.*provider and model/i)
+  assert.throws(() => operations({
+    ...base,
+    workerPool: [{ provider: 'p', model: 'm', weight: '33' }],
+  }, base), /weight must be an integer from 0 to 32/)
+  assert.throws(() => operations({
+    ...base,
+    workerPool: Array.from({ length: 17 }, (_, index) => ({ provider: 'p', model: `m${index}`, weight: '1' })),
+  }, base), /at most 16/)
+
+  const mirrored = [
+    { provider: 'a', model: 'a', weight: 1 },
+    { provider: 'b', model: 'b', weight: 1 },
+    { provider: 'c', model: 'c', weight: 1 },
+  ]
+  assert.deepEqual(computePoolAllocation(mirrored, 8, 'weighted'), [3, 3, 2])
+  assert.deepEqual(computePoolAllocation(mirrored, 8, 'priority'), [3, 3, 2])
+  assert.equal(
+    poolPreview({
+      ...base,
+      workerPool: [
+        { provider: 'a', model: 'a', reasoningEffort: 'high', weight: '3' },
+        { provider: 'b', model: 'b', reasoningEffort: '', weight: '2' },
+        { provider: 'c', model: 'c', reasoningEffort: '', weight: '2' },
+      ],
+      workerPoolMode: 'weighted',
+    }, 8, createLocalTranslator('en')),
+    '#1 a/a@high ×4 · #2 b/b ×2 · #3 c/c ×2',
+  )
+})
+
+test('MissionForm edits the prioritized Worker Pool, previews allocation, reorders/removes, and saves wholesale', async () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { MissionForm } = mod.__internals
+
+  const form = createMockForm({ maxWorkers: 2 }, 1)
+  const ctx = createMockCtx({
+    form,
+    catalogFn: async () => ({ ok: true, value: { groups: SAMPLE_GROUPS, failures: [] } }),
+  })
+  const view = mount(MissionForm, { ctx })
+  await flush()
+  view.rerender()
+
+  const byId = id => findAll(view.tree, n => n.props?.id === id)[0]
+  assert.ok(byId('mp-worker-pool-mode'), 'pool mode selector must render')
+  assert.ok(byId('mp-worker-pool-add'), 'add worker model button must render')
+  assert.ok(textOf(view.tree).includes('Worker Pool'))
+  assert.ok(textOf(view.tree).includes('Allocation preview for 2 workers'))
+
+  // Add two tiers from catalog defaults, then make the second one a different model.
+  byId('mp-worker-pool-add').props.onClick()
+  view.rerender()
+  byId('mp-worker-pool-add').props.onClick()
+  view.rerender()
+  assert.ok(byId('mp-worker-pool-0-model'))
+  assert.ok(byId('mp-worker-pool-1-model'))
+
+  byId('mp-worker-pool-1-model').props.onChange({ target: { value: 'deepseek-chat' } })
+  view.rerender()
+  byId('mp-worker-pool-0-weight').props.onChange({ target: { value: '2' } })
+  view.rerender()
+  byId('mp-worker-pool-mode').props.onChange({ target: { value: 'priority' } })
+  view.rerender()
+
+  // Pool entries override the legacy Worker route, so that section is disabled.
+  assert.equal(byId('mp-worker-provider').props.disabled, true,
+    'single Worker route must be disabled while the pool has entries')
+
+  // Reorder #2 up: the model at index 0 becomes deepseek-chat.
+  findAll(view.tree, n => n.type === 'button' && n.props['aria-label'] === 'Move priority #2 up')[0].props.onClick()
+  view.rerender()
+  assert.equal(byId('mp-worker-pool-0-model').props.value, 'deepseek-chat')
+
+  // Remove #1 and confirm one tier remains.
+  findAll(view.tree, n => n.type === 'button' && n.props['aria-label'] === 'Remove priority #1')[0].props.onClick()
+  view.rerender()
+  assert.equal(byId('mp-worker-pool-1-model'), undefined)
+
+  const saveBtn = findAll(view.tree, n => n.type === 'button' && textOf(n).includes('Save configuration'))[0]
+  assert.equal(saveBtn.props.disabled, false)
+  await saveBtn.props.onClick()
+  view.rerender()
+
+  assert.equal(form.mutateCalls.length, 1)
+  const ops = plain(form.mutateCalls[0].ops)
+  const poolOp = ops.find(op => op.path[0] === 'workerPool')
+  const modeOp = ops.find(op => op.path[0] === 'workerPoolMode')
+  assert.ok(poolOp, 'save must send workerPool wholesale')
+  assert.equal(poolOp.value.length, 1)
+  assert.equal(poolOp.value[0].weight, 2)
+  assert.equal(typeof poolOp.value[0].weight, 'number')
+  assert.deepEqual(modeOp, { op: 'set', path: ['workerPoolMode'], value: 'priority' })
+  view.unmount()
+})
+
+test('MissionBoardTab renders a compact assigned-model badge with a full route tooltip', () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { MissionBoardTab } = mod.__internals
+
+  const face = createObservable({
+    id: 'm-pool',
+    title: 'Pooled mission',
+    objective: 'Show model badges',
+    phase: 'executing',
+    paused: false,
+    approved: true,
+    maxWorkers: 4,
+    runningWorkers: 1,
+    runningValidators: 0,
+    stoppingUnconfirmed: false,
+    roundsUsed: 0,
+    attemptsRun: 0,
+    maxValidationRounds: 3,
+    lastValidation: null,
+    tasks: [{
+      id: 'pool-1',
+      subject: 'Audit pool',
+      status: 'in_progress',
+      mode: 'readonly',
+      workerName: 'mw-pool-1-a',
+      branch: null,
+      route: { provider: 'opencode', model: 'hy4-flash', reasoningEffort: 'high', priority: 2 },
+    }],
+    keptWorktreesCount: 0,
+    updatedAt: Date.now(),
+  })
+  const view = mount(MissionBoardTab, { ctx: createMockCtx(), sessionId: 's1', missionFace: face })
+  const text = textOf(view.tree)
+  assert.ok(text.includes('hy4-flash'))
+  const badge = findAll(view.tree, n => n.type === 'span' && n.props?.title === 'opencode/hy4-flash@high')[0]
+  assert.ok(badge, 'model badge must expose the full provider/model@effort as a tooltip')
+  view.unmount()
+})
+
 test('useCatalog subscribes to ctx.on(connection/reset) & llm/models-updated, handles races, preserves groups on error, and cleans up', async () => {
   const { React, mount } = createReactHarness()
   const { mod } = loadClient(React)

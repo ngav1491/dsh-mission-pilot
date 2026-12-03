@@ -27,6 +27,8 @@ const config = { worker, validator }
 const agent = { options: {}, session: { requestHeader: () => ({ config: root }) } }
 
 const DEFAULT_EXTRAS = {
+  workerPool: [],
+  workerPoolMode: 'weighted',
   workerTimeoutMs: DEFAULT_WORKER_TIMEOUT_MS,
   validatorTimeoutMs: DEFAULT_VALIDATOR_TIMEOUT_MS,
   reviewTimeoutMs: DEFAULT_REVIEW_TIMEOUT_MS,
@@ -66,9 +68,11 @@ test('actual DSH schema exposes editable volatile fields with safe defaults and 
     assert.deepEqual(Object.keys(Config.dict[key].dict), ['provider', 'model', 'reasoningEffort'])
     assert.deepEqual(value[key].get(), {})
   }
-  for (const key of ['maxWorkers', 'workerTimeoutMs', 'validatorTimeoutMs', 'reviewTimeoutMs', 'disposeGraceMs', 'autoEnableTeams', 'stateTtlDays']) {
+  for (const key of ['maxWorkers', 'workerTimeoutMs', 'validatorTimeoutMs', 'reviewTimeoutMs', 'disposeGraceMs', 'autoEnableTeams', 'stateTtlDays', 'workerPool', 'workerPoolMode']) {
     assert.equal(Config.dict[key].meta.volatile, true)
   }
+  assert.deepEqual(value.workerPool.get(), [])
+  assert.equal(value.workerPoolMode.get(), 'weighted')
   assert.equal(DEFAULT_WORKERS, 2)
   assert.equal(DEFAULT_WORKER_TIMEOUT_MS, 1_200_000)
   assert.equal(DEFAULT_VALIDATOR_TIMEOUT_MS, 600_000)
@@ -297,6 +301,92 @@ test('cancellation before or during a preflight prevents success', async () => {
   await assert.rejects(validateLiveRoute(ctx, worker, agent, controller.signal), /paused/)
   await assert.rejects(validateLiveRoute(ctx, worker, agent, controller.signal), /paused/)
   assert.equal(ctx.lookups.length, 1)
+})
+
+test('workerPool schema validates tiers, weights, modes, and keeps existing configs valid', () => {
+  const empty = Config({})
+  assert.deepEqual(normalizeConfig(empty).workerPool, [])
+  assert.equal(normalizeConfig(empty).workerPoolMode, 'weighted')
+
+  const normalized = normalizeConfig({
+    workerPool: [
+      { provider: 'p', model: 'a', weight: 3 },
+      { provider: 'q', model: 'b', reasoningEffort: null },
+    ],
+    workerPoolMode: 'priority',
+  })
+  assert.deepEqual(normalized.workerPool, [
+    { provider: 'p', model: 'a', weight: 3 },
+    { provider: 'q', model: 'b', weight: 1 },
+  ])
+  assert.equal(normalized.workerPoolMode, 'priority')
+
+  const viaSchema = normalizeConfig(Config({
+    workerPool: [{ provider: 'p', model: 'a', weight: 0 }],
+    workerPoolMode: 'weighted',
+  }))
+  assert.deepEqual(viaSchema.workerPool, [{ provider: 'p', model: 'a', weight: 0 }])
+  assert.equal(viaSchema.workerPoolMode, 'weighted')
+
+  assert.throws(() => Config({ workerPool: 'nope' }))
+  assert.throws(() => normalizeConfig({ workerPool: 'nope' }), /array/)
+  assert.throws(() => normalizeConfig({ workerPool: [{ provider: 'p' }] }), /requires both provider and model/)
+  assert.throws(() => normalizeConfig({ workerPool: [{ provider: 'p', model: 'a', weight: 33 }] }), /from 0 to 32/)
+  assert.throws(() => Config({ workerPool: [{ provider: 'p', model: 'a', weight: 33 }] }), /0 to 32|<= 32/)
+  assert.throws(() => normalizeConfig({ workerPool: [{ provider: 'p', model: 'a', extra: true }] }), /unknown field/)
+  assert.throws(() => normalizeConfig({ workerPoolMode: 'roundrobin' }), /workerPoolMode/)
+  assert.throws(() => Config({ workerPoolMode: 'roundrobin' }))
+
+  const tooMany = Array.from({ length: 17 }, (_, index) => ({ provider: 'p', model: `m${index}` }))
+  assert.throws(() => normalizeConfig({ workerPool: tooMany }), /at most 16/)
+})
+
+test('validateLiveConfig preflights pool tiers, tolerates partial failures, and fails only when none is routable', async () => {
+  const ctx = context([], async route => {
+    if (route.model === 'offline') throw Object.assign(new Error('adapter offline'), { code: 'NO_ADAPTER' })
+    return route
+  })
+
+  const live = await validateLiveConfig(ctx, {
+    workerPool: [
+      { provider: 'p', model: 'a', weight: 3 },
+      { provider: 'q', model: 'offline', weight: 2 },
+      { provider: 'r', model: 'c', reasoningEffort: 'high', weight: 2 },
+    ],
+    workerPoolMode: 'priority',
+  }, agent)
+  assert.equal(live.workerPoolConfigured, true)
+  assert.equal(live.workerPoolMode, 'priority')
+  assert.deepEqual(live.workerPool.map(tier => [tier.priority, tier.provider, tier.model, tier.weight]), [
+    [1, 'p', 'a', 3],
+    [3, 'r', 'c', 2],
+  ])
+  assert.deepEqual(live.workerPoolWarnings, [
+    { priority: 2, route: 'q/offline', error: 'adapter offline' },
+  ])
+  // live.worker stays the first healthy tier for legacy callers.
+  assert.deepEqual(live.worker, { provider: 'p', model: 'a' })
+
+  await assert.rejects(
+    validateLiveConfig(ctx, { workerPool: [{ provider: 'q', model: 'offline', weight: 1 }] }, agent),
+    /Không có model Worker nào trong Worker Pool khả dụng.*\/mission models/s,
+  )
+  await assert.rejects(
+    validateLiveConfig(ctx, { workerPool: [{ provider: 'p', model: 'a', weight: 0 }] }, agent),
+    /weight = 0/,
+  )
+})
+
+test('validateLiveConfig keeps the single worker/lead fallback when workerPool is empty', async () => {
+  const ctx = context([])
+  const configured = await validateLiveConfig(ctx, { worker }, agent)
+  assert.equal(configured.workerPoolConfigured, false)
+  assert.deepEqual(configured.worker, worker)
+  assert.deepEqual(configured.workerPool, [{ ...worker, weight: 1, priority: 1, source: 'worker' }])
+  assert.deepEqual(configured.workerPoolWarnings, [])
+
+  const inherited = await validateLiveConfig(ctx, {}, agent)
+  assert.deepEqual(inherited.workerPool, [{ ...root, weight: 1, priority: 1, source: 'lead' }])
 })
 
 // Integration test using the installed DSH LlmRuntime and an offline adapter in an isolated Cordis context.

@@ -17,6 +17,7 @@ For full localized guides, see [docs/DETAIL.md](docs/DETAIL.md) (English) and [d
    - Click **Request changes** to dismiss the card and reply with requested edits directly in the regular chat composer *(DSH's `PlanReviewPanel` has no inline feedback box on the card itself)*.
 4. Lead dispatches ready tasks via `mission_dispatch`:
    - `maxWorkers` (`1–8`, default `2`) is an **upper ceiling** — Lead dynamically scales between `1..maxWorkers` based on task complexity and can also pass `limit` (`1..maxWorkers`) on `mission_dispatch` to cap an individual wave.
+   - When a **Worker Pool** is configured, each dispatched Worker is assigned to one of its prioritized model tiers (`weighted` share or `priority` quota). A tier rejected by the provider is marked degraded for the Mission and the task fails over to the next healthy tier; worktree/abort errors never trigger failover.
    - Read-only tasks (`mode: "readonly"`) run directly in the workspace without Git worktrees and are enforced read-only at runtime via DSH **`ToolsService.guard`**.
    - Code-editing tasks (`mode: "worktree"`) automatically receive isolated linked Git worktrees managed outside your checkout so `git status` stays clean.
 5. Once all Workers finish, Lead calls `mission_validate` to run an independent **Validator** on the `validator` route (also guarded read-only via `ToolsService.guard`):
@@ -53,7 +54,9 @@ For full localized guides, see [docs/DETAIL.md](docs/DETAIL.md) (English) and [d
 Provider, model, and reasoning effort dropdowns are populated live from `remote.session.modelCatalog()` with English & Vietnamese localization:
 
 - `lead` — optional; when set, `/mission <objective>` automatically switches the root session via `agent.model.select(...)`. Leave empty to keep the active session route.
-- `worker` — optional; model & reasoning effort for Workers (inherits from `lead` if omitted).
+- `worker` — optional; fallback model & reasoning effort for Workers when `workerPool` is empty (inherits from `lead` if omitted).
+- `workerPool` — optional ordered list of Worker model tiers (`#1`, `#2`, …), each with `provider`, `model`, optional `reasoningEffort`, and `weight` (`0–32`; `0` pauses a tier). Empty `[]` keeps the legacy single `worker`/`lead` route.
+- `workerPoolMode` — `weighted` (default, proportional Largest Remainder allocation with priority tie-break) or `priority` (fill tier #1 quota first, then #2, …; overflow distributed proportionally).
 - `validator` — optional; model & reasoning effort for the independent Validator (inherits from `lead` if omitted).
 - `maxWorkers` — upper concurrency ceiling (`1–8`, default `2`); Lead dynamically chooses `1..maxWorkers`.
 - **Advanced (collapsible)**:

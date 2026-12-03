@@ -95,6 +95,8 @@ test('T-10: real @deepseek-ai/cordis Context smoke test mounts mission-pilot, re
       lead: {},
       worker: { ...leadRoute },
       validator: { ...leadRoute },
+      workerPool: [{ ...leadRoute, weight: 2 }],
+      workerPoolMode: 'priority',
       maxWorkers: 3,
     })
     await pluginFiber
@@ -118,6 +120,8 @@ test('T-10: real @deepseek-ai/cordis Context smoke test mounts mission-pilot, re
       commandId: 'smoke-cmd-1',
     })
     assert.equal(startRes.kind, 'success')
+    assert.match(startRes.text, /Worker Pool \(priority\): 1 bậc/)
+    assert.match(startRes.text, /#1 dsh-opencode-go \/ deepseek-v4\.1-flash \(high\) — weight 2/)
     assert.equal(followups.length, 1)
     assert.equal(followups[0].source?.kind, 'mission-pilot')
 

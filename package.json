@@ -33,6 +33,7 @@
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
+    "./pool": "./pool.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
@@ -43,6 +44,7 @@
     "state.js",
     "dispatch.js",
     "models.js",
+    "pool.js",
     "schema.js",
     "worktree.js",
     "client.js",

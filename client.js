@@ -29,6 +29,9 @@ window.__ModuleLoader__.load({
     const MIN_DISPOSE_GRACE_MS = 5_000
     const MAX_DISPOSE_GRACE_MS = 120_000
     const MAX_STATE_TTL_DAYS = 365
+    const MAX_POOL_TIERS = 16
+    const MAX_POOL_WEIGHT = 32
+    const POOL_MODES = Object.freeze(['weighted', 'priority'])
 
     const DICT_EN = Object.freeze({
       'summary': 'Configure Mission Pilot models and runtime settings',
@@ -68,6 +71,30 @@ window.__ModuleLoader__.load({
       'workers.title': 'Worker concurrency ceiling',
       'workers.label': 'maxWorkers',
       'workers.hint': 'Upper ceiling (1–8, default 2). Lead dynamically chooses 1..maxWorkers based on task complexity. Validator always runs independently.',
+      'pool.title': 'Worker Pool (prioritized multi-model)',
+      'pool.hint': 'Configure several Worker models in priority order. An empty pool keeps the single Worker/Lead route above. weight 0 pauses a tier.',
+      'pool.mode.label': 'Allocation mode',
+      'pool.mode.hint': 'Weighted splits Workers proportionally by weight. Priority fills tier #1 quota first, then #2, and so on.',
+      'pool.mode.weighted': 'Weighted — proportional by weight',
+      'pool.mode.priority': 'Priority — fill tier quota in order',
+      'pool.empty': 'No extra Worker models yet. Add one to distribute Workers across several models; the single Worker route above is used while the pool is empty.',
+      'pool.add': '+ Add worker model',
+      'pool.overridesWorker': 'This Worker Pool overrides the single fallback Worker route above while it has at least one entry.',
+      'pool.tier.caption': 'Priority #{priority} · weight {weight}',
+      'pool.tier.providerHint': 'Provider for this Worker pool tier.',
+      'pool.tier.reasoningHint': 'Reasoning effort supported by this tier model.',
+      'pool.tier.weightLabel': 'Weight / quota',
+      'pool.tier.weightHint': '0–{max}; 0 pauses this tier.',
+      'pool.moveUp': 'Move priority #{priority} up',
+      'pool.moveDown': 'Move priority #{priority} down',
+      'pool.remove': 'Remove priority #{priority}',
+      'pool.preview': 'Allocation preview for {count} workers: {allocation}',
+      'pool.previewItem': '#{priority} {model} ×{count}',
+      'pool.previewEmpty': 'no Worker available',
+      'error.poolRouteIncomplete': 'Worker Pool priority #{priority}: select both provider and model, or remove the tier.',
+      'error.poolWeight': 'Worker Pool priority #{priority}: weight must be an integer from 0 to {max}.',
+      'error.poolTooMany': 'Worker Pool supports at most {max} tiers.',
+      'error.unsupportedPoolEffort': 'Worker Pool priority #{priority}: reasoning effort "{effort}" is not supported by {provider}/{model}. Reset Reasoning to default before saving.',
       'advanced.toggle': 'Advanced',
       'advanced.hint': 'Runtime timeouts, shutdown grace period, Agent Teams automation, and persisted state retention.',
       'advanced.workerTimeoutMs.label': 'Worker timeout (ms)',
@@ -200,6 +227,30 @@ window.__ModuleLoader__.load({
       'workers.title': 'Trần số worker đồng thời',
       'workers.label': 'maxWorkers',
       'workers.hint': 'Giới hạn trần (1–8, mặc định 2). Lead tự động chọn từ 1 đến maxWorkers tùy độ phức tạp của tác vụ. Validator luôn chạy độc lập.',
+      'pool.title': 'Worker Pool (đa model theo ưu tiên)',
+      'pool.hint': 'Cấu hình nhiều model Worker theo thứ tự ưu tiên. Pool rỗng sẽ dùng đúng một route Worker/Lead ở trên. weight 0 tạm dừng bậc đó.',
+      'pool.mode.label': 'Cách chia worker',
+      'pool.mode.hint': 'Weighted chia theo tỉ lệ weight. Priority lấp đầy quota bậc #1 trước, rồi #2, và tiếp tục.',
+      'pool.mode.weighted': 'Weighted — chia theo tỉ lệ weight',
+      'pool.mode.priority': 'Priority — lấp đầy quota theo thứ tự',
+      'pool.empty': 'Chưa có model Worker bổ sung. Thêm một bậc để chia Worker sang nhiều model; khi pool rỗng hệ thống dùng route Worker đơn ở trên.',
+      'pool.add': '+ Thêm model Worker',
+      'pool.overridesWorker': 'Worker Pool này đang ghi đè route Worker dự phòng ở trên khi có ít nhất một bậc.',
+      'pool.tier.caption': 'Ưu tiên #{priority} · weight {weight}',
+      'pool.tier.providerHint': 'Provider cho bậc Worker Pool này.',
+      'pool.tier.reasoningHint': 'Mức suy luận model của bậc này hỗ trợ.',
+      'pool.tier.weightLabel': 'Weight / quota',
+      'pool.tier.weightHint': '0–{max}; 0 tạm dừng bậc này.',
+      'pool.moveUp': 'Đưa ưu tiên #{priority} lên',
+      'pool.moveDown': 'Đưa ưu tiên #{priority} xuống',
+      'pool.remove': 'Xoá ưu tiên #{priority}',
+      'pool.preview': 'Phân bổ dự kiến cho {count} worker: {allocation}',
+      'pool.previewItem': '#{priority} {model} ×{count}',
+      'pool.previewEmpty': 'không có Worker khả dụng',
+      'error.poolRouteIncomplete': 'Worker Pool ưu tiên #{priority}: hãy chọn cả provider và model, hoặc xoá bậc này.',
+      'error.poolWeight': 'Worker Pool ưu tiên #{priority}: weight phải là số nguyên từ 0 đến {max}.',
+      'error.poolTooMany': 'Worker Pool tối đa {max} bậc.',
+      'error.unsupportedPoolEffort': 'Worker Pool ưu tiên #{priority}: mức suy luận "{effort}" không được model {provider}/{model} hỗ trợ. Hãy đặt lại Reasoning về mặc định trước khi lưu.',
       'advanced.toggle': 'Nâng cao',
       'advanced.hint': 'Thời gian chờ tối đa, thời gian dừng êm, tự động bật Agent Teams và thời hạn lưu trạng thái.',
       'advanced.workerTimeoutMs.label': 'Timeout Worker (ms)',
@@ -478,9 +529,30 @@ window.__ModuleLoader__.load({
       return typeof raw === 'boolean' ? raw : fallback
     }
 
+    function readPoolWeight(value) {
+      return Number.isSafeInteger(value) && value >= 0 && value <= MAX_POOL_WEIGHT ? value : 1
+    }
+
+    function readPool(value) {
+      const raw = value && typeof value === 'object' ? value.workerPool : undefined
+      if (!Array.isArray(raw)) return []
+      return raw.slice(0, MAX_POOL_TIERS).map(tier => {
+        const route = tier && typeof tier === 'object' ? tier : {}
+        const field = key => (typeof route[key] === 'string' ? route[key] : '')
+        return {
+          provider: field('provider'),
+          model: field('model'),
+          reasoningEffort: field('reasoningEffort'),
+          weight: String(readPoolWeight(route.weight)),
+        }
+      })
+    }
+
     function toDraft(value) {
       const draft = {}
       for (const role of ROLES) draft[role] = readRoute(value, role)
+      draft.workerPool = readPool(value)
+      draft.workerPoolMode = value && value.workerPoolMode === 'priority' ? 'priority' : 'weighted'
       draft.maxWorkers = String(readInt(value, 'maxWorkers', DEFAULTS.maxWorkers))
       draft.workerTimeoutMs = String(readInt(value, 'workerTimeoutMs', DEFAULTS.workerTimeoutMs))
       draft.validatorTimeoutMs = String(readInt(value, 'validatorTimeoutMs', DEFAULTS.validatorTimeoutMs))
@@ -525,21 +597,132 @@ window.__ModuleLoader__.load({
 
     /** Validate reasoningEffort values against live model catalog when catalog is ready. */
     function validateDraftEfforts(draft, groups, t = createLocalTranslator('en')) {
-      for (const role of ROLES) {
-        const route = draft?.[role]
-        if (!route) continue
+      const check = (label, route) => {
         const provider = String(route.provider ?? '').trim()
         const modelId = String(route.model ?? '').trim()
         const effort = String(route.reasoningEffort ?? '').trim()
-        if (!effort) continue
+        if (!effort) return null
         const group = groupOf(groups, provider)
         const model = modelOf(group, modelId)
         const efforts = model?.reasoning?.efforts ?? []
-        if (!model || !efforts.some(entry => entry.id === effort)) {
-          return t('error.unsupportedEffort', { role, effort, provider, model: modelId })
+        if (model && efforts.some(entry => entry.id === effort)) return null
+        return { provider, model: modelId, effort, label }
+      }
+      for (const role of ROLES) {
+        const route = draft?.[role]
+        if (!route) continue
+        const bad = check(role, route)
+        if (bad) return t('error.unsupportedEffort', { role, effort: bad.effort, provider: bad.provider, model: bad.model })
+      }
+      const pool = Array.isArray(draft?.workerPool) ? draft.workerPool : []
+      for (let index = 0; index < pool.length; index++) {
+        const bad = check(`#${index + 1}`, pool[index] ?? {})
+        if (bad) {
+          return t('error.unsupportedPoolEffort', {
+            priority: index + 1,
+            effort: bad.effort,
+            provider: bad.provider,
+            model: bad.model,
+          })
         }
       }
       return null
+    }
+
+    // Mirror of pool.js (browser-safe, no Node imports).
+    function computePoolAllocation(tiers, totalSlots, mode) {
+      const list = Array.isArray(tiers) ? tiers : []
+      const counts = list.map(() => 0)
+      const slots = Number.isSafeInteger(totalSlots) && totalSlots > 0 ? totalSlots : 0
+      const enabled = list
+        .map((tier, index) => ({ tier, index }))
+        .filter(({ tier }) => tier && Number.isSafeInteger(tier.weight) && tier.weight > 0 && tier.degraded !== true)
+      if (enabled.length === 0 || slots === 0) return counts
+      const hamilton = (weights, remainingSlots) => {
+        const total = weights.reduce((sum, weight) => sum + weight, 0)
+        const out = weights.map(() => 0)
+        if (total <= 0 || remainingSlots <= 0) return out
+        const exact = weights.map(weight => (remainingSlots * weight) / total)
+        let assigned = 0
+        for (let i = 0; i < exact.length; i++) {
+          out[i] = Math.floor(exact[i])
+          assigned += out[i]
+        }
+        let remainder = remainingSlots - assigned
+        const order = exact
+          .map((value, index) => ({ index, remainder: value - Math.floor(value) }))
+          .sort((left, right) => right.remainder - left.remainder || left.index - right.index)
+        for (let i = 0; i < order.length && remainder > 0; i++) {
+          out[order[i].index]++
+          remainder--
+        }
+        return out
+      }
+      if (mode === 'priority') {
+        let remaining = slots
+        for (const { tier, index } of enabled) {
+          const take = Math.min(tier.weight, remaining)
+          counts[index] = take
+          remaining -= take
+          if (remaining <= 0) break
+        }
+        if (remaining > 0) {
+          const extra = hamilton(enabled.map(({ tier }) => tier.weight), remaining)
+          enabled.forEach(({ index }, offset) => { counts[index] += extra[offset] })
+        }
+        return counts
+      }
+      const allocated = hamilton(enabled.map(({ tier }) => tier.weight), slots)
+      enabled.forEach(({ index }, offset) => { counts[index] = allocated[offset] })
+      return counts
+    }
+
+    function poolTierLabel(tier) {
+      return `${tier.provider || '?'}/${tier.model || '?'}${tier.reasoningEffort ? `@${tier.reasoningEffort}` : ''}`
+    }
+
+    function poolPreview(draft, slots, t) {
+      const pool = Array.isArray(draft?.workerPool) ? draft.workerPool : []
+      const tiers = pool.map(tier => ({
+        ...tier,
+        provider: String(tier.provider ?? '').trim(),
+        model: String(tier.model ?? '').trim(),
+        weight: parseStrictInt(tier.weight === undefined ? 1 : tier.weight),
+      }))
+      const counts = computePoolAllocation(tiers, slots, draft?.workerPoolMode)
+      const parts = []
+      tiers.forEach((tier, index) => {
+        if (counts[index] <= 0) return
+        parts.push(t('pool.previewItem', {
+          priority: index + 1,
+          model: poolTierLabel(tier),
+          count: counts[index],
+        }))
+      })
+      return parts.length ? parts.join(' · ') : t('pool.previewEmpty')
+    }
+
+    function normalizePoolDraft(draft, t = createLocalTranslator('en')) {
+      const raw = Array.isArray(draft?.workerPool) ? draft.workerPool : []
+      if (raw.length > MAX_POOL_TIERS) throw new Error(t('error.poolTooMany', { max: MAX_POOL_TIERS }))
+      return raw.map((tier, index) => {
+        const provider = String(tier?.provider ?? '').trim()
+        const model = String(tier?.model ?? '').trim()
+        const reasoningEffort = String(tier?.reasoningEffort ?? '').trim()
+        if (!provider || !model) {
+          throw new Error(t('error.poolRouteIncomplete', { priority: index + 1 }))
+        }
+        const weight = parseStrictInt(tier?.weight === undefined ? 1 : tier.weight)
+        if (!Number.isSafeInteger(weight) || weight < 0 || weight > MAX_POOL_WEIGHT) {
+          throw new Error(t('error.poolWeight', { priority: index + 1, max: MAX_POOL_WEIGHT }))
+        }
+        return {
+          provider,
+          model,
+          ...(reasoningEffort ? { reasoningEffort } : {}),
+          weight,
+        }
+      })
     }
 
     /**
@@ -566,6 +749,17 @@ window.__ModuleLoader__.load({
         ops.push(effort
           ? { op: 'set', path: [role, 'reasoningEffort'], value: effort }
           : { op: 'unset', path: [role, 'reasoningEffort'] })
+      }
+
+      const pool = normalizePoolDraft(draft, t)
+      const basePool = baseDraft ? normalizePoolDraft(baseDraft, t) : null
+      if (!baseDraft || JSON.stringify(pool) !== JSON.stringify(basePool)) {
+        ops.push({ op: 'set', path: ['workerPool'], value: pool })
+      }
+      const poolMode = POOL_MODES.includes(draft.workerPoolMode) ? draft.workerPoolMode : 'weighted'
+      const basePoolMode = POOL_MODES.includes(baseDraft?.workerPoolMode) ? baseDraft.workerPoolMode : 'weighted'
+      if (!baseDraft || poolMode !== basePoolMode) {
+        ops.push({ op: 'set', path: ['workerPoolMode'], value: poolMode })
       }
 
       const maxWorkers = parseStrictInt(draft.maxWorkers)
@@ -752,7 +946,7 @@ window.__ModuleLoader__.load({
         hint ? h('span', { id: hintId, style: { ...S.note, gridColumn: '2' } }, hint) : null)
     }
 
-    function RoleSection({ role, draft, catalog, disabled, onProvider, onModel, onEffort, t }) {
+    function RoleSection({ role, draft, catalog, disabled, onProvider, onModel, onEffort, note, t }) {
       const route = draft[role]
       const group = groupOf(catalog.groups, route.provider)
       const model = modelOf(group, route.model)
@@ -772,6 +966,7 @@ window.__ModuleLoader__.load({
       return h('section', { style: S.section, key: role },
         h('p', { style: S.title }, t(`role.${role}.title`)),
         h('p', { style: S.note }, t(`role.${role}.hint`)),
+        note ? h('p', { style: S.note }, note) : null,
         h(Choice, {
           id: `mp-${role}-provider`,
           label: t('field.provider.label'),
@@ -886,6 +1081,148 @@ window.__ModuleLoader__.load({
       }
       const onEffort = (role, reasoningEffort) => editRole(role, { reasoningEffort })
 
+      const pool = Array.isArray(draft.workerPool) ? draft.workerPool : []
+      const poolActive = pool.length > 0
+      const updatePool = updater => stageEdit(current => ({
+        ...current,
+        workerPool: updater(Array.isArray(current.workerPool) ? current.workerPool : []),
+      }))
+      const editPoolTier = (index, patch) => updatePool(list =>
+        list.map((tier, i) => (i === index ? { ...tier, ...patch } : tier)))
+      const onPoolProvider = (index, provider) => editPoolTier(index, {
+        provider,
+        model: '',
+        reasoningEffort: '',
+      })
+      const onPoolModel = (index, model) => {
+        const group = groupOf(catalog.groups, draft.workerPool?.[index]?.provider)
+        const entry = modelOf(group, model)
+        const currentEffort = draft.workerPool?.[index]?.reasoningEffort ?? ''
+        const supported = entry?.reasoning?.efforts?.some(effort => effort.id === currentEffort)
+        editPoolTier(index, { model, reasoningEffort: supported ? currentEffort : '' })
+      }
+      const addPoolTier = () => updatePool(list => {
+        if (list.length >= MAX_POOL_TIERS) return list
+        const legacy = draft.worker ?? {}
+        const seedFromLegacy = list.length === 0 && legacy.provider && legacy.model
+        const provider = seedFromLegacy ? legacy.provider : (catalog.groups?.[0]?.id ?? '')
+        const group = groupOf(catalog.groups, provider)
+        const model = seedFromLegacy ? legacy.model : (group?.models?.[0]?.id ?? '')
+        return [...list, {
+          provider,
+          model,
+          reasoningEffort: seedFromLegacy ? (legacy.reasoningEffort ?? '') : '',
+          weight: '1',
+        }]
+      })
+      const movePoolTier = (index, delta) => updatePool(list => {
+        const target = index + delta
+        if (target < 0 || target >= list.length) return list
+        const next = [...list]
+        const [item] = next.splice(index, 1)
+        next.splice(target, 0, item)
+        return next
+      })
+      const removePoolTier = index => updatePool(list => list.filter((_, i) => i !== index))
+
+      const previewWorkers = Math.min(
+        8,
+        Math.max(1, parseStrictInt(draft.maxWorkers) || DEFAULTS.maxWorkers),
+      )
+      const renderPoolTier = (tier, index) => {
+        const group = groupOf(catalog.groups, tier.provider)
+        const model = modelOf(group, tier.model)
+        const efforts = model?.reasoning?.efforts ?? []
+        const providerMissing = tier.provider !== '' && !group
+        const modelMissing = tier.model !== '' && !model
+        const effortMissing = tier.reasoningEffort !== '' && !efforts.some(effort => effort.id === tier.reasoningEffort)
+        return h('div', { key: `pool-tier-${index}`, style: S.section },
+          h('div', { style: S.row },
+            h('strong', { style: { fontSize: '12px' } }, `#${index + 1}`),
+            h('span', { style: S.note }, t('pool.tier.caption', {
+              priority: index + 1,
+              weight: String(tier.weight ?? '1'),
+            })),
+            h('span', { style: { flex: '1 1 auto' } }),
+            h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.buttonCompact,
+              disabled: readonly || index === 0,
+              'aria-label': t('pool.moveUp', { priority: index + 1 }),
+              onClick: () => movePoolTier(index, -1),
+            }, '↑'),
+            h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.buttonCompact,
+              disabled: readonly || index === pool.length - 1,
+              'aria-label': t('pool.moveDown', { priority: index + 1 }),
+              onClick: () => movePoolTier(index, 1),
+            }, '↓'),
+            h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.buttonCompact,
+              disabled: readonly,
+              'aria-label': t('pool.remove', { priority: index + 1 }),
+              onClick: () => removePoolTier(index),
+            }, '×')),
+          h(Choice, {
+            id: `mp-worker-pool-${index}-provider`,
+            label: t('field.provider.label'),
+            hint: t('pool.tier.providerHint'),
+            value: tier.provider,
+            disabled: readonly,
+            onChange: value => onPoolProvider(index, value),
+          },
+            h('option', { value: '' }, '—'),
+            ...(catalog.groups ?? []).map(provider =>
+              h('option', { key: provider.id, value: provider.id }, provider.name || provider.id)),
+            ...(providerMissing
+              ? [h('option', { key: `missing-${tier.provider}`, value: tier.provider }, t('field.provider.missing', { id: tier.provider }))]
+              : [])),
+          h(Choice, {
+            id: `mp-worker-pool-${index}-model`,
+            label: t('field.model.label'),
+            hint: t('field.model.hint'),
+            value: tier.model,
+            disabled: readonly || !tier.provider,
+            onChange: value => onPoolModel(index, value),
+          },
+            h('option', { value: '' }, t('field.model.placeholder')),
+            ...(group?.models ?? []).map(entry => h('option', { key: entry.id, value: entry.id }, `${entry.name || entry.id} (${entry.id})`)),
+            ...(modelMissing
+              ? [h('option', { key: `missing-${tier.model}`, value: tier.model }, t('field.model.missing', { id: tier.model }))]
+              : [])),
+          h(Choice, {
+            id: `mp-worker-pool-${index}-reasoning`,
+            label: t('field.reasoning.label'),
+            hint: effortMissing ? t('field.reasoning.hintReset', { effort: tier.reasoningEffort }) : t('pool.tier.reasoningHint'),
+            value: tier.reasoningEffort,
+            disabled: readonly || (efforts.length === 0 && tier.reasoningEffort === ''),
+            onChange: value => editPoolTier(index, { reasoningEffort: value }),
+          },
+            h('option', { value: '' }, model?.reasoning?.defaultEffort
+              ? t('field.reasoning.defaultNamed', { name: effortLabel(model.reasoning, model.reasoning.defaultEffort) })
+              : t('field.reasoning.default')),
+            ...efforts.map(effort => h('option', { key: effort.id, value: effort.id }, effort.name || effort.id)),
+            ...(effortMissing
+              ? [h('option', { key: `missing-${tier.reasoningEffort}`, value: tier.reasoningEffort }, t('field.reasoning.missing', { id: tier.reasoningEffort }))]
+              : [])),
+          h(NumberField, {
+            id: `mp-worker-pool-${index}-weight`,
+            label: t('pool.tier.weightLabel'),
+            hint: t('pool.tier.weightHint', { max: MAX_POOL_WEIGHT }),
+            value: tier.weight,
+            min: 0,
+            max: MAX_POOL_WEIGHT,
+            step: 1,
+            disabled: readonly,
+            onChange: value => editPoolTier(index, { weight: value }),
+          }))
+      }
+
       const save = async () => {
         setNotice(null)
         if (catalog.status === 'loading') {
@@ -975,12 +1312,43 @@ window.__ModuleLoader__.load({
           role,
           draft,
           catalog,
-          disabled: readonly,
+          disabled: readonly || (role === 'worker' && poolActive),
           onProvider,
           onModel,
           onEffort,
+          note: role === 'worker' && poolActive ? t('pool.overridesWorker') : null,
           t,
         })),
+        h('section', { style: S.section, key: 'workerPool' },
+          h('p', { style: S.title }, t('pool.title')),
+          h('p', { style: S.note }, t('pool.hint')),
+          h(Choice, {
+            id: 'mp-worker-pool-mode',
+            label: t('pool.mode.label'),
+            hint: t('pool.mode.hint'),
+            value: draft.workerPoolMode,
+            disabled: readonly,
+            onChange: value => stageEdit(current => ({ ...current, workerPoolMode: value })),
+          },
+            h('option', { value: 'weighted' }, t('pool.mode.weighted')),
+            h('option', { value: 'priority' }, t('pool.mode.priority'))),
+          pool.length === 0
+            ? h('p', { style: S.note }, t('pool.empty'))
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+              ...pool.map(renderPoolTier)),
+          h('p', { style: S.note, 'aria-live': 'polite' }, t('pool.preview', {
+            count: previewWorkers,
+            allocation: poolPreview(draft, previewWorkers, t),
+          })),
+          h('div', { style: S.row },
+            h('button', {
+              type: 'button',
+              className: 'mp-control',
+              id: 'mp-worker-pool-add',
+              style: S.buttonCompact,
+              disabled: readonly || pool.length >= MAX_POOL_TIERS,
+              onClick: addPoolTier,
+            }, t('pool.add')))),
         h('section', { style: S.section, key: 'maxWorkers' },
           h('p', { style: S.title }, t('workers.title')),
           h(Choice, {
@@ -1342,6 +1710,12 @@ window.__ModuleLoader__.load({
                   h('span', { style: S.pill }, String(task.status || 'pending'))),
                 h('div', { style: S.row },
                   h('span', { style: S.pill }, String(task.mode || 'readonly')),
+                  task.route?.model
+                    ? h('span', {
+                      style: S.pill,
+                      title: `${task.route.provider || '?'}/${task.route.model}${task.route.reasoningEffort ? `@${task.route.reasoningEffort}` : ''}`,
+                    }, String(task.route.model))
+                    : null,
                   task.workerName ? h('span', { style: S.pill }, `@${task.workerName}`) : null,
                   task.branch ? h('span', { style: S.pill }, task.branch) : null))))),
         h('section', { style: S.section },
@@ -1684,6 +2058,9 @@ window.__ModuleLoader__.load({
         sameDraft,
         operations,
         validateDraftEfforts,
+        computePoolAllocation,
+        poolPreview,
+        normalizePoolDraft,
         useCatalog,
         RoleSection,
         MissionForm,
