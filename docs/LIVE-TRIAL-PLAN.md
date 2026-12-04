@@ -2,7 +2,7 @@
 
 Baseline branch: `mission-pilot/webui-hardening` @ `f1bf1b1` (rollback point).
 Working branch: `mission-pilot/artifact-deeplink`.
-Bundle snapshot: `/tmp/mission-pilot-bundle-20261204` (sha256 manifest `/tmp/mission-pilot-bundle-20261204.sha256`).
+Bundle snapshot: `/tmp/mission-pilot-bundle-20261204-phase2` (sha256 manifest `/tmp/mission-pilot-bundle-20261204-phase2.sha256`, commit `a2927dd`). Rollback baseline: commit `f1bf1b1` on `mission-pilot/webui-hardening`.
 Git fixture: `/tmp/mission-trial-fixture` @ `c961748` (non-sensitive).
 Disposable profile: `mission-trial` at `/root/.dsh/profiles/mission-trial`, initialized from shipped `web` template; bundle layer `@local/dsh-mission-pilot` verified by `dsh --profile mission-trial --dump-config`.
 
