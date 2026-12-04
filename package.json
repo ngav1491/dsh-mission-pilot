@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-mission-pilot",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "WebUI Mission orchestration for DSH: /mission with interactive plan review card, parallel Worker execution (readonly or auto Git worktrees), independent Validator gate, and per-role model routing.",
