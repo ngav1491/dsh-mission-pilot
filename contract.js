@@ -405,14 +405,30 @@ function milestoneValidationRecord(plan, milestoneId) {
   return isPlainObject(map[milestoneId]) ? map[milestoneId] : null
 }
 
-/** True when every earlier milestone already has a validated record. */
+export function isMilestoneRecordUnlocked(record) {
+  return isPlainObject(record) && (record.unlocked === true || record.status === 'validated')
+}
+
+export function isValidationRecordCurrent(record, { headSha = null, planHash = null } = {}) {
+  if (!isPlainObject(record) || record.status !== 'validated') return false
+  if (headSha && record.validatedHeadSha !== headSha) return false
+  if (planHash && record.validatedPlanHash !== planHash) return false
+  return true
+}
+
+export function isMilestoneValidOnHead(plan, milestoneId, { headSha = null, planHash = null } = {}) {
+  return isValidationRecordCurrent(milestoneValidationRecord(plan, milestoneId), { headSha, planHash })
+}
+
+/** True when every earlier milestone already has a historical unlock receipt. */
 export function isMilestoneUnlocked(plan, milestoneId) {
   const milestones = sortedMilestones(plan)
   // Legacy snapshots (tasks only, no milestones) stay fully dispatchable.
   if (milestones.length === 0) return true
   const index = milestones.findIndex(m => m.id === milestoneId)
   if (index < 0) return false
-  return milestones.slice(0, index).every(earlier => milestoneValidationRecord(plan, earlier.id)?.status === 'validated')
+  return milestones.slice(0, index).every(earlier =>
+    isMilestoneRecordUnlocked(milestoneValidationRecord(plan, earlier.id)))
 }
 
 /** Milestone progression gate used by `readyTasksOf` and dispatch. */
@@ -426,11 +442,19 @@ export function milestoneProgress(plan) {
     const group = tasks.filter(task => (task.milestoneId ?? DEFAULT_MILESTONE_ID) === milestone.id)
     const completed = group.filter(task => task.status === 'completed').length
     const record = milestoneValidationRecord(plan, milestone.id)
+    const unlocked = isMilestoneRecordUnlocked(record)
     return {
       id: milestone.id,
       title: milestone.title,
       order: milestone.order,
-      status: record?.status === 'validated' ? 'validated' : (milestone.status ?? 'pending'),
+      status: record?.status === 'validated'
+        ? 'validated'
+        : record?.status === 'failed'
+          ? 'failed'
+          : unlocked
+            ? 'validated'
+            : (milestone.status ?? 'pending'),
+      unlocked,
       total: group.length,
       completed,
       allTasksCompleted: group.length > 0 && completed === group.length,
@@ -445,13 +469,13 @@ export function milestoneProgress(plan) {
 
 /**
  * The validation target a plain `mission_validate` call defaults to: the first
- * unvalidated milestone whose own tasks are complete. Returns `null` once every
- * milestone is validated (final cumulative mission validation).
+ * un-unlocked milestone whose own tasks are complete. Returns `null` once every
+ * milestone is unlocked (final cumulative mission validation).
  */
 export function defaultValidationMilestoneId(plan) {
   for (const milestone of sortedMilestones(plan)) {
     const record = milestoneValidationRecord(plan, milestone.id)
-    if (record?.status === 'validated') continue
+    if (isMilestoneRecordUnlocked(record)) continue
     const group = (plan?.tasks ?? []).filter(task => (task.milestoneId ?? DEFAULT_MILESTONE_ID) === milestone.id)
     const allDone = group.length > 0 && group.every(task => task.status === 'completed')
     if (allDone) return milestone.id
@@ -530,15 +554,27 @@ export function validateAssertionResults({ plan, milestoneId = null, verifier = 
 
 export function assertionSummary(plan, { milestoneId = null } = {}) {
   const assertions = assertionsFor(plan, { milestoneId })
-  const results = []
+  const allowedIds = new Set(assertions.map(assertion => assertion.id))
+  const byId = new Map()
   const records = isPlainObject(plan?.milestoneValidations) ? plan.milestoneValidations : {}
   for (const milestone of sortedMilestones(plan)) {
     if (milestoneId !== null && milestone.id !== milestoneId) continue
     const record = records[milestone.id]
-    if (Array.isArray(record?.assertionResults)) results.push(...record.assertionResults)
+    const updatedAt = record?.updatedAt ?? 0
+    for (const result of Array.isArray(record?.assertionResults) ? record.assertionResults : []) {
+      if (allowedIds.has(result.id)) byId.set(result.id, { ...result, _at: updatedAt })
+    }
   }
-  const byId = new Map()
-  for (const result of results) byId.set(result.id, result)
+  if (isPlainObject(plan?.cumulativeValidation) && Array.isArray(plan.cumulativeValidation.assertionResults)) {
+    const cumAt = plan.cumulativeValidation.updatedAt ?? 0
+    for (const result of plan.cumulativeValidation.assertionResults) {
+      if (!allowedIds.has(result.id)) continue
+      const prev = byId.get(result.id)
+      if (!prev || cumAt >= prev._at) {
+        byId.set(result.id, { ...result, _at: cumAt })
+      }
+    }
+  }
   return assertions.map(assertion => ({
     id: assertion.id,
     milestoneId: assertion.milestoneId,
@@ -550,12 +586,33 @@ export function assertionSummary(plan, { milestoneId = null } = {}) {
   }))
 }
 
-/**
- * Record one validator kind's result for a milestone. A milestone becomes
- * `validated` only when every required validator kind has passed AND the
- * assertion evidence evaluator accepted the submitted results.
- */
-export function recordMilestoneValidation(plan, milestoneId, {
+function assertionStatusSeverity(status) {
+  if (status === 'fail') return 3
+  if (status === 'blocked') return 2
+  if (status === 'pass') return 1
+  return 0
+}
+
+function combineKindAssertionResults(record, kinds, headSha, planHash, fallbackEntry) {
+  const byId = new Map()
+  const matchingSides = kinds
+    .map(kindName => record[kindName])
+    .filter(side => isPlainObject(side)
+      && (side.headSha ?? null) === (headSha ?? null)
+      && (side.planHash ?? null) === (planHash ?? null))
+  const sources = matchingSides.length > 0 ? matchingSides : [fallbackEntry]
+  for (const side of sources) {
+    for (const item of Array.isArray(side?.assertionResults) ? side.assertionResults : []) {
+      const prev = byId.get(item.id)
+      if (!prev || assertionStatusSeverity(item.status) >= assertionStatusSeverity(prev.status)) {
+        byId.set(item.id, item)
+      }
+    }
+  }
+  return [...byId.values()]
+}
+
+function buildValidationRecord(previous, plan, {
   kind,
   verdict = null,
   assertionResults = [],
@@ -565,9 +622,7 @@ export function recordMilestoneValidation(plan, milestoneId, {
   summary = '',
   skipped = false,
   error = null,
-} = {}) {
-  if (!isPlainObject(plan.milestoneValidations)) plan.milestoneValidations = {}
-  const previous = isPlainObject(plan.milestoneValidations[milestoneId]) ? plan.milestoneValidations[milestoneId] : {}
+} = {}, { preserveUnlock = true } = {}) {
   const normalizedKind = kind === 'single' ? 'scrutiny' : kind
   const entry = {
     verdict,
@@ -580,65 +635,95 @@ export function recordMilestoneValidation(plan, milestoneId, {
     planHash,
     ...(error ? { error: String(error).slice(0, 2_000) } : {}),
   }
+  const requiredKinds = plan?.validationMode === 'single' ? ['scrutiny'] : ['scrutiny', 'user_testing']
+  const activeKinds = [...new Set([...requiredKinds, normalizedKind])]
   const record = {
     ...previous,
     [normalizedKind]: entry,
     validatedHeadSha: headSha,
     validatedPlanHash: planHash,
-    assertionResults: mergeAssertionResults(
-      previous.assertionResults,
-      entry.assertionResults,
-    ),
     updatedAt: at,
   }
-  const requiredKinds = plan.validationMode === 'single' ? ['scrutiny'] : ['scrutiny', 'user_testing']
+  record.assertionResults = combineKindAssertionResults(record, activeKinds, headSha, planHash, entry)
   const kindsPassed = requiredKinds.every(required => {
-    const entry = record[required]
-    return entry?.passed === true
-      && (entry.headSha ?? null) === (headSha ?? null)
-      && (entry.planHash ?? null) === (planHash ?? null)
+    const side = record[required]
+    return side?.passed === true
+      && (side.headSha ?? null) === (headSha ?? null)
+      && (side.planHash ?? null) === (planHash ?? null)
   })
   const assertionPass = record.assertionResults.every(item => item.status === 'pass')
   record.status = kindsPassed && assertionPass && verdict !== 'ERROR' ? 'validated' : (verdict === 'ERROR' ? 'failed' : 'pending')
   if (record.status === 'validated') record.validatedAt = at
+  if (preserveUnlock) {
+    const wasUnlocked = isMilestoneRecordUnlocked(previous)
+    const nowValidated = record.status === 'validated'
+    record.unlocked = Boolean(wasUnlocked || nowValidated)
+    record.unlockedAt = previous.unlockedAt ?? (wasUnlocked ? previous.validatedAt ?? null : null) ?? (nowValidated ? at : null)
+    record.unlockedHeadSha = previous.unlockedHeadSha ?? (wasUnlocked ? previous.validatedHeadSha ?? null : null) ?? (nowValidated ? headSha : null)
+    record.unlockedPlanHash = previous.unlockedPlanHash ?? (wasUnlocked ? previous.validatedPlanHash ?? null : null) ?? (nowValidated ? planHash : null)
+  }
+  return record
+}
+
+/**
+ * Record one validator kind's result for a milestone. A milestone becomes
+ * `validated` (and earns a durable historical `unlocked` receipt) only when
+ * every required validator kind has passed on the same headSha/planHash AND the
+ * assertion evidence evaluator accepted the submitted results.
+ */
+export function recordMilestoneValidation(plan, milestoneId, options = {}) {
+  if (!isPlainObject(plan.milestoneValidations)) plan.milestoneValidations = {}
+  const previous = isPlainObject(plan.milestoneValidations[milestoneId]) ? plan.milestoneValidations[milestoneId] : {}
+  const record = buildValidationRecord(previous, plan, options, { preserveUnlock: true })
   plan.milestoneValidations[milestoneId] = record
   syncMilestoneStatuses(plan)
   return record
 }
 
-function mergeAssertionResults(previous, next) {
-  const byId = new Map()
-  for (const item of Array.isArray(previous) ? previous : []) byId.set(item.id, item)
-  for (const item of Array.isArray(next) ? next : []) byId.set(item.id, item)
-  return [...byId.values()]
+/**
+ * Record one validator kind's result for the cumulative final mission check on
+ * the final integrated head across all required assertions.
+ */
+export function recordCumulativeValidation(plan, options = {}) {
+  const previous = isPlainObject(plan.cumulativeValidation) ? plan.cumulativeValidation : {}
+  const record = buildValidationRecord(previous, plan, options, { preserveUnlock: false })
+  plan.cumulativeValidation = record
+  return record
 }
 
 export function syncMilestoneStatuses(plan) {
   if (!Array.isArray(plan?.milestones)) return plan?.milestones
   const records = isPlainObject(plan.milestoneValidations) ? plan.milestoneValidations : {}
-  let previousValidated = true
+  if (Object.keys(records).length === 0 && isPlainObject(plan) && plan.cumulativeValidation) {
+    plan.cumulativeValidation = null
+  }
+  let previousUnlocked = true
   for (const milestone of sortedMilestones(plan)) {
     const record = records[milestone.id]
+    const unlocked = isMilestoneRecordUnlocked(record)
     if (record?.status === 'validated') {
       milestone.status = 'validated'
     } else if (record?.status === 'failed') {
       milestone.status = 'failed'
-      previousValidated = false
-    } else if (previousValidated) {
+      if (!unlocked) previousUnlocked = false
+    } else if (unlocked) {
+      milestone.status = 'validated'
+    } else if (previousUnlocked) {
       milestone.status = 'active'
-      previousValidated = false
+      previousUnlocked = false
     } else {
       milestone.status = 'pending'
-      previousValidated = false
+      previousUnlocked = false
     }
   }
   return plan.milestones
 }
 
 /**
- * Cumulative final acceptance: every milestone must be validated on the latest
- * integrated head and every required assertion across all milestones must have
- * passed. Earlier progress is a receipt, never a waiver for a regression.
+ * Cumulative final acceptance: every milestone must hold a historical unlock
+ * receipt, either a cumulative validation on `(headSha, planHash)` or current
+ * per-milestone receipts on `(headSha, planHash)` must exist, and every
+ * required assertion across all milestones must have passed on `(headSha, planHash)`.
  */
 export function evaluateFinalAcceptance(plan, { headSha = null, planHash = null } = {}) {
   const errors = []
@@ -648,31 +733,68 @@ export function evaluateFinalAcceptance(plan, { headSha = null, planHash = null 
     return { ok: false, errors }
   }
   const records = isPlainObject(plan?.milestoneValidations) ? plan.milestoneValidations : {}
-  let lastHead = null
   for (const milestone of milestones) {
     const record = records[milestone.id]
-    if (!record || record.status !== 'validated') {
+    if (!isMilestoneRecordUnlocked(record)) {
       errors.push(`Milestone ${milestone.id} chưa được cả hai validator xác nhận.`)
-      continue
     }
-    if (record.validatedHeadSha && headSha && record.validatedHeadSha !== headSha) {
-      errors.push(
-        `Milestone ${milestone.id} được xác nhận trên ${String(record.validatedHeadSha).slice(0, 12)} `
-        + `nhưng HEAD tích hợp hiện tại là ${String(headSha).slice(0, 12)}; phải kiểm định lại.`,
-      )
+  }
+  const cumulativeRecord = isPlainObject(plan?.cumulativeValidation) ? plan.cumulativeValidation : null
+  const hasCumulativeOnTarget = isValidationRecordCurrent(cumulativeRecord, { headSha, planHash })
+  if (!hasCumulativeOnTarget) {
+    for (const milestone of milestones) {
+      const record = records[milestone.id]
+      if (!isMilestoneRecordUnlocked(record)) continue
+      if (record.status !== 'validated') {
+        errors.push(`Milestone ${milestone.id} chưa hoàn tất kiểm định trên HEAD hiện tại; phải kiểm định lại.`)
+        continue
+      }
+      if (headSha && record.validatedHeadSha !== headSha) {
+        errors.push(
+          `Milestone ${milestone.id} được xác nhận trên ${String(record.validatedHeadSha ?? 'unknown').slice(0, 12)} `
+          + `nhưng HEAD tích hợp hiện tại là ${String(headSha).slice(0, 12)}; phải kiểm định lại.`,
+        )
+      }
+      if (planHash && record.validatedPlanHash !== planHash) {
+        errors.push(`Milestone ${milestone.id} được xác nhận trên planHash cũ; phải kiểm định lại.`)
+      }
     }
-    if (record.validatedPlanHash && planHash && record.validatedPlanHash !== planHash) {
-      errors.push(`Milestone ${milestone.id} được xác nhận trên planHash cũ; phải kiểm định lại.`)
+  }
+  const verifiedById = new Map()
+  for (const milestone of milestones) {
+    const record = records[milestone.id]
+    if (!isValidationRecordCurrent(record, { headSha, planHash })) continue
+    for (const item of Array.isArray(record?.assertionResults) ? record.assertionResults : []) {
+      verifiedById.set(item.id, item)
     }
-    lastHead = record.validatedHeadSha ?? lastHead
+  }
+  if (hasCumulativeOnTarget) {
+    for (const item of Array.isArray(cumulativeRecord?.assertionResults) ? cumulativeRecord.assertionResults : []) {
+      verifiedById.set(item.id, item)
+    }
+  }
+  const fallbackById = new Map()
+  for (const milestone of milestones) {
+    for (const item of Array.isArray(records[milestone.id]?.assertionResults) ? records[milestone.id].assertionResults : []) {
+      fallbackById.set(item.id, item)
+    }
+  }
+  for (const item of Array.isArray(cumulativeRecord?.assertionResults) ? cumulativeRecord.assertionResults : []) {
+    fallbackById.set(item.id, item)
   }
   for (const assertion of requiredAssertionsFor(plan)) {
-    const record = records[assertion.milestoneId]
-    const result = (record?.assertionResults ?? []).find(item => item.id === assertion.id)
-    if (!result) {
-      errors.push(`Assertion bắt buộc "${assertion.id}" chưa có bằng chứng.`)
-    } else if (result.status !== 'pass') {
-      errors.push(`Assertion bắt buộc "${assertion.id}" hiện là "${result.status}", không phải pass.`)
+    const currentResult = verifiedById.get(assertion.id)
+    if (currentResult) {
+      if (currentResult.status !== 'pass') {
+        errors.push(`Assertion bắt buộc "${assertion.id}" hiện là "${currentResult.status}", không phải pass.`)
+      }
+      continue
+    }
+    const latest = fallbackById.get(assertion.id)
+    if (latest && latest.status !== 'pass') {
+      errors.push(`Assertion bắt buộc "${assertion.id}" hiện là "${latest.status}", không phải pass.`)
+    } else {
+      errors.push(`Assertion bắt buộc "${assertion.id}" chưa có bằng chứng trên HEAD/planHash hiện tại; phải kiểm định lại.`)
     }
   }
   return { ok: errors.length === 0, errors }
@@ -704,6 +826,9 @@ export function appendFixTasks(plan, rawTasks, { at = Date.now() } = {}) {
     for (const result of Array.isArray(record?.assertionResults) ? record.assertionResults : []) {
       if (result.status === 'fail' || result.status === 'blocked') failedAssertions.add(result.id)
     }
+  }
+  for (const result of Array.isArray(plan?.cumulativeValidation?.assertionResults) ? plan.cumulativeValidation.assertionResults : []) {
+    if (result.status === 'fail' || result.status === 'blocked') failedAssertions.add(result.id)
   }
   for (const result of Array.isArray(plan?.lastValidation?.assertionResults) ? plan.lastValidation.assertionResults : []) {
     if (result.status === 'fail' || result.status === 'blocked') failedAssertions.add(result.id)
@@ -759,6 +884,7 @@ export function appendFixTasks(plan, rawTasks, { at = Date.now() } = {}) {
     if (isPlainObject(plan.milestoneValidations)) delete plan.milestoneValidations[milestoneId]
   }
   if (!isPlainObject(plan.milestoneValidations)) plan.milestoneValidations = {}
+  plan.cumulativeValidation = null
   syncMilestoneStatuses(plan)
   plan.validatedCycle = -1
   plan.validatedHeadSha = null

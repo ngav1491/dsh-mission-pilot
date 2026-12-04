@@ -275,6 +275,10 @@ function normalizeActiveJob(job, now) {
     worktreeTop: typeof job.worktreeTop === 'string' && job.worktreeTop ? job.worktreeTop : null,
     state: typeof job.state === 'string' && job.state ? job.state : 'running',
     startedAt: typeof job.startedAt === 'number' && Number.isFinite(job.startedAt) ? job.startedAt : now(),
+    validatorKind: typeof job.validatorKind === 'string' && job.validatorKind ? job.validatorKind : null,
+    integrationWorktree: typeof job.integrationWorktree === 'string' && job.integrationWorktree ? job.integrationWorktree : null,
+    milestoneId: typeof job.milestoneId === 'string' && job.milestoneId ? job.milestoneId : null,
+    targetHeadSha: typeof job.targetHeadSha === 'string' && job.targetHeadSha ? job.targetHeadSha : null,
   }
 }
 
@@ -411,6 +415,10 @@ function normalizeMilestoneValidationRecord(raw) {
     : null)
   return {
     status: ['pending', 'validated', 'failed'].includes(raw.status) ? raw.status : 'pending',
+    unlocked: Boolean(raw.unlocked || raw.status === 'validated'),
+    unlockedAt: Number.isFinite(raw.unlockedAt) ? raw.unlockedAt : null,
+    unlockedHeadSha: typeof raw.unlockedHeadSha === 'string' ? raw.unlockedHeadSha : null,
+    unlockedPlanHash: typeof raw.unlockedPlanHash === 'string' ? raw.unlockedPlanHash : null,
     validatedAt: Number.isFinite(raw.validatedAt) ? raw.validatedAt : null,
     validatedHeadSha: typeof raw.validatedHeadSha === 'string' ? raw.validatedHeadSha : null,
     validatedPlanHash: typeof raw.validatedPlanHash === 'string' ? raw.validatedPlanHash : null,
@@ -780,6 +788,7 @@ export function migrateSnapshot(raw, { now = Date.now } = {}) {
       ? current.validationContract.map(normalizeAssertionEntry).filter(Boolean).slice(0, 256)
       : [],
     milestoneValidations: normalizeValidationContractState(current.milestoneValidations),
+    cumulativeValidation: normalizeMilestoneValidationRecord(current.cumulativeValidation),
     validationHistory: Array.isArray(current.validationHistory)
       ? current.validationHistory.map(normalizeValidationHistoryEntry).filter(Boolean).slice(-MAX_VALIDATION_HISTORY)
       : [],
@@ -842,6 +851,10 @@ export function serializePlan(plan, { now = Date.now } = {}) {
         worktreeTop: job?.worktreeTop ?? job?.leaseKey ?? null,
         state: job?.state ?? 'running',
         startedAt: job?.startedAt ?? timestamp,
+        validatorKind: job?.validatorKind ?? null,
+        integrationWorktree: job?.integrationWorktree ?? job?.leaseKey ?? null,
+        milestoneId: job?.milestoneId ?? null,
+        targetHeadSha: job?.targetHeadSha ?? null,
       }, () => timestamp))
       .filter(Boolean)
   } else if (Array.isArray(plan.activeJobs)) {
@@ -872,6 +885,7 @@ export function serializePlan(plan, { now = Date.now } = {}) {
       ? plan.validationContract.map(normalizeAssertionEntry).filter(Boolean).slice(0, 256)
       : [],
     milestoneValidations: normalizeValidationContractState(plan.milestoneValidations),
+    cumulativeValidation: normalizeMilestoneValidationRecord(plan.cumulativeValidation),
     validationHistory: Array.isArray(plan.validationHistory)
       ? plan.validationHistory.map(normalizeValidationHistoryEntry).filter(Boolean).slice(-MAX_VALIDATION_HISTORY)
       : [],
@@ -984,6 +998,24 @@ export function hydratePlan(snapshot, { now = Date.now } = {}) {
         user_testing: record.user_testing ? { ...record.user_testing, assertionResults: record.user_testing.assertionResults.map(item => ({ ...item })) } : null,
       }]),
     ),
+    cumulativeValidation: migrated.cumulativeValidation
+      ? {
+        ...migrated.cumulativeValidation,
+        assertionResults: migrated.cumulativeValidation.assertionResults.map(item => ({ ...item })),
+        scrutiny: migrated.cumulativeValidation.scrutiny
+          ? {
+            ...migrated.cumulativeValidation.scrutiny,
+            assertionResults: migrated.cumulativeValidation.scrutiny.assertionResults.map(item => ({ ...item })),
+          }
+          : null,
+        user_testing: migrated.cumulativeValidation.user_testing
+          ? {
+            ...migrated.cumulativeValidation.user_testing,
+            assertionResults: migrated.cumulativeValidation.user_testing.assertionResults.map(item => ({ ...item })),
+          }
+          : null,
+      }
+      : null,
     validationHistory: migrated.validationHistory.map(entry => ({ ...entry, assertionResults: entry.assertionResults.map(item => ({ ...item })) })),
     scrutinyValidation: migrated.scrutinyValidation ? { ...migrated.scrutinyValidation } : null,
     userTestingValidation: migrated.userTestingValidation ? { ...migrated.userTestingValidation } : null,

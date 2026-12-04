@@ -1,0 +1,28 @@
+# Mission Pilot hardening: implementation and release gates
+
+Baseline: `164c37b`, DSH `0.2.2-rc.5`. The assessment and its P0 IDs are reference data; verify against this checkout. Do not modify the serving DSH profile. Do not run live browser/provider scenarios before all automated release gates pass.
+
+| Phase | Scope / dependency | Exit criteria |
+|---|---|---|
+| A (P0-4/2/3 and P0-1 containment) | Remove arbitrary Host file input (bounded inline reports supported); allowlist known Native read tools with scope checks, deny unclassified or delegated effects, fail closed before spawn when guard unavailable; retire manual admission; bind approval to immutable revision and request re-approval on scope change; prohibit ordinary seal of diagnostic/unintegrated work; synchronize three existing guides. | No Host path read via report input; planning Lead and readonly roles cannot use unclassified/shell/MCP writes; stale/legacy approval cannot spawn; unintegrated work cannot seal normally. |
+| B (P0-5 and recovery) | After A: reserve attempt before spawn, restore budget after HMR, terminal result once, explicit escalation, idempotent Teams/Goal projections, cleanup isolated from seal. | First N attempts account for launch and runtime failure; N+1 denied unless explicitly granted; late results cannot overwrite timeout; recover without duplicate tasks or loss. |
+| C (P0-1/6/7) | After A+B: managed integration worktree with pinned bases and serial integration; dependencies wait for integrated output; validate from pinned artifact and bind verdict to plan and digests; check diff and scope, separate ignored data from disposable build artifacts, preserve changes on conflict. | Dependency tests prove lineage; conflicts do not affect Lead checkout; out-of-scope changes held for review; changed SHA invalidates PASS; known ignored cache does not block validation but unknown local data survives cleanup. |
+| D (workflow and maintainability) | After A–C: default milestone and explicit validation assertions/evidence, targeted fixes, resumable history, timing/usage where Host provides it, focused modules; defer per-task model routing/QA cost expansion unless measurements justify it. | Trace task → commit → assertion evidence → verdict; multiple milestones and restart tested; a small mission still uses one default milestone. |
+
+## Contracts that cross phases
+
+- Approval is authority for an immutable plan, not for a mutable Teams board or Goal projection. Goal edits may propose a plan revision but must not grant it authority. Existing worktree evidence must be retained when re-planning.
+- The attempt budget counts accepted Validator admissions, not just valid verdicts. Reserve before provider start; a crash after reservation must not refund the attempt. Separate terminal settlement from confirmation that the child stopped, so an unconfirmed stop can protect a lease without letting a late result overwrite timeout.
+- `createTask` on this Host does not accept an idempotency key. Reconcile from Mission-owned stable identifiers and Teams `listTasks`/revisioned `updateTask`; never deduplicate by unqualified task title or delete an unrelated task. A persistence failure must not be treated as successful admission.
+- Worktree isolation, readonly policy, and assertion evidence are distinct controls. Never use command output or an agent's verdict as authority to widen access or relax scope.
+- Integration uses a mission-owned Git ref, not the Lead branch. Pin repository identity and base; journal the expected ref and candidate before writing; on conflict preserve the worker's changes and block dependents. Check rename/delete, per-commit scope (when retaining ancestry), dirty state and Git execution policy separately. Keep Git 2.36 compatibility or explicitly change the documented requirement. Standalone validator snapshots must not depend on an untrusted worker's mutable checkout.
+- Completed milestones remain historical receipts, not proof that their assertions still pass on a later commit. Require cumulative required assertions at final acceptance. Reject structured assertion evidence that is missing, duplicates an ID or refers outside the approved evidence set; treat reports as context, not proof by themselves. Record actual metrics where available; unknown provider usage stays unknown.
+
+After every phase: relevant focused automated tests + full `npm test`; keep test scope separate from live runs. After D: coverage, packaging check, automated negative/race/Git tests, then separately run manual WebUI and real provider scenarios only on an isolated profile/fixture. Record any missing precondition rather than pretending a simulated test was live.
+
+## Live trial checklist (after the automated release gate)
+
+1. Use a dedicated disposable DSH environment and non-sensitive Git fixtures; do not install into or restart the serving profile. Record the named profile, exact bundle revision, provider/model and explicit cost bounds before running.
+2. Readonly mission: dismiss, revise and approve the native card; observe Goal/Team projections, policy behavior, Validator run and seal. Require browser-side confirmation (not a simulated client).
+3. Worktree mission: use two bounded dependent tasks; verify emitted commit lineage, scan the actual integration reference, verify displayed assertion evidence and disposition, and confirm the Lead fixture checkout is unchanged unless explicitly handed off.
+4. Record observed browser events and provider results separately from unit/Cordis/Git test output, then confirm closure and resource cleanup. Stop if the isolated browser, profile or approved provider budget is unavailable.

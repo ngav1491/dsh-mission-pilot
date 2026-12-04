@@ -12,6 +12,7 @@ const {
   checkPlanningTool,
   checkReadonlyPathArgs,
   checkReadonlyTool,
+  checkUserTestingTool,
   isPathInside,
 } = await import('../guard.js')
 const { createController, computePlanHash } = await import('../index.js')
@@ -236,4 +237,30 @@ test('fail closed: Validator is refused when tools.guard is not installed', asyn
   } finally {
     await control.dispose()
   }
+})
+
+test('C3-guard: User Testing allows bash_persistent/pwsh_persistent, JS arrow/numeric comparisons and /dev/null redirections while denying real writes', () => {
+  const integrationWorktree = '/tmp/integration-wt'
+  const allowedRoots = [integrationWorktree]
+
+  for (const tool of ['bash', 'pwsh', 'bash_persistent', 'pwsh_persistent']) {
+    assert.equal(checkUserTestingTool(tool, { command: 'node -e "x => x > 0"' }, { allowedRoots, integrationWorktree }), undefined)
+    assert.equal(checkUserTestingTool(tool, { command: 'npm test 2>/dev/null' }, { allowedRoots, integrationWorktree }), undefined)
+    assert.equal(checkUserTestingTool(tool, { command: 'npm test >/dev/null 2>&1' }, { allowedRoots, integrationWorktree }), undefined)
+  }
+
+  for (const command of [
+    'echo x > file.js',
+    'echo x >> file.js',
+    'echo x >/dev/null.bak',
+    'git reset --hard HEAD',
+    'sed -i s/a/b/ file.js',
+  ]) {
+    assert.ok(checkUserTestingTool('bash', { command }, { allowedRoots, integrationWorktree }), `${command} must be denied on bash`)
+    assert.ok(checkUserTestingTool('bash_persistent', { command }, { allowedRoots, integrationWorktree }), `${command} must be denied on bash_persistent`)
+  }
+
+  // Strictly read-only worker/scrutiny still denies bash_persistent & pwsh_persistent
+  assert.equal(checkReadonlyTool('bash_persistent', { command: 'npm test' }, { allowedRoots })?.info?.code, 'MISSION_READONLY_DENIED')
+  assert.equal(checkReadonlyTool('pwsh_persistent', { command: 'npm test' }, { allowedRoots })?.info?.code, 'MISSION_READONLY_DENIED')
 })

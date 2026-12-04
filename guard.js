@@ -221,7 +221,7 @@ export function checkReadonlyTool(toolName, args, { allowedRoots = [] } = {}) {
  * Shell tools permitted for the User Testing Validator when it runs inside the
  * mission integration worktree.
  */
-export const USER_TESTING_SHELL_TOOLS = Object.freeze(new Set(['bash', 'pwsh']))
+export const USER_TESTING_SHELL_TOOLS = Object.freeze(new Set(['bash', 'pwsh', 'bash_persistent', 'pwsh_persistent']))
 
 /**
  * Commands that would mutate the checkout or cross the isolation boundary are
@@ -238,7 +238,7 @@ export const USER_TESTING_DENIED_COMMAND_RE = new RegExp([
   String.raw`\b(?:npm|yarn|pnpm)\s+(?:install|i|add|remove|uninstall)\b`,
   String.raw`\bpip3?\s+install\b`,
   String.raw`\b(?:curl|wget)\b[^\n]*(?:-o|-O)\b`,
-  String.raw`>{1,2}\s*[^\s&|]`,
+  String.raw`(?<![=>])>{1,2}\s*(?!\/dev\/null(?=$|[\s;&|)]))(?!=)(?!-?\d+(?=$|[\s)"';,\]\}&|]))[^\s&|]`,
 ].join('|'), 'iu')
 
 function shellCommandOf(args) {

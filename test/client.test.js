@@ -259,7 +259,25 @@ function createMockForm(initialValue = {}, initialRevision = 1, { writable = tru
       mutateCalls.push({ ops, revision })
       if (mutateImpl) return await mutateImpl(ops, revision, this)
       if (revision !== snapshot.revision) return false
-      snapshot = { ...snapshot, revision: snapshot.revision + 1 }
+      const nextValue = structuredClone(snapshot.value || {})
+      for (const op of ops) {
+        if (op.op === 'set') {
+          let cur = nextValue
+          for (let i = 0; i < op.path.length - 1; i++) {
+            const key = op.path[i]
+            if (!cur[key] || typeof cur[key] !== 'object') cur[key] = {}
+            cur = cur[key]
+          }
+          cur[op.path[op.path.length - 1]] = op.value
+        } else if (op.op === 'unset') {
+          let cur = nextValue
+          for (let i = 0; i < op.path.length - 1; i++) {
+            cur = cur?.[op.path[i]]
+          }
+          if (cur && typeof cur === 'object') delete cur[op.path[op.path.length - 1]]
+        }
+      }
+      snapshot = { ...snapshot, value: nextValue, revision: snapshot.revision + 1 }
       for (const fn of [...listeners]) fn()
       return true
     },
@@ -627,7 +645,7 @@ test('useCatalog subscribes to ctx.on(connection/reset) & llm/models-updated, ha
   assert.equal(ctx.remoteListeners.get('connection/reset'), undefined, 'must NOT subscribe to dead ctx.remote.$on("connection/reset")')
   assert.equal(ctx.remoteListeners.get('llm/models-updated')?.size, 1, 'must subscribe to llm/models-updated')
   assert.equal(ctx.remoteListeners.get('llm/adapters-updated')?.size, 1)
-  assert.equal(ctx.remoteListeners.get('settings/document-updated')?.size, 1)
+  assert.equal(ctx.remoteListeners.get('settings/document-updated'), undefined, 'must NOT subscribe to settings/document-updated')
   assert.equal(resolvers.length, 1)
 
   // Trigger a second load via llm/models-updated before request #1 resolves (out-of-order race).
@@ -708,10 +726,18 @@ test('MissionForm syncs external snapshot when clean, preserves draftRevision wh
   assert.equal(form.mutateCalls[0].revision, 11)
   assert.deepEqual(plain(form.mutateCalls[0].ops), [{ op: 'set', path: ['maxWorkers'], value: 6 }])
 
-  // Conflict notice has role="alert" and form resyncs to Host's accepted value (3).
+  // Conflict notice has role="alert", preserves staged draft ('6'), updates base/revision to 12, and offers "Apply again".
   const alerts = findAll(view.tree, n => n.props?.role === 'alert')
   assert.ok(alerts.some(n => textOf(n).includes('Host rejected')))
-  assert.equal(maxSelect().props.value, '3')
+  assert.equal(maxSelect().props.value, '6')
+  const applyAgainBtn = findAll(view.tree, n => n.type === 'button' && textOf(n) === 'Apply again')[0]
+  assert.ok(applyAgainBtn, 'conflict notice must offer an actionable Apply again button')
+  await applyAgainBtn.props.onClick()
+  view.rerender()
+  assert.equal(form.mutateCalls.length, 2)
+  assert.equal(form.mutateCalls[1].revision, 12)
+  assert.deepEqual(plain(form.mutateCalls[1].ops), [{ op: 'set', path: ['maxWorkers'], value: 6 }])
+  assert.equal(maxSelect().props.value, '6')
   view.unmount()
 })
 
@@ -1114,7 +1140,17 @@ test('WebUI slots, MissionDock, MissionBoardTab, commandUi.decorate, session bad
 
   const { registration, mod } = loadClient(React, { document: mockDocument })
   assert.equal(registration.id, '@local/dsh-mission-pilot')
-  assert.deepEqual([...mod.inject], ['slots', 'configForms', 'remote', 'remote.session'])
+  assert.deepEqual([...mod.inject], [
+    'slots',
+    'configForms',
+    'remote',
+    'remote.session',
+    'sessions',
+    'sidebarRight',
+    'sidebarRightTabs',
+    'commandUi',
+    'locale',
+  ])
 
   const missionProjection = createObservable({
     id: 'm-42',
@@ -1213,8 +1249,14 @@ test('WebUI slots, MissionDock, MissionBoardTab, commandUi.decorate, session bad
   }
   assert.equal(registeredSlots.get('conversation.input.dock').entry.order, 15)
   assert.equal(registeredTabs.length, 1)
+  assert.equal(registeredTabs.length, 1)
   assert.equal(registeredTabs[0].kind, 'missionBoard')
   assert.equal(registeredTabs[0].priority, 'extension')
+  assert.ok(Array.isArray(registeredTabs[0].guide) && registeredTabs[0].guide.length === 1)
+  assert.equal(registeredTabs[0].guide[0].id, 'board')
+  assert.equal(registeredTabs[0].guide[0].order, 28)
+  assert.equal(registeredTabs[0].guide[0].title(), 'Mission Board')
+  assert.ok(registeredTabs[0].guide[0].description().length > 0)
 
   // Render MissionDock via slot registration and trigger Pause & Board.
   const dockSlot = registeredSlots.get('conversation.input.dock')
@@ -1279,14 +1321,13 @@ test('WebUI slots, MissionDock, MissionBoardTab, commandUi.decorate, session bad
   assert.equal(badgeView.tree.props['data-mission-session-badge'], 'active')
   badgeView.unmount()
 
-  // Verify /mission commandUi.decorate options, confirmation on clear, and onSelect execution.
-  assert.ok(decoratedCommand && decoratedCommand.name === 'mission')
-  const opts = await decoratedCommand.ui.options({ sessionId: 'sess-1' }, new AbortController().signal)
+  // Verify /mission commandUi.decorate is NOT registered (Tab inserts /mission chip via input.hint),
+  // while buildCommandOptions remains intact for reference.
+  assert.equal(decoratedCommand, null)
+  const opts = mod.__internals.buildCommandOptions(ctx)
   assert.deepEqual(plain(opts.map(o => o.id)), ['status', 'models', 'board', 'history', 'worktrees', 'pause', 'resume', 'rescue', 'clear'])
   const clearOpt = opts.find(o => o.id === 'clear')
   assert.ok(clearOpt.confirmation && clearOpt.confirmation.title && clearOpt.confirmation.confirmLabel)
-  await decoratedCommand.ui.onSelect(opts.find(o => o.id === 'rescue'), { sessionId: 'sess-1' })
-  assert.equal(ctx.executedCommands.at(-1).line, '/mission rescue')
 
   // Disposer cleans up EVERYTHING (HMR-safe) and is idempotent.
   dispose()
@@ -1353,4 +1394,256 @@ test('locale/en.json points to English docs/DETAIL.md and locale/vi.json points 
   assert.ok(readme.includes('docs/DETAIL.vi.md'))
   assert.ok(readme.includes('ToolsService.guard'))
   assert.ok(readme.includes('outputSchema'))
+})
+
+test('(a) openMissionBoard respects sidebarRight.mounted, prefers commandTarget->openTabFromTarget, falls back to openTab without params, and catches throws', async () => {
+  const { React } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { openMissionBoard } = mod.__internals
+
+  // 1. mounted mismatch or undefined returns false without opening
+  const calls = []
+  const mounted = createObservable('sess-other')
+  const ctxMismatch = {
+    sidebarRight: {
+      mounted,
+      commandTarget: () => ({ sessionId: 'sess-other', paneId: 'p1', host: 'dock' }),
+      openTabFromTarget: (kind, target) => calls.push(['fromTarget', kind, target]),
+      openTab: (...args) => calls.push(['openTab', ...args]),
+    },
+  }
+  assert.equal(openMissionBoard(ctxMismatch, 'sess-1'), false)
+  mounted.set(undefined)
+  assert.equal(openMissionBoard(ctxMismatch, 'sess-1'), false)
+  assert.equal(calls.length, 0)
+
+  // 2. mounted matches and commandTarget(null) returns target -> uses openTabFromTarget
+  mounted.set('sess-1')
+  assert.equal(openMissionBoard(ctxMismatch, 'sess-1'), true)
+  assert.deepEqual(plain(calls), [['fromTarget', 'missionBoard', { sessionId: 'sess-other', paneId: 'p1', host: 'dock' }]])
+
+  // 3. commandTarget(null) returns undefined -> falls back to openTab(kind) with NO { params: { sessionId } }
+  const openTabCalls = []
+  const ctxFallbackOpenTab = {
+    sidebarRight: {
+      mounted: createObservable('sess-1'),
+      commandTarget: () => undefined,
+      openTabFromTarget: () => { throw new Error('must not be called') },
+      openTab: (...args) => openTabCalls.push(args),
+    },
+  }
+  assert.equal(openMissionBoard(ctxFallbackOpenTab, 'sess-1'), true)
+  assert.deepEqual(plain(openTabCalls), [['missionBoard']])
+
+  // 4. openTab / openTabFromTarget throwing -> caught and returns false
+  const ctxThrows = {
+    sidebarRight: {
+      mounted: createObservable('sess-1'),
+      commandTarget: () => undefined,
+      openTabFromTarget: () => {},
+      openTab: () => { throw new Error('sidebarRight: no session surface is mounted') },
+    },
+  }
+  assert.equal(openMissionBoard(ctxThrows, 'sess-1'), false)
+})
+
+test('(b) MissionForm conflict (mutate=false) preserves staged draft, updates base/revision, shows sticky bar + Apply again, and shows inherited routes', async () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { MissionForm } = mod.__internals
+
+  const form = createMockForm({
+    lead: { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'high' },
+    maxWorkers: 2,
+  }, 1)
+  const ctx = createMockCtx({
+    form,
+    catalogFn: async () => ({ ok: true, value: { groups: SAMPLE_GROUPS, failures: [] } }),
+  })
+  const view = mount(MissionForm, { ctx })
+  await flush()
+  view.rerender()
+
+  // Clean state: no sticky bar, inherit roles show effective inherited route text.
+  assert.equal(findAll(view.tree, n => n.props?.['data-mission-unsaved-bar'] !== undefined).length, 0)
+  const initialText = textOf(view.tree)
+  assert.ok(initialText.includes('Effective inherited route: deepseek/deepseek-reasoner@high'))
+
+  // Edit maxWorkers to 5 and validator to deepseek-chat -> sticky bar appears near top.
+  findAll(view.tree, n => n.props?.id === 'mp-max-workers')[0].props.onChange({ target: { value: '5' } })
+  view.rerender()
+  findAll(view.tree, n => n.props?.id === 'mp-validator-provider')[0].props.onChange({ target: { value: 'deepseek' } })
+  view.rerender()
+  findAll(view.tree, n => n.props?.id === 'mp-validator-model')[0].props.onChange({ target: { value: 'deepseek-chat' } })
+  view.rerender()
+  assert.equal(findAll(view.tree, n => n.props?.['data-mission-unsaved-bar'] !== undefined).length, 1)
+  assert.ok(textOf(view.tree).includes('Effective inherited route: deepseek/deepseek-chat'))
+
+  // Simulate concurrent external change to revision 2 (lead changed, maxWorkers=4), then save against revision 1 -> mutate returns false.
+  form.push({
+    value: {
+      lead: { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'medium' },
+      maxWorkers: 4,
+    },
+    revision: 2,
+  })
+  view.rerender()
+
+  const saveBtn = findAll(view.tree, n => n.type === 'button' && textOf(n).includes('Save configuration'))[0]
+  await saveBtn.props.onClick()
+  view.rerender()
+
+  // Staged draft MUST be preserved (maxWorkers='5', validator='deepseek-chat'), while base/revision updated to 2.
+  assert.equal(findAll(view.tree, n => n.props?.id === 'mp-max-workers')[0].props.value, '5')
+  assert.equal(findAll(view.tree, n => n.props?.id === 'mp-validator-model')[0].props.value, 'deepseek-chat')
+  const applyAgain = findAll(view.tree, n => n.type === 'button' && textOf(n) === 'Apply again')[0]
+  assert.ok(applyAgain, 'Apply again affordance must be rendered on conflict')
+
+  // Clicking Apply again retries against revision 2 and sends diff relative to new base (includes lead + validator + maxWorkers).
+  await applyAgain.props.onClick()
+  view.rerender()
+  assert.equal(form.mutateCalls.length, 2)
+  assert.equal(form.mutateCalls[1].revision, 2)
+  const retryOps = plain(form.mutateCalls[1].ops)
+  assert.ok(retryOps.some(op => op.path[0] === 'maxWorkers' && op.value === 5))
+  assert.ok(retryOps.some(op => op.path[0] === 'validator' && op.path[1] === 'model' && op.value === 'deepseek-chat'))
+  assert.equal(findAll(view.tree, n => n.props?.['data-mission-unsaved-bar'] !== undefined).length, 0)
+  view.unmount()
+})
+
+test('(c) missing-label gating: stored provider/model/effort are only marked missing when catalog.status === ready', () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { RoleSection, toDraft, createLocalTranslator } = mod.__internals
+
+  const t = createLocalTranslator('en')
+  const draft = toDraft({
+    worker: { provider: 'legacy-provider', model: 'legacy-model', reasoningEffort: 'ultra' },
+  })
+
+  for (const status of ['loading', 'error']) {
+    const view = mount(RoleSection, {
+      role: 'worker',
+      draft,
+      catalog: { status, groups: [], failures: [] },
+      disabled: false,
+      onProvider: () => {},
+      onModel: () => {},
+      onEffort: () => {},
+      t,
+    })
+    const text = textOf(view.tree)
+    assert.equal(text.includes('no longer in catalog'), false, `must not show missing label when catalog is ${status}`)
+    assert.equal(text.includes('no longer supported'), false, `must not show unsupported effort label when catalog is ${status}`)
+    // Stored values still appear as selectable options so <select> preserves value.
+    assert.equal(findAll(view.tree, n => n.props?.id === 'mp-worker-provider')[0].props.value, 'legacy-provider')
+    assert.equal(findAll(view.tree, n => n.props?.id === 'mp-worker-model')[0].props.value, 'legacy-model')
+    assert.equal(findAll(view.tree, n => n.props?.id === 'mp-worker-reasoning')[0].props.value, 'ultra')
+    view.unmount()
+  }
+
+  const readyView = mount(RoleSection, {
+    role: 'worker',
+    draft,
+    catalog: { status: 'ready', groups: SAMPLE_GROUPS, failures: [] },
+    disabled: false,
+    onProvider: () => {},
+    onModel: () => {},
+    onEffort: () => {},
+    t,
+  })
+  const readyText = textOf(readyView.tree)
+  assert.ok(readyText.includes('legacy-provider (no longer in catalog)'))
+  assert.ok(readyText.includes('legacy-model (no longer in catalog)'))
+  assert.ok(readyText.includes('ultra (no longer supported)'))
+  readyView.unmount()
+})
+
+test('(d) missionBoard tab definition registers localized guide entry (id board, order 28) in en and vi', () => {
+  const { React } = createReactHarness()
+  const { mod } = loadClient(React)
+  const registeredTabs = []
+  const ctx = createMockCtx({ localeActive: 'vi' })
+  ctx.slots = { inject: (_n, cb) => { cb(); return () => {} }, register: () => () => {} }
+  ctx.sidebarRightTabs = { register: def => { registeredTabs.push(def); return () => {} } }
+
+  const dispose = mod.apply(ctx)
+  assert.equal(registeredTabs.length, 1)
+  const [guideEntry] = registeredTabs[0].guide
+  assert.equal(guideEntry.id, 'board')
+  assert.equal(guideEntry.order, 28)
+  assert.equal(guideEntry.title(), 'Bảng Mission')
+  assert.ok(guideEntry.description().includes('Mission'))
+
+  ctx.locale.setActive('en')
+  assert.equal(guideEntry.title(), 'Mission Board')
+  assert.ok(guideEntry.description().includes('Mission'))
+  dispose()
+})
+
+test('(e) MissionForm uses props.form when supplied (ConfigForm and DSH ConfigPageForm shapes) and slot forwards props.form', async () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { MissionForm } = mod.__internals
+
+  // 1. ConfigForm passed via props.form takes precedence over ctx.configForms.get()
+  const propForm = createMockForm({ maxWorkers: 7 }, 3)
+  const fallbackForm = createMockForm({ maxWorkers: 1 }, 1)
+  const ctx = createMockCtx({
+    form: fallbackForm,
+    catalogFn: async () => ({ ok: true, value: { groups: SAMPLE_GROUPS, failures: [] } }),
+  })
+  const view1 = mount(MissionForm, { ctx, form: propForm })
+  await flush()
+  view1.rerender()
+  assert.equal(findAll(view1.tree, n => n.props?.id === 'mp-max-workers')[0].props.value, '7')
+  view1.unmount()
+
+  // 2. DSH ConfigPageForm ({ state, mutate }) passed via props.form works including conflict recovery on re-render
+  const pageMutateCalls = []
+  let pageForm = {
+    state: { status: 'ready', value: { maxWorkers: 2 }, revision: 10, writable: true },
+    mutate: async (ops, revision) => {
+      pageMutateCalls.push({ ops, revision })
+      return pageMutateCalls.length > 1
+    },
+  }
+  const view2 = mount(MissionForm, { ctx, form: pageForm })
+  await flush()
+  view2.rerender()
+  findAll(view2.tree, n => n.props?.id === 'mp-max-workers')[0].props.onChange({ target: { value: '5' } })
+  view2.rerender()
+  await findAll(view2.tree, n => n.type === 'button' && textOf(n).includes('Save configuration'))[0].props.onClick()
+  // Parent PluginManagerPage re-renders with recovered state (revision 11, maxWorkers 3)
+  pageForm = {
+    ...pageForm,
+    state: { status: 'ready', value: { maxWorkers: 3 }, revision: 11, writable: true },
+  }
+  view2.rerender({ ctx, form: pageForm })
+  assert.equal(findAll(view2.tree, n => n.props?.id === 'mp-max-workers')[0].props.value, '5')
+  const applyAgainBtn = findAll(view2.tree, n => n.type === 'button' && textOf(n) === 'Apply again')[0]
+  assert.ok(applyAgainBtn)
+  await applyAgainBtn.props.onClick()
+  assert.equal(pageMutateCalls[1].revision, 11)
+  assert.deepEqual(plain(pageMutateCalls[1].ops), [{ op: 'set', path: ['maxWorkers'], value: 5 }])
+  view2.unmount()
+
+  // 3. plugins.row.config slot render passes props.form to MissionForm
+  const registeredSlots = new Map()
+  const slotCtx = createMockCtx({
+    form: fallbackForm,
+    catalogFn: async () => ({ ok: true, value: { groups: SAMPLE_GROUPS, failures: [] } }),
+  })
+  slotCtx.slots = {
+    inject: (_n, cb) => { cb(); return () => {} },
+    register: (entry, render) => { registeredSlots.set(entry.name, { entry, render }); return () => {} },
+  }
+  const dispose = mod.apply(slotCtx)
+  const rowSlot = registeredSlots.get('plugins.row.config')
+  const slotView = mount(rowSlot.render, { view: 'page', form: propForm })
+  await flush()
+  slotView.rerender()
+  assert.equal(findAll(slotView.tree, n => n.props?.id === 'mp-max-workers')[0].props.value, '7')
+  slotView.unmount()
+  dispose()
 })

@@ -303,3 +303,24 @@ test('re-checks live parent and teams enabled right before startActivation after
     assert.equal(teamsTurnedOff.calls.length, 0)
   } finally { rmSync(f.base, { recursive: true, force: true }) }
 })
+
+test('forwards a caller-reserved childId to startActivation and rejects malformed ids (C4)', async () => {
+  const f = fixture()
+  try {
+    const h = harness({ cwd: f.main })
+    await dispatchRole(h.ctx, { agent: h.parent }, spec(f, {
+      mode: 'readonly',
+      cwd: f.main,
+      childId: 'reserved-child-42',
+    }))
+    assert.equal(h.calls.length, 1)
+    assert.equal(h.calls[0].childId, 'reserved-child-42')
+
+    const bad = harness({ cwd: f.main })
+    await assert.rejects(
+      dispatchRole(bad.ctx, { agent: bad.parent }, spec(f, { mode: 'readonly', cwd: f.main, childId: ' ' })),
+      /childId/,
+    )
+    assert.equal(bad.calls.length, 0)
+  } finally { rmSync(f.base, { recursive: true, force: true }) }
+})

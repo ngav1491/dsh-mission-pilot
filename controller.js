@@ -29,14 +29,18 @@ import {
 import {
   DEFAULT_MILESTONE_ID,
   appendFixTasks,
+  assertionSummary,
   evaluateFinalAcceptance,
   isMilestoneDispatchable,
+  isMilestoneRecordUnlocked,
   milestoneProgress,
+  recordCumulativeValidation,
+  recordMilestoneValidation,
   requiredAssertionsFor,
   sortedMilestones,
   syncMilestoneStatuses,
 } from './contract.js'
-import { createValidatorRunner, isPassingValidatorVerdict, parseValidatorVerdict } from './validation.js'
+import { createValidatorRunner, extractValidatorOutcome, isPassingValidatorVerdict } from './validation.js'
 import { createMissionArtifacts } from './artifacts.js'
 import {
   DEFAULT_MAX_VALIDATION_ROUNDS,
@@ -266,6 +270,7 @@ export function createController(
     if (!Array.isArray(plan.milestones)) plan.milestones = []
     if (!Array.isArray(plan.validationContract)) plan.validationContract = []
     if (!isPlainObject(plan.milestoneValidations)) plan.milestoneValidations = {}
+    if (plan.cumulativeValidation === undefined) plan.cumulativeValidation = null
     if (!Array.isArray(plan.validationHistory)) plan.validationHistory = []
     if (plan.scrutinyValidation === undefined) plan.scrutinyValidation = null
     if (plan.userTestingValidation === undefined) plan.userTestingValidation = null
@@ -462,6 +467,10 @@ export function createController(
         leaseKey: entry.worktreeTop ?? null,
         lockAcquired: Boolean(entry.worktreeTop),
         state: entry.state === 'stopping-unconfirmed' ? 'stopping-unconfirmed' : 'running',
+        validatorKind: entry.validatorKind ?? null,
+        integrationWorktree: entry.integrationWorktree ?? null,
+        milestoneId: entry.milestoneId ?? null,
+        targetHeadSha: entry.targetHeadSha ?? null,
         childId: cid,
         sessionId: agent.session.id,
         startedAt: entry.startedAt ?? now(),
@@ -514,23 +523,52 @@ export function createController(
             task.lastSummary = sum.text
           }
         } else if (job.role === 'validator' && job.survivedHmr) {
-          const verdict = parseValidatorVerdict(sum.fullText, sum.reason)
+          // A surviving HMR child must settle with the SAME structured outcome
+          // path as a normal validator: plain-text verdict parsing used to drop
+          // assertion_results and silently downgraded a dual gate (C3).
+          const outcome = extractValidatorOutcome({
+            stopReason: sum.reason,
+            output: outputBlocks,
+            structured: info?.structured,
+          })
+          const verdict = outcome.verdict
           if (verdict !== 'ERROR') {
             plan.roundsUsed = (plan.roundsUsed ?? 0) + 1
             plan.validationAttempts = plan.roundsUsed
           }
+          const headSha = job.targetHeadSha ?? plan.integration?.headSha ?? null
+          const planHash = plan.planHash ?? null
           plan.lastValidation = {
             validatorName: job.name,
+            validatorKind: job.validatorKind ?? null,
             stopReason: sum.reason,
             verdict,
-            summary: sum.text,
-            blockers: [],
-            notes: [],
+            summary: outcome.summaryText || sum.text,
+            blockers: [...outcome.blockers],
+            notes: [...outcome.notes],
+            assertionResults: outcome.assertionResults.map(item => ({ ...item })),
             cycle: plan.validationCycle,
             round: plan.roundsUsed,
             attempt: plan.attemptsRun,
             snapshotPath: null,
+            headSha,
+            planHash,
             at: now(),
+          }
+          const recordOptions = {
+            kind: job.validatorKind ?? 'scrutiny',
+            verdict,
+            assertionResults: outcome.assertionResults,
+            headSha,
+            planHash,
+            at: now(),
+            summary: outcome.summaryText || sum.text,
+          }
+          try {
+            if (job.milestoneId) recordMilestoneValidation(plan, job.milestoneId, recordOptions)
+            else recordCumulativeValidation(plan, recordOptions)
+          } catch (error) {
+            ctx.logger?.warn?.(`Mission: không ghi nhận kết quả validator sau HMR: ${error?.message || String(error)}`)
           }
           if (isPassingVerdict(verdict)) plan.validatedCycle = plan.validationCycle
           if (plan.phase === 'validating') plan.phase = 'executing'
@@ -1008,10 +1046,10 @@ export function createController(
       `- ${milestone.id} [${milestone.status}] ${milestone.completed}/${milestone.total} — ${milestone.title}`
       + `${milestone.scrutiny?.verdict ? ` scrutiny=${milestone.scrutiny.verdict}` : ''}`
       + `${milestone.userTesting?.verdict ? ` user_testing=${milestone.userTesting.verdict}` : ''}`)
+    const summaryById = new Map(assertionSummary(plan).map(item => [item.id, item]))
     const failedAssertions = requiredAssertionsFor(plan).filter(assertion => {
-      const record = plan.milestoneValidations?.[assertion.milestoneId]
-      const result = (record?.assertionResults ?? []).find(item => item.id === assertion.id)
-      return result && result.status !== 'pass'
+      const status = summaryById.get(assertion.id)?.status
+      return status && status !== 'pending' && status !== 'pass'
     })
     const assertionLine = (plan.validationContract ?? []).length > 0
       ? `Validation contract: ${(plan.validationContract ?? []).length} assertion`
@@ -1118,10 +1156,10 @@ export function createController(
     const previousHead = plan.integration?.headSha ?? null
     plan.integration.headSha = nextHead
     if (nextHead && previousHead && previousHead !== nextHead) {
-      // Any new integrated commit invalidates milestone receipts: cumulative
-      // final acceptance must be proven on the latest head, not waived.
-      plan.milestoneValidations = {}
-      syncMilestoneStatuses(plan)
+      // Preserve `plan.milestoneValidations` as historical unlock receipts so
+      // mid-milestone merges never re-lock M2+ or force O(K^2) re-validation;
+      // invalidate current-cycle seal authorization instead.
+      plan.validatedCycle = -1
     }
     if (plan.validatedHeadSha && plan.validatedHeadSha !== nextHead) {
       // A prior PASS no longer describes the integrated tree.
@@ -1439,6 +1477,16 @@ export function createController(
     }
   }
 
+  function stoppingUnconfirmedError(plan, actionText) {
+    const unconfirmed = [...plan.jobs].filter(job => job.state === 'stopping-unconfirmed')
+    if (unconfirmed.length === 0) return null
+    const names = unconfirmed.map(j => j.name).join(', ')
+    return new Error(
+      `Không thể ${actionText} vì còn ${unconfirmed.length} tác vụ ở trạng thái stopping-unconfirmed (${names}). `
+      + 'Hãy dùng `/mission rescue` để giải cứu/giải phóng tác vụ treo hoặc `/mission clear --force` để tách phiên (giữ nguyên worktree).',
+    )
+  }
+
   async function addFixTasks(agent, { tasks } = {}) {
     if (!rootIsLive(agent)) throw new Error('Chỉ phiên Lead gốc mới được thêm fix task Mission.')
     const sessionId = agent.session.id
@@ -1451,6 +1499,8 @@ export function createController(
       if (plan.phase === 'completed') throw new Error('Mission này đã đóng.')
       if (plan.paused) throw new Error('Mission đang tạm dừng (/mission pause).')
       if (plan.completing) throw new Error('Mission đang trong quá trình đóng (seal).')
+      const unconfirmedErr = stoppingUnconfirmedError(plan, 'thêm fix task')
+      if (unconfirmedErr) throw unconfirmedErr
       if (plan.jobs.size > 0 || plan.dispatchingTasks.size > 0 || plan.validatingStarting) {
         throw new Error('Vẫn còn Worker/Validator đang chạy; hãy đợi hoàn tất rồi mới thêm fix task.')
       }
@@ -1486,6 +1536,8 @@ export function createController(
       if (plan.phase === 'completed') throw new Error('Mission này đã được đóng trước đó.')
       if (plan.paused) throw new Error('Mission đang tạm dừng (/mission pause). Hãy mở lại trước khi đóng.')
       if (plan.completing) throw new Error('Mission đang trong quá trình nghiệm thu/đóng.')
+      const unconfirmedErr = stoppingUnconfirmedError(plan, 'đóng Mission')
+      if (unconfirmedErr) throw unconfirmedErr
       if (plan.jobs.size > 0 || plan.dispatchingTasks.size > 0 || plan.validatingStarting) {
         throw new Error('Vẫn còn Worker/Validator đang chạy; không thể đóng Mission.')
       }
@@ -1502,7 +1554,7 @@ export function createController(
     try {
       const milestones = sortedMilestones(plan)
       const missingMilestones = milestones.filter(milestone =>
-        plan.milestoneValidations?.[milestone.id]?.status !== 'validated')
+        !isMilestoneRecordUnlocked(plan.milestoneValidations?.[milestone.id]))
       const budgetExhausted = (plan.attemptsRun ?? 0) >= (plan.maxValidationRounds ?? defaultMaxValidationRounds)
         || (plan.roundsUsed ?? 0) >= (plan.maxValidationRounds ?? defaultMaxValidationRounds)
       if (milestones.length > 0 && missingMilestones.length > 0 && !budgetExhausted) {

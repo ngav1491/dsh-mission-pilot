@@ -132,6 +132,35 @@ test('task.route is optional, strictly validated, and preserved across serialize
   }
 })
 
+test('activeJobs preserve validator handoff metadata across serialize/migrate/hydrate (C4/HMR)', () => {
+  const now = () => 1_700_000_000_000
+  const job = {
+    runId: 'run-1',
+    childId: 'child-reserved-1',
+    taskId: null,
+    role: 'validator',
+    state: 'running',
+    startedAt: now(),
+    validatorKind: 'user_testing',
+    integrationWorktree: '/tmp/mission-integration',
+    milestoneId: 'M2',
+    targetHeadSha: 'a'.repeat(40),
+  }
+  const plan = makePlan({ jobs: new Set([job]) })
+  const snapshot = serializePlan(plan, { now })
+  const active = snapshot.activeJobs[0]
+  assert.equal(active.validatorKind, 'user_testing')
+  assert.equal(active.integrationWorktree, '/tmp/mission-integration')
+  assert.equal(active.milestoneId, 'M2')
+  assert.equal(active.targetHeadSha, 'a'.repeat(40))
+
+  const migrated = migrateSnapshot(snapshot, { now })
+  assert.equal(migrated.activeJobs[0].validatorKind, 'user_testing')
+  assert.equal(migrated.activeJobs[0].integrationWorktree, '/tmp/mission-integration')
+  const hydrated = hydratePlan(snapshot, { now })
+  assert.equal(hydrated.jobs.size, 0, 'activeJobs are reconciled by the controller, not re-added blindly')
+})
+
 test('atomic save sets 0o700/0o600 permissions, writes .bak, serializes concurrent saves, and leaves no .tmp', async () => {
   const stateDir = makeTempDir()
   try {

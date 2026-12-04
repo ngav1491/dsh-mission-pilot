@@ -72,6 +72,7 @@ export async function dispatchRole(
     worktreeTop,
     delivery = 'caller',
     outputSchema,
+    childId,
     autoEnableTeams = true,
     signal,
   },
@@ -87,6 +88,9 @@ export async function dispatchRole(
   }
   if (outputSchema !== undefined && (typeof outputSchema !== 'object' || outputSchema === null || Array.isArray(outputSchema))) {
     throw reject('outputSchema phải là đối tượng JSON Schema hợp lệ')
+  }
+  if (childId !== undefined && childId !== null && (typeof childId !== 'string' || !childId.trim())) {
+    throw reject('childId phải là định danh chuỗi không rỗng')
   }
   if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > MAX_DISPATCH_PROMPT_CHARS) {
     throw reject(`prompt rỗng hoặc vượt quá giới hạn ${MAX_DISPATCH_PROMPT_CHARS.toLocaleString('vi-VN')} ký tự`)
@@ -174,6 +178,7 @@ export async function dispatchRole(
         signal,
         delivery,
         ...(outputSchema !== undefined ? { outputSchema } : {}),
+        ...(childId ? { childId } : {}),
       })
     } catch (error) {
       if (isDuplicateAgentNameError(error) && attempt < MAX_START_ATTEMPTS - 1) {

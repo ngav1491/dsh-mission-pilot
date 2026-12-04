@@ -1488,3 +1488,87 @@ test('P0-5: attempt is persisted before spawn (HMR cannot refund) and a late res
     rmSync(base, { recursive: true, force: true })
   }
 })
+
+test('C5: stopping-unconfirmed jobs produce explicit /mission rescue guidance for mission_validate, mission_add_fix_tasks, and mission_complete', async () => {
+  const { base, main, stateDir } = makeGitRepo()
+  const h = await setupHarness({ repoDir: main, stateDir })
+  try {
+    await h.cmd('Test stopping-unconfirmed Lead tool errors')
+    h.nextAnswers.push({ answers: [{ id: 'mission-plan-review', selected: ['Duyệt & Chạy Mission'] }] })
+    await h.callTool('mission_propose_plan', {
+      title: 'C5 error test',
+      summary: '1 task',
+      tasks: [{ id: 't1', subject: 'T1', description: 'D1', mode: 'readonly' }],
+    })
+    await h.callTool('mission_dispatch', {})
+    const plan = h.control.getPlan(h.agent)
+    const workerJob = [...plan.jobs][0]
+    workerJob.state = 'stopping-unconfirmed'
+
+    for (const [toolName, args] of [
+      ['mission_validate', { candidate_report: 'report' }],
+      ['mission_add_fix_tasks', { tasks: [{ id: 'fix-1', subject: 'Fix', description: 'Fix it', assertion_ids: ['A1'], mode: 'readonly' }] }],
+      ['mission_complete', { summary: 'done' }],
+    ]) {
+      const res = await h.callTool(toolName, args)
+      assert.equal(res.entry.isError, true, `${toolName} must fail`)
+      const text = res.entry.content[0].text
+      assert.match(text, /stopping-unconfirmed/, `${toolName} must name stopping-unconfirmed`)
+      assert.match(text, /\/mission rescue/, `${toolName} must instruct /mission rescue`)
+      assert.match(text, /\/mission clear --force/, `${toolName} must mention /mission clear --force`)
+    }
+
+    // Validator job in stopping-unconfirmed must also trigger the C5 message (not generic "already running").
+    workerJob.role = 'validator'
+    const valRes = await h.callTool('mission_validate', { candidate_report: 'report' })
+    assert.equal(valRes.entry.isError, true)
+    assert.match(valRes.entry.content[0].text, /stopping-unconfirmed/)
+    assert.match(valRes.entry.content[0].text, /\/mission rescue/)
+
+    // Plain `/mission clear` still blocks when stopping-unconfirmed exists.
+    const plainClear = await h.cmd('clear')
+    assert.equal(plainClear.kind, 'error')
+    assert.match(plainClear.text, /stopping-unconfirmed/)
+  } finally {
+    await h.dispose()
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('C6: >140-char clipped goal edit event does not false-revoke approval, while real goal edit still revokes', async () => {
+  const { base, main, stateDir } = makeGitRepo()
+  const h = await setupHarness({ repoDir: main, stateDir })
+  try {
+    const longObjective = `${'X'.repeat(160)} long mission objective`
+    const longTitle = `${'T'.repeat(160)} long mission title`
+    await h.cmd(longObjective)
+    h.nextAnswers.push({ answers: [{ id: 'mission-plan-review', selected: ['Duyệt & Chạy Mission'] }] })
+    await h.callTool('mission_propose_plan', {
+      title: longTitle,
+      summary: 'Long title plan',
+      tasks: [{ id: 't1', subject: 'T1', description: 'D1', mode: 'readonly' }],
+    })
+    const plan = h.control.getPlan(h.agent)
+    assert.equal(plan.approved, true)
+    assert.equal(plan.phase, 'executing')
+
+    // Re-emitting the >140-char clipped goal objective (e.g. from Goal UI round-trip) must NOT revoke approval.
+    const gCurr = h.goals.get(h.agent)
+    assert.ok(gCurr.objective.endsWith('…'))
+    h.goals.edit(h.agent, { id: gCurr.id, revision: gCurr.revision }, { objective: gCurr.objective })
+    assert.equal(plan.approved, true)
+    assert.equal(plan.phase, 'executing')
+    assert.equal(plan.pendingReapproval, false)
+
+    // Real goal edit must still revoke approval (P0-3 intact).
+    const g2 = h.goals.get(h.agent)
+    h.goals.edit(h.agent, { id: g2.id, revision: g2.revision }, { objective: '[Mission] Real changed scope' })
+    assert.equal(plan.approved, false)
+    assert.equal(plan.phase, 'planning')
+    assert.equal(plan.pendingReapproval, true)
+    assert.equal(plan.objective, 'Real changed scope')
+  } finally {
+    await h.dispose()
+    rmSync(base, { recursive: true, force: true })
+  }
+})

@@ -7,7 +7,10 @@ import {
   defaultValidationMilestoneId,
   evaluateFinalAcceptance,
   isMilestoneDispatchable,
+  isMilestoneRecordUnlocked,
+  isMilestoneValidOnHead,
   normalizePlanContract,
+  recordCumulativeValidation,
   recordMilestoneValidation,
   validateAssertionResults,
 } from '../contract.js'
@@ -228,4 +231,79 @@ test('plan hash binds milestones and the validation contract', () => {
     ...base,
     validationContract: [{ id: 'A1', description: 'Changed behavior', milestoneId: 'M1', verifyHint: '', required: true, verifier: 'both' }],
   }))
+})
+
+test('historical milestone unlock is distinct from current-head validity and cumulative final acceptance', () => {
+  const head1 = '1'.repeat(40)
+  const head2 = '2'.repeat(40)
+  const head3 = '3'.repeat(40)
+  const plan = planWith({
+    validationMode: 'dual',
+    milestones: [
+      { id: 'M1', title: 'First', description: '', order: 0, status: 'active' },
+      { id: 'M2', title: 'Second', description: '', order: 1, status: 'pending' },
+    ],
+    validationContract: [
+      { id: 'A1', description: 'M1 assertion', milestoneId: 'M1', verifyHint: '', required: true, verifier: 'both' },
+      { id: 'A2', description: 'M2 assertion', milestoneId: 'M2', verifyHint: '', required: true, verifier: 'both' },
+    ],
+    tasks: [
+      { id: 't1', subject: 'T1', description: 'D1', mode: 'worktree', writeScopes: ['a.js'], blockedBy: [], milestoneId: 'M1', assertionIds: ['A1'], status: 'completed' },
+      { id: 't2', subject: 'T2', description: 'D2', mode: 'worktree', writeScopes: ['b.js'], blockedBy: ['t1'], milestoneId: 'M2', assertionIds: ['A2'], status: 'completed' },
+    ],
+  })
+  const planHash = computePlanHash(plan)
+
+  for (const kind of ['scrutiny', 'user_testing']) {
+    recordMilestoneValidation(plan, 'M1', {
+      kind,
+      verdict: 'PASS',
+      assertionResults: [{ id: 'A1', status: 'pass', evidence: `${kind} verified A1 on head1` }],
+      headSha: head1,
+      planHash,
+      at: 10,
+    })
+  }
+
+  // M1 is historically unlocked (so M2 stays dispatchable even when head advances to head2),
+  // but M1 is NOT valid on head2 without cumulative verification.
+  assert.equal(isMilestoneRecordUnlocked(plan.milestoneValidations.M1), true)
+  assert.equal(isMilestoneDispatchable(plan, 'M2'), true)
+  assert.equal(isMilestoneValidOnHead(plan, 'M1', { headSha: head1, planHash }), true)
+  assert.equal(isMilestoneValidOnHead(plan, 'M1', { headSha: head2, planHash }), false)
+
+  // Validate M2 alone on head2 (without cumulative A1 on head2) -> final acceptance must still reject.
+  for (const kind of ['scrutiny', 'user_testing']) {
+    recordMilestoneValidation(plan, 'M2', {
+      kind,
+      verdict: 'PASS',
+      assertionResults: [{ id: 'A2', status: 'pass', evidence: `${kind} verified A2 on head2` }],
+      headSha: head2,
+      planHash,
+      at: 20,
+    })
+  }
+  const missingCumulative = evaluateFinalAcceptance(plan, { headSha: head2, planHash })
+  assert.equal(missingCumulative.ok, false)
+  assert.match(missingCumulative.errors.join(' '), /M1|A1/)
+
+  // One cumulative final validation on head2 checking ALL required assertions (A1 + A2) satisfies final acceptance.
+  for (const kind of ['scrutiny', 'user_testing']) {
+    recordCumulativeValidation(plan, {
+      kind,
+      verdict: 'PASS',
+      assertionResults: [
+        { id: 'A1', status: 'pass', evidence: `${kind} verified A1 on head2` },
+        { id: 'A2', status: 'pass', evidence: `${kind} verified A2 on head2` },
+      ],
+      headSha: head2,
+      planHash,
+      at: 30,
+    })
+  }
+  assert.equal(evaluateFinalAcceptance(plan, { headSha: head2, planHash }).ok, true)
+
+  // Advancing head to head3 or changing planHash invalidates the cumulative PASS immediately.
+  assert.equal(evaluateFinalAcceptance(plan, { headSha: head3, planHash }).ok, false)
+  assert.equal(evaluateFinalAcceptance(plan, { headSha: head2, planHash: 'f'.repeat(64) }).ok, false)
 })

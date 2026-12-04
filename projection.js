@@ -338,9 +338,10 @@ export function createGoalSync({ ctx, now, persist, rootIsLive, getPlan, stopJob
     }
     if (change.operation === 'edit' && typeof change.goal?.objective === 'string') {
       const edited = stripGoalPrefix(change.goal.objective)
-      // Ignore edits that are just Mission re-rendering its own title as the
-      // goal objective; only a real scope change revokes approval.
-      if (edited && edited !== plan.objective && edited !== plan.title) {
+      const rendered = stripGoalPrefix(formatGoalObjective(plan))
+      // Ignore edits that are just Mission re-rendering its own title/objective
+      // (including >140-char clipped forms); only a real scope change revokes approval.
+      if (edited && edited !== plan.objective && edited !== plan.title && edited !== rendered) {
         const wasApproved = plan.approved
         plan.objective = edited
         if (wasApproved) {

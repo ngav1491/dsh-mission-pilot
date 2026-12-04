@@ -1,6 +1,7 @@
 // Worker dispatch orchestration: prioritized pool failover, isolated worktrees,
 // lineage preparation, deadlines, and result settlement.
 import { isAbsolute } from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { makeSubagentName } from './dispatch.js'
 import { cleanupMissionWorktrees, summarizeWorktreeState } from './worktree.js'
 import { INTEGRATION_TASK_STATUS, checkTaskScopeDiff } from './integration.js'
@@ -38,6 +39,7 @@ export function createWorkerRunner(svc) {
     syncTeamTaskOnFinish,
     requireGuardForReadonly,
     trackReadonlyChild,
+    untrackReadonlyChild,
     armJobDeadline,
     finish,
     enqueueLeadWake,
@@ -325,6 +327,9 @@ export function createWorkerRunner(svc) {
 
         const workerName = makeSubagentName('worker', task.id)
         const prompt = buildWorkerPrompt(plan, task, wtInfo, retryNotes)
+        // Reserve the child id before dispatch so a guard hit during startup can
+        // still be matched to this job (C4).
+        const reservedChildId = randomUUID()
         job = {
           runId,
           name: workerName,
@@ -337,7 +342,7 @@ export function createWorkerRunner(svc) {
           leaseKey,
           lockAcquired,
           state: 'running',
-          childId: null,
+          childId: reservedChildId,
           sessionId,
           startedAt: now(),
           deadlineMs: live.workerTimeoutMs,
@@ -353,6 +358,7 @@ export function createWorkerRunner(svc) {
         if (leaseKey) leases.set(leaseKey, job)
 
         const startSignal = AbortSignal.any([signal, job.ctrl.signal].filter(Boolean))
+        trackReadonlyChild(job)
         job.start = Promise.resolve().then(async () => {
           startSignal.throwIfAborted()
           if (!usable(agent, plan, startSignal) || plan.generation !== startGen) {
@@ -378,6 +384,7 @@ export function createWorkerRunner(svc) {
                 cwd: targetCwd,
                 worktreeTop: wtInfo?.worktreeTop,
                 delivery: 'caller',
+                childId: reservedChildId,
                 autoEnableTeams: live.autoEnableTeams,
                 signal: startSignal,
               })
@@ -402,6 +409,9 @@ export function createWorkerRunner(svc) {
           throw new Error(
             `Không thể khởi chạy Worker trên bất kỳ model nào còn khả dụng trong Worker Pool. Lỗi route cuối: ${detail}`,
           )
+        }).catch(error => {
+          untrackReadonlyChild(job.runId)
+          throw error
         })
 
         const activation = await job.start
@@ -409,8 +419,10 @@ export function createWorkerRunner(svc) {
           throw new Error('Dịch vụ subagent trả về activation không hợp lệ.')
         }
         job.activation = activation
-        job.childId = activation.childId ?? null
+        job.childId = activation.childId ?? reservedChildId
         job.name = activation.name || workerName
+        untrackReadonlyChild(job.runId)
+        trackReadonlyChild(job)
 
         // Check gate BEFORE mutating task fields or attaching `.then` (BUG-P1-03).
         if (!usable(agent, plan, startSignal) || job.stopping || plan.generation !== startGen) {
@@ -421,7 +433,6 @@ export function createWorkerRunner(svc) {
           throw new Error('Mission đã tạm dừng/đóng ngay trong lúc khởi tạo Worker.')
         }
 
-        trackReadonlyChild(job)
         task.status = 'in_progress'
         task.workerName = job.name
         task.worktree = targetCwd

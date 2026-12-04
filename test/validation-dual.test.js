@@ -11,7 +11,9 @@ const { createController } = await import('../index.js')
 const { checkUserTestingTool, checkReadonlyTool } = await import('../guard.js')
 const { inspectUserTestingMutations, restoreUserTestingWorktree } = await import('../integration.js')
 const {
+  VALIDATOR_OUTPUT_SCHEMA,
   combineValidatorResults,
+  extractValidatorOutcome,
   parseStructuredValidatorResult,
   resolveValidatorRoutes,
   selectValidatorKinds,
@@ -400,4 +402,63 @@ test('dual ERROR consumes one attempt but no verdict round and never loops forev
   } finally {
     rmSync(stateDir, { recursive: true, force: true })
   }
+})
+
+test('C2: VALIDATOR_OUTPUT_SCHEMA requires all 6 properties and extractValidatorOutcome parses raw/fenced JSON from output[].text', () => {
+  assert.deepEqual(
+    [...VALIDATOR_OUTPUT_SCHEMA.required].sort(),
+    Object.keys(VALIDATOR_OUTPUT_SCHEMA.properties).sort(),
+  )
+  assert.equal(VALIDATOR_OUTPUT_SCHEMA.additionalProperties, false)
+
+  // Raw JSON in output[].text when res.structured is absent
+  const rawPayload = {
+    verdict: 'PASS_WITH_NOTES',
+    summary: 'Raw JSON verified',
+    blockers: [],
+    notes: ['minor note'],
+    assertion_results: [{ id: 'A1', status: 'pass', evidence: 'observed raw output' }],
+    knowledge_notes: ['durable tip'],
+  }
+  const rawOutcome = extractValidatorOutcome({
+    stopReason: 'completed',
+    output: [{ type: 'text', text: JSON.stringify(rawPayload) }],
+  })
+  assert.equal(rawOutcome.verdict, 'PASS_WITH_NOTES')
+  assert.deepEqual(rawOutcome.assertionResults, [{ id: 'A1', status: 'pass', evidence: 'observed raw output' }])
+  assert.deepEqual(rawOutcome.notes, ['minor note'])
+  assert.deepEqual(rawOutcome.knowledgeNotes, ['durable tip'])
+
+  // Fenced ```json in output[].text when res.structured is absent
+  const fencedPayload = {
+    verdict: 'RETRY',
+    summary: 'Fenced JSON failed',
+    blockers: ['assertion A1 failed'],
+    notes: ['recheck'],
+    assertion_results: [{ id: 'A1', status: 'fail', evidence: 'status 500' }],
+    knowledge_notes: ['avoid X'],
+  }
+  const fencedOutcome = extractValidatorOutcome({
+    stopReason: 'completed',
+    output: [{ type: 'text', text: `Verification report:\n\`\`\`json\n${JSON.stringify(fencedPayload, null, 2)}\n\`\`\`` }],
+  })
+  assert.equal(fencedOutcome.verdict, 'RETRY')
+  assert.deepEqual(fencedOutcome.blockers, ['assertion A1 failed'])
+  assert.deepEqual(fencedOutcome.notes, ['recheck'])
+  assert.deepEqual(fencedOutcome.assertionResults, [{ id: 'A1', status: 'fail', evidence: 'status 500' }])
+  assert.deepEqual(fencedOutcome.knowledgeNotes, ['avoid X'])
+
+  // Non-completed stopReason still fails closed to ERROR even with valid JSON
+  const errOutcome = extractValidatorOutcome({
+    stopReason: 'max-tokens',
+    output: [{ type: 'text', text: JSON.stringify(rawPayload) }],
+  })
+  assert.equal(errOutcome.verdict, 'ERROR')
+
+  // Plain-text MISSION_VERDICT fallback still works when no valid structured JSON exists
+  const textOutcome = extractValidatorOutcome({
+    stopReason: 'completed',
+    output: [{ type: 'text', text: 'All checks good\nMISSION_VERDICT: PASS' }],
+  })
+  assert.equal(textOutcome.verdict, 'PASS')
 })

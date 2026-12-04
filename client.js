@@ -57,6 +57,8 @@ window.__ModuleLoader__.load({
       'role.scrutinyValidator.hint': 'Read-only code/diff audit model. Leave empty to inherit the primary Validator route.',
       'role.userTestingValidator.title': 'User Testing Validator (optional override)',
       'role.userTestingValidator.hint': 'Black-box behavioral verification model. Leave empty to inherit the primary Validator route.',
+      'role.inherit.session': 'active session model',
+      'role.inherit.effective': 'Effective inherited route: {route}',
       'validatorMode.title': 'Validator mode',
       'validatorMode.label': 'validatorMode',
       'validatorMode.hint': 'Dual runs Scrutiny (read-only audit) then User Testing (isolated black-box), and a milestone passes only when both pass. Single keeps one Validator.',
@@ -124,12 +126,13 @@ window.__ModuleLoader__.load({
       'actions.save': 'Save configuration',
       'actions.saveAnyway': 'Save without catalog check',
       'actions.saving': 'Saving…',
+      'actions.applyAgain': 'Apply again',
       'actions.reset': 'Reset',
       'status.dirty': 'Unsaved changes',
       'status.externalChanged': 'Configuration changed externally; saving will check for conflicts',
       'status.synced': 'In sync',
       'notice.saved': 'Mission configuration saved. Any open Mission state is preserved across reloads.',
-      'notice.conflict': 'Host rejected the update or configuration changed elsewhere. Showing the latest accepted values.',
+      'notice.conflict': 'Host rejected the update because configuration changed elsewhere. Your staged edits are preserved — apply again or reset.',
       'notice.catalogLoading': 'Wait for the model catalog to finish loading before saving.',
       'notice.catalogErrorConfirm': 'Model catalog failed to load, so reasoning effort could not be verified. Click Reload to retry, or click Save again to proceed anyway.',
       'error.routeIncomplete': 'Role {role}: select both provider and model, or leave the role empty.',
@@ -158,6 +161,8 @@ window.__ModuleLoader__.load({
       'dock.board': 'Board',
       'board.title': 'Mission Board',
       'board.tabTitle': 'Mission · {done}/{total}',
+      'board.guide.title': 'Mission Board',
+      'board.guide.description': 'Inspect active Mission tasks, workers, milestones, and validation results.',
       'board.empty': 'No Mission is active in this session. Run /mission <objective> to start.',
       'board.objective': 'Objective',
       'board.metrics': 'Progress',
@@ -250,6 +255,8 @@ window.__ModuleLoader__.load({
       'role.scrutinyValidator.hint': 'Model rà soát mã/diff chỉ đọc. Để trống sẽ kế thừa route Validator chính.',
       'role.userTestingValidator.title': 'User Testing Validator (tuỳ chọn)',
       'role.userTestingValidator.hint': 'Model kiểm chứng hành vi black-box. Để trống sẽ kế thừa route Validator chính.',
+      'role.inherit.session': 'model hiện tại của phiên',
+      'role.inherit.effective': 'Route kế thừa hiệu lực: {route}',
       'validatorMode.title': 'Chế độ kiểm định',
       'validatorMode.label': 'validatorMode',
       'validatorMode.hint': 'Dual chạy Scrutiny (rá soát chỉ đọc) rồi User Testing (black-box trong integration worktree); milestone chỉ đạt khi cả hai pass. Single chỉ dùng một Validator.',
@@ -317,12 +324,13 @@ window.__ModuleLoader__.load({
       'actions.save': 'Lưu cấu hình',
       'actions.saveAnyway': 'Lưu bỏ qua kiểm tra catalog',
       'actions.saving': 'Đang lưu…',
+      'actions.applyAgain': 'Áp dụng lại',
       'actions.reset': 'Hoàn tác',
       'status.dirty': 'Có thay đổi chưa lưu',
       'status.externalChanged': 'Cấu hình đã thay đổi ở nơi khác; khi lưu sẽ kiểm tra xung đột',
       'status.synced': 'Đã đồng bộ',
       'notice.saved': 'Đã lưu cấu hình Mission. Trạng thái Mission đang mở vẫn được giữ nguyên qua reload.',
-      'notice.conflict': 'Host từ chối hoặc cấu hình đã bị thay đổi ở nơi khác. Đang hiển thị giá trị Host chấp nhận.',
+      'notice.conflict': 'Host từ chối vì cấu hình đã thay đổi ở nơi khác. Các chỉnh sửa chưa lưu vẫn được giữ nguyên — hãy áp dụng lại hoặc hoàn tác.',
       'notice.catalogLoading': 'Vui lòng chờ tải xong danh sách model trước khi lưu.',
       'notice.catalogErrorConfirm': 'Không tải được danh sách model nên chưa kiểm tra được mức suy luận. Bấm Tải lại để thử lại, hoặc bấm Lưu lần nữa để lưu không kiểm tra.',
       'error.routeIncomplete': 'Vai trò {role}: hãy chọn cả provider và model, hoặc để trống toàn bộ.',
@@ -351,6 +359,8 @@ window.__ModuleLoader__.load({
       'dock.board': 'Bảng',
       'board.title': 'Bảng Mission',
       'board.tabTitle': 'Mission · {done}/{total}',
+      'board.guide.title': 'Bảng Mission',
+      'board.guide.description': 'Theo dõi tiến độ task, worker, milestone và kết quả kiểm định của Mission đang mở.',
       'board.empty': 'Chưa có Mission đang mở trên phiên này. Gõ /mission <mục tiêu> để bắt đầu.',
       'board.objective': 'Mục tiêu',
       'board.metrics': 'Tiến độ',
@@ -568,6 +578,8 @@ window.__ModuleLoader__.load({
       error: { color: 'var(--dsw-alias-state-error-primary)', fontSize: '12px', margin: 0 },
       ok: { color: 'var(--dsw-alias-state-success-primary)', fontSize: '12px', margin: 0 },
       warnNotice: { color: 'var(--dsw-alias-state-warn-label)', background: 'var(--dsw-alias-state-warn-tertiary)', padding: '8px 10px', borderRadius: '6px', fontSize: '12px', margin: 0 },
+      conflictNotice: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', padding: '8px 10px', borderRadius: '6px', border: '1px solid var(--dsw-alias-state-error-primary)', background: 'var(--dsw-alias-bg-layer-2)' },
+      stickyBar: { position: 'sticky', top: '0px', zIndex: 2, display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px 12px', borderRadius: '8px', border: '1px solid var(--dsw-alias-border-l2)', background: 'var(--dsw-alias-bg-layer-1)' },
       row: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' },
       dock: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', padding: '6px 10px', borderRadius: '8px', border: '1px solid var(--dsw-alias-border-l2)', background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-primary)', fontSize: '12px' },
       dockLeft: { display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: '1 1 auto', flexWrap: 'wrap' },
@@ -989,7 +1001,7 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         const disposers = []
         if (typeof ctx.remote?.$on === 'function') {
-          for (const event of ['llm/adapters-updated', 'llm/models-updated', 'settings/document-updated']) {
+          for (const event of ['llm/adapters-updated', 'llm/models-updated']) {
             disposers.push(ctx.remote.$on(event, load))
           }
         }
@@ -1056,6 +1068,31 @@ window.__ModuleLoader__.load({
         hint ? h('span', { id: hintId, style: { ...S.note, gridColumn: '2' } }, hint) : null)
     }
 
+    function formatRouteSummary(route) {
+      if (!route?.provider || !route?.model) return null
+      return `${route.provider}/${route.model}${route.reasoningEffort ? `@${route.reasoningEffort}` : ''}`
+    }
+
+    function effectiveInheritedRouteText(role, draft, t) {
+      if (role === 'lead') return null
+      const current = draft?.[role]
+      if (current?.provider || current?.model || current?.reasoningEffort) return null
+      let resolved = null
+      if (role === 'worker' || role === 'validator') {
+        resolved = formatRouteSummary(draft?.lead)
+      } else if (role === 'scrutinyValidator' || role === 'userTestingValidator') {
+        resolved = formatRouteSummary(draft?.validator) ?? formatRouteSummary(draft?.lead)
+      }
+      const target = resolved ?? t('role.inherit.session')
+      return t('role.inherit.effective', { route: target })
+    }
+
+    function resolveFormHandle(propForm, ctx) {
+      const candidate = propForm ?? ctx?.configForms?.get?.(ENTRY)
+      if (!candidate || typeof candidate !== 'object') return null
+      return candidate
+    }
+
     function RoleSection({ role, draft, catalog, disabled, onProvider, onModel, onEffort, note, t }) {
       const route = draft[role]
       const group = groupOf(catalog.groups, route.provider)
@@ -1063,9 +1100,13 @@ window.__ModuleLoader__.load({
       const reasoning = model?.reasoning
       const efforts = reasoning?.efforts ?? []
       const providers = [...(catalog.groups ?? [])]
-      const storedProviderMissing = route.provider !== '' && !group
-      const storedModelMissing = route.model !== '' && !model
-      const effortMissing = route.reasoningEffort !== '' && !efforts.some(effort => effort.id === route.reasoningEffort)
+      const catalogReady = catalog.status === 'ready'
+      const storedProviderUnlisted = route.provider !== '' && !group
+      const storedModelUnlisted = route.model !== '' && !model
+      const storedEffortUnlisted = route.reasoningEffort !== '' && !efforts.some(effort => effort.id === route.reasoningEffort)
+      const storedProviderMissing = catalogReady && storedProviderUnlisted
+      const storedModelMissing = catalogReady && storedModelUnlisted
+      const effortMissing = catalogReady && storedEffortUnlisted
       const reasoningDisabled = disabled || (efforts.length === 0 && route.reasoningEffort === '')
       const reasoningHint = effortMissing
         ? t('field.reasoning.hintReset', { effort: route.reasoningEffort })
@@ -1091,8 +1132,9 @@ window.__ModuleLoader__.load({
               ? t('field.provider.inheritValidator')
               : t('field.provider.inheritLead'))),
           ...providers.map(provider => h('option', { key: provider.id, value: provider.id }, provider.name || provider.id)),
-          ...storedProviderMissing
-            ? [h('option', { key: `missing-${route.provider}`, value: route.provider }, t('field.provider.missing', { id: route.provider }))]
+          ...storedProviderUnlisted
+            ? [h('option', { key: `missing-${route.provider}`, value: route.provider },
+              storedProviderMissing ? t('field.provider.missing', { id: route.provider }) : route.provider)]
             : []),
         h(Choice, {
           id: `mp-${role}-model`,
@@ -1104,8 +1146,9 @@ window.__ModuleLoader__.load({
         },
           h('option', { value: '' }, t('field.model.placeholder')),
           ...(group?.models ?? []).map(entry => h('option', { key: entry.id, value: entry.id }, `${entry.name || entry.id} (${entry.id})`)),
-          ...storedModelMissing
-            ? [h('option', { key: `missing-${route.model}`, value: route.model }, t('field.model.missing', { id: route.model }))]
+          ...storedModelUnlisted
+            ? [h('option', { key: `missing-${route.model}`, value: route.model },
+              storedModelMissing ? t('field.model.missing', { id: route.model }) : route.model)]
             : []),
         h(Choice, {
           id: `mp-${role}-reasoning`,
@@ -1119,16 +1162,25 @@ window.__ModuleLoader__.load({
             ? t('field.reasoning.defaultNamed', { name: effortLabel(reasoning, reasoning.defaultEffort) })
             : t('field.reasoning.default')),
           ...efforts.map(effort => h('option', { key: effort.id, value: effort.id }, effort.name || effort.id)),
-          ...effortMissing
-            ? [h('option', { key: `missing-${route.reasoningEffort}`, value: route.reasoningEffort }, t('field.reasoning.missing', { id: route.reasoningEffort }))]
+          ...storedEffortUnlisted
+            ? [h('option', { key: `missing-${route.reasoningEffort}`, value: route.reasoningEffort },
+              effortMissing ? t('field.reasoning.missing', { id: route.reasoningEffort }) : route.reasoningEffort)]
             : []))
     }
 
-    function MissionForm({ ctx, t: propT }) {
+    function MissionForm({ ctx, form: propForm, t: propT }) {
       const t = useMissionT(ctx, propT)
-      const form = React.useMemo(() => ctx.configForms.get(ENTRY), [ctx])
-      const subscribe = React.useCallback(callback => form.subscribe(callback), [form])
-      const snapshot = React.useSyncExternalStore(subscribe, () => form.getSnapshot())
+      const form = React.useMemo(() => resolveFormHandle(propForm, ctx), [propForm, ctx])
+      const subscribe = React.useCallback(
+        callback => (typeof form?.subscribe === 'function' ? form.subscribe(callback) : () => {}),
+        [form],
+      )
+      const getSnapshot = React.useCallback(() => {
+        if (typeof form?.getSnapshot === 'function') return form.getSnapshot()
+        if (form && 'state' in form && form.state) return form.state
+        return { status: 'unavailable', value: undefined, revision: undefined, writable: false }
+      }, [form])
+      const snapshot = React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
       const catalog = useCatalog(ctx)
 
       const [draft, setDraft] = React.useState(null)
@@ -1141,16 +1193,25 @@ window.__ModuleLoader__.load({
 
       const draftRef = React.useRef(draft)
       const baseDraftRef = React.useRef(baseDraft)
+      const pendingSyncRef = React.useRef(null)
       draftRef.current = draft
       baseDraftRef.current = baseDraft
 
       React.useEffect(() => {
         if (snapshot.status !== 'ready') return
         const serverDraft = toDraft(snapshot.value)
+        if (pendingSyncRef.current === 'conflict') {
+          pendingSyncRef.current = null
+          setBaseDraft(serverDraft)
+          setDraftRevision(snapshot.revision)
+          setConfirmWithoutCatalog(false)
+          return
+        }
         const currentDraft = draftRef.current
         const currentBase = baseDraftRef.current
         const isClean = currentDraft === null || currentBase === null || sameDraft(currentDraft, currentBase)
         if (isClean) {
+          pendingSyncRef.current = null
           setDraft(serverDraft)
           setBaseDraft(serverDraft)
           setDraftRevision(snapshot.revision)
@@ -1247,9 +1308,13 @@ window.__ModuleLoader__.load({
         const group = groupOf(catalog.groups, tier.provider)
         const model = modelOf(group, tier.model)
         const efforts = model?.reasoning?.efforts ?? []
-        const providerMissing = tier.provider !== '' && !group
-        const modelMissing = tier.model !== '' && !model
-        const effortMissing = tier.reasoningEffort !== '' && !efforts.some(effort => effort.id === tier.reasoningEffort)
+        const catalogReady = catalog.status === 'ready'
+        const providerUnlisted = tier.provider !== '' && !group
+        const modelUnlisted = tier.model !== '' && !model
+        const effortUnlisted = tier.reasoningEffort !== '' && !efforts.some(effort => effort.id === tier.reasoningEffort)
+        const providerMissing = catalogReady && providerUnlisted
+        const modelMissing = catalogReady && modelUnlisted
+        const effortMissing = catalogReady && effortUnlisted
         return h('div', { key: `pool-tier-${index}`, style: S.section },
           h('div', { style: S.row },
             h('strong', { style: { fontSize: '12px' } }, `#${index + 1}`),
@@ -1293,8 +1358,9 @@ window.__ModuleLoader__.load({
             h('option', { value: '' }, '—'),
             ...(catalog.groups ?? []).map(provider =>
               h('option', { key: provider.id, value: provider.id }, provider.name || provider.id)),
-            ...(providerMissing
-              ? [h('option', { key: `missing-${tier.provider}`, value: tier.provider }, t('field.provider.missing', { id: tier.provider }))]
+            ...(providerUnlisted
+              ? [h('option', { key: `missing-${tier.provider}`, value: tier.provider },
+                providerMissing ? t('field.provider.missing', { id: tier.provider }) : tier.provider)]
               : [])),
           h(Choice, {
             id: `mp-worker-pool-${index}-model`,
@@ -1306,8 +1372,9 @@ window.__ModuleLoader__.load({
           },
             h('option', { value: '' }, t('field.model.placeholder')),
             ...(group?.models ?? []).map(entry => h('option', { key: entry.id, value: entry.id }, `${entry.name || entry.id} (${entry.id})`)),
-            ...(modelMissing
-              ? [h('option', { key: `missing-${tier.model}`, value: tier.model }, t('field.model.missing', { id: tier.model }))]
+            ...(modelUnlisted
+              ? [h('option', { key: `missing-${tier.model}`, value: tier.model },
+                modelMissing ? t('field.model.missing', { id: tier.model }) : tier.model)]
               : [])),
           h(Choice, {
             id: `mp-worker-pool-${index}-reasoning`,
@@ -1321,8 +1388,9 @@ window.__ModuleLoader__.load({
               ? t('field.reasoning.defaultNamed', { name: effortLabel(model.reasoning, model.reasoning.defaultEffort) })
               : t('field.reasoning.default')),
             ...efforts.map(effort => h('option', { key: effort.id, value: effort.id }, effort.name || effort.id)),
-            ...(effortMissing
-              ? [h('option', { key: `missing-${tier.reasoningEffort}`, value: tier.reasoningEffort }, t('field.reasoning.missing', { id: tier.reasoningEffort }))]
+            ...(effortUnlisted
+              ? [h('option', { key: `missing-${tier.reasoningEffort}`, value: tier.reasoningEffort },
+                effortMissing ? t('field.reasoning.missing', { id: tier.reasoningEffort }) : tier.reasoningEffort)]
               : [])),
           h(NumberField, {
             id: `mp-worker-pool-${index}-weight`,
@@ -1367,16 +1435,30 @@ window.__ModuleLoader__.load({
         try {
           const targetRevision = draftRevision !== undefined ? draftRevision : snapshot.revision
           const accepted = await form.mutate(ops, targetRevision)
-          const next = form.getSnapshot()
-          const nextDraft = toDraft(next.value)
+          const next = typeof form.getSnapshot === 'function' ? form.getSnapshot() : form.state
           if (accepted) {
             setNotice({ kind: 'ok', text: t('notice.saved') })
+            if (next && (typeof form.getSnapshot === 'function' || next !== snapshot)) {
+              const nextDraft = toDraft(next.value)
+              pendingSyncRef.current = null
+              setDraft(nextDraft)
+              setBaseDraft(nextDraft)
+              setDraftRevision(next.revision)
+            } else {
+              pendingSyncRef.current = null
+              setBaseDraft(draft)
+            }
           } else {
-            setNotice({ kind: 'error', text: t('notice.conflict') })
+            setNotice({ kind: 'conflict', text: t('notice.conflict') })
+            if (next && (typeof form.getSnapshot === 'function' || next !== snapshot)) {
+              const nextBase = toDraft(next.value)
+              pendingSyncRef.current = null
+              setBaseDraft(nextBase)
+              setDraftRevision(next.revision)
+            } else {
+              pendingSyncRef.current = 'conflict'
+            }
           }
-          setDraft(nextDraft)
-          setBaseDraft(nextDraft)
-          setDraftRevision(next.revision)
         } catch (error) {
           setNotice({ kind: 'error', text: String(error && error.message ? error.message : error) })
         } finally {
@@ -1386,6 +1468,7 @@ window.__ModuleLoader__.load({
 
       const reset = () => {
         const fresh = toDraft(snapshot.value)
+        pendingSyncRef.current = null
         setNotice(null)
         setConfirmWithoutCatalog(false)
         setDraft(fresh)
@@ -1405,9 +1488,57 @@ window.__ModuleLoader__.load({
       const saveLabel = busy
         ? t('actions.saving')
         : (catalog.status === 'error' && confirmWithoutCatalog ? t('actions.saveAnyway') : t('actions.save'))
+      const statusText = externalChanged
+        ? t('status.externalChanged')
+        : dirty
+          ? t('status.dirty')
+          : t('status.synced')
+
+      const renderNotice = () => {
+        if (!notice) return null
+        if (notice.kind === 'conflict') {
+          return h('div', { style: S.conflictNotice, role: 'alert' },
+            h('span', { style: S.error }, notice.text),
+            h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: { ...S.buttonCompact, ...(!saveDisabled ? S.buttonPrimary : {}) },
+              disabled: saveDisabled,
+              onClick: save,
+            }, t('actions.applyAgain')))
+        }
+        return h('p', {
+          style: notice.kind === 'ok' ? S.ok : notice.kind === 'warn' ? S.warnNotice : S.error,
+          role: notice.kind === 'ok' ? 'status' : 'alert',
+          'aria-live': notice.kind === 'ok' ? 'polite' : undefined,
+        }, notice.text)
+      }
+
+      const showTopBar = dirty || notice?.kind === 'conflict'
 
       return h('div', { style: S.wrap, 'aria-busy': busy },
         h('p', { style: S.note }, t('form.intro')),
+        showTopBar
+          ? h('div', { style: S.stickyBar, 'data-mission-unsaved-bar': '', role: 'region', 'aria-label': t('status.dirty') },
+            h('div', { style: S.actions },
+              h('span', { style: S.note, role: 'status', 'aria-live': 'polite' }, statusText),
+              h('span', { style: { flex: '1 1 auto' } }),
+              h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: { ...S.button, ...(!saveDisabled ? S.buttonPrimary : {}) },
+                disabled: saveDisabled,
+                onClick: save,
+              }, saveLabel),
+              h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: S.button,
+                disabled: readonly || !dirty,
+                onClick: reset,
+              }, t('actions.reset'))),
+            renderNotice())
+          : null,
         h('div', { style: S.row },
           h('span', {
             style: catalog.status === 'error' ? S.error : S.note,
@@ -1430,7 +1561,9 @@ window.__ModuleLoader__.load({
           onProvider,
           onModel,
           onEffort,
-          note: role === 'worker' && poolActive ? t('pool.overridesWorker') : null,
+          note: role === 'worker' && poolActive
+            ? t('pool.overridesWorker')
+            : effectiveInheritedRouteText(role, draft, t),
           t,
         })),
         h('section', { style: S.section, key: 'validatorMode' },
@@ -1456,7 +1589,7 @@ window.__ModuleLoader__.load({
                 onProvider,
                 onModel,
                 onEffort,
-                note: null,
+                note: effectiveInheritedRouteText('scrutinyValidator', draft, t),
                 t,
               }),
               h(RoleSection, {
@@ -1467,7 +1600,7 @@ window.__ModuleLoader__.load({
                 onProvider,
                 onModel,
                 onEffort,
-                note: null,
+                note: effectiveInheritedRouteText('userTestingValidator', draft, t),
                 t,
               }))
             : null),
@@ -1602,19 +1735,8 @@ window.__ModuleLoader__.load({
             disabled: readonly || !dirty,
             onClick: reset,
           }, t('actions.reset')),
-          h('span', { style: S.note, role: 'status', 'aria-live': 'polite' },
-            externalChanged
-              ? t('status.externalChanged')
-              : dirty
-                ? t('status.dirty')
-                : t('status.synced'))),
-        notice
-          ? h('p', {
-            style: notice.kind === 'ok' ? S.ok : notice.kind === 'warn' ? S.warnNotice : S.error,
-            role: notice.kind === 'ok' ? 'status' : 'alert',
-            'aria-live': notice.kind === 'ok' ? 'polite' : undefined,
-          }, notice.text)
-          : null,
+          h('span', { style: S.note, role: 'status', 'aria-live': 'polite' }, statusText)),
+        !showTopBar ? renderNotice() : null,
         h('p', { style: S.note }, t('form.footer')))
     }
 
@@ -1723,9 +1845,29 @@ window.__ModuleLoader__.load({
 
     function openMissionBoard(ctx, sessionId) {
       const sidebarRight = ctx?.sidebarRight ?? ctx?.get?.('sidebarRight')
-      if (typeof sidebarRight?.openTab === 'function') {
-        sidebarRight.openTab(BOARD_TAB_KIND, { params: { sessionId } })
-        return true
+      if (!sidebarRight) return false
+      if (sidebarRight.mounted !== undefined) {
+        const mountedId = typeof sidebarRight.mounted?.getSnapshot === 'function'
+          ? sidebarRight.mounted.getSnapshot()
+          : sidebarRight.mounted
+        if (!mountedId || (sessionId && mountedId !== sessionId)) {
+          return false
+        }
+      }
+      try {
+        if (typeof sidebarRight.commandTarget === 'function' && typeof sidebarRight.openTabFromTarget === 'function') {
+          const target = sidebarRight.commandTarget(null)
+          if (target) {
+            sidebarRight.openTabFromTarget(BOARD_TAB_KIND, target)
+            return true
+          }
+        }
+        if (typeof sidebarRight.openTab === 'function') {
+          sidebarRight.openTab(BOARD_TAB_KIND)
+          return true
+        }
+      } catch {
+        return false
       }
       return false
     }
@@ -2149,7 +2291,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'configForms', 'remote', 'remote.session'],
+      inject: ['slots', 'configForms', 'remote', 'remote.session', 'sessions', 'sidebarRight', 'sidebarRightTabs', 'commandUi', 'locale'],
       apply(ctx) {
         const disposers = []
         disposers.push(injectStyles())
@@ -2178,7 +2320,7 @@ window.__ModuleLoader__.load({
           locale: NS,
         }, props => props?.view === 'summary'
           ? h(Summary, { ctx, t: props?.t })
-          : h(MissionForm, { ctx, t: props?.t })))
+          : h(MissionForm, { ctx, form: props?.form, t: props?.t })))
 
         // 2. Conversation input dock (`order: 15`).
         addSlot(ctx, disposers, 'conversation.input.dock', () => ctx.slots.register({
@@ -2207,6 +2349,12 @@ window.__ModuleLoader__.load({
               kind: BOARD_TAB_KIND,
               priority: 'extension',
               title: () => translateFor(ctx, 'board.title'),
+              guide: [{
+                id: 'board',
+                order: 28,
+                title: () => translateFor(ctx, 'board.guide.title'),
+                description: () => translateFor(ctx, 'board.guide.description'),
+              }],
             })
           } catch {
             return null
@@ -2250,41 +2398,7 @@ window.__ModuleLoader__.load({
           }),
         }, props => h(MissionHeaderAction, { ...props, ctx })))
 
-        // 4. `/mission` searchable command popup decoration with confirmation on `clear`.
-        withOptionalService(ctx, disposers, 'commandUi', commandUi => {
-          if (typeof commandUi?.decorate !== 'function') return null
-          try {
-            return commandUi.decorate({
-              name: 'mission',
-              available: session => {
-                const sessions = sessionsOf()
-                if (typeof sessions?.subagentAddress === 'function') {
-                  return sessions.subagentAddress(session.sessionId) === undefined
-                }
-                return true
-              },
-              ui: {
-                kind: 'popupSelect',
-                searchMode: 'substring',
-                searchLabels: () => ({
-                  placeholder: translateFor(ctx, 'cmd.searchPlaceholder'),
-                  empty: translateFor(ctx, 'cmd.empty'),
-                  noResults: translateFor(ctx, 'cmd.noResults'),
-                }),
-                options: async () => buildCommandOptions(ctx),
-                onSelect: async (option, session) => {
-                  if (option.id === 'board' && openMissionBoard(ctx, session.sessionId)) return
-                  const result = await executeMissionCommand(ctx, session.sessionId, `/mission ${option.id}`)
-                  if (!result.ok) throw new Error(result.message || `Failed to run /mission ${option.id}`)
-                },
-              },
-            })
-          } catch {
-            return null
-          }
-        })
-
-        // 5. Left-sidebar session row leading indicator badge.
+        // 4. Left-sidebar session row leading indicator badge.
         addSlot(ctx, disposers, 'sidebar.session.row.leading', () => ctx.slots.register({
           name: 'sidebar.session.row.leading',
           id: 'mission-indicator',
@@ -2336,6 +2450,7 @@ window.__ModuleLoader__.load({
         MissionBoardTabTitle,
         MissionHeaderAction,
         MissionSessionBadge,
+        openMissionBoard,
         buildCommandOptions,
         createLocalTranslator,
         translateFor,

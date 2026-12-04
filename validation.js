@@ -7,12 +7,18 @@
 // (attempt reservation → Scrutiny → User Testing handoff → settlement).
 import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { makeSubagentName, MAX_DISPATCH_PROMPT_CHARS } from './dispatch.js'
 import { MAX_REPORT_FILE_BYTES, assertReportPathContained } from './guard.js'
 import {
   DEFAULT_MILESTONE_ID,
+  assertionsFor,
   defaultValidationMilestoneId,
+  evaluateFinalAcceptance,
+  isMilestoneRecordUnlocked,
+  isMilestoneValidOnHead,
   milestoneOf,
+  recordCumulativeValidation,
   recordMilestoneValidation,
   requiredAssertionsFor,
   sortedMilestones,
@@ -59,7 +65,7 @@ export const VALIDATOR_OUTPUT_SCHEMA = Object.freeze({
     },
     knowledge_notes: { type: 'array', items: { type: 'string' } },
   },
-  required: ['verdict', 'summary'],
+  required: ['verdict', 'summary', 'blockers', 'notes', 'assertion_results', 'knowledge_notes'],
   additionalProperties: false,
 })
 
@@ -199,6 +205,11 @@ export function latestAssertionStatuses(plan) {
   const records = isPlainObject(plan?.milestoneValidations) ? plan.milestoneValidations : {}
   for (const record of Object.values(records)) {
     for (const result of Array.isArray(record?.assertionResults) ? record.assertionResults : []) {
+      map.set(result.id, result)
+    }
+  }
+  if (isPlainObject(plan?.cumulativeValidation)) {
+    for (const result of Array.isArray(plan.cumulativeValidation.assertionResults) ? plan.cumulativeValidation.assertionResults : []) {
       map.set(result.id, result)
     }
   }
@@ -342,6 +353,29 @@ export function parseValidatorVerdict(text, stopReason = 'completed') {
   return lastLineVerdict
 }
 
+function parseStructuredFromText(fullText) {
+  const trimmed = String(fullText ?? '').trim()
+  if (!trimmed) return null
+  const tryParse = raw => {
+    try {
+      return parseStructuredValidatorResult(JSON.parse(raw))
+    } catch {
+      return null
+    }
+  }
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    const direct = tryParse(trimmed)
+    if (direct) return direct
+  }
+  const fenceRe = /```(?:json\b)?\s*([\s\S]*?)```/gi
+  const matches = [...trimmed.matchAll(fenceRe)]
+  for (let i = matches.length - 1; i >= 0; i--) {
+    const parsed = tryParse(matches[i][1].trim())
+    if (parsed) return parsed
+  }
+  return null
+}
+
 export function extractValidatorOutcome(res) {
   const sum = summarize(res)
   if (sum.reason !== 'completed') {
@@ -356,7 +390,9 @@ export function extractValidatorOutcome(res) {
       knowledgeNotes: [],
     }
   }
-  const structured = parseStructuredValidatorResult(res?.structured)
+  const structured = res?.structured != null
+    ? parseStructuredValidatorResult(res.structured)
+    : parseStructuredFromText(sum.fullText)
   if (structured) {
     const parts = []
     if (structured.summary) parts.push(structured.summary)
@@ -455,6 +491,7 @@ export function createValidatorRunner(svc) {
     ensureTeamsEnabled,
     requireGuardForReadonly,
     trackReadonlyChild,
+    untrackReadonlyChild,
     armJobDeadline,
     finish,
     enqueueLeadWake,
@@ -478,6 +515,9 @@ export function createValidatorRunner(svc) {
     let roundsUsed
     let maxRounds
     let targetMilestoneId = null
+    let explicitMilestoneId = null
+    let requestedCumulative = false
+    let isCumulativeRound = false
     let live = null
     let kindPlan = null
     let attemptAtStart = null
@@ -497,6 +537,14 @@ export function createValidatorRunner(svc) {
       if (plan.phase === 'completed') throw new Error('Mission này đã đóng.')
       if (plan.paused) throw new Error('Mission đang tạm dừng (/mission pause).')
       if (plan.completing) throw new Error('Mission đang trong quá trình đóng (seal).')
+      const stoppingUnconfirmed = [...plan.jobs].filter(job => job.state === 'stopping-unconfirmed')
+      if (stoppingUnconfirmed.length > 0) {
+        const names = stoppingUnconfirmed.map(j => j.name).join(', ')
+        throw new Error(
+          `Không thể chạy Validator vì còn ${stoppingUnconfirmed.length} tác vụ ở trạng thái stopping-unconfirmed (${names}). `
+          + 'Hãy dùng `/mission rescue` để giải cứu/giải phóng tác vụ treo hoặc `/mission clear --force` để tách phiên (giữ nguyên worktree).',
+        )
+      }
       if (plan.validatingStarting || [...plan.jobs].some(job => job.role === 'validator')) {
         throw new Error('Validator đang được khởi tạo/chạy; không thể gọi đồng thời.')
       }
@@ -517,30 +565,36 @@ export function createValidatorRunner(svc) {
 
       const milestones = sortedMilestones(plan)
       if (milestones.length === 0) throw new Error('Mission chưa có milestone nào; hãy lập kế hoạch lại.')
-      if (milestoneId !== null && milestoneId !== undefined && milestoneId !== '') {
+      if (milestoneId !== null && milestoneId !== undefined && String(milestoneId).trim() !== '') {
         const requested = String(milestoneId).trim()
         if (!milestones.some(m => m.id === requested)) {
           throw new Error(`Milestone "${requested}" không tồn tại trong kế hoạch Mission.`)
         }
+        explicitMilestoneId = requested
         targetMilestoneId = requested
       } else {
         targetMilestoneId = defaultValidationMilestoneId(plan)
         if (!targetMilestoneId) {
-          throw new Error(
-            'Không còn milestone nào sẵn sàng kiểm định: mọi milestone đã validated hoặc milestone kế tiếp chưa hoàn tất task. '
-            + 'Hãy dispatch/hoàn tất task của milestone hiện tại, hoặc gọi mission_complete nếu tất cả đã validated.',
-          )
+          const allTasks = plan.tasks ?? []
+          const allTasksDone = allTasks.length > 0 && allTasks.every(task => task.status === 'completed')
+          const allMilestonesUnlocked = milestones.every(m => isMilestoneRecordUnlocked(plan.milestoneValidations?.[m.id]))
+          if (!allTasksDone || !allMilestonesUnlocked) {
+            throw new Error(
+              'Không còn milestone nào sẵn sàng kiểm định: mọi milestone đã validated hoặc milestone kế tiếp chưa hoàn tất task. '
+              + 'Hãy dispatch/hoàn tất task của milestone hiện tại, hoặc gọi mission_complete nếu tất cả đã validated.',
+            )
+          }
+          requestedCumulative = true
+          if (milestones.length === 1) targetMilestoneId = milestones[0].id
         }
       }
-      const targetRecord = plan.milestoneValidations?.[targetMilestoneId]
-      if (targetRecord?.status === 'validated') {
-        throw new Error(`Milestone ${targetMilestoneId} đã được cả hai validator xác nhận; không cần chạy lại.`)
-      }
-      const targetTasks = (plan.tasks ?? []).filter(task => (task.milestoneId ?? DEFAULT_MILESTONE_ID) === targetMilestoneId)
-      if (targetTasks.length === 0) throw new Error(`Milestone ${targetMilestoneId} không có task nào để kiểm định.`)
-      const incomplete = targetTasks.filter(task => task.status !== 'completed')
-      if (incomplete.length > 0) {
-        throw new Error(`Chưa thể kiểm định milestone ${targetMilestoneId}: còn ${incomplete.length} task chưa hoàn tất (${incomplete.map(t => `${t.id}:${t.status}`).join(', ')}).`)
+      if (targetMilestoneId) {
+        const targetTasks = (plan.tasks ?? []).filter(task => (task.milestoneId ?? DEFAULT_MILESTONE_ID) === targetMilestoneId)
+        if (targetTasks.length === 0) throw new Error(`Milestone ${targetMilestoneId} không có task nào để kiểm định.`)
+        const incomplete = targetTasks.filter(task => task.status !== 'completed')
+        if (incomplete.length > 0) {
+          throw new Error(`Chưa thể kiểm định milestone ${targetMilestoneId}: còn ${incomplete.length} task chưa hoàn tất (${incomplete.map(t => `${t.id}:${t.status}`).join(', ')}).`)
+        }
       }
       plan.validatingStarting = true
       startGen = plan.generation
@@ -676,6 +730,54 @@ export function createValidatorRunner(svc) {
         }
         : null
 
+      const milestonesAtRun = sortedMilestones(plan)
+      const allMissionTasksCompleted = (plan.tasks ?? []).length > 0
+        && (plan.tasks ?? []).every(task => task.status === 'completed')
+      const otherMilestonesUnlocked = milestonesAtRun.every(m =>
+        m.id === targetMilestoneId || isMilestoneRecordUnlocked(plan.milestoneValidations?.[m.id]))
+      const anyOtherMilestoneStale = milestonesAtRun.some(m =>
+        m.id !== targetMilestoneId
+        && !isMilestoneValidOnHead(plan, m.id, {
+          headSha: validationTarget.headSha ?? null,
+          planHash: plan.planHash ?? null,
+        }))
+      isCumulativeRound = requestedCumulative
+        || (allMissionTasksCompleted
+          && otherMilestonesUnlocked
+          && (!explicitMilestoneId
+            || explicitMilestoneId === milestonesAtRun.at(-1)?.id
+            || !isMilestoneRecordUnlocked(plan.milestoneValidations?.[targetMilestoneId]))
+          && anyOtherMilestoneStale)
+
+      if (!allowUnmerged && !plan.lastValidationDiagnostic) {
+        if (isCumulativeRound) {
+          const alreadyValid = plan.validatedCycle === cycleAtStart
+            && evaluateFinalAcceptance(plan, {
+              headSha: validationTarget.headSha ?? null,
+              planHash: plan.planHash ?? null,
+            }).ok
+          if (alreadyValid) {
+            throw new Error(
+              `Mission đã được cả hai validator xác nhận trên HEAD hiện tại (${String(validationTarget.headSha ?? 'workspace').slice(0, 12)}); `
+              + 'không cần chạy lại — hãy gọi mission_complete.',
+            )
+          }
+        } else if (targetMilestoneId) {
+          const finalSingleStep = allMissionTasksCompleted && otherMilestonesUnlocked
+          const alreadyValid = (!finalSingleStep || plan.validatedCycle === cycleAtStart)
+            && isMilestoneValidOnHead(plan, targetMilestoneId, {
+              headSha: validationTarget.headSha ?? null,
+              planHash: plan.planHash ?? null,
+            })
+          if (alreadyValid) {
+            throw new Error(
+              `Milestone ${targetMilestoneId} đã được cả hai validator xác nhận trên HEAD hiện tại (${String(validationTarget.headSha ?? 'workspace').slice(0, 12)}); `
+              + 'không cần chạy lại.',
+            )
+          }
+        }
+      }
+
       // P0-5: reserve exactly ONE attempt per `mission_validate` round. Both
       // Scrutiny and User Testing run inside that attempt, so maxValidationRounds
       // still means N full dual rounds before escalation.
@@ -721,8 +823,9 @@ export function createValidatorRunner(svc) {
         try { artifactsFor(sessionId)?.mirrorReport({ kind: 'candidate', runId, sourcePath: snapshotPath }) } catch { /* best-effort */ }
       }
 
-      const milestone = milestoneOf(plan, targetMilestoneId)
-      const contractAssertions = requiredAssertionsFor(plan, { milestoneId: targetMilestoneId })
+      const assertionScopeMilestoneId = isCumulativeRound ? null : targetMilestoneId
+      const milestone = targetMilestoneId ? milestoneOf(plan, targetMilestoneId) : null
+      const contractAssertions = requiredAssertionsFor(plan, { milestoneId: assertionScopeMilestoneId })
       const basePrompt = buildValidatorPrompt(
         plan,
         {
@@ -742,10 +845,13 @@ export function createValidatorRunner(svc) {
       const buildKindPrompt = kind => {
         const assertions = contractAssertions.filter(assertion =>
           assertion.verifier === kind || assertion.verifier === 'both')
+        const assertionScopeLabel = isCumulativeRound
+          ? `cumulative final validation across ${milestonesAtRun.map(m => m.id).join(', ')}`
+          : `milestone ${targetMilestoneId} — ${milestone?.title ?? ''}`
         const assertionBlock = assertions.length > 0
           ? [
             '',
-            `ASSERTION EVIDENCE REQUIRED FOR ${kind.toUpperCase()} (milestone ${targetMilestoneId} — ${milestone?.title ?? ''}):`,
+            `ASSERTION EVIDENCE REQUIRED FOR ${kind.toUpperCase()} (${assertionScopeLabel}):`,
             ...assertions.map(assertion =>
               `- \`${assertion.id}\`${assertion.required !== false ? ' [required]' : ''}: ${assertion.description}`
               + `${assertion.verifyHint ? `\n  verify hint: ${assertion.verifyHint}` : ''}`),
@@ -820,17 +926,34 @@ export function createValidatorRunner(svc) {
         }
         if (kind === 'user_testing') plan.userTestingValidation = side
         else plan.scrutinyValidation = side
-        recordMilestoneValidation(plan, targetMilestoneId, {
+        const commonRecordArgs = {
           kind,
           verdict: outcome.verdict ?? null,
-          assertionResults: outcome.assertionResults ?? [],
           at: now(),
           headSha: validationTarget.headSha ?? null,
           planHash: plan.planHash ?? null,
           summary: outcome.summaryText ?? '',
           skipped: Boolean(outcome.skipped),
           error: outcome.error ?? null,
-        })
+        }
+        if (targetMilestoneId) {
+          const targetAssertionIds = isCumulativeRound
+            ? new Set(assertionsFor(plan, { milestoneId: targetMilestoneId }).map(item => item.id))
+            : null
+          const milestoneAssertions = targetAssertionIds
+            ? (outcome.assertionResults ?? []).filter(item => targetAssertionIds.has(item.id))
+            : (outcome.assertionResults ?? [])
+          recordMilestoneValidation(plan, targetMilestoneId, {
+            ...commonRecordArgs,
+            assertionResults: milestoneAssertions,
+          })
+        }
+        if (isCumulativeRound) {
+          recordCumulativeValidation(plan, {
+            ...commonRecordArgs,
+            assertionResults: outcome.assertionResults ?? [],
+          })
+        }
         appendValidationHistory(plan, makeValidationHistoryEntry({
           kind,
           verdict: outcome.verdict ?? null,
@@ -867,9 +990,12 @@ export function createValidatorRunner(svc) {
             plan.roundsUsed = (plan.roundsUsed ?? 0) + 1
             plan.validationAttempts = plan.roundsUsed
           }
-          const record = plan.milestoneValidations?.[targetMilestoneId]
-          const milestoneValidated = record?.status === 'validated'
-          const allPassed = isPassingValidatorVerdict(combined.verdict) && milestoneValidated
+          const record = targetMilestoneId ? plan.milestoneValidations?.[targetMilestoneId] : null
+          const milestoneValidated = targetMilestoneId
+            ? record?.status === 'validated'
+            : milestonesAtRun.every(m => isMilestoneRecordUnlocked(plan.milestoneValidations?.[m.id]))
+          const cumulativeValidated = isCumulativeRound ? plan.cumulativeValidation?.status === 'validated' : true
+          const allPassed = isPassingValidatorVerdict(combined.verdict) && milestoneValidated && cumulativeValidated
           const diagnostic = Boolean(allowUnmerged)
           if (allPassed && !diagnostic && plan.validationCycle === cycleAtStart) {
             plan.validatedCycle = cycleAtStart
@@ -992,6 +1118,10 @@ export function createValidatorRunner(svc) {
         const userTestingIsolated = kind === 'user_testing' && validationTarget.source === 'integration'
         const prompt = buildKindPrompt(kind)
         const name = makeSubagentName('validator', kind === 'user_testing' ? 'user-testing' : 'audit')
+        // Reserve the child id BEFORE dispatch: DSH wakes a local subagent loop
+        // before startActivation resolves, so a late trackReadonlyChild misses
+        // guard checks performed during startup (C4).
+        const reservedChildId = randomUUID()
         const job = {
           runId: `${runId}-${kind}`,
           name,
@@ -1009,7 +1139,7 @@ export function createValidatorRunner(svc) {
           leaseKey: null,
           lockAcquired: false,
           state: 'running',
-          childId: null,
+          childId: reservedChildId,
           sessionId,
           startedAt: now(),
           deadlineMs: live.validatorTimeoutMs,
@@ -1028,6 +1158,8 @@ export function createValidatorRunner(svc) {
         persist(agent, plan)
 
         const startSignal = AbortSignal.any([signal, job.ctrl.signal].filter(Boolean))
+        // Guard must be live before the child loop can run any tool.
+        trackReadonlyChild(job)
         job.start = Promise.resolve().then(() => {
           startSignal.throwIfAborted()
           if (!usable(agent, plan, startSignal) || plan.generation !== startGen) {
@@ -1043,9 +1175,13 @@ export function createValidatorRunner(svc) {
             cwd: kindCwd,
             delivery: 'caller',
             outputSchema: VALIDATOR_OUTPUT_SCHEMA,
+            childId: reservedChildId,
             autoEnableTeams: live.autoEnableTeams,
             signal: startSignal,
           })
+        }).catch(error => {
+          untrackReadonlyChild(job.runId)
+          throw error
         })
 
         const activation = await job.start
@@ -1053,8 +1189,11 @@ export function createValidatorRunner(svc) {
           throw new Error('Dịch vụ subagent trả về Validator activation không hợp lệ.')
         }
         job.activation = activation
-        job.childId = activation.childId ?? null
+        job.childId = activation.childId ?? reservedChildId
         job.name = activation.name || name
+        // Refresh the guard entry with the provider-assigned child id, if any.
+        untrackReadonlyChild(job.runId)
+        trackReadonlyChild(job)
 
         if (!usable(agent, plan, startSignal) || job.stopping || plan.generation !== startGen) {
           const stopRes = await svc.stopJob(job, 'gate-closed', live.disposeGraceMs)
@@ -1065,7 +1204,6 @@ export function createValidatorRunner(svc) {
           throw new Error('Mission đã tạm dừng/đóng trong lúc khởi tạo Validator.')
         }
 
-        trackReadonlyChild(job)
         armJobDeadline(agent, plan, job, live.validatorTimeoutMs, live.disposeGraceMs)
         job.onTimeout = () => {
           if (roundState.finalized || roundState.results[kind]?.verdict) return
@@ -1127,7 +1265,7 @@ export function createValidatorRunner(svc) {
               const verifier = kind === 'user_testing' ? 'user_testing' : 'scrutiny'
               const evaluation = validateAssertionResults({
                 plan,
-                milestoneId: targetMilestoneId,
+                milestoneId: assertionScopeMilestoneId,
                 verifier,
                 results: outcome.assertionResults ?? [],
               })
@@ -1174,6 +1312,11 @@ export function createValidatorRunner(svc) {
       }
 
       const firstJob = await startKind(kindPlan.kinds[0])
+      const targetLabel = isCumulativeRound
+        ? (targetMilestoneId
+          ? `milestone ${targetMilestoneId} (kiểm định tích lũy ${milestonesAtRun.map(m => m.id).join(', ')})`
+          : `kiểm định tích lũy toàn bộ Mission (${milestonesAtRun.map(m => m.id).join(', ')})`)
+        : `milestone ${targetMilestoneId}`
       return {
         validator_name: firstJob?.name ?? 'validator',
         model: kindPlan.kinds.map(kind => formatRoute(kindPlan.routes[kind])).join(' + '),
@@ -1181,9 +1324,9 @@ export function createValidatorRunner(svc) {
         ...(snapshotPath ? { snapshot_path: snapshotPath } : {}),
         validation_round: nextRound,
         max_validation_rounds: maxRounds,
-        milestone_id: targetMilestoneId,
+        ...(targetMilestoneId ? { milestone_id: targetMilestoneId } : {}),
         validator_kinds: kindPlan.kinds,
-        message: `Đã khởi chạy ${kindPlan.kinds.map(kind => kind === 'user_testing' ? 'User Testing' : 'Scrutiny').join(' + ')} Validator (vòng ${nextRound}/${maxRounds}) cho milestone ${targetMilestoneId}`
+        message: `Đã khởi chạy ${kindPlan.kinds.map(kind => kind === 'user_testing' ? 'User Testing' : 'Scrutiny').join(' + ')} Validator (vòng ${nextRound}/${maxRounds}) cho ${targetLabel}`
           + `${snapshotPath ? ` (bản chụp snapshot bất biến: ${snapshotPath})` : ''}`
           + ` trên ${validationTarget.source === 'integration' ? `integration worktree ${validatorCwd}` : 'workspace của Lead'}. `
           + 'Hãy kết thúc lượt hiện tại và KHÔNG chỉnh sửa tệp báo cáo trong lúc chờ; biên bản kiểm định sẽ tự động gửi về đánh thức phiên Lead khi hoàn tất.',
