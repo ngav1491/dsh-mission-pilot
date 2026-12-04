@@ -9,6 +9,11 @@ window.__ModuleLoader__.load({
     const NS = 'missionPilot'
     const BOARD_TAB_ID = '@local/dsh-mission-pilot/board'
     const BOARD_TAB_KIND = 'missionBoard'
+    const ARTIFACT_TAB_ID = '@local/dsh-mission-pilot/artifact'
+    const ARTIFACT_TAB_KIND = 'missionArtifact'
+    const ARTIFACT_PROTOCOL = 'mission-pilot'
+    const ARTIFACT_ROUTE = '/api/mission-pilot/artifact'
+    const ARTIFACT_KINDS = ['plan', 'contract', 'tasks', 'knowledge', 'report']
     const STYLE_ATTR = 'data-mission-pilot-styles'
 
     const ROLES = ['lead', 'worker', 'validator']
@@ -174,6 +179,17 @@ window.__ModuleLoader__.load({
       'board.noMilestones': 'No milestones recorded yet.',
       'board.milestoneTasks': '{done}/{total} tasks',
       'board.assertionsHeading': 'Validation contract ({count})',
+      'board.artifactsHeading': 'Artifacts',
+      'board.artifactPlan': 'Plan',
+      'board.artifactContract': 'Validation contract',
+      'board.artifactTasks': 'Tasks JSON',
+      'board.artifactKnowledge': 'Knowledge notes',
+      'artifact.tabTitle': 'Mission artifact',
+      'artifact.loading': 'Loading artifact…',
+      'artifact.failed': 'Unable to load artifact: {message}',
+      'artifact.unavailable': 'Artifact is unavailable for this session.',
+      'artifact.empty': 'Artifact is empty.',
+      'artifact.errorInvalid': 'Invalid mission artifact address',
       'board.noAssertions': 'No contract assertions declared (Validator confirms task criteria).',
       'board.assertionRequired': 'required',
       'board.assertionEvidence': 'Evidence',
@@ -372,6 +388,17 @@ window.__ModuleLoader__.load({
       'board.noMilestones': 'Chưa ghi nhận milestone nào.',
       'board.milestoneTasks': '{done}/{total} task',
       'board.assertionsHeading': 'Validation contract ({count})',
+      'board.artifactsHeading': 'Artifact',
+      'board.artifactPlan': 'Kế hoạch',
+      'board.artifactContract': 'Hợp đồng kiểm định',
+      'board.artifactTasks': 'Tasks JSON',
+      'board.artifactKnowledge': 'Ghi chú tri thức',
+      'artifact.tabTitle': 'Artifact Mission',
+      'artifact.loading': 'Đang tải artifact…',
+      'artifact.failed': 'Không tải được artifact: {message}',
+      'artifact.unavailable': 'Artifact không khả dụng cho phiên này.',
+      'artifact.empty': 'Artifact đang trống.',
+      'artifact.errorInvalid': 'Địa chỉ artifact không hợp lệ',
       'board.noAssertions': 'Mission không khai báo assertion; Validator xác nhận tiêu chí task.',
       'board.assertionRequired': 'bắt buộc',
       'board.assertionEvidence': 'Bằng chứng',
@@ -1843,6 +1870,52 @@ window.__ModuleLoader__.load({
       }
     }
 
+    function missionArtifactAddress(sessionId, kind, name = '') {
+      if (!sessionId || !ARTIFACT_KINDS.includes(kind)) return null
+      const tail = kind === 'report'
+        ? `/${encodeURIComponent(name)}`
+        : ''
+      return `dsh-resource://${ARTIFACT_PROTOCOL}/${encodeURIComponent(sessionId)}/${kind}${tail}`
+    }
+
+    function parseMissionArtifactAddress(address) {
+      const prefix = `dsh-resource://${ARTIFACT_PROTOCOL}/`
+      if (typeof address !== 'string' || !address.startsWith(prefix)) return null
+      const parts = address.slice(prefix.length).split('/')
+      if (parts.length < 2 || parts.length > 3 || parts.some(part => !part)) return null
+      const [rawSession, kind, rawName] = parts
+      if (!ARTIFACT_KINDS.includes(kind)) return null
+      if (kind === 'report' && !/^(?:candidate|validator)-[A-Za-z0-9_-]{1,64}\.md$/.test(rawName ?? '')) return null
+      if (kind !== 'report' && rawName !== undefined) return null
+      try {
+        return { sessionId: decodeURIComponent(rawSession), kind, name: rawName ? decodeURIComponent(rawName) : null }
+      } catch {
+        return null
+      }
+    }
+
+    function openMissionArtifact(ctx, sessionId, kind, name, tabInfo) {
+      const address = missionArtifactAddress(sessionId, kind, name)
+      if (!address) return false
+      try {
+        const actions = typeof tabInfo?.tab?.actions?.openResource === 'function'
+          ? tabInfo.tab.actions
+          : null
+        if (actions) {
+          actions.openResource(address, { preferNewPane: true })
+          return true
+        }
+        const sidebarRight = ctx?.sidebarRight ?? ctx?.get?.('sidebarRight')
+        if (typeof sidebarRight?.openResource === 'function') {
+          sidebarRight.openResource(address, { preferNewPane: true })
+          return true
+        }
+      } catch {
+        return false
+      }
+      return false
+    }
+
     function openMissionBoard(ctx, sessionId) {
       const sidebarRight = ctx?.sidebarRight ?? ctx?.get?.('sidebarRight')
       if (!sidebarRight) return false
@@ -1958,8 +2031,46 @@ window.__ModuleLoader__.load({
           }, t('dock.board'))))
     }
 
-    function MissionBoardTab({ ctx, sessionId, useProjection, missionFace, sessions, onRunCommand, t: propT }) {
+    function MissionArtifactTab({ ctx, sessionId, useResource, useTabInfo, t: propT }) {
       const t = useMissionT(ctx, propT)
+      const info = typeof useTabInfo === 'function' ? useTabInfo() : null
+      const address = info?.tab?.navigation?.address ?? ''
+      const parsed = parseMissionArtifactAddress(address)
+      // Call the hook unconditionally: navigating between a valid and invalid
+      // address must not change React's hook order.
+      const resource = typeof useResource === 'function' ? useResource(address || '') : null
+      const foreign = Boolean(parsed && sessionId && parsed.sessionId !== sessionId)
+      return h('div', { style: S.boardWrap, 'data-mission-artifact': foreign ? 'foreign' : (parsed?.kind ?? 'invalid') },
+        h('p', { style: S.title }, t('artifact.tabTitle')),
+        parsed
+          ? h('p', { style: S.note }, `${parsed.kind}${parsed.name ? ` · ${parsed.name}` : ''}`)
+          : h('p', { style: S.error, role: 'alert' }, t('artifact.errorInvalid')),
+        foreign
+          ? h('p', { style: S.error, role: 'alert' }, t('artifact.unavailable'))
+          : !resource ? h('p', { style: S.error, role: 'alert' }, t('artifact.unavailable'))
+            : resource.status === 'loading'
+              ? h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('artifact.loading'))
+              : resource.status === 'none'
+                ? h('p', { style: S.error, role: 'alert' }, t('artifact.unavailable'))
+                : resource.status === 'failed'
+                  ? h('p', { style: S.error, role: 'alert' }, t('artifact.failed', { message: resource.failure?.error?.message || '' }))
+                  : !resource.value?.text
+                    ? h('p', { style: S.note }, t('artifact.empty'))
+                    : h('pre', {
+                      role: 'region',
+                      'aria-live': 'polite',
+                      style: { margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: '12px', fontFamily: 'monospace' },
+                    }, String(resource.value.text)))
+    }
+
+    function MissionArtifactTabTitle({ ctx, t: propT }) {
+      const t = useMissionT(ctx, propT)
+      return t('artifact.tabTitle')
+    }
+
+    function MissionBoardTab({ ctx, sessionId, onOpenArtifact, useProjection, useTabInfo, missionFace, sessions, onRunCommand, t: propT }) {
+      const t = useMissionT(ctx, propT)
+      const tabInfo = typeof useTabInfo === 'function' ? useTabInfo() : null
       const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
       const [pending, setPending] = React.useState(false)
       const [actionError, setActionError] = React.useState(null)
@@ -2041,6 +2152,24 @@ window.__ModuleLoader__.load({
                   ? h('p', { style: S.note }, `${t('board.assertionEvidence')}: ${assertion.evidence}`)
                   : null))))
           : null,
+        h('section', { style: S.section },
+          h('p', { style: S.title }, t('board.artifactsHeading')),
+          h('div', { style: S.row },
+            ...[
+              ['plan', t('board.artifactPlan')],
+              ['contract', t('board.artifactContract')],
+              ['tasks', t('board.artifactTasks')],
+              ['knowledge', t('board.artifactKnowledge')],
+            ].map(([kind, label]) => h('button', {
+              key: kind,
+              type: 'button',
+              className: 'mp-control',
+              style: S.buttonCompact,
+              disabled: !sessionId || typeof onOpenArtifact !== 'function',
+              title: label,
+              'aria-label': label,
+              onClick: () => { onOpenArtifact?.(kind, undefined, tabInfo) },
+            }, label)))),
         mission.stoppingUnconfirmed
           ? h('p', { style: S.warnNotice, role: 'alert' }, t('board.stoppingWarning'))
           : null,
@@ -2291,7 +2420,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'configForms', 'remote', 'remote.session', 'sessions', 'sidebarRight', 'sidebarRightTabs', 'commandUi', 'locale'],
+      inject: ['slots', 'configForms', 'remote', 'remote.session', 'sessions', 'sidebarRight', 'sidebarRightTabs', 'commandUi', 'locale', 'resources'],
       apply(ctx) {
         const disposers = []
         disposers.push(injectStyles())
@@ -2361,6 +2490,79 @@ window.__ModuleLoader__.load({
           }
         })
 
+        // 3b. Read-only mission artifact resources + deep-link tab type.
+        withOptionalService(ctx, disposers, 'resources', resources => {
+          if (typeof resources?.register !== 'function') return null
+          try {
+            return resources.register({
+              protocol: ARTIFACT_PROTOCOL,
+              async *open(address, { signal } = {}) {
+                const parsed = parseMissionArtifactAddress(address)
+                if (!parsed) {
+                  yield { ok: false, error: { message: translateFor(ctx, 'artifact.errorInvalid') } }
+                  return
+                }
+                try {
+                  const response = await fetch(ARTIFACT_ROUTE, {
+                    method: 'POST',
+                    signal,
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify(parsed),
+                  })
+                  const result = await response.json()
+                  if (!response.ok || !result?.ok) {
+                    yield { ok: false, error: { message: result?.error?.message || String(response.status) } }
+                    return
+                  }
+                  yield { ok: true, value: { ...result.value, address, kind: parsed.kind, sessionId: parsed.sessionId } }
+                } catch (error) {
+                  yield { ok: false, error: { message: error?.message || String(error) } }
+                }
+              },
+            })
+          } catch {
+            return null
+          }
+        })
+
+        withOptionalService(ctx, disposers, 'sidebarRightTabs', sidebarRightTabs => {
+          if (typeof sidebarRightTabs?.register !== 'function') return null
+          try {
+            return sidebarRightTabs.register({
+              id: ARTIFACT_TAB_ID,
+              kind: ARTIFACT_TAB_KIND,
+              priority: 'extension',
+              multiple: true,
+              patterns: [`dsh-resource://${ARTIFACT_PROTOCOL}/**`],
+              canOpen: address => {
+                const parsed = parseMissionArtifactAddress(address)
+                if (!parsed) return false
+                const current = ctx?.uiSession?.adapter?.current?.getSnapshot?.()?.key
+                  ?? ctx?.get?.('uiSession')?.adapter?.current?.getSnapshot?.()?.key
+                return current === undefined || current === parsed.sessionId
+              },
+              title: address => {
+                const parsed = parseMissionArtifactAddress(address)
+                return `${translateFor(ctx, 'artifact.tabTitle')}${parsed ? ` · ${parsed.kind}` : ''}`
+              },
+            })
+          } catch {
+            return null
+          }
+        })
+
+        addSlot(ctx, disposers, 'sidebar.right.pane.tab', () => ctx.slots.register({
+          name: 'sidebar.right.pane.tab',
+          key: ARTIFACT_TAB_ID,
+          locale: NS,
+        }, props => h(MissionArtifactTab, { ...props, ctx })))
+
+        addSlot(ctx, disposers, 'sidebar.right.pane.tab.title', () => ctx.slots.register({
+          name: 'sidebar.right.pane.tab.title',
+          key: ARTIFACT_TAB_ID,
+          locale: NS,
+        }, props => h(MissionArtifactTabTitle, { ...props, ctx })))
+
         addSlot(ctx, disposers, 'sidebar.right.pane.tab', () => ctx.slots.register({
           name: 'sidebar.right.pane.tab',
           key: BOARD_TAB_ID,
@@ -2369,6 +2571,7 @@ window.__ModuleLoader__.load({
             missionFace: missionFaceOf(sessionId),
             sessions: sessionsOf(),
             onRunCommand: line => executeMissionCommand(ctx, sessionId, line),
+            onOpenArtifact: (kind, name, tabInfo) => openMissionArtifact(ctx, sessionId, kind, name, tabInfo),
           }),
         }, props => h(MissionBoardTab, { ...props, ctx })))
 
@@ -2428,6 +2631,14 @@ window.__ModuleLoader__.load({
         NS,
         BOARD_TAB_ID,
         BOARD_TAB_KIND,
+        ARTIFACT_TAB_ID,
+        ARTIFACT_TAB_KIND,
+        ARTIFACT_PROTOCOL,
+        missionArtifactAddress,
+        parseMissionArtifactAddress,
+        openMissionArtifact,
+        MissionArtifactTab,
+        MissionArtifactTabTitle,
         DEFAULTS,
         ROLES,
         S,

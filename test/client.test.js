@@ -1150,6 +1150,7 @@ test('WebUI slots, MissionDock, MissionBoardTab, commandUi.decorate, session bad
     'sidebarRightTabs',
     'commandUi',
     'locale',
+    'resources',
   ])
 
   const missionProjection = createObservable({
@@ -1248,15 +1249,18 @@ test('WebUI slots, MissionDock, MissionBoardTab, commandUi.decorate, session bad
     assert.ok(registeredSlots.has(name), `slot ${name} must be registered`)
   }
   assert.equal(registeredSlots.get('conversation.input.dock').entry.order, 15)
-  assert.equal(registeredTabs.length, 1)
-  assert.equal(registeredTabs.length, 1)
-  assert.equal(registeredTabs[0].kind, 'missionBoard')
-  assert.equal(registeredTabs[0].priority, 'extension')
-  assert.ok(Array.isArray(registeredTabs[0].guide) && registeredTabs[0].guide.length === 1)
-  assert.equal(registeredTabs[0].guide[0].id, 'board')
-  assert.equal(registeredTabs[0].guide[0].order, 28)
-  assert.equal(registeredTabs[0].guide[0].title(), 'Mission Board')
-  assert.ok(registeredTabs[0].guide[0].description().length > 0)
+  assert.equal(registeredTabs.length, 2)
+  const boardTab = registeredTabs.find(def => def.kind === 'missionBoard')
+  assert.ok(boardTab)
+  assert.equal(boardTab.priority, 'extension')
+  assert.ok(Array.isArray(boardTab.guide) && boardTab.guide.length === 1)
+  assert.equal(boardTab.guide[0].id, 'board')
+  assert.equal(boardTab.guide[0].order, 28)
+  assert.equal(boardTab.guide[0].title(), 'Mission Board')
+  assert.ok(boardTab.guide[0].description().length > 0)
+  const artifactTab = registeredTabs.find(def => def.kind === 'missionArtifact')
+  assert.ok(artifactTab)
+  assert.equal(artifactTab.canOpen('dsh-resource://mission-pilot/sess-1/plan'), true)
 
   // Render MissionDock via slot registration and trigger Pause & Board.
   const dockSlot = registeredSlots.get('conversation.input.dock')
@@ -1303,6 +1307,19 @@ test('WebUI slots, MissionDock, MissionBoardTab, commandUi.decorate, session bad
   assert.ok(boardText.includes('integrated'))
   assert.ok(boardText.includes('commit abcdef12'))
   assert.ok(boardText.includes('deepseek-v4.1-flash'))
+
+  // Click-through: the board's artifact button must call the injected handler
+  // with (kind, name, tabInfo), not (sessionId, kind) — the P0 caught by UX review.
+  const openedArtifacts = []
+  const originalOpenResource = ctx.sidebarRight?.openResource
+  if (ctx.sidebarRight) ctx.sidebarRight.openResource = (address, options) => openedArtifacts.push({ address, options })
+  const artifactButton = findAll(boardView.tree, n => n.type === 'button' && n.props?.title === 'Plan')[0]
+  assert.ok(artifactButton)
+  artifactButton.props.onClick()
+  assert.equal(openedArtifacts.length, 1)
+  assert.equal(openedArtifacts[0].address, 'dsh-resource://mission-pilot/sess-1/plan')
+  assert.equal(openedArtifacts[0].options.preferNewPane, true)
+  if (ctx.sidebarRight && originalOpenResource) ctx.sidebarRight.openResource = originalOpenResource
   boardView.unmount()
 
   const titleSlot = registeredSlots.get('sidebar.right.pane.tab.title')
@@ -1337,7 +1354,7 @@ test('WebUI slots, MissionDock, MissionBoardTab, commandUi.decorate, session bad
   assert.equal(decoratedCommand, null)
   assert.equal(injectedStyle, null)
   assert.ok(ctx.disposed.includes('locale:missionPilot'))
-  assert.equal(slotDisposed.length, 6)
+  assert.equal(slotDisposed.length, 8)
 })
 
 test('apply(ctx) degrades gracefully when optional services are absent', () => {
@@ -1568,8 +1585,17 @@ test('(d) missionBoard tab definition registers localized guide entry (id board,
   ctx.sidebarRightTabs = { register: def => { registeredTabs.push(def); return () => {} } }
 
   const dispose = mod.apply(ctx)
-  assert.equal(registeredTabs.length, 1)
-  const [guideEntry] = registeredTabs[0].guide
+  assert.equal(registeredTabs.length, 2)
+  const boardDefinition = registeredTabs.find(def => def.kind === 'missionBoard')
+  const artifactDefinition = registeredTabs.find(def => def.kind === 'missionArtifact')
+  assert.ok(boardDefinition)
+  assert.ok(artifactDefinition)
+  assert.equal(artifactDefinition.multiple, true)
+  assert.equal(artifactDefinition.patterns.length, 1)
+  assert.equal(artifactDefinition.patterns[0], 'dsh-resource://mission-pilot/**')
+  assert.equal(artifactDefinition.canOpen('dsh-resource://mission-pilot/s1/plan'), true)
+  assert.equal(artifactDefinition.canOpen('dsh-resource://mission-pilot/s1/bad'), false)
+  const [guideEntry] = boardDefinition.guide
   assert.equal(guideEntry.id, 'board')
   assert.equal(guideEntry.order, 28)
   assert.equal(guideEntry.title(), 'Bảng Mission')
@@ -1646,4 +1672,28 @@ test('(e) MissionForm uses props.form when supplied (ConfigForm and DSH ConfigPa
   assert.equal(findAll(slotView.tree, n => n.props?.id === 'mp-max-workers')[0].props.value, '7')
   slotView.unmount()
   dispose()
+})
+
+test('mission artifact address parser and openResource helper (deep-link)', () => {
+  const { React } = createReactHarness()
+  const { mod } = loadClient(React)
+  const internals = mod.__internals
+  const address = internals.missionArtifactAddress('sess-1', 'plan')
+  assert.equal(address, 'dsh-resource://mission-pilot/sess-1/plan')
+  const parsed = internals.parseMissionArtifactAddress(address)
+  assert.equal(parsed.sessionId, 'sess-1')
+  assert.equal(parsed.kind, 'plan')
+  assert.equal(parsed.name, null)
+  assert.equal(internals.parseMissionArtifactAddress('dsh-resource://mission-pilot/sess-1/bad'), null)
+  assert.equal(internals.parseMissionArtifactAddress('dsh-resource://mission-pilot/sess-1/report/../../etc/passwd'), null)
+  assert.equal(internals.parseMissionArtifactAddress('dsh-resource://other/sess-1/plan'), null)
+  const report = internals.missionArtifactAddress('sess-1', 'report', 'candidate-run1.md')
+  assert.equal(internals.parseMissionArtifactAddress(report).name, 'candidate-run1.md')
+
+  let opened = null
+  const tabInfo = { tab: { actions: { openResource: (addr, opts) => { opened = { addr, opts } } } } }
+  assert.equal(internals.openMissionArtifact({}, 'sess-1', 'contract', undefined, tabInfo), true)
+  assert.equal(opened.addr, 'dsh-resource://mission-pilot/sess-1/contract')
+  assert.equal(opened.opts.preferNewPane, true)
+  assert.equal(internals.openMissionArtifact({}, 'sess-1', 'bad', undefined, tabInfo), false)
 })

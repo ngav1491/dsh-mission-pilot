@@ -9,10 +9,14 @@
 //   validation.js    — dual Scrutiny/User Testing validation chain
 //   history.js       — durable, bounded missions-index.json
 //   plus models/state/worktree/integration/guard/contract/artifacts/pool/dispatch/tools/util
+import { createHash } from 'node:crypto'
+import { readFileSync, statSync } from 'node:fs'
+import { join, resolve, sep } from 'node:path'
 import { MISSION_RECORD_TYPE, MISSION_PROJECTION_KEY } from './projection.js'
 import { createController } from './controller.js'
 import { registerMissionTools } from './tools.js'
 import { isPlainObject } from './util.js'
+import { ARTIFACT_FILES, missionArtifactDir } from './artifacts.js'
 
 export { Config } from './models.js'
 export { VALIDATOR_OUTPUT_SCHEMA } from './validation.js'
@@ -24,6 +28,59 @@ export { parseValidatorVerdict } from './validation.js'
 
 export const name = 'mission-pilot'
 export const inject = ['commands']
+
+// Read-only, allowlisted artifact access. No caller-supplied host path is ever
+// accepted: only the fixed artifact names below (plus bounded report snapshots)
+// can be resolved inside one session's mission directory (P0-4).
+export const ARTIFACT_ROUTE = '/api/mission-pilot/artifact'
+export const MAX_ARTIFACT_BYTES = 256 * 1024
+const ARTIFACT_KINDS = Object.freeze({
+  plan: ARTIFACT_FILES.plan,
+  contract: ARTIFACT_FILES.contract,
+  tasks: ARTIFACT_FILES.tasks,
+  knowledge: ARTIFACT_FILES.knowledge,
+})
+
+export function resolveArtifactPath(stateDir, body) {
+  if (typeof stateDir !== 'string' || !stateDir || !isPlainObject(body)) return null
+  const { sessionId, kind, name } = body
+  if (typeof sessionId !== 'string' || !sessionId) return null
+  const base = resolve(missionArtifactDir(stateDir, sessionId) ?? '')
+  if (!base || base === resolve('')) return null
+  let relative
+  if (typeof kind === 'string' && Object.hasOwn(ARTIFACT_KINDS, kind) && name === undefined) {
+    relative = ARTIFACT_KINDS[kind]
+  } else if (kind === 'report' && typeof name === 'string'
+    && /^(?:candidate|validator)-[A-Za-z0-9_-]{1,64}\.md$/.test(name)) {
+    relative = join(ARTIFACT_FILES.reports, name)
+  } else {
+    return null
+  }
+  const full = resolve(base, relative)
+  if (!full.startsWith(base + sep)) return null
+  return { full, label: relative }
+}
+
+export function readArtifact(stateDir, body) {
+  const located = resolveArtifactPath(stateDir, body)
+  if (!located) return { ok: false, error: 'invalid artifact address' }
+  try {
+    const stat = statSync(located.full)
+    if (!stat.isFile() || stat.size > MAX_ARTIFACT_BYTES) return { ok: false, error: 'artifact unavailable or too large' }
+    const text = readFileSync(located.full, 'utf8')
+    return {
+      ok: true,
+      value: {
+        name: located.label,
+        text,
+        updatedAt: stat.mtimeMs,
+        revision: createHash('sha256').update(text).digest('hex').slice(0, 16),
+      },
+    }
+  } catch {
+    return { ok: false, error: 'artifact unavailable' }
+  }
+}
 
 function parseMissionProjectionView(value) {
   if (value === null) return null
@@ -116,6 +173,39 @@ export function apply(ctx, config) {
   // This plugin ships its own custom configuration UI row in client.js.
   ctx.inject(['settings'], settingsCtx => {
     settingsCtx.effect(() => settingsCtx.settings.configure({ auto: false }, ctx.fiber), 'mission settings presentation')
+  })
+
+  // Read-only artifact route for the WebUI deep-link inspector. It never takes
+  // a host path from the browser and never writes into the chat transcript.
+  ctx.inject(['connection', 'sessions'], connectionCtx => {
+    if (typeof connectionCtx.connection?.fetch?.register !== 'function') return
+    const knownSessions = () => connectionCtx.sessions?.list?.getSnapshot?.()?.byId
+    connectionCtx.effect(() => connectionCtx.connection.fetch.register({
+      path: ARTIFACT_ROUTE,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async request => {
+        let body
+        try {
+          body = await request.json()
+        } catch {
+          return Response.json({
+            ok: false,
+            error: { code: 'mission-artifact/bad-request', message: 'body must be JSON' },
+          }, { status: 400, headers: { 'cache-control': 'no-store' } })
+        }
+        const known = knownSessions()
+        if (known && typeof body?.sessionId === 'string' && !Object.hasOwn(known, body.sessionId)) {
+          return Response.json({
+            ok: false,
+            error: { code: 'mission-artifact/session', message: 'artifact session is not active' },
+          }, { status: 403, headers: { 'cache-control': 'no-store' } })
+        }
+        return Response.json(readArtifact(control.stateDir, body), {
+          headers: { 'cache-control': 'no-store' },
+        })
+      },
+    }), 'mission-pilot: artifact route')
   })
 
   // Registered last: close gates before other registration effects unwind.

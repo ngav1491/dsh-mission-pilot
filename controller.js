@@ -1949,6 +1949,7 @@ export function createController(
     onAgentDisposed,
     getPlan,
     getMissionView: agent => (agent?.session?.id ? (latestViews.get(agent.session.id) ?? null) : null),
+    stateDir: store.stateDir,
     flushStore: sessionId => store.flush(sessionId),
     forget,
     dispose,
