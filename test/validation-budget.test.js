@@ -3,10 +3,12 @@ import assert from 'node:assert/strict'
 import {
   FINAL_BUDGET_KEY,
   MISSION_BUDGET_KEY,
+  clearValidationBudgetBlocked,
   currentValidationBudgetTarget,
   ensureValidationBudget,
   extendValidationBudget,
   isValidationBudgetExhausted,
+  markValidationBudgetBlocked,
   recordValidationBudgetRound,
   reserveValidationAttempt,
   setValidationBudgetCeiling,
@@ -184,4 +186,35 @@ test('snapshot schema v4 persists the budget per bucket and migrates v3 plans mi
   assert.equal(migrated.version, 4)
   assert.equal(migrated.validationBudget.scope, 'mission')
   assert.deepEqual(migrated.validationBudget.buckets[MISSION_BUDGET_KEY], { attempts: 2, rounds: 2 })
+})
+
+test('an explicit re-validation of an exhausted earlier milestone cannot wedge the Mission', () => {
+  const plan = makePlan({ maxValidationRounds: 2 })
+  ensureValidationBudget(plan, { maxRounds: 2, scope: 'milestone' })
+  // M1 consumed and validated; M2 is the live target with a fresh allowance.
+  reserveValidationAttempt(plan, 'M1', { defaultMax: 2 })
+  recordValidationBudgetRound(plan, 'M1', { defaultMax: 2 })
+  reserveValidationAttempt(plan, 'M1', { defaultMax: 2 })
+  recordValidationBudgetRound(plan, 'M1', { defaultMax: 2 })
+  assert.equal(validationBudgetState(plan, 'M1').exhausted, true)
+  assert.equal(isValidationBudgetExhausted(plan, { defaultMax: 2 }), false)
+
+  // A retry against the exhausted M1 is refused; the refusal is remembered so
+  // mission_complete can escalate instead of throwing "budget not exhausted".
+  assert.equal(reserveValidationAttempt(plan, 'M1', { defaultMax: 2 }).ok, false)
+  markValidationBudgetBlocked(plan, 'M1', { defaultMax: 2 })
+  assert.equal(isValidationBudgetExhausted(plan, { defaultMax: 2 }), true)
+
+  // Granting a round to the blocked bucket unwedges it.
+  plan.maxValidationRounds = 3
+  setValidationBudgetCeiling(plan, 'M1', 3, { defaultMax: 2 })
+  clearValidationBudgetBlocked(plan, { defaultMax: 2 })
+  assert.equal(isValidationBudgetExhausted(plan, { defaultMax: 2 }), false)
+  assert.equal(reserveValidationAttempt(plan, 'M1', { defaultMax: 2 }).ok, true)
+
+  // A block that is no longer spent must not report exhaustion.
+  const freed = makePlan()
+  ensureValidationBudget(freed, { maxRounds: 2, scope: 'milestone' })
+  markValidationBudgetBlocked(freed, 'M1', { defaultMax: 2 })
+  assert.equal(isValidationBudgetExhausted(freed, { defaultMax: 2 }), false)
 })

@@ -36,6 +36,7 @@ import {
   currentValidationBudgetTarget,
   ensureValidationBudget,
   evaluateFinalAcceptance,
+  clearValidationBudgetBlocked,
   setValidationBudgetCeiling,
   isMilestoneDispatchable,
   isMilestoneRecordUnlocked,
@@ -2201,9 +2202,15 @@ export function createController(
         if (isExtend) {
           plan.maxValidationRounds = maxRounds + 1
           const target = currentValidationBudgetTarget(plan)
+          const blockedKey = plan.validationBudget?.blockedBucket ?? null
           // Absolute ceiling (not a relative +1 on top of the plan bump) so the
-          // grant cannot compound into two extra rounds.
+          // grant cannot compound into two extra rounds. Raise whichever bucket
+          // actually refused the last attempt, not just the default target.
           setValidationBudgetCeiling(plan, target.key, maxRounds + 1, { defaultMax: maxRounds })
+          if (blockedKey && blockedKey !== target.key) {
+            setValidationBudgetCeiling(plan, blockedKey, maxRounds + 1, { defaultMax: maxRounds })
+          }
+          clearValidationBudgetBlocked(plan, { defaultMax: maxRounds })
           persist(agent, plan)
           syncGoalResume(agent, plan)
           const customNote = String(item?.custom ?? '').trim()

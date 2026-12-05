@@ -14,7 +14,9 @@ import {
   DEFAULT_MILESTONE_ID,
   assertionsFor,
   defaultValidationMilestoneId,
+  clearValidationBudgetBlocked,
   ensureValidationBudget,
+  markValidationBudgetBlocked,
   evaluateFinalAcceptance,
   isMilestoneRecordUnlocked,
   isMilestoneValidOnHead,
@@ -618,6 +620,7 @@ export function createValidatorRunner(svc) {
       })
       budgetState = validationBudgetState(plan, budgetKey, { defaultMax: maxRounds })
       if (budgetState.exhausted) {
+        markValidationBudgetBlocked(plan, budgetKey, { defaultMax: maxRounds })
         const scopeLabel = budgetState.scope === 'milestone'
           ? `milestone ${targetMilestoneId ?? '(final validation)'}`
           : 'toàn Mission'
@@ -821,6 +824,7 @@ export function createValidatorRunner(svc) {
         }
         const reserved = reserveValidationAttempt(plan, budgetKey, { defaultMax: maxRounds })
         if (!reserved.ok) {
+          markValidationBudgetBlocked(plan, budgetKey, { defaultMax: maxRounds })
           budgetState = validationBudgetState(plan, budgetKey, { defaultMax: maxRounds })
           const reason =
             `Đã dùng hết ngân sách kiểm định ${budgetState.scope === 'milestone' ? `của ${budgetKey === '__final__' ? 'vòng nghiệm thu cuối' : budgetKey}` : 'toàn Mission'} `
@@ -829,6 +833,7 @@ export function createValidatorRunner(svc) {
           notifyBudgetExhausted(plan, reason, agent)
           throw new Error(reason)
         }
+        clearValidationBudgetBlocked(plan, { defaultMax: maxRounds })
         const currentRounds = plan.roundsUsed ?? plan.validationAttempts ?? 0
         plan.attemptsRun = Math.max(plan.attemptsRun ?? currentRounds, currentRounds) + 1
         attemptAtStart = plan.attemptsRun

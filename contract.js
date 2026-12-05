@@ -477,6 +477,12 @@ export function ensureValidationBudget(plan, {
     scope: VALIDATION_BUDGET_SCOPES.includes(existing.scope) ? existing.scope : normalizedScope,
     maxRounds: positiveInt(existing.maxRounds, normalizedMax),
     buckets: clean,
+    // Bucket that refused the most recent attempt. `mission_complete` escalates
+    // on it even when the default target still has room, so an explicit
+    // re-validation can never wedge the Mission between the two tools.
+    blockedBucket: typeof existing.blockedBucket === 'string' && existing.blockedBucket
+      ? existing.blockedBucket
+      : null,
     updatedAt: Number.isFinite(existing.updatedAt) ? existing.updatedAt : now(),
   }
   if (plan && typeof plan === 'object') plan.validationBudget = budget
@@ -551,8 +557,9 @@ export function recordValidationBudgetRound(plan, key, { defaultMax = 3 } = {}) 
   const state = validationBudgetState(plan, key, { defaultMax })
   const bucket = budget.buckets[key] ?? { attempts: state.attempts, rounds: state.rounds }
   bucket.attempts = state.attempts
-  bucket.max = state.max
   bucket.rounds = state.rounds + 1
+  // Never pin the ceiling here: an implicit copy would freeze today's
+  // `maxValidationRounds` into the bucket and silently defeat a later grant.
   budget.buckets[key] = bucket
   budget.updatedAt = Date.now()
   return { max: bucket.max, attempts: bucket.attempts, rounds: bucket.rounds }
@@ -610,7 +617,29 @@ export function currentValidationBudgetTarget(plan) {
   return { key: FINAL_BUDGET_KEY, milestoneId: null, cumulative: true }
 }
 
-/** True when the currently blocking bucket has spent its budget. */
+/**
+ * Record that a bucket refused an attempt, so the escalation card can offer a
+ * decision instead of leaving the Mission wedged. Cleared on any successful
+ * reservation, ceiling grant, or completion.
+ */
+export function markValidationBudgetBlocked(plan, key, { defaultMax = 3 } = {}) {
+  const budget = ensureValidationBudget(plan, { maxRounds: defaultMax })
+  budget.blockedBucket = typeof key === 'string' && key ? key : null
+  budget.updatedAt = Date.now()
+  return budget.blockedBucket
+}
+
+export function clearValidationBudgetBlocked(plan, { defaultMax = 3 } = {}) {
+  const budget = ensureValidationBudget(plan, { maxRounds: defaultMax })
+  budget.blockedBucket = null
+  budget.updatedAt = Date.now()
+}
+
+/**
+ * True when the Mission cannot make validation progress: the bucket the next
+ * `mission_validate` would draw from is spent, or a bucket that already refused
+ * an attempt is spent (explicit re-validation of an earlier milestone).
+ */
 export function isValidationBudgetExhausted(plan, { defaultMax = 3 } = {}) {
   const budget = ensureValidationBudget(plan, { maxRounds: defaultMax })
   if (budget.scope === 'mission') {
@@ -620,7 +649,10 @@ export function isValidationBudgetExhausted(plan, { defaultMax = 3 } = {}) {
     return state.exhausted || globalAttempts >= state.max || globalRounds >= state.max
   }
   const target = currentValidationBudgetTarget(plan)
-  return validationBudgetState(plan, target.key, { defaultMax }).exhausted
+  if (validationBudgetState(plan, target.key, { defaultMax }).exhausted) return true
+  const blocked = budget.blockedBucket
+  if (!blocked) return false
+  return validationBudgetState(plan, blocked, { defaultMax }).exhausted
 }
 
 export function milestoneProgress(plan) {
