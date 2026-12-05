@@ -37,6 +37,14 @@ Companion to `docs/UI-FIX-NOTES.md` (0.3.0). This file records the 0.4.0 changes
    when the pane exposes a reload action (disabled with an explanation otherwise), `updatedAt` is
    shown, and `tasks.json` is pretty-printed.
 
+## Security notes
+
+- The artifact route rejects symlinks (`lstat` + `realpath` containment) and only accepts
+  `plan|contract|tasks|knowledge` plus `worker-*` / `candidate-*` / `validator-*` `.md` reports.
+- `enforceSessionModelPolicy: true` now fails closed when the session has **no recorded allowlist**
+  (DSH's "parent route only" state) and also checks routes inherited from a configured `lead`.
+- A diagnostic validation (`allow_unmerged`) no longer mints milestone/cumulative receipts.
+
 ## Host data these surfaces rely on
 
 - `projection.js`: `tasks[].blockedBy`, `tasks[].reportName`, `lastValidation.blockers/notes/reportName`,

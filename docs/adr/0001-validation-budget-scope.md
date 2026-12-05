@@ -54,6 +54,27 @@ The blocking bucket is the one that decides whether `mission_complete` escalates
 - **Per-task budget** — rejected: tasks are not the unit the gate reasons about, and fix tasks
   would need their own accounting rules.
 
+## Follow-up rules discovered during review (0.4.x)
+
+- **Diagnostic runs never mint receipts.** `mission_validate({ allow_unmerged: true })` records
+  evidence in `lastValidation`, the side states and `validationHistory`, but must not call
+  `recordMilestoneValidation` / `recordCumulativeValidation`. Otherwise a diagnostic PASS opens the
+  next milestone and hides the seal gate, silently doubling the effective budget.
+- **A refused bucket is remembered.** When a bucket refuses an attempt, `validationBudget.blockedBucket`
+  records it; `isValidationBudgetExhausted` treats that block as exhaustion so `mission_complete`
+  offers the escalation card instead of throwing "budget not exhausted". The block clears on a
+  successful reservation, a ceiling grant, or completion.
+- **Grants are absolute and monotonic.** The escalation card sets the bucket ceiling to
+  `max(current max, attempts, rounds) + 1`; it never derives `+1` from `plan.maxValidationRounds`
+  (which can be higher than the bucket after a previous grant, or lower after a fix task reopens an
+  old milestone).
+- **Bucket ceilings are only pinned by an explicit grant.** `recordValidationBudgetRound` must not
+  copy the resolved ceiling into the bucket, otherwise today's `maxValidationRounds` freezes and a
+  later grant is defeated.
+- **Persist the bucket with the job.** A validator job carries `budgetKey` / `cumulativeRound` so an
+  HMR settlement books the round where the attempt was reserved (a single-milestone cumulative round
+  reserves in `__final__` while reporting `milestoneId: M1`).
+
 ## Consequences
 
 - Multi-milestone Missions no longer fail for accounting reasons; the worst case is a per-milestone
