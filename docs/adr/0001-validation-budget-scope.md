@@ -31,8 +31,10 @@ budget unit:
 - Attempts and rounds are counted per bucket. `reserveValidationAttempt` is write-ahead
   (persisted before spawn) and `recordValidationBudgetRound` only counts non-`ERROR` verdicts.
 - The escalation card grants an **absolute** ceiling (`setValidationBudgetCeiling`, `max + 1`) to
-  the blocking bucket. A relative `+1` on top of the plan bump compounded into two extra rounds
-  during implementation, which is why the ceiling is absolute.
+  the blocking bucket and mirrors the same value on `plan.maxValidationRounds`. Because bucket
+  ceilings take precedence over the plan value, an unbucketed milestone inherits the raised plan
+  ceiling; the grant still cannot compound (a relative `+1` on top of the plan bump produced two
+  extra rounds during implementation, which is why the ceiling is absolute).
 - Budget state is part of state schema **v4**. A v3 snapshot has no bucket map, so migration seeds
   `__mission__` from the existing counters and sets `scope: "mission"`; an upgrade must never hand
   an in-flight Mission a fresh allowance.

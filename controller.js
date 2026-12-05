@@ -47,6 +47,8 @@ import {
   sortedMilestones,
   syncMilestoneStatuses,
   validateAssertionResults,
+  recordValidationBudgetRound,
+  validationBudgetKey,
   validationBudgetState,
 } from './contract.js'
 import { createValidatorRunner, extractValidatorOutcome, isPassingValidatorVerdict } from './validation.js'
@@ -679,6 +681,19 @@ export function createController(
             if (verdict !== 'ERROR') {
               plan.roundsUsed = (plan.roundsUsed ?? 0) + 1
               plan.validationAttempts = plan.roundsUsed
+              // Keep the durable per-bucket budget in step with the global
+              // counters after an HMR survival settlement; otherwise the bucket
+              // would look unspent and hand out a fresh round on the next call.
+              const maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
+              recordValidationBudgetRound(
+                plan,
+                validationBudgetKey({
+                  scope: plan.validationBudget?.scope,
+                  milestoneId: job.milestoneId ?? null,
+                  cumulative: !job.milestoneId,
+                }),
+                { defaultMax: maxRounds },
+              )
             }
             const planHash = plan.planHash ?? null
             const side = {
