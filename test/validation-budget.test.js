@@ -245,3 +245,32 @@ test('diagnostic validation must not mint a milestone unlock receipt', async () 
   assert.equal(plan.milestoneValidations.M2, undefined)
   assert.equal(currentValidationBudgetTarget(plan).key, 'M2')
 })
+
+test('an in-flight validator keeps its budget bucket across persistence (HMR settlement)', () => {
+  const plan = makePlan({ phase: 'validating' })
+  ensureValidationBudget(plan, { maxRounds: 3, scope: 'milestone' })
+  reserveValidationAttempt(plan, FINAL_BUDGET_KEY, { defaultMax: 3 })
+  plan.jobs = new Set([{
+    childId: 'val-1',
+    role: 'validator',
+    validatorKind: 'scrutiny',
+    milestoneId: 'M1',
+    budgetKey: FINAL_BUDGET_KEY,
+    cumulativeRound: true,
+    state: 'running',
+    startedAt: 1,
+    worktreeTop: null,
+  }])
+
+  const snapshot = serializePlan(plan, { now: () => 1 })
+  assert.equal(snapshot.activeJobs.length, 1)
+  assert.equal(snapshot.activeJobs[0].budgetKey, FINAL_BUDGET_KEY)
+  assert.equal(snapshot.activeJobs[0].cumulativeRound, true)
+
+  const hydrated = hydratePlan(snapshot, { now: () => 1 })
+  assert.equal(hydrated.activeJobs[0].budgetKey, FINAL_BUDGET_KEY)
+  assert.equal(hydrated.activeJobs[0].cumulativeRound, true)
+  // The reservation survived, so a settlement books __final__ and not M1.
+  assert.equal(validationBudgetState(hydrated, FINAL_BUDGET_KEY).attempts, 1)
+  assert.equal(validationBudgetState(hydrated, 'M1').attempts, 0)
+})
