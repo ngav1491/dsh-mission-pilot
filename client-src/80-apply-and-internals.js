@@ -1,0 +1,259 @@
+    return {
+      inject: ['slots', 'configForms', 'remote', 'remote.commands', 'remote.session', 'sessions', 'sidebarRight', 'sidebarRightTabs', 'commandUi', 'locale', 'resources'],
+      apply(ctx) {
+        const disposers = []
+        disposers.push(injectStyles())
+
+        const sessionsOf = () => readService(ctx, 'sessions')
+        const missionFaceOf = sessionId => {
+          const sessions = sessionsOf()
+          if (!sessionId || typeof sessions?.binding !== 'function') return null
+          return sessions.binding(sessionId)?.session?.projections?.faceOf?.('mission') ?? null
+        }
+
+        // Optional i18n dictionary registration (`en` + `vi`).
+        withOptionalService(ctx, disposers, 'locale', locale => {
+          if (typeof locale?.register !== 'function') return null
+          try {
+            return locale.register(NS, { en: DICT_EN, vi: DICT_VI })
+          } catch {
+            return null
+          }
+        })
+
+        // 1. Plugin row configuration slot (core settings form).
+        addSlot(ctx, disposers, 'plugins.row.config', () => ctx.slots.register({
+          name: 'plugins.row.config',
+          key: ROW_KEY,
+          locale: NS,
+        }, props => props?.view === 'summary'
+          ? h(Summary, { ctx, t: props?.t })
+          : h(MissionForm, { ctx, form: props?.form, t: props?.t })))
+
+        // 2. Conversation input dock (`order: 15`).
+        addSlot(ctx, disposers, 'conversation.input.dock', () => ctx.slots.register({
+          name: 'conversation.input.dock',
+          id: 'mission-pilot',
+          order: 15,
+          locale: NS,
+          inject: sessionId => ({
+            missionFace: missionFaceOf(sessionId),
+            sessions: sessionsOf(),
+            onRunCommand: line => executeMissionCommand(ctx, sessionId, line),
+            onOpenBoard: () => {
+              if (!openMissionBoard(ctx, sessionId)) {
+                return executeMissionCommand(ctx, sessionId, '/mission board')
+              }
+              return { ok: true }
+            },
+          }),
+        }, props => h(MissionDock, { ...props, ctx })))
+
+        // 3. Right-sidebar Mission Board tab definition + body + title + header action.
+        withOptionalService(ctx, disposers, 'sidebarRightTabs', sidebarRightTabs => {
+          if (typeof sidebarRightTabs?.register !== 'function') return null
+          try {
+            return sidebarRightTabs.register({
+              id: BOARD_TAB_ID,
+              kind: BOARD_TAB_KIND,
+              priority: 'extension',
+              title: () => translateFor(ctx, 'board.title'),
+              guide: [{
+                id: 'board',
+                order: 28,
+                title: () => translateFor(ctx, 'board.guide.title'),
+                description: () => translateFor(ctx, 'board.guide.description'),
+              }],
+            })
+          } catch {
+            return null
+          }
+        })
+
+        // 3b. Read-only mission artifact resources + deep-link tab type.
+        withOptionalService(ctx, disposers, 'resources', resources => {
+          if (typeof resources?.register !== 'function') return null
+          try {
+            return resources.register({
+              protocol: ARTIFACT_PROTOCOL,
+              async *open(address, { signal } = {}) {
+                const parsed = parseMissionArtifactAddress(address)
+                if (!parsed) {
+                  yield { ok: false, error: { message: translateFor(ctx, 'artifact.errorInvalid') } }
+                  return
+                }
+                try {
+                  const response = await fetch(ARTIFACT_ROUTE, {
+                    method: 'POST',
+                    signal,
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify(parsed),
+                  })
+                  const result = await response.json()
+                  if (!response.ok || !result?.ok) {
+                    yield { ok: false, error: { message: result?.error?.message || String(response.status) } }
+                    return
+                  }
+                  yield { ok: true, value: { ...result.value, address, kind: parsed.kind, sessionId: parsed.sessionId } }
+                } catch (error) {
+                  yield { ok: false, error: { message: error?.message || String(error) } }
+                }
+              },
+            })
+          } catch {
+            return null
+          }
+        })
+
+        withOptionalService(ctx, disposers, 'sidebarRightTabs', sidebarRightTabs => {
+          if (typeof sidebarRightTabs?.register !== 'function') return null
+          try {
+            return sidebarRightTabs.register({
+              id: ARTIFACT_TAB_ID,
+              kind: ARTIFACT_TAB_KIND,
+              priority: 'extension',
+              multiple: true,
+              patterns: [`dsh-resource://${ARTIFACT_PROTOCOL}/**`],
+              canOpen: address => {
+                const parsed = parseMissionArtifactAddress(address)
+                if (!parsed) return false
+                const current = readService(ctx, 'uiSession')?.adapter?.current?.getSnapshot?.()?.key
+                return current === undefined || current === parsed.sessionId
+              },
+              title: address => {
+                const parsed = parseMissionArtifactAddress(address)
+                return formatArtifactTabTitleText(parsed, (key, params) => translateFor(ctx, key, params))
+              },
+            })
+          } catch {
+            return null
+          }
+        })
+
+        addSlot(ctx, disposers, 'sidebar.right.pane.tab', () => ctx.slots.register({
+          name: 'sidebar.right.pane.tab',
+          key: ARTIFACT_TAB_ID,
+          locale: NS,
+        }, props => h(MissionArtifactTab, { ...props, ctx })))
+
+        addSlot(ctx, disposers, 'sidebar.right.pane.tab.title', () => ctx.slots.register({
+          name: 'sidebar.right.pane.tab.title',
+          key: ARTIFACT_TAB_ID,
+          locale: NS,
+        }, props => h(MissionArtifactTabTitle, { ...props, ctx })))
+
+        addSlot(ctx, disposers, 'sidebar.right.pane.tab', () => ctx.slots.register({
+          name: 'sidebar.right.pane.tab',
+          key: BOARD_TAB_ID,
+          locale: NS,
+          inject: sessionId => ({
+            missionFace: missionFaceOf(sessionId),
+            sessions: sessionsOf(),
+            onRunCommand: line => executeMissionCommand(ctx, sessionId, line),
+            onOpenArtifact: (kind, name, tabInfo) => openMissionArtifact(ctx, sessionId, kind, name, tabInfo),
+          }),
+        }, props => h(MissionBoardTab, { ...props, ctx })))
+
+        addSlot(ctx, disposers, 'sidebar.right.pane.tab.title', () => ctx.slots.register({
+          name: 'sidebar.right.pane.tab.title',
+          key: BOARD_TAB_ID,
+          locale: NS,
+          inject: sessionId => ({
+            missionFace: missionFaceOf(sessionId),
+            sessions: sessionsOf(),
+          }),
+        }, props => h(MissionBoardTabTitle, { ...props, ctx })))
+
+        addSlot(ctx, disposers, 'conversation.session.header.actions', () => ctx.slots.register({
+          name: 'conversation.session.header.actions',
+          id: 'mission-board',
+          order: 25,
+          locale: NS,
+          inject: sessionId => ({
+            missionFace: missionFaceOf(sessionId),
+            sessions: sessionsOf(),
+            onOpenBoard: () => {
+              if (!openMissionBoard(ctx, sessionId)) {
+                return executeMissionCommand(ctx, sessionId, '/mission board')
+              }
+              return { ok: true }
+            },
+          }),
+        }, props => h(MissionHeaderAction, { ...props, ctx })))
+
+        // 4. Left-sidebar session row leading indicator badge.
+        addSlot(ctx, disposers, 'sidebar.session.row.leading', () => ctx.slots.register({
+          name: 'sidebar.session.row.leading',
+          id: 'mission-indicator',
+          order: 15,
+          locale: NS,
+          inject: () => ({ sessions: sessionsOf() }),
+        }, props => h(MissionSessionBadge, { ...props, ctx })))
+
+        let disposed = false
+        const disposeAll = () => {
+          if (disposed) return
+          disposed = true
+          for (const dispose of [...disposers].reverse()) {
+            try { dispose?.() } catch { /* late unload */ }
+          }
+          disposers.length = 0
+        }
+
+        if (typeof ctx?.effect === 'function') {
+          ctx.effect(() => disposeAll, 'mission-pilot: client disposers')
+        }
+        return disposeAll
+      },
+      __internals: {
+        ENTRY,
+        ROW_KEY,
+        NS,
+        BOARD_TAB_ID,
+        BOARD_TAB_KIND,
+        ARTIFACT_TAB_ID,
+        ARTIFACT_TAB_KIND,
+        ARTIFACT_PROTOCOL,
+        missionArtifactAddress,
+        parseMissionArtifactAddress,
+        openMissionArtifact,
+        formatArtifactText,
+        formatArtifactTabTitleText,
+        MissionArtifactTab,
+        MissionArtifactTabTitle,
+        taskStatusStyle,
+        isProblemTask,
+        filterMissionTasks,
+        taskSecondaryText,
+        resolveTaskDurationMs,
+        validationMeta,
+        DEFAULTS,
+        ROLES,
+        S,
+        FOCUS_CSS,
+        DICT_EN,
+        DICT_VI,
+        toDraft,
+        sameDraft,
+        operations,
+        validateDraftEfforts,
+        computePoolAllocation,
+        poolPreview,
+        normalizePoolDraft,
+        useCatalog,
+        RoleSection,
+        MissionForm,
+        Summary,
+        MissionDock,
+        MissionBoardTab,
+        MissionBoardTabTitle,
+        MissionHeaderAction,
+        MissionSessionBadge,
+        openMissionBoard,
+        executeMissionCommand,
+        resolveRemoteCommands,
+        buildCommandOptions,
+        createLocalTranslator,
+        translateFor,
+      },
+    }

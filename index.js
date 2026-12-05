@@ -17,6 +17,7 @@ import { createController } from './controller.js'
 import { registerMissionTools } from './tools.js'
 import { isPlainObject } from './util.js'
 import { ARTIFACT_FILES, missionArtifactDir } from './artifacts.js'
+import { readSessionModelPolicy, readSubagentModelSelectionSetting } from './models.js'
 
 export { Config } from './models.js'
 export { VALIDATOR_OUTPUT_SCHEMA } from './validation.js'
@@ -33,6 +34,7 @@ export const inject = ['commands']
 // accepted: only the fixed artifact names below (plus bounded report snapshots)
 // can be resolved inside one session's mission directory (P0-4).
 export const ARTIFACT_ROUTE = '/api/mission-pilot/artifact'
+export const ROUTE_POLICY_ROUTE = '/api/mission-pilot/route-policy'
 export const MAX_ARTIFACT_BYTES = 256 * 1024
 const ARTIFACT_KINDS = Object.freeze({
   plan: ARTIFACT_FILES.plan,
@@ -230,6 +232,46 @@ export function apply(ctx, config) {
         })
       },
     }), 'mission-pilot: artifact route')
+  })
+
+  // Read-only route-policy probe for the settings form: tells the WebUI which
+  // child routes the Host session allowlist actually permits, so the model
+  // dropdowns can explain a "not allowed for this session" rejection instead of
+  // letting the user pick unusable models.
+  ctx.inject(['connection', 'sessions', 'sessionProjections'], policyCtx => {
+    if (typeof policyCtx.connection?.fetch?.register !== 'function') return
+    policyCtx.effect(() => policyCtx.connection.fetch.register({
+      path: ROUTE_POLICY_ROUTE,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async request => {
+        let body = {}
+        try {
+          body = await request.json()
+        } catch {
+          body = {}
+        }
+        const sessionId = typeof body?.sessionId === 'string' && body.sessionId ? body.sessionId : null
+        let sessionPolicy = null
+        let sessionRoute = null
+        try {
+          const session = sessionId && typeof policyCtx.sessions?.get === 'function'
+            ? policyCtx.sessions.get(sessionId)
+            : undefined
+          if (session) {
+            sessionPolicy = readSessionModelPolicy(policyCtx, { session })
+          }
+        } catch { /* policy unavailable */ }
+        let setting = null
+        try {
+          setting = readSubagentModelSelectionSetting(policyCtx)
+        } catch { /* setting unavailable */ }
+        return Response.json({
+          ok: true,
+          value: { sessionId, sessionPolicy, sessionRoute, setting },
+        }, { headers: { 'cache-control': 'no-store' } })
+      },
+    }), 'mission-pilot: route policy probe')
   })
 
   // Registered last: close gates before other registration effects unwind.

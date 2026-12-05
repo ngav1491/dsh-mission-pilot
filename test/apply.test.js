@@ -147,7 +147,13 @@ test('apply registers /mission, orchestration tools, guard, projection, policy o
   assert.ok(h.listeners.some(entry => entry.event === 'goal/changed'))
   assert.ok(h.listeners.some(entry => entry.event === 'subagent/end'))
 
-  assert.deepEqual(h.injected, [['tools', 'systemPrompt'], ['sessionProjections'], ['settings'], ['connection', 'sessions']])
+  assert.deepEqual(h.injected, [
+    ['tools', 'systemPrompt'],
+    ['sessionProjections'],
+    ['settings'],
+    ['connection', 'sessions'],
+    ['connection', 'sessions', 'sessionProjections'],
+  ])
   assert.deepEqual(h.tools.map(t => t.def.name), [
     MISSION_PROPOSE_PLAN,
     MISSION_DISPATCH,

@@ -1,0 +1,705 @@
+    function readRoute(value, role) {
+      const source = value && typeof value === 'object' ? value[role] : undefined
+      const field = key => {
+        const raw = source && typeof source === 'object' ? source[key] : undefined
+        return typeof raw === 'string' ? raw : ''
+      }
+      return { provider: field('provider'), model: field('model'), reasoningEffort: field('reasoningEffort') }
+    }
+
+    function readInt(value, key, fallback) {
+      const raw = value && typeof value === 'object' ? value[key] : undefined
+      return Number.isSafeInteger(raw) ? raw : fallback
+    }
+
+    function readBool(value, key, fallback) {
+      const raw = value && typeof value === 'object' ? value[key] : undefined
+      return typeof raw === 'boolean' ? raw : fallback
+    }
+
+    function readPoolWeight(value) {
+      return Number.isSafeInteger(value) && value >= 0 && value <= MAX_POOL_WEIGHT ? value : 1
+    }
+
+    function readPool(value) {
+      const raw = value && typeof value === 'object' ? value.workerPool : undefined
+      if (!Array.isArray(raw)) return []
+      return raw.slice(0, MAX_POOL_TIERS).map(tier => {
+        const route = tier && typeof tier === 'object' ? tier : {}
+        const field = key => (typeof route[key] === 'string' ? route[key] : '')
+        return {
+          provider: field('provider'),
+          model: field('model'),
+          reasoningEffort: field('reasoningEffort'),
+          weight: String(readPoolWeight(route.weight)),
+        }
+      })
+    }
+
+    function toDraft(value) {
+      const draft = {}
+      for (const role of ROLES) draft[role] = readRoute(value, role)
+      draft.scrutinyValidator = readRoute(value, 'scrutinyValidator')
+      draft.userTestingValidator = readRoute(value, 'userTestingValidator')
+      draft.validatorMode = value && value.validatorMode === 'single' ? 'single' : 'dual'
+      draft.workerPool = readPool(value)
+      draft.workerPoolMode = value && value.workerPoolMode === 'priority' ? 'priority' : 'weighted'
+      draft.maxWorkers = String(readInt(value, 'maxWorkers', DEFAULTS.maxWorkers))
+      draft.workerTimeoutMs = String(readInt(value, 'workerTimeoutMs', DEFAULTS.workerTimeoutMs))
+      draft.validatorTimeoutMs = String(readInt(value, 'validatorTimeoutMs', DEFAULTS.validatorTimeoutMs))
+      draft.reviewTimeoutMs = String(readInt(value, 'reviewTimeoutMs', DEFAULTS.reviewTimeoutMs))
+      draft.disposeGraceMs = String(readInt(value, 'disposeGraceMs', DEFAULTS.disposeGraceMs))
+      draft.autoEnableTeams = readBool(value, 'autoEnableTeams', DEFAULTS.autoEnableTeams)
+      draft.stateTtlDays = String(readInt(value, 'stateTtlDays', DEFAULTS.stateTtlDays))
+      draft.maxValidationRounds = String(readInt(value, 'maxValidationRounds', DEFAULTS.maxValidationRounds))
+      draft.validationBudgetScope = value && value.validationBudgetScope === 'mission' ? 'mission' : 'milestone'
+      draft.enforceSessionModelPolicy = readBool(value, 'enforceSessionModelPolicy', DEFAULTS.enforceSessionModelPolicy)
+      return draft
+    }
+
+    function sameRouteDraft(left, right) {
+      return Boolean(left && right)
+        && left.provider === right.provider
+        && left.model === right.model
+        && left.reasoningEffort === right.reasoningEffort
+    }
+
+    function sameDraft(left, right) {
+      return Boolean(left && right) && JSON.stringify(left) === JSON.stringify(right)
+    }
+
+    function groupOf(groups, provider) {
+      return Array.isArray(groups) ? groups.find(group => group.id === provider) : undefined
+    }
+
+    function modelOf(group, model) {
+      return group?.models?.find(entry => entry.id === model)
+    }
+
+    function effortLabel(reasoning, id) {
+      const effort = reasoning?.efforts?.find(entry => entry.id === id)
+      return effort ? effort.name : id
+    }
+
+    function parseStrictInt(raw) {
+      if (typeof raw === 'number') return Number.isSafeInteger(raw) ? raw : NaN
+      const text = String(raw ?? '').trim()
+      if (!/^\d+$/.test(text)) return NaN
+      const num = Number(text)
+      return Number.isSafeInteger(num) ? num : NaN
+    }
+
+    /** Validate reasoningEffort values against live model catalog when catalog is ready. */
+    function validateDraftEfforts(draft, groups, t = createLocalTranslator('en')) {
+      const check = (label, route) => {
+        const provider = String(route.provider ?? '').trim()
+        const modelId = String(route.model ?? '').trim()
+        const effort = String(route.reasoningEffort ?? '').trim()
+        if (!effort) return null
+        const group = groupOf(groups, provider)
+        const model = modelOf(group, modelId)
+        const efforts = model?.reasoning?.efforts ?? []
+        if (model && efforts.some(entry => entry.id === effort)) return null
+        return { provider, model: modelId, effort, label }
+      }
+      for (const role of ROLES) {
+        const route = draft?.[role]
+        if (!route) continue
+        const bad = check(role, route)
+        if (bad) return t('error.unsupportedEffort', { role, effort: bad.effort, provider: bad.provider, model: bad.model })
+      }
+      for (const role of ['scrutinyValidator', 'userTestingValidator']) {
+        const route = draft?.[role]
+        if (!route) continue
+        const bad = check(role, route)
+        if (bad) return t('error.unsupportedEffort', { role, effort: bad.effort, provider: bad.provider, model: bad.model })
+      }
+      const pool = Array.isArray(draft?.workerPool) ? draft.workerPool : []
+      for (let index = 0; index < pool.length; index++) {
+        const bad = check(`#${index + 1}`, pool[index] ?? {})
+        if (bad) {
+          return t('error.unsupportedPoolEffort', {
+            priority: index + 1,
+            effort: bad.effort,
+            provider: bad.provider,
+            model: bad.model,
+          })
+        }
+      }
+      return null
+    }
+
+    // Mirror of pool.js (browser-safe, no Node imports).
+    function computePoolAllocation(tiers, totalSlots, mode) {
+      const list = Array.isArray(tiers) ? tiers : []
+      const counts = list.map(() => 0)
+      const slots = Number.isSafeInteger(totalSlots) && totalSlots > 0 ? totalSlots : 0
+      const enabled = list
+        .map((tier, index) => ({ tier, index }))
+        .filter(({ tier }) => tier && Number.isSafeInteger(tier.weight) && tier.weight > 0 && tier.degraded !== true)
+      if (enabled.length === 0 || slots === 0) return counts
+      const hamilton = (weights, remainingSlots) => {
+        const total = weights.reduce((sum, weight) => sum + weight, 0)
+        const out = weights.map(() => 0)
+        if (total <= 0 || remainingSlots <= 0) return out
+        const exact = weights.map(weight => (remainingSlots * weight) / total)
+        let assigned = 0
+        for (let i = 0; i < exact.length; i++) {
+          out[i] = Math.floor(exact[i])
+          assigned += out[i]
+        }
+        let remainder = remainingSlots - assigned
+        const order = exact
+          .map((value, index) => ({ index, remainder: value - Math.floor(value) }))
+          .sort((left, right) => right.remainder - left.remainder || left.index - right.index)
+        for (let i = 0; i < order.length && remainder > 0; i++) {
+          out[order[i].index]++
+          remainder--
+        }
+        return out
+      }
+      if (mode === 'priority') {
+        let remaining = slots
+        for (const { tier, index } of enabled) {
+          const take = Math.min(tier.weight, remaining)
+          counts[index] = take
+          remaining -= take
+          if (remaining <= 0) break
+        }
+        if (remaining > 0) {
+          const extra = hamilton(enabled.map(({ tier }) => tier.weight), remaining)
+          enabled.forEach(({ index }, offset) => { counts[index] += extra[offset] })
+        }
+        return counts
+      }
+      const allocated = hamilton(enabled.map(({ tier }) => tier.weight), slots)
+      enabled.forEach(({ index }, offset) => { counts[index] = allocated[offset] })
+      return counts
+    }
+
+    function poolTierLabel(tier) {
+      return `${tier.provider || '?'}/${tier.model || '?'}${tier.reasoningEffort ? `@${tier.reasoningEffort}` : ''}`
+    }
+
+    function poolPreview(draft, slots, t) {
+      const pool = Array.isArray(draft?.workerPool) ? draft.workerPool : []
+      const tiers = pool.map(tier => ({
+        ...tier,
+        provider: String(tier.provider ?? '').trim(),
+        model: String(tier.model ?? '').trim(),
+        weight: parseStrictInt(tier.weight === undefined ? 1 : tier.weight),
+      }))
+      const counts = computePoolAllocation(tiers, slots, draft?.workerPoolMode)
+      const parts = []
+      tiers.forEach((tier, index) => {
+        if (counts[index] <= 0) return
+        parts.push(t('pool.previewItem', {
+          priority: index + 1,
+          model: poolTierLabel(tier),
+          count: counts[index],
+        }))
+      })
+      return parts.length ? parts.join(' · ') : t('pool.previewEmpty')
+    }
+
+    function normalizePoolDraft(draft, t = createLocalTranslator('en')) {
+      const raw = Array.isArray(draft?.workerPool) ? draft.workerPool : []
+      if (raw.length > MAX_POOL_TIERS) throw new Error(t('error.poolTooMany', { max: MAX_POOL_TIERS }))
+      return raw.map((tier, index) => {
+        const provider = String(tier?.provider ?? '').trim()
+        const model = String(tier?.model ?? '').trim()
+        const reasoningEffort = String(tier?.reasoningEffort ?? '').trim()
+        if (!provider || !model) {
+          throw new Error(t('error.poolRouteIncomplete', { priority: index + 1 }))
+        }
+        const weight = parseStrictInt(tier?.weight === undefined ? 1 : tier.weight)
+        if (!Number.isSafeInteger(weight) || weight < 0 || weight > MAX_POOL_WEIGHT) {
+          throw new Error(t('error.poolWeight', { priority: index + 1, max: MAX_POOL_WEIGHT }))
+        }
+        return {
+          provider,
+          model,
+          ...(reasoningEffort ? { reasoningEffort } : {}),
+          weight,
+        }
+      })
+    }
+
+    /**
+     * Build one atomic settings mutation from staged values.
+     * When `baseDraft` is supplied, only changed roles/fields are emitted.
+     */
+    function operations(draft, baseDraft = null, t = createLocalTranslator('en')) {
+      const ops = []
+      for (const role of ROLES) {
+        const route = draft[role] ?? { provider: '', model: '', reasoningEffort: '' }
+        const provider = String(route.provider ?? '').trim()
+        const model = String(route.model ?? '').trim()
+        const effort = String(route.reasoningEffort ?? '').trim()
+        if ((provider || model || effort) && (!provider || !model)) {
+          throw new Error(t('error.routeIncomplete', { role }))
+        }
+        if (baseDraft && sameRouteDraft(route, baseDraft[role])) continue
+        if (!provider && !model && !effort) {
+          ops.push({ op: 'unset', path: [role] })
+          continue
+        }
+        ops.push({ op: 'set', path: [role, 'provider'], value: provider })
+        ops.push({ op: 'set', path: [role, 'model'], value: model })
+        ops.push(effort
+          ? { op: 'set', path: [role, 'reasoningEffort'], value: effort }
+          : { op: 'unset', path: [role, 'reasoningEffort'] })
+      }
+
+      for (const role of ['scrutinyValidator', 'userTestingValidator']) {
+        const route = draft[role] ?? { provider: '', model: '', reasoningEffort: '' }
+        const provider = String(route.provider ?? '').trim()
+        const model = String(route.model ?? '').trim()
+        const effort = String(route.reasoningEffort ?? '').trim()
+        if ((provider || model || effort) && (!provider || !model)) {
+          throw new Error(t('error.routeIncomplete', { role }))
+        }
+        if (baseDraft && sameRouteDraft(route, baseDraft[role])) continue
+        if (!provider && !model && !effort) {
+          ops.push({ op: 'unset', path: [role] })
+          continue
+        }
+        ops.push({ op: 'set', path: [role, 'provider'], value: provider })
+        ops.push({ op: 'set', path: [role, 'model'], value: model })
+        ops.push(effort
+          ? { op: 'set', path: [role, 'reasoningEffort'], value: effort }
+          : { op: 'unset', path: [role, 'reasoningEffort'] })
+      }
+
+      const validatorMode = draft.validatorMode === 'single' ? 'single' : 'dual'
+      const baseValidatorMode = baseDraft?.validatorMode === 'single' ? 'single' : 'dual'
+      if (!baseDraft || validatorMode !== baseValidatorMode) {
+        ops.push({ op: 'set', path: ['validatorMode'], value: validatorMode })
+      }
+
+      const pool = normalizePoolDraft(draft, t)
+      const basePool = baseDraft ? normalizePoolDraft(baseDraft, t) : null
+      if (!baseDraft || JSON.stringify(pool) !== JSON.stringify(basePool)) {
+        ops.push({ op: 'set', path: ['workerPool'], value: pool })
+      }
+      const poolMode = POOL_MODES.includes(draft.workerPoolMode) ? draft.workerPoolMode : 'weighted'
+      const basePoolMode = POOL_MODES.includes(baseDraft?.workerPoolMode) ? baseDraft.workerPoolMode : 'weighted'
+      if (!baseDraft || poolMode !== basePoolMode) {
+        ops.push({ op: 'set', path: ['workerPoolMode'], value: poolMode })
+      }
+
+      const maxWorkers = parseStrictInt(draft.maxWorkers)
+      if (!Number.isSafeInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > 8) {
+        throw new Error(t('error.maxWorkers'))
+      }
+      if (!baseDraft || String(draft.maxWorkers) !== String(baseDraft.maxWorkers)) {
+        ops.push({ op: 'set', path: ['maxWorkers'], value: maxWorkers })
+      }
+
+      const workerTimeoutMs = draft.workerTimeoutMs === undefined
+        ? DEFAULTS.workerTimeoutMs
+        : parseStrictInt(draft.workerTimeoutMs)
+      if (!Number.isSafeInteger(workerTimeoutMs)
+        || (workerTimeoutMs !== 0 && (workerTimeoutMs < MIN_TIMEOUT_MS || workerTimeoutMs > MAX_TIMEOUT_MS))) {
+        throw new Error(t('error.workerTimeoutMs'))
+      }
+      if (baseDraft ? String(draft.workerTimeoutMs) !== String(baseDraft.workerTimeoutMs) : workerTimeoutMs !== DEFAULTS.workerTimeoutMs) {
+        ops.push({ op: 'set', path: ['workerTimeoutMs'], value: workerTimeoutMs })
+      }
+
+      const validatorTimeoutMs = draft.validatorTimeoutMs === undefined
+        ? DEFAULTS.validatorTimeoutMs
+        : parseStrictInt(draft.validatorTimeoutMs)
+      if (!Number.isSafeInteger(validatorTimeoutMs)
+        || (validatorTimeoutMs !== 0 && (validatorTimeoutMs < MIN_TIMEOUT_MS || validatorTimeoutMs > MAX_TIMEOUT_MS))) {
+        throw new Error(t('error.validatorTimeoutMs'))
+      }
+      if (baseDraft ? String(draft.validatorTimeoutMs) !== String(baseDraft.validatorTimeoutMs) : validatorTimeoutMs !== DEFAULTS.validatorTimeoutMs) {
+        ops.push({ op: 'set', path: ['validatorTimeoutMs'], value: validatorTimeoutMs })
+      }
+
+      const reviewTimeoutMs = draft.reviewTimeoutMs === undefined
+        ? DEFAULTS.reviewTimeoutMs
+        : parseStrictInt(draft.reviewTimeoutMs)
+      if (!Number.isSafeInteger(reviewTimeoutMs)
+        || (reviewTimeoutMs !== 0 && (reviewTimeoutMs < MIN_REVIEW_TIMEOUT_MS || reviewTimeoutMs > MAX_REVIEW_TIMEOUT_MS))) {
+        throw new Error(t('error.reviewTimeoutMs'))
+      }
+      if (baseDraft ? String(draft.reviewTimeoutMs) !== String(baseDraft.reviewTimeoutMs) : reviewTimeoutMs !== DEFAULTS.reviewTimeoutMs) {
+        ops.push({ op: 'set', path: ['reviewTimeoutMs'], value: reviewTimeoutMs })
+      }
+
+      const disposeGraceMs = draft.disposeGraceMs === undefined
+        ? DEFAULTS.disposeGraceMs
+        : parseStrictInt(draft.disposeGraceMs)
+      if (!Number.isSafeInteger(disposeGraceMs)
+        || disposeGraceMs < MIN_DISPOSE_GRACE_MS || disposeGraceMs > MAX_DISPOSE_GRACE_MS) {
+        throw new Error(t('error.disposeGraceMs'))
+      }
+      if (baseDraft ? String(draft.disposeGraceMs) !== String(baseDraft.disposeGraceMs) : disposeGraceMs !== DEFAULTS.disposeGraceMs) {
+        ops.push({ op: 'set', path: ['disposeGraceMs'], value: disposeGraceMs })
+      }
+
+      const autoEnableTeams = draft.autoEnableTeams === undefined ? DEFAULTS.autoEnableTeams : draft.autoEnableTeams
+      if (typeof autoEnableTeams !== 'boolean') {
+        throw new Error(t('error.autoEnableTeams'))
+      }
+      if (baseDraft ? autoEnableTeams !== baseDraft.autoEnableTeams : autoEnableTeams !== DEFAULTS.autoEnableTeams) {
+        ops.push({ op: 'set', path: ['autoEnableTeams'], value: autoEnableTeams })
+      }
+
+      const stateTtlDays = draft.stateTtlDays === undefined
+        ? DEFAULTS.stateTtlDays
+        : parseStrictInt(draft.stateTtlDays)
+      if (!Number.isSafeInteger(stateTtlDays) || stateTtlDays < 0 || stateTtlDays > MAX_STATE_TTL_DAYS) {
+        throw new Error(t('error.stateTtlDays'))
+      }
+      if (baseDraft ? String(draft.stateTtlDays) !== String(baseDraft.stateTtlDays) : stateTtlDays !== DEFAULTS.stateTtlDays) {
+        ops.push({ op: 'set', path: ['stateTtlDays'], value: stateTtlDays })
+      }
+
+      const maxValidationRounds = draft.maxValidationRounds === undefined
+        ? DEFAULTS.maxValidationRounds
+        : parseStrictInt(draft.maxValidationRounds)
+      if (!Number.isSafeInteger(maxValidationRounds)
+        || maxValidationRounds < MIN_VALIDATION_ROUNDS
+        || maxValidationRounds > MAX_VALIDATION_ROUNDS) {
+        throw new Error(t('error.maxValidationRounds'))
+      }
+      if (baseDraft
+        ? String(draft.maxValidationRounds) !== String(baseDraft.maxValidationRounds)
+        : maxValidationRounds !== DEFAULTS.maxValidationRounds) {
+        ops.push({ op: 'set', path: ['maxValidationRounds'], value: maxValidationRounds })
+      }
+
+      const validationBudgetScope = BUDGET_SCOPES.includes(draft.validationBudgetScope)
+        ? draft.validationBudgetScope
+        : 'milestone'
+      const baseBudgetScope = BUDGET_SCOPES.includes(baseDraft?.validationBudgetScope)
+        ? baseDraft.validationBudgetScope
+        : 'milestone'
+      if (!baseDraft || validationBudgetScope !== baseBudgetScope) {
+        ops.push({ op: 'set', path: ['validationBudgetScope'], value: validationBudgetScope })
+      }
+
+      const enforceSessionModelPolicy = draft.enforceSessionModelPolicy === undefined
+        ? DEFAULTS.enforceSessionModelPolicy
+        : draft.enforceSessionModelPolicy
+      if (typeof enforceSessionModelPolicy !== 'boolean') {
+        throw new Error(t('error.autoEnableTeams'))
+      }
+      if (baseDraft
+        ? enforceSessionModelPolicy !== baseDraft.enforceSessionModelPolicy
+        : enforceSessionModelPolicy !== DEFAULTS.enforceSessionModelPolicy) {
+        ops.push({ op: 'set', path: ['enforceSessionModelPolicy'], value: enforceSessionModelPolicy })
+      }
+
+      return ops
+    }
+
+    function useCatalog(ctx) {
+      const [catalog, setCatalog] = React.useState({ status: 'loading', groups: [], failures: [] })
+      const reqIdRef = React.useRef(0)
+      const mountedRef = React.useRef(true)
+
+      React.useEffect(() => {
+        mountedRef.current = true
+        return () => { mountedRef.current = false }
+      }, [])
+
+      const load = React.useCallback(async () => {
+        const reqId = ++reqIdRef.current
+        setCatalog(current => ({ ...current, status: 'loading' }))
+        try {
+          const response = await ctx.remote.session.modelCatalog()
+          if (!mountedRef.current || reqIdRef.current !== reqId) return
+          if (response?.ok) {
+            setCatalog({
+              status: 'ready',
+              groups: response.value?.groups ?? [],
+              failures: response.value?.failures ?? [],
+            })
+          } else {
+            setCatalog(current => ({
+              status: 'error',
+              groups: current.groups,
+              failures: current.failures,
+            }))
+          }
+        } catch {
+          if (!mountedRef.current || reqIdRef.current !== reqId) return
+          setCatalog(current => ({
+            status: 'error',
+            groups: current.groups,
+            failures: current.failures,
+          }))
+        }
+      }, [ctx])
+
+      React.useEffect(() => { void load() }, [load])
+
+      React.useEffect(() => {
+        const disposers = []
+        if (typeof ctx.remote?.$on === 'function') {
+          for (const event of ['llm/adapters-updated', 'llm/models-updated']) {
+            disposers.push(ctx.remote.$on(event, load))
+          }
+        }
+        if (typeof ctx.on === 'function') {
+          disposers.push(ctx.on('connection/reset', load))
+        }
+        return () => disposers.forEach(dispose => { try { dispose?.() } catch { /* late unload */ } })
+      }, [ctx, load])
+
+      return { ...catalog, reload: load }
+    }
+
+    const ROUTE_POLICY_ROUTE = '/api/mission-pilot/route-policy'
+
+    /**
+     * Read the Host session allowlist for child model routes. Only used to
+     * explain configuration choices: the Host still owns preflight decisions.
+     */
+    function useRoutePolicy(ctx) {
+      const [state, setState] = React.useState({ status: 'loading', setting: null, sessionPolicy: null })
+      const mountedRef = React.useRef(true)
+      React.useEffect(() => {
+        mountedRef.current = true
+        return () => { mountedRef.current = false }
+      }, [])
+      const load = React.useCallback(async () => {
+        try {
+          const response = await fetch(ROUTE_POLICY_ROUTE, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({}),
+          })
+          const result = await response.json()
+          if (!mountedRef.current) return
+          if (!response.ok || !result?.ok) {
+            setState({ status: 'unavailable', setting: null, sessionPolicy: null })
+            return
+          }
+          setState({
+            status: 'ready',
+            setting: result.value?.setting ?? null,
+            sessionPolicy: Array.isArray(result.value?.sessionPolicy) ? result.value.sessionPolicy : null,
+          })
+        } catch {
+          if (mountedRef.current) setState({ status: 'unavailable', setting: null, sessionPolicy: null })
+        }
+      }, [])
+      React.useEffect(() => { void load() }, [load])
+      return { ...state, reload: load }
+    }
+
+    /** Effective route of one role, following the documented inheritance chain. */
+    function effectiveRoute(draft, role) {
+      const own = draft?.[role]
+      if (own && (own.provider || own.model)) return own
+      if (role === 'lead') return null
+      if (role === 'worker' || role === 'validator') return draft?.lead ?? null
+      return draft?.validator ?? draft?.lead ?? null
+    }
+
+    /** Validator/Worker model collisions worth surfacing before saving. */
+    function validatorCollisions(draft, t) {
+      const workerRoutes = []
+      const pool = Array.isArray(draft?.workerPool) ? draft.workerPool : []
+      for (const tier of pool) {
+        if (!tier?.provider || !tier?.model) continue
+        if (parseStrictInt(tier.weight === undefined ? 1 : tier.weight) <= 0) continue
+        workerRoutes.push({ provider: tier.provider, model: tier.model })
+      }
+      if (workerRoutes.length === 0) {
+        const fallback = effectiveRoute(draft, 'worker')
+        if (fallback?.provider && fallback?.model) workerRoutes.push(fallback)
+      }
+      const warnings = []
+      for (const role of ['validator', 'scrutinyValidator', 'userTestingValidator']) {
+        const route = effectiveRoute(draft, role)
+        if (!route?.provider || !route?.model) continue
+        if (role === 'scrutinyValidator' && draft?.validatorMode === 'single') continue
+        if (role === 'userTestingValidator' && draft?.validatorMode === 'single') continue
+        const hit = workerRoutes.find(worker => worker.provider === route.provider && worker.model === route.model)
+        if (!hit) continue
+        warnings.push(t('warn.validatorCollision', {
+          validator: role,
+          model: `${hit.provider}/${hit.model}`,
+        }))
+      }
+      return [...new Set(warnings)]
+    }
+
+    function PolicyBanner({ policy, t }) {
+      if (policy.status === 'loading') return h('p', { style: S.note }, t('policy.loading'))
+      if (policy.status !== 'ready') {
+        return h('p', { style: S.note }, t('policy.unavailable'))
+      }
+      const setting = policy.setting
+      const allowed = Array.isArray(setting?.allowedModels) ? setting.allowedModels : []
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+        h('p', { style: S.note }, setting?.enabled ? t('policy.enabled') : t('policy.disabled')),
+        h('p', { style: S.note }, t('policy.allowed')),
+        allowed.length > 0
+          ? h('div', { style: S.row }, ...allowed.map(route => h('span', {
+            key: `${route.provider}/${route.model}`,
+            style: S.pill,
+          }, `${route.provider}/${route.model}`)))
+          : h('p', { style: S.note }, t('policy.none')),
+        h('p', { style: S.note }, t('policy.grantHint')))
+    }
+
+    function Choice({ id, label, hint, value, disabled, onChange, children }) {
+      const hintId = hint ? `${id}-hint` : undefined
+      return h('div', { style: S.grid },
+        h('label', { htmlFor: id, style: S.label }, label),
+        h('select', {
+          id,
+          className: 'mp-control',
+          style: S.select,
+          value,
+          disabled,
+          'aria-describedby': hintId,
+          onChange: event => onChange(event.target.value),
+        }, children),
+        hint ? h('span', { id: hintId, style: { ...S.note, gridColumn: '2' } }, hint) : null)
+    }
+
+    function NumberField({ id, label, hint, value, min, max, step, disabled, onChange }) {
+      const hintId = hint ? `${id}-hint` : undefined
+      return h('div', { style: S.grid },
+        h('label', { htmlFor: id, style: S.label }, label),
+        h('input', {
+          id,
+          type: 'number',
+          inputMode: 'numeric',
+          className: 'mp-control',
+          style: S.input,
+          value,
+          min,
+          max,
+          step,
+          disabled,
+          'aria-describedby': hintId,
+          onChange: event => onChange(event.target.value),
+        }),
+        hint ? h('span', { id: hintId, style: { ...S.note, gridColumn: '2' } }, hint) : null)
+    }
+
+    function CheckboxField({ id, label, hint, checked, disabled, onChange }) {
+      const hintId = hint ? `${id}-hint` : undefined
+      return h('div', { style: S.grid },
+        h('label', { htmlFor: id, style: S.label }, label),
+        h('div', { style: S.checkboxRow },
+          h('input', {
+            id,
+            type: 'checkbox',
+            className: 'mp-control',
+            checked: Boolean(checked),
+            disabled,
+            'aria-describedby': hintId,
+            onChange: event => onChange(Boolean(event.target.checked)),
+          })),
+        hint ? h('span', { id: hintId, style: { ...S.note, gridColumn: '2' } }, hint) : null)
+    }
+
+    function formatRouteSummary(route) {
+      if (!route?.provider || !route?.model) return null
+      return `${route.provider}/${route.model}${route.reasoningEffort ? `@${route.reasoningEffort}` : ''}`
+    }
+
+    function effectiveInheritedRouteText(role, draft, t) {
+      if (role === 'lead') return null
+      const current = draft?.[role]
+      if (current?.provider || current?.model || current?.reasoningEffort) return null
+      let resolved = null
+      if (role === 'worker' || role === 'validator') {
+        resolved = formatRouteSummary(draft?.lead)
+      } else if (role === 'scrutinyValidator' || role === 'userTestingValidator') {
+        resolved = formatRouteSummary(draft?.validator) ?? formatRouteSummary(draft?.lead)
+      }
+      const target = resolved ?? t('role.inherit.session')
+      return t('role.inherit.effective', { route: target })
+    }
+
+    function resolveFormHandle(propForm, ctx) {
+      const candidate = propForm ?? ctx?.configForms?.get?.(ENTRY)
+      if (!candidate || typeof candidate !== 'object') return null
+      return candidate
+    }
+
+    function RoleSection({ role, draft, catalog, disabled, onProvider, onModel, onEffort, note, t }) {
+      const route = draft[role]
+      const group = groupOf(catalog.groups, route.provider)
+      const model = modelOf(group, route.model)
+      const reasoning = model?.reasoning
+      const efforts = reasoning?.efforts ?? []
+      const providers = [...(catalog.groups ?? [])]
+      const catalogReady = catalog.status === 'ready'
+      const storedProviderUnlisted = route.provider !== '' && !group
+      const storedModelUnlisted = route.model !== '' && !model
+      const storedEffortUnlisted = route.reasoningEffort !== '' && !efforts.some(effort => effort.id === route.reasoningEffort)
+      const storedProviderMissing = catalogReady && storedProviderUnlisted
+      const storedModelMissing = catalogReady && storedModelUnlisted
+      const effortMissing = catalogReady && storedEffortUnlisted
+      const reasoningDisabled = disabled || (efforts.length === 0 && route.reasoningEffort === '')
+      const reasoningHint = effortMissing
+        ? t('field.reasoning.hintReset', { effort: route.reasoningEffort })
+        : efforts.length > 0
+          ? t('field.reasoning.hintSupported')
+          : t('field.reasoning.hintUnsupported')
+
+      return h('section', { style: S.section, key: role },
+        h('p', { style: S.title }, t(`role.${role}.title`)),
+        h('p', { style: S.note }, t(`role.${role}.hint`)),
+        note ? h('p', { style: S.note }, note) : null,
+        h(Choice, {
+          id: `mp-${role}-provider`,
+          label: t('field.provider.label'),
+          hint: t('field.provider.hint'),
+          value: route.provider,
+          disabled,
+          onChange: value => onProvider(role, value),
+        },
+          h('option', { value: '' }, role === 'lead'
+            ? t('field.provider.inheritSession')
+            : (role === 'scrutinyValidator' || role === 'userTestingValidator'
+              ? t('field.provider.inheritValidator')
+              : t('field.provider.inheritLead'))),
+          ...providers.map(provider => h('option', { key: provider.id, value: provider.id }, provider.name || provider.id)),
+          ...storedProviderUnlisted
+            ? [h('option', { key: `missing-${route.provider}`, value: route.provider },
+              storedProviderMissing ? t('field.provider.missing', { id: route.provider }) : route.provider)]
+            : []),
+        h(Choice, {
+          id: `mp-${role}-model`,
+          label: t('field.model.label'),
+          hint: t('field.model.hint'),
+          value: route.model,
+          disabled: disabled || !route.provider,
+          onChange: value => onModel(role, value),
+        },
+          h('option', { value: '' }, t('field.model.placeholder')),
+          ...(group?.models ?? []).map(entry => h('option', { key: entry.id, value: entry.id }, `${entry.name || entry.id} (${entry.id})`)),
+          ...storedModelUnlisted
+            ? [h('option', { key: `missing-${route.model}`, value: route.model },
+              storedModelMissing ? t('field.model.missing', { id: route.model }) : route.model)]
+            : []),
+        h(Choice, {
+          id: `mp-${role}-reasoning`,
+          label: t('field.reasoning.label'),
+          hint: reasoningHint,
+          value: route.reasoningEffort,
+          disabled: reasoningDisabled,
+          onChange: value => onEffort(role, value),
+        },
+          h('option', { value: '' }, reasoning?.defaultEffort
+            ? t('field.reasoning.defaultNamed', { name: effortLabel(reasoning, reasoning.defaultEffort) })
+            : t('field.reasoning.default')),
+          ...efforts.map(effort => h('option', { key: effort.id, value: effort.id }, effort.name || effort.id)),
+          ...storedEffortUnlisted
+            ? [h('option', { key: `missing-${route.reasoningEffort}`, value: route.reasoningEffort },
+              effortMissing ? t('field.reasoning.missing', { id: route.reasoningEffort }) : route.reasoningEffort)]
+            : []))
+    }

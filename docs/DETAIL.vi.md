@@ -52,8 +52,8 @@
 
 ## Tiện ích trực quan trên DSH WebUI
 
-- **Thanh Dock trên khung nhập (`MissionDock`)**: hiển thị giai đoạn hiện tại, tiến độ task (`xong/tổng`), số Worker đang chạy trên trần `maxWorkers`, số vòng kiểm định (`đã dùng/tối đa`) cùng các nút thao tác nhanh **Tạm dừng / Tiếp tục**, **Cứu hộ** và **Bảng**.
-- **Bảng Mission (Thanh bên phải & Thanh tiêu đề phiên)**: task với chế độ, model được giao (tooltip route đầy đủ), `@worker`, nhánh, trạng thái tích hợp (`integrated` / `conflict (N tệp)` / `out_of_scope (N tệp)`), commit SHA rút gọn và thời lượng; **milestone pill** kèm trạng thái + số task và verdict Scrutiny/User Testing; **lịch sử kiểm định** (vòng/lượt, kind, route, verdict, head SHA rút gọn, thời lượng); **danh sách bằng chứng assertion** với badge `PASS`/`FAIL`/`BLOCKED`/`PENDING` và nội dung bằng chứng; kết luận + tóm tắt Validator gần nhất; cảnh báo worktree còn giữ. Số token chỉ hiển thị khi host thực sự báo về.
+- **Thanh Dock trên khung nhập (`MissionDock`)**: hiển thị giai đoạn hiện tại, tiến độ task (`xong/tổng`), số Worker đang chạy trên trần `maxWorkers`, số vòng kiểm định (`đã dùng/tối đa`) kèm phạm vi ngân sách, thời lượng task chạy trực tiếp (client tự đếm mỗi giây khi có Worker/Validator đang chạy), cùng các nút thao tác nhanh **Tạm dừng / Tiếp tục**, **Cứu hộ** (hỏi xác nhận khi không có tác vụ nào bị treo) và **Bảng**. Mission đã đóng để lại một dòng tổng kết gọn có thể đóng thay vì biến mất.
+- **Bảng Mission (Thanh bên phải & Thanh tiêu đề phiên)**: các mục có thể thu gọn và bộ lọc task (`Tất cả` / `Đang chạy` / `Có vấn đề`); thẻ task hiển thị chế độ, model được giao (tooltip route đầy đủ), `@worker`, nhánh, trạng thái tích hợp (`integrated` / `conflict (N tệp)` / `out_of_scope (N tệp)`), commit SHA rút gọn, thời lượng trực tiếp và nút **Báo cáo** mở toàn văn báo cáo Worker; **milestone pill** kèm trạng thái, số task, ngân sách kiểm định theo milestone (`đã dùng/tối đa`) và verdict Scrutiny/User Testing; kết luận Validator gần nhất kèm **blockers** và **notes**, nút mở **biên bản kiểm định**, cùng **lịch sử kiểm định** (vòng/lượt, kind, route, verdict, head SHA rút gọn, thời lượng, báo cáo từng vòng); **danh sách bằng chứng assertion** với badge `PASS`/`FAIL`/`BLOCKED`/`PENDING` và nội dung bằng chứng; mục **Integration** chỉ nêu tên nhánh, SHA rút gọn `base → head` và danh sách task xung đột/out-of-scope (không có diff, không có nút copy lệnh Git); cảnh báo worktree còn giữ. Số token chỉ hiển thị khi host thực sự báo về.
 - **Dấu báo trên danh sách phiên (Thanh bên trái)**: chấm trạng thái nhỏ gọn cho biết phiên đang có Mission chạy hoặc tạm dừng.
 - **Menu lệnh `/mission`**: gõ `/mission` mở danh sách thao tác có ô lọc (`status`, `models`, `board`, `history`, `worktrees`, `pause`, `resume`, `rescue` và `clear` kèm hộp thoại xác nhận).
 
@@ -81,7 +81,7 @@ Mọi module `.js` production đều có trong `package.json` `files`/`exports`.
 | `/mission <mục tiêu>` | Bắt đầu một Mission mới trên WebUI |
 | `/mission plan <mục tiêu>` | Khởi tạo Mission tường minh (hữu ích khi mục tiêu bắt đầu bằng tên lệnh phụ) |
 | `/mission` / `/mission status` | Xem giai đoạn hiện tại, tiến độ task, Worker/Validator đang chạy, số vòng kiểm định và cấu hình model |
-| `/mission models` | Kiểm tra route `lead`, `worker`, `validator`, tham số vận hành và preflight LLM trực tiếp |
+| `/mission models` | Kiểm tra route `lead`, `worker`, `validator`, tham số vận hành, phạm vi ngân sách kiểm định, allowlist model của phiên và preflight LLM trực tiếp (kèm cách xử lý khi route bị allowlist chặn) |
 | `/mission board` | Xem bảng Shared Tasks của Agent Teams |
 | `/mission history [limit]` | Liệt kê Mission gần đây từ `missions-index.json` (mặc định 20, tối đa 100): id rút gọn, tiêu đề/mục tiêu, pha, số milestone/task, verdict cuối, nhánh tích hợp, thời điểm cập nhật |
 | `/mission resume` | Mở lại việc cấp phát cho Mission đang tạm dừng trong phiên hiện tại |
@@ -107,9 +107,14 @@ Danh sách provider, model và mức suy luận được nạp trực tiếp t�
 | `workerPoolMode` | `weighted` (mặc định) chia slot theo tỉ lệ weight bằng Largest Remainder + ưu tiên khi hòa; `priority` lấp đầy quota từng bậc theo thứ tự rồi chia phần vượt quá theo tỉ lệ. |
 | `validator` | Tùy chọn. Model và mức suy luận cho Validator kiểm định độc lập (để trống sẽ kế thừa từ `lead`). |
 | `validatorMode` | `dual` (mặc định) chạy Scrutiny + User Testing, milestone chỉ đạt khi cả hai pass; `single` giữ một validator như trước. |
+| `maxValidationRounds` | Số vòng kiểm định cho mỗi đơn vị ngân sách (`1–12`, mặc định `3`). Một vòng dual vẫn chỉ tính một lượt; `ERROR`/timeout tính lượt nhưng không tính vòng verdict. |
+| `validationBudgetScope` | `milestone` (mặc định) — mỗi milestone có ngân sách riêng; `mission` — một ngân sách chung cho cả Mission. |
+| `enforceSessionModelPolicy` | Mặc định `false`. DSH không áp `subagent/model-selection-policy` cho route do Host chỉ định qua `startActivation`, nên bật tuỳ chọn này có thể vô hiệu hoá các bậc Worker Pool hợp lệ. Bật để fail-closed mọi route nằm ngoài allowlist của phiên. |
 | `scrutinyValidator` | Override tùy chọn cho Scrutiny (để trống sẽ kế thừa route `validator` chính). |
 | `userTestingValidator` | Override tùy chọn cho User Testing (để trống sẽ kế thừa route `validator` chính). |
 | `maxWorkers` | Trần số Worker chạy đồng thời (`1–8`, mặc định `2`). Lead tự động chọn từ `1` đến `maxWorkers` theo độ phức tạp từng Mission. |
+
+Phần **Nâng cao** còn hiển thị **allowlist model của phiên** (đọc từ `@deepseek-ai/dsh-tool-subagent/model-selection-settings`) kèm hướng dẫn cấp thêm route, và cảnh báo khi route Validator trùng model với một bậc Worker Pool đang bật (thiên lệch tự đánh giá).
 
 ### Cấu hình Nâng cao (mục thu gọn)
 

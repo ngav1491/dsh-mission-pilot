@@ -83,6 +83,7 @@ function projectTask(task, nowMs) {
     status: task.status,
     mode: task.mode,
     milestoneId: task.milestoneId ?? DEFAULT_MILESTONE_ID,
+    blockedBy: Array.isArray(task.blockedBy) ? [...task.blockedBy] : [],
     assertionIds: Array.isArray(task.assertionIds) ? [...task.assertionIds] : [],
     origin: task.origin ?? 'plan',
     fixForAssertions: Array.isArray(task.fixForAssertions) ? [...task.fixForAssertions] : [],
@@ -105,7 +106,10 @@ function projectTask(task, nowMs) {
       }
       : null,
     startedAt: Number.isFinite(Number(task.startedAt)) ? Number(task.startedAt) : null,
-    finishedAt: Number.isFinite(Number(task.finishedAt)) ? Number(task.finishedAt) : null,
+    // `Number(null) === 0`: never project a running task as "finished at epoch 0".
+    finishedAt: typeof task.finishedAt === 'number' && Number.isFinite(task.finishedAt)
+      ? task.finishedAt
+      : null,
     durationMs: taskDurationMs(task, nowMs),
     gitSummary: task.gitSummary
       ? {

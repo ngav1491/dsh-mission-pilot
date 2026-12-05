@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Mission pilot",
-    "description": "Điều phối Mission tương tác trên DSH WebUI: thẻ duyệt kế hoạch, dàn Worker song song có cổng milestone (chỉ đọc hoặc tự quản lý Git worktree) với Worker Pool đa model theo ưu tiên và failover tự động, hai validator độc lập Scrutiny + User Testing với bằng chứng theo assertion và cổng nghiệm thu milestone, mission directory bền vững (plan.md, validation-contract.md, knowledge.md), sổ lịch sử Mission giới hạn bền vững (/mission history, /mission resume <id>), quan sát WebUI sâu (badge commit/thời lượng/tích hợp của task, lịch sử kiểm định, bằng chứng assertion) và định tuyến model theo từng vai trò.",
+    "description": "Điều phối Mission tương tác trên DSH WebUI: thẻ duyệt kế hoạch, dàn Worker song song có cổng milestone (chỉ đọc hoặc tự quản lý Git worktree) với Worker Pool đa model theo ưu tiên và failover tự động, hai validator độc lập Scrutiny + User Testing với bằng chứng theo assertion và cổng nghiệm thu milestone, mission directory bền vững (plan.md, validation-contract.md, knowledge.md), sổ lịch sử Mission giới hạn bền vững (/mission history, /mission resume <id>), quan sát WebUI sâu (badge commit/thời lượng/tích hợp của task, lịch sử kiểm định, bằng chứng assertion) và định tuyến model theo từng vai trò. Ngân sách kiểm định theo từng milestone, biên bản kiểm định đọc được theo từng vòng và liên kết sâu tới báo cáo Worker.",
     "detail": "docs/DETAIL.vi.md"
   }
 }

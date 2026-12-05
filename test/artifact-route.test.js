@@ -17,6 +17,8 @@ function fixture() {
   mkdirSync(join(dir, ARTIFACT_FILES.reports), { recursive: true })
   writeFileSync(join(dir, ARTIFACT_FILES.plan), '# Plan\n\nBounded fixture mission.\n', 'utf8')
   writeFileSync(join(dir, ARTIFACT_FILES.reports, 'candidate-run1.md'), 'candidate report\n', 'utf8')
+  writeFileSync(join(dir, ARTIFACT_FILES.reports, 'worker-task-1-a1.md'), 'worker report\n', 'utf8')
+  writeFileSync(join(dir, ARTIFACT_FILES.reports, 'validator-r1-a2.md'), 'validator verdict\n', 'utf8')
   writeFileSync(join(dir, 'oversized.md'), 'x'.repeat(MAX_ARTIFACT_BYTES + 8), 'utf8')
   return { base, stateDir, sessionId }
 }
@@ -32,6 +34,14 @@ test('artifact route is an exact POST path and allowlisted names only', () => {
     const report = resolveArtifactPath(stateDir, { sessionId, kind: 'report', name: 'candidate-run1.md' })
     assert.ok(report)
     assert.equal(report.label, join('reports', 'candidate-run1.md'))
+
+    // Worker and Validator reports are first-class artifacts for the WebUI.
+    const workerReport = readArtifact(stateDir, { sessionId, kind: 'report', name: 'worker-task-1-a1.md' })
+    assert.equal(workerReport.ok, true)
+    assert.match(workerReport.value.text, /worker report/)
+    const verdictReport = readArtifact(stateDir, { sessionId, kind: 'report', name: 'validator-r1-a2.md' })
+    assert.equal(verdictReport.ok, true)
+    assert.match(verdictReport.value.text, /validator verdict/)
 
     for (const bad of [
       { sessionId, kind: 'arbitrary' },

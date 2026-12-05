@@ -26,6 +26,9 @@ window.__ModuleLoader__.load({
       autoEnableTeams: true,
       stateTtlDays: 14,
       validatorMode: 'dual',
+      maxValidationRounds: 3,
+      validationBudgetScope: 'milestone',
+      enforceSessionModelPolicy: false,
     })
 
     const MIN_TIMEOUT_MS = 60_000
@@ -35,6 +38,9 @@ window.__ModuleLoader__.load({
     const MIN_DISPOSE_GRACE_MS = 5_000
     const MAX_DISPOSE_GRACE_MS = 120_000
     const MAX_STATE_TTL_DAYS = 365
+    const MIN_VALIDATION_ROUNDS = 1
+    const MAX_VALIDATION_ROUNDS = 12
+    const BUDGET_SCOPES = Object.freeze(['milestone', 'mission'])
     const MAX_POOL_TIERS = 16
     const MAX_POOL_WEIGHT = 32
     const POOL_MODES = Object.freeze(['weighted', 'priority'])
@@ -128,6 +134,29 @@ window.__ModuleLoader__.load({
       'advanced.autoEnableTeams.hint': 'Automatically enable Agent Teams on the Lead session when starting or dispatching (default enabled).',
       'advanced.stateTtlDays.label': 'State retention (days)',
       'advanced.stateTtlDays.hint': 'Days to retain completed Mission state files before automatic cleanup (0–365; default 14; 0 disables).',
+      'budget.title': 'Validation budget',
+      'budget.maxRounds.label': 'Rounds per budget unit',
+      'budget.maxRounds.hint': 'Maximum validation rounds for each budget unit (1–12, default 3). A dual round still counts as one attempt.',
+      'budget.scope.label': 'Budget scope',
+      'budget.scope.hint': 'Per milestone gives every milestone its own allowance (default). Mission keeps one shared allowance for the whole Mission.',
+      'budget.scope.milestone': 'Per milestone (recommended)',
+      'budget.scope.mission': 'Whole Mission',
+      'budget.scope.summary': 'Each milestone gets {max} validation rounds of its own.',
+      'budget.scope.summaryMission': 'The whole Mission shares {max} validation rounds.',
+      'policy.title': 'Session model allowlist',
+      'policy.loading': 'Reading the session model allowlist…',
+      'policy.unavailable': 'The Host did not expose the subagent model-selection setting; route checks stay advisory.',
+      'policy.enabled': 'Subagent model selection is enabled in this profile.',
+      'policy.disabled': 'Subagent model selection is disabled in this profile, so only the session route is selectable for children.',
+      'policy.allowed': 'Authorized child routes:',
+      'policy.none': 'No models authorized — only the Lead session route can be used for children.',
+      'policy.enforce.label': 'Enforce the session allowlist',
+      'policy.enforce.hint': 'Off by default: DSH does not apply the allowlist to Host-selected Worker/Validator routes, so enforcing it here can silently disable valid Worker Pool tiers.',
+      'policy.enforce.on': 'Routes outside the allowlist are rejected before dispatch.',
+      'policy.enforce.off': 'Routes outside the allowlist are accepted with a warning.',
+      'policy.grantHint': 'To authorize more routes, edit the Host setting @deepseek-ai/dsh-tool-subagent/model-selection-settings (enabled + allowedModels) and restart DSH.',
+      'error.maxValidationRounds': 'maxValidationRounds must be an integer from 1 to 12.',
+      'warn.validatorCollision': 'Validator ({validator}) uses the same model as Worker ({model}); self-review bias is possible.',
       'actions.save': 'Save configuration',
       'actions.saveAnyway': 'Save without catalog check',
       'actions.saving': 'Saving…',
@@ -160,12 +189,16 @@ window.__ModuleLoader__.load({
       'dock.workers': '{running}/{max} workers',
       'dock.validators': '{running} validator',
       'dock.validation': 'Val {used}/{max}',
+      'dock.budgetScopeMilestone': 'per milestone',
+      'dock.budgetScopeMission': 'whole mission',
       'dock.validationAttempts': '{attempts} tries ({failed} err)',
       'dock.validationTooltip': '{used}/{max} completed validation rounds; {attempts} total attempt(s) ({failed} errored without completing a round).',
       'dock.pause': 'Pause',
       'dock.resume': 'Resume',
       'dock.rescue': 'Rescue',
+      'dock.rescueConfirm': 'Confirm rescue',
       'dock.board': 'Board',
+      'dock.dismiss': 'Dismiss completed Mission summary',
       'dock.expand': 'Show mission details',
       'dock.collapse': 'Hide mission details',
       'dock.objective': 'Objective',
@@ -175,22 +208,52 @@ window.__ModuleLoader__.load({
       'board.guide.title': 'Mission Board',
       'board.guide.description': 'Inspect active Mission tasks, workers, milestones, and validation results.',
       'board.empty': 'No Mission is active in this session. Run /mission <objective> to start.',
+      'board.startGuide': 'Start: run /mission <objective> in chat to propose a plan, or inspect model routes, worktrees, and past runs below.',
+      'board.quickModels': 'Models',
+      'board.quickWorktrees': 'Worktrees',
+      'board.quickHistory': 'History',
       'board.objective': 'Objective',
       'board.metrics': 'Progress',
       'board.tasksHeading': 'Tasks ({count})',
       'board.noTasks': 'Plan not yet approved — no tasks created.',
+      'board.filterAll': 'All',
+      'board.filterRunning': 'Running',
+      'board.filterProblems': 'Problems',
+      'board.noFilteredTasks': 'No tasks match this filter.',
+      'board.taskWaiting': 'waiting: {ids}',
+      'board.taskOriginFix': 'origin: fix',
+      'board.taskOriginFixFor': 'origin: fix ({assertions})',
+      'board.taskReport': 'Report',
       'board.validationHeading': 'Last Validator verdict',
       'board.noValidation': 'No validation run yet.',
+      'board.validationBlockers': 'Blockers',
+      'board.validationNotes': 'Notes',
+      'board.openVerdictReport': 'Open verdict report',
       'board.milestonesHeading': 'Milestones ({count})',
       'board.noMilestones': 'No milestones recorded yet.',
       'board.milestoneTasks': '{done}/{total} tasks',
+      'board.milestoneBudget': 'Budget {attempts}/{max}',
+      'board.milestoneBudgetExhausted': 'budget exhausted',
       'board.assertionsHeading': 'Validation contract ({count})',
       'board.artifactsHeading': 'Artifacts',
       'board.artifactPlan': 'Plan',
       'board.artifactContract': 'Validation contract',
       'board.artifactTasks': 'Tasks JSON',
       'board.artifactKnowledge': 'Knowledge notes',
+      'board.integrationHeading': 'Integration',
+      'board.integrationBranch': 'Branch',
+      'board.integrationCommits': 'Base → Head: {base} → {head}',
+      'board.integrationConflicts': 'Conflicts: {count}',
+      'board.integrationConflictsList': 'Conflicts: {count} ({ids})',
+      'board.integrationOutOfScope': 'Out of scope: {count}',
+      'board.integrationOutOfScopeList': 'Out of scope: {count} ({ids})',
+      'board.integrationLeadUnchanged': 'Lead checkout and working tree remain unchanged.',
       'artifact.tabTitle': 'Mission artifact',
+      'artifact.tabTitleKind': 'Mission artifact · {kind}',
+      'artifact.tabTitleReport': 'Mission artifact · {kind} · {name}',
+      'artifact.refresh': 'Refresh',
+      'artifact.refreshUnavailable': 'Live reload is unavailable in this pane; reopen the artifact to refresh.',
+      'artifact.updatedAt': 'Updated {time}',
       'artifact.loading': 'Loading artifact…',
       'artifact.failed': 'Unable to load artifact: {message}',
       'artifact.unavailable': 'Artifact is unavailable for this session.',
@@ -343,6 +406,29 @@ window.__ModuleLoader__.load({
       'advanced.autoEnableTeams.hint': 'Tự động bật Agent Teams trên phiên Lead khi khởi chạy hoặc cấp việc (mặc định bật).',
       'advanced.stateTtlDays.label': 'Lưu trạng thái (ngày)',
       'advanced.stateTtlDays.hint': 'Số ngày giữ tệp trạng thái Mission đã hoàn thành trước khi tự dọn (0–365; mặc định 14; 0 để tắt).',
+      'budget.title': 'Ngân sách kiểm định',
+      'budget.maxRounds.label': 'Số vòng mỗi đơn vị ngân sách',
+      'budget.maxRounds.hint': 'Số vòng kiểm định tối đa cho mỗi đơn vị ngân sách (1–12, mặc định 3). Một vòng dual vẫn chỉ tính một lượt.',
+      'budget.scope.label': 'Phạm vi ngân sách',
+      'budget.scope.hint': 'Theo từng milestone: mỗi milestone có ngân sách riêng (mặc định). Toàn Mission: dùng chung một ngân sách cho cả Mission.',
+      'budget.scope.milestone': 'Theo từng milestone (khuyến nghị)',
+      'budget.scope.mission': 'Toàn Mission',
+      'budget.scope.summary': 'Mỗi milestone có {max} vòng kiểm định riêng.',
+      'budget.scope.summaryMission': 'Cả Mission dùng chung {max} vòng kiểm định.',
+      'policy.title': 'Allowlist model của phiên',
+      'policy.loading': 'Đang đọc allowlist model của phiên…',
+      'policy.unavailable': 'Host không công bố cấu hình subagent model-selection; việc kiểm tra route chỉ mang tính cảnh báo.',
+      'policy.enabled': 'Hồ sơ này đang bật chọn model cho subagent.',
+      'policy.disabled': 'Hồ sơ này đang tắt chọn model cho subagent, nên subagent chỉ dùng được route của phiên.',
+      'policy.allowed': 'Các route được phép cho subagent:',
+      'policy.none': 'Chưa cấp route nào — subagent chỉ dùng được route của phiên Lead.',
+      'policy.enforce.label': 'Bắt buộc theo allowlist của phiên',
+      'policy.enforce.hint': 'Mặc định tắt: DSH không áp allowlist cho route Worker/Validator do Host chỉ định, nên bật có thể vô hiệu hoá các bậc Worker Pool hợp lệ.',
+      'policy.enforce.on': 'Route ngoài allowlist bị từ chối trước khi cấp việc.',
+      'policy.enforce.off': 'Route ngoài allowlist vẫn được dùng kèm cảnh báo.',
+      'policy.grantHint': 'Muốn cấp thêm route, sửa cấu hình Host @deepseek-ai/dsh-tool-subagent/model-selection-settings (enabled + allowedModels) rồi khởi động lại DSH.',
+      'error.maxValidationRounds': 'maxValidationRounds phải là số nguyên từ 1 đến 12.',
+      'warn.validatorCollision': 'Validator ({validator}) đang dùng cùng model với Worker ({model}); có thể thiên lệch tự đánh giá.',
       'actions.save': 'Lưu cấu hình',
       'actions.saveAnyway': 'Lưu bỏ qua kiểm tra catalog',
       'actions.saving': 'Đang lưu…',
@@ -375,12 +461,16 @@ window.__ModuleLoader__.load({
       'dock.workers': '{running}/{max} worker',
       'dock.validators': '{running} validator',
       'dock.validation': 'KĐ {used}/{max}',
+      'dock.budgetScopeMilestone': 'theo milestone',
+      'dock.budgetScopeMission': 'toàn mission',
       'dock.validationAttempts': '{attempts} lượt ({failed} lỗi)',
       'dock.validationTooltip': '{used}/{max} vòng kiểm định hoàn tất; đã chạy {attempts} lượt ({failed} lượt lỗi chưa tính vòng).',
       'dock.pause': 'Tạm dừng',
       'dock.resume': 'Tiếp tục',
       'dock.rescue': 'Cứu hộ',
+      'dock.rescueConfirm': 'Xác nhận cứu hộ',
       'dock.board': 'Bảng',
+      'dock.dismiss': 'Đóng tóm tắt Mission đã hoàn tất',
       'dock.expand': 'Hiện chi tiết Mission',
       'dock.collapse': 'Ẩn chi tiết Mission',
       'dock.objective': 'Mục tiêu',
@@ -390,22 +480,52 @@ window.__ModuleLoader__.load({
       'board.guide.title': 'Bảng Mission',
       'board.guide.description': 'Theo dõi tiến độ task, worker, milestone và kết quả kiểm định của Mission đang mở.',
       'board.empty': 'Chưa có Mission đang mở trên phiên này. Gõ /mission <mục tiêu> để bắt đầu.',
+      'board.startGuide': 'Bắt đầu: gõ /mission <mục tiêu> vào khung chat để lập kế hoạch, hoặc kiểm tra model, worktree và lịch sử bên dưới.',
+      'board.quickModels': 'Model',
+      'board.quickWorktrees': 'Worktree',
+      'board.quickHistory': 'Lịch sử',
       'board.objective': 'Mục tiêu',
       'board.metrics': 'Tiến độ',
       'board.tasksHeading': 'Danh sách Task ({count})',
       'board.noTasks': 'Chưa duyệt kế hoạch — chưa tạo task nào.',
+      'board.filterAll': 'Tất cả',
+      'board.filterRunning': 'Đang chạy',
+      'board.filterProblems': 'Có vấn đề',
+      'board.noFilteredTasks': 'Không có task nào khớp bộ lọc này.',
+      'board.taskWaiting': 'chờ: {ids}',
+      'board.taskOriginFix': 'nguồn: fix',
+      'board.taskOriginFixFor': 'nguồn: fix ({assertions})',
+      'board.taskReport': 'Báo cáo',
       'board.validationHeading': 'Kết luận Validator gần nhất',
       'board.noValidation': 'Chưa chạy vòng kiểm định nào.',
+      'board.validationBlockers': 'Điểm chặn',
+      'board.validationNotes': 'Ghi chú',
+      'board.openVerdictReport': 'Mở báo cáo kiểm định',
       'board.milestonesHeading': 'Milestones ({count})',
       'board.noMilestones': 'Chưa ghi nhận milestone nào.',
       'board.milestoneTasks': '{done}/{total} task',
+      'board.milestoneBudget': 'Ngân sách {attempts}/{max}',
+      'board.milestoneBudgetExhausted': 'hết ngân sách',
       'board.assertionsHeading': 'Validation contract ({count})',
       'board.artifactsHeading': 'Artifact',
       'board.artifactPlan': 'Kế hoạch',
       'board.artifactContract': 'Hợp đồng kiểm định',
       'board.artifactTasks': 'Tasks JSON',
       'board.artifactKnowledge': 'Ghi chú tri thức',
+      'board.integrationHeading': 'Nhánh tích hợp',
+      'board.integrationBranch': 'Nhánh',
+      'board.integrationCommits': 'Base → Head: {base} → {head}',
+      'board.integrationConflicts': 'Xung đột: {count}',
+      'board.integrationConflictsList': 'Xung đột: {count} ({ids})',
+      'board.integrationOutOfScope': 'Ngoài phạm vi: {count}',
+      'board.integrationOutOfScopeList': 'Ngoài phạm vi: {count} ({ids})',
+      'board.integrationLeadUnchanged': 'Nhánh và cây thư mục hiện tại của Lead vẫn giữ nguyên.',
       'artifact.tabTitle': 'Artifact Mission',
+      'artifact.tabTitleKind': 'Artifact Mission · {kind}',
+      'artifact.tabTitleReport': 'Artifact Mission · {kind} · {name}',
+      'artifact.refresh': 'Làm mới',
+      'artifact.refreshUnavailable': 'Khung này chưa hỗ trợ tải lại trực tiếp; hãy mở lại artifact để làm mới.',
+      'artifact.updatedAt': 'Cập nhật lúc {time}',
       'artifact.loading': 'Đang tải artifact…',
       'artifact.failed': 'Không tải được artifact: {message}',
       'artifact.unavailable': 'Artifact không khả dụng cho phiên này.',
@@ -735,6 +855,9 @@ window.__ModuleLoader__.load({
       draft.disposeGraceMs = String(readInt(value, 'disposeGraceMs', DEFAULTS.disposeGraceMs))
       draft.autoEnableTeams = readBool(value, 'autoEnableTeams', DEFAULTS.autoEnableTeams)
       draft.stateTtlDays = String(readInt(value, 'stateTtlDays', DEFAULTS.stateTtlDays))
+      draft.maxValidationRounds = String(readInt(value, 'maxValidationRounds', DEFAULTS.maxValidationRounds))
+      draft.validationBudgetScope = value && value.validationBudgetScope === 'mission' ? 'mission' : 'milestone'
+      draft.enforceSessionModelPolicy = readBool(value, 'enforceSessionModelPolicy', DEFAULTS.enforceSessionModelPolicy)
       return draft
     }
 
@@ -1039,6 +1162,42 @@ window.__ModuleLoader__.load({
         ops.push({ op: 'set', path: ['stateTtlDays'], value: stateTtlDays })
       }
 
+      const maxValidationRounds = draft.maxValidationRounds === undefined
+        ? DEFAULTS.maxValidationRounds
+        : parseStrictInt(draft.maxValidationRounds)
+      if (!Number.isSafeInteger(maxValidationRounds)
+        || maxValidationRounds < MIN_VALIDATION_ROUNDS
+        || maxValidationRounds > MAX_VALIDATION_ROUNDS) {
+        throw new Error(t('error.maxValidationRounds'))
+      }
+      if (baseDraft
+        ? String(draft.maxValidationRounds) !== String(baseDraft.maxValidationRounds)
+        : maxValidationRounds !== DEFAULTS.maxValidationRounds) {
+        ops.push({ op: 'set', path: ['maxValidationRounds'], value: maxValidationRounds })
+      }
+
+      const validationBudgetScope = BUDGET_SCOPES.includes(draft.validationBudgetScope)
+        ? draft.validationBudgetScope
+        : 'milestone'
+      const baseBudgetScope = BUDGET_SCOPES.includes(baseDraft?.validationBudgetScope)
+        ? baseDraft.validationBudgetScope
+        : 'milestone'
+      if (!baseDraft || validationBudgetScope !== baseBudgetScope) {
+        ops.push({ op: 'set', path: ['validationBudgetScope'], value: validationBudgetScope })
+      }
+
+      const enforceSessionModelPolicy = draft.enforceSessionModelPolicy === undefined
+        ? DEFAULTS.enforceSessionModelPolicy
+        : draft.enforceSessionModelPolicy
+      if (typeof enforceSessionModelPolicy !== 'boolean') {
+        throw new Error(t('error.autoEnableTeams'))
+      }
+      if (baseDraft
+        ? enforceSessionModelPolicy !== baseDraft.enforceSessionModelPolicy
+        : enforceSessionModelPolicy !== DEFAULTS.enforceSessionModelPolicy) {
+        ops.push({ op: 'set', path: ['enforceSessionModelPolicy'], value: enforceSessionModelPolicy })
+      }
+
       return ops
     }
 
@@ -1097,6 +1256,102 @@ window.__ModuleLoader__.load({
       }, [ctx, load])
 
       return { ...catalog, reload: load }
+    }
+
+    const ROUTE_POLICY_ROUTE = '/api/mission-pilot/route-policy'
+
+    /**
+     * Read the Host session allowlist for child model routes. Only used to
+     * explain configuration choices: the Host still owns preflight decisions.
+     */
+    function useRoutePolicy(ctx) {
+      const [state, setState] = React.useState({ status: 'loading', setting: null, sessionPolicy: null })
+      const mountedRef = React.useRef(true)
+      React.useEffect(() => {
+        mountedRef.current = true
+        return () => { mountedRef.current = false }
+      }, [])
+      const load = React.useCallback(async () => {
+        try {
+          const response = await fetch(ROUTE_POLICY_ROUTE, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({}),
+          })
+          const result = await response.json()
+          if (!mountedRef.current) return
+          if (!response.ok || !result?.ok) {
+            setState({ status: 'unavailable', setting: null, sessionPolicy: null })
+            return
+          }
+          setState({
+            status: 'ready',
+            setting: result.value?.setting ?? null,
+            sessionPolicy: Array.isArray(result.value?.sessionPolicy) ? result.value.sessionPolicy : null,
+          })
+        } catch {
+          if (mountedRef.current) setState({ status: 'unavailable', setting: null, sessionPolicy: null })
+        }
+      }, [])
+      React.useEffect(() => { void load() }, [load])
+      return { ...state, reload: load }
+    }
+
+    /** Effective route of one role, following the documented inheritance chain. */
+    function effectiveRoute(draft, role) {
+      const own = draft?.[role]
+      if (own && (own.provider || own.model)) return own
+      if (role === 'lead') return null
+      if (role === 'worker' || role === 'validator') return draft?.lead ?? null
+      return draft?.validator ?? draft?.lead ?? null
+    }
+
+    /** Validator/Worker model collisions worth surfacing before saving. */
+    function validatorCollisions(draft, t) {
+      const workerRoutes = []
+      const pool = Array.isArray(draft?.workerPool) ? draft.workerPool : []
+      for (const tier of pool) {
+        if (!tier?.provider || !tier?.model) continue
+        if (parseStrictInt(tier.weight === undefined ? 1 : tier.weight) <= 0) continue
+        workerRoutes.push({ provider: tier.provider, model: tier.model })
+      }
+      if (workerRoutes.length === 0) {
+        const fallback = effectiveRoute(draft, 'worker')
+        if (fallback?.provider && fallback?.model) workerRoutes.push(fallback)
+      }
+      const warnings = []
+      for (const role of ['validator', 'scrutinyValidator', 'userTestingValidator']) {
+        const route = effectiveRoute(draft, role)
+        if (!route?.provider || !route?.model) continue
+        if (role === 'scrutinyValidator' && draft?.validatorMode === 'single') continue
+        if (role === 'userTestingValidator' && draft?.validatorMode === 'single') continue
+        const hit = workerRoutes.find(worker => worker.provider === route.provider && worker.model === route.model)
+        if (!hit) continue
+        warnings.push(t('warn.validatorCollision', {
+          validator: role,
+          model: `${hit.provider}/${hit.model}`,
+        }))
+      }
+      return [...new Set(warnings)]
+    }
+
+    function PolicyBanner({ policy, t }) {
+      if (policy.status === 'loading') return h('p', { style: S.note }, t('policy.loading'))
+      if (policy.status !== 'ready') {
+        return h('p', { style: S.note }, t('policy.unavailable'))
+      }
+      const setting = policy.setting
+      const allowed = Array.isArray(setting?.allowedModels) ? setting.allowedModels : []
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+        h('p', { style: S.note }, setting?.enabled ? t('policy.enabled') : t('policy.disabled')),
+        h('p', { style: S.note }, t('policy.allowed')),
+        allowed.length > 0
+          ? h('div', { style: S.row }, ...allowed.map(route => h('span', {
+            key: `${route.provider}/${route.model}`,
+            style: S.pill,
+          }, `${route.provider}/${route.model}`)))
+          : h('p', { style: S.note }, t('policy.none')),
+        h('p', { style: S.note }, t('policy.grantHint')))
     }
 
     function Choice({ id, label, hint, value, disabled, onChange, children }) {
@@ -1267,6 +1522,7 @@ window.__ModuleLoader__.load({
       }, [form])
       const snapshot = React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
       const catalog = useCatalog(ctx)
+      const policy = useRoutePolicy(ctx)
 
       const [draft, setDraft] = React.useState(null)
       const [baseDraft, setBaseDraft] = React.useState(null)
@@ -1719,6 +1975,13 @@ window.__ModuleLoader__.load({
               disabled: readonly || pool.length >= MAX_POOL_TIERS,
               onClick: addPoolTier,
             }, t('pool.add')))),
+        ...validatorCollisions(draft, t).map((message, index) => h('p', {
+          key: `validator-collision-${index}`,
+          style: S.warnNotice,
+          role: 'status',
+          'aria-live': 'polite',
+          'data-mission-validator-collision': '',
+        }, message)),
         h('section', { style: S.section, key: 'maxWorkers' },
           h('p', { style: S.title }, t('workers.title')),
           h(Choice, {
@@ -1729,6 +1992,43 @@ window.__ModuleLoader__.load({
             disabled: readonly,
             onChange: value => stageEdit(current => ({ ...current, maxWorkers: value })),
           }, ...[1, 2, 3, 4, 5, 6, 7, 8].map(count => h('option', { key: count, value: String(count) }, String(count))))),
+        h('section', { style: S.section, key: 'validationBudget' },
+          h('p', { style: S.title }, t('budget.title')),
+          h(NumberField, {
+            id: 'mp-max-validation-rounds',
+            label: t('budget.maxRounds.label'),
+            hint: t('budget.maxRounds.hint'),
+            value: draft.maxValidationRounds,
+            min: MIN_VALIDATION_ROUNDS,
+            max: MAX_VALIDATION_ROUNDS,
+            step: 1,
+            disabled: readonly,
+            onChange: value => stageEdit(current => ({ ...current, maxValidationRounds: value })),
+          }),
+          h(Choice, {
+            id: 'mp-validation-budget-scope',
+            label: t('budget.scope.label'),
+            hint: t('budget.scope.hint'),
+            value: draft.validationBudgetScope,
+            disabled: readonly,
+            onChange: value => stageEdit(current => ({ ...current, validationBudgetScope: value })),
+          },
+            h('option', { value: 'milestone' }, t('budget.scope.milestone')),
+            h('option', { value: 'mission' }, t('budget.scope.mission'))),
+          h('p', { style: S.note, 'aria-live': 'polite' },
+            draft.validationBudgetScope === 'mission'
+              ? t('budget.scope.summaryMission', { max: String(parseStrictInt(draft.maxValidationRounds) || DEFAULTS.maxValidationRounds) })
+              : t('budget.scope.summary', { max: String(parseStrictInt(draft.maxValidationRounds) || DEFAULTS.maxValidationRounds) })),
+          h('p', { style: S.title, marginTop: '6px' }, t('policy.title')),
+          h(PolicyBanner, { policy, t }),
+          h(CheckboxField, {
+            id: 'mp-enforce-model-policy',
+            label: t('policy.enforce.label'),
+            hint: `${t('policy.enforce.hint')} ${draft.enforceSessionModelPolicy ? t('policy.enforce.on') : t('policy.enforce.off')}`,
+            checked: draft.enforceSessionModelPolicy,
+            disabled: readonly,
+            onChange: checked => stageEdit(current => ({ ...current, enforceSessionModelPolicy: checked })),
+          })),
         h('section', { style: S.section, key: 'advanced' },
           h('button', {
             type: 'button',
@@ -1892,6 +2192,91 @@ window.__ModuleLoader__.load({
       return null
     }
 
+    const setTimer = typeof setTimeout === 'function'
+      ? setTimeout
+      : (typeof window?.setTimeout === 'function' ? window.setTimeout.bind(window) : null)
+    const clearTimer = typeof clearTimeout === 'function'
+      ? clearTimeout
+      : (typeof window?.clearTimeout === 'function' ? window.clearTimeout.bind(window) : null)
+    const setTickInterval = typeof setInterval === 'function'
+      ? setInterval
+      : (typeof window?.setInterval === 'function' ? window.setInterval.bind(window) : null)
+    const clearTickInterval = typeof clearInterval === 'function'
+      ? clearInterval
+      : (typeof window?.clearInterval === 'function' ? window.clearInterval.bind(window) : null)
+
+    function isMissionRunning(mission) {
+      if (!mission || mission.phase === 'completed') return false
+      return Number(mission.runningWorkers ?? 0) > 0 || Number(mission.runningValidators ?? 0) > 0
+    }
+
+    function useLiveTick(active) {
+      const [tick, setTick] = React.useState(0)
+      React.useEffect(() => {
+        if (!active || !setTickInterval) return undefined
+        const handle = setTickInterval(() => {
+          setTick(count => count + 1)
+        }, 1000)
+        return () => {
+          if (clearTickInterval) clearTickInterval(handle)
+        }
+      }, [active])
+      return tick
+    }
+
+    function resolveTaskDurationMs(task, nowMs = Date.now()) {
+      if (!task || typeof task !== 'object') return null
+      const finishedTask = task.status === 'completed' || task.status === 'failed'
+      if (!finishedTask && typeof task.startedAt === 'number' && Number.isFinite(task.startedAt)) {
+        if (task.finishedAt === null
+          || task.finishedAt === undefined
+          || (task.status === 'in_progress' && task.startedAt > 0 && task.finishedAt === 0)) {
+          return Math.max(0, nowMs - task.startedAt)
+        }
+      }
+      return task.durationMs
+    }
+
+    function taskStatusStyle(status) {
+      if (status === 'in_progress') return { ...S.pill, ...S.pillActive }
+      if (status === 'completed') return { ...S.pill, ...S.pillSuccess }
+      if (status === 'failed') return { ...S.pill, ...S.pillError }
+      return S.pill
+    }
+
+    function isProblemTask(task) {
+      if (!task || typeof task !== 'object') return false
+      return task.status === 'failed'
+        || task.integrationStatus === 'failed'
+        || task.integrationStatus === 'conflict'
+        || task.integrationStatus === 'out_of_scope'
+    }
+
+    function filterMissionTasks(tasks, filter) {
+      const list = Array.isArray(tasks) ? tasks : []
+      if (filter === 'running') return list.filter(task => task?.status === 'in_progress')
+      if (filter === 'problems') return list.filter(isProblemTask)
+      return list
+    }
+
+    function taskSecondaryText(task, t) {
+      if (!task || typeof task !== 'object') return null
+      const parts = []
+      if (Array.isArray(task.blockedBy) && task.blockedBy.length > 0) {
+        const ids = task.blockedBy.map(id => String(id ?? '').trim()).filter(Boolean)
+        if (ids.length > 0) parts.push(t('board.taskWaiting', { ids: ids.join(', ') }))
+      }
+      if (task.origin === 'fix') {
+        const assertions = Array.isArray(task.fixForAssertions)
+          ? task.fixForAssertions.map(id => String(id ?? '').trim()).filter(Boolean)
+          : []
+        parts.push(assertions.length > 0
+          ? t('board.taskOriginFixFor', { assertions: assertions.join(', ') })
+          : t('board.taskOriginFix'))
+      }
+      return parts.length > 0 ? parts.join(' · ') : null
+    }
+
     function milestoneStatusStyle(status) {
       if (status === 'validated') return { ...S.pill, ...S.pillSuccess }
       if (status === 'failed') return { ...S.pill, ...S.pillError }
@@ -1960,10 +2345,17 @@ window.__ModuleLoader__.load({
       if (parts.length < 2 || parts.length > 3 || parts.some(part => !part)) return null
       const [rawSession, kind, rawName] = parts
       if (!ARTIFACT_KINDS.includes(kind)) return null
-      if (kind === 'report' && !/^(?:candidate|validator)-[A-Za-z0-9_-]{1,64}\.md$/.test(rawName ?? '')) return null
       if (kind !== 'report' && rawName !== undefined) return null
       try {
-        return { sessionId: decodeURIComponent(rawSession), kind, name: rawName ? decodeURIComponent(rawName) : null }
+        const sessionId = decodeURIComponent(rawSession)
+        const name = rawName !== undefined ? decodeURIComponent(rawName) : null
+        if (!sessionId) return null
+        if (kind === 'report') {
+          if (!name || name.includes('..') || !/^(?:candidate|validator|worker)-[A-Za-z0-9._-]{1,160}\.md$/.test(name)) {
+            return null
+          }
+        }
+        return { sessionId, kind, name }
       } catch {
         return null
       }
@@ -2021,9 +2413,12 @@ window.__ModuleLoader__.load({
     }
 
     function validationMeta(mission, t) {
-      const roundsUsed = Number(mission?.roundsUsed ?? 0)
-      const attemptsRun = Number(mission?.attemptsRun ?? 0)
-      const maxValidationRounds = Number(mission?.maxValidationRounds ?? 3)
+      const roundsUsed = Number(mission?.roundsUsed ?? mission?.validationBudget?.rounds ?? 0)
+      const attemptsRun = Number(mission?.attemptsRun ?? mission?.validationBudget?.used ?? 0)
+      const maxValidationRounds = Number(mission?.maxValidationRounds ?? mission?.validationBudget?.maxRounds ?? 3)
+      const budgetScope = mission?.validationBudget?.scope === 'mission' ? 'mission' : 'milestone'
+      const scopeLabel = budgetScope === 'mission' ? t('dock.budgetScopeMission') : t('dock.budgetScopeMilestone')
+      const validationLabel = `${t('dock.validation', { used: roundsUsed, max: maxValidationRounds })} · ${scopeLabel}`
       const failedAttempts = Math.max(0, attemptsRun - roundsUsed)
       const hasAttemptMismatch = attemptsRun > roundsUsed
       const tooltip = hasAttemptMismatch
@@ -2038,6 +2433,9 @@ window.__ModuleLoader__.load({
         roundsUsed,
         attemptsRun,
         maxValidationRounds,
+        budgetScope,
+        scopeLabel,
+        validationLabel,
         failedAttempts,
         hasAttemptMismatch,
         tooltip,
@@ -2054,31 +2452,22 @@ window.__ModuleLoader__.load({
       const [pending, setPending] = React.useState(false)
       const [actionError, setActionError] = React.useState(null)
       const [expanded, setExpanded] = React.useState(false)
+      const [dismissedMissionId, setDismissedMissionId] = React.useState(null)
+      const [rescueConfirmUntil, setRescueConfirmUntil] = React.useState(0)
+      const rescueTimerRef = React.useRef(null)
+      useLiveTick(isMissionRunning(mission))
 
-      if (!mission || mission.phase === 'completed') return null
+      const clearRescueConfirm = React.useCallback(() => {
+        if (rescueTimerRef.current !== null) {
+          if (clearTimer) clearTimer(rescueTimerRef.current)
+          rescueTimerRef.current = null
+        }
+        setRescueConfirmUntil(0)
+      }, [])
 
-      const { done, total, tasks } = missionTaskStats(mission)
-      const runningWorkers = Number(mission.runningWorkers ?? 0)
-      const maxWorkers = Number(mission.maxWorkers ?? DEFAULTS.maxWorkers)
-      const runningValidators = Number(mission.runningValidators ?? 0)
-      const val = validationMeta(mission, t)
-      const keptCount = Number(mission.keptWorktreesCount ?? 0)
-      const titleText = mission.title || mission.objective || mission.id
-      const objectiveText = mission.objective && mission.objective !== titleText ? mission.objective : ''
-      const previewTasks = tasks.length > 0
-        ? [
-            ...tasks.filter(task => task?.status !== 'completed'),
-            ...tasks.filter(task => task?.status === 'completed'),
-          ].slice(0, 5)
-        : []
-      const hasDetails = Boolean(
-        titleText
-        || objectiveText
-        || mission.lastValidation?.summary
-        || mission.stoppingUnconfirmed
-        || keptCount > 0
-        || previewTasks.length > 0,
-      )
+      React.useEffect(() => clearRescueConfirm, [clearRescueConfirm, mission?.id])
+
+      if (!mission) return null
 
       const run = async line => {
         if (pending) return
@@ -2097,6 +2486,7 @@ window.__ModuleLoader__.load({
       }
 
       const openBoard = () => {
+        clearRescueConfirm()
         if (typeof onOpenBoard === 'function') {
           const maybe = onOpenBoard()
           if (maybe && typeof maybe.then === 'function') {
@@ -2113,6 +2503,89 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const titleText = mission.title || mission.objective || mission.id
+
+      if (mission.phase === 'completed') {
+        const hasCompletedSummary = Boolean(mission.integration?.branch || mission.finalSummary)
+        if (!hasCompletedSummary || dismissedMissionId === mission.id) return null
+        return h('div', {
+          style: S.dock,
+          'data-mission-dock': 'completed',
+          role: 'region',
+          'aria-label': t('dock.aria'),
+          'aria-busy': pending,
+        },
+          h('div', { style: S.dockHeader },
+            h('div', { style: S.dockMain },
+              h('span', { style: { ...phasePillStyle(mission), ...S.dockPill }, role: 'status', 'aria-live': 'polite' }, missionPhaseText(mission, t)),
+              h('span', { style: S.dockTitle, title: mission.finalSummary || mission.objective || mission.title || '' }, titleText),
+              mission.lastValidation?.verdict
+                ? h('span', { style: { ...verdictPillStyle(mission.lastValidation.verdict), ...S.dockPill } },
+                  mission.lastValidation.verdict)
+                : null),
+            h('div', { style: S.dockActions },
+              h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: S.dockBtn,
+                disabled: pending,
+                onClick: openBoard,
+              }, t('dock.board')),
+              h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: S.dockToggle,
+                'aria-label': t('dock.dismiss'),
+                title: t('dock.dismiss'),
+                onClick: () => { setDismissedMissionId(mission.id) },
+              }, '×'))),
+          actionError ? h('p', { style: S.dockError, role: 'alert', 'data-mission-dock-error': '' }, actionError) : null)
+      }
+
+      const { done, total, tasks } = missionTaskStats(mission)
+      const runningWorkers = Number(mission.runningWorkers ?? 0)
+      const maxWorkers = Number(mission.maxWorkers ?? DEFAULTS.maxWorkers)
+      const runningValidators = Number(mission.runningValidators ?? 0)
+      const stoppingCount = typeof mission.stoppingUnconfirmed === 'boolean'
+        ? (mission.stoppingUnconfirmed ? 1 : 0)
+        : Number(mission.stoppingUnconfirmed ?? 0)
+      const needsRescueConfirm = stoppingCount === 0 && (runningWorkers > 0 || runningValidators > 0)
+      const nowMs = Date.now()
+      const rescueArmed = needsRescueConfirm && rescueConfirmUntil > nowMs
+      const val = validationMeta(mission, t)
+      const keptCount = Number(mission.keptWorktreesCount ?? 0)
+      const objectiveText = mission.objective && mission.objective !== titleText ? mission.objective : ''
+      const previewTasks = tasks.length > 0
+        ? [
+            ...tasks.filter(task => task?.status !== 'completed'),
+            ...tasks.filter(task => task?.status === 'completed'),
+          ].slice(0, 5)
+        : []
+      const hasDetails = Boolean(
+        titleText
+        || objectiveText
+        || mission.lastValidation?.summary
+        || mission.stoppingUnconfirmed
+        || keptCount > 0
+        || previewTasks.length > 0,
+      )
+
+      const handleRescue = () => {
+        if (!needsRescueConfirm || rescueConfirmUntil > Date.now()) {
+          clearRescueConfirm()
+          void run('/mission rescue')
+          return
+        }
+        if (rescueTimerRef.current !== null && clearTimer) clearTimer(rescueTimerRef.current)
+        setRescueConfirmUntil(Date.now() + 5_000)
+        if (setTimer) {
+          rescueTimerRef.current = setTimer(() => {
+            rescueTimerRef.current = null
+            setRescueConfirmUntil(0)
+          }, 5_000)
+        }
+      }
+
       return h('div', {
         style: S.dock,
         'data-mission-dock': '',
@@ -2122,7 +2595,7 @@ window.__ModuleLoader__.load({
       },
         h('div', { style: S.dockHeader },
           h('div', { style: S.dockMain },
-            h('span', { style: { ...phasePillStyle(mission), ...S.dockPill } }, missionPhaseText(mission, t)),
+            h('span', { style: { ...phasePillStyle(mission), ...S.dockPill }, role: 'status', 'aria-live': 'polite' }, missionPhaseText(mission, t)),
             h('span', { style: S.dockTitle, title: mission.objective || mission.title || '' }, titleText),
             mission.lastValidation?.verdict
               ? h('span', { style: { ...verdictPillStyle(mission.lastValidation.verdict), ...S.dockPill } },
@@ -2134,15 +2607,18 @@ window.__ModuleLoader__.load({
               className: 'mp-control',
               style: mission.paused ? { ...S.dockBtn, ...S.dockBtnAccent } : S.dockBtn,
               disabled: pending,
-              onClick: () => { void run(mission.paused ? '/mission resume' : '/mission pause') },
+              onClick: () => {
+                clearRescueConfirm()
+                void run(mission.paused ? '/mission resume' : '/mission pause')
+              },
             }, mission.paused ? t('dock.resume') : t('dock.pause')),
             h('button', {
               type: 'button',
               className: 'mp-control',
               style: S.dockBtn,
               disabled: pending,
-              onClick: () => { void run('/mission rescue') },
-            }, t('dock.rescue')),
+              onClick: handleRescue,
+            }, rescueArmed ? t('dock.rescueConfirm') : t('dock.rescue')),
             h('button', {
               type: 'button',
               className: 'mp-control',
@@ -2160,7 +2636,10 @@ window.__ModuleLoader__.load({
                 'aria-controls': 'mp-dock-details',
                 'aria-label': expanded ? t('dock.collapse') : t('dock.expand'),
                 title: expanded ? t('dock.collapse') : t('dock.expand'),
-                onClick: () => { setExpanded(open => !open) },
+                onClick: () => {
+                  clearRescueConfirm()
+                  setExpanded(open => !open)
+                },
               }, expanded ? '▾' : '▸')
               : null)),
         h('div', { style: S.dockMeta },
@@ -2169,8 +2648,7 @@ window.__ModuleLoader__.load({
           runningValidators > 0
             ? h('span', { style: { ...S.pill, ...S.pillActive, ...S.dockPill } }, t('dock.validators', { running: runningValidators }))
             : null,
-          h('span', { style: { ...S.pill, ...S.dockPill }, title: val.tooltip },
-            t('dock.validation', { used: val.roundsUsed, max: val.maxValidationRounds })),
+          h('span', { style: { ...S.pill, ...S.dockPill }, title: val.tooltip }, val.validationLabel),
           val.hasAttemptMismatch
             ? h('span', {
               style: { ...S.pill, ...val.attemptsTone, ...S.dockPill },
@@ -2198,12 +2676,42 @@ window.__ModuleLoader__.load({
               : null,
             previewTasks.length > 0
               ? h('ul', { style: S.dockTaskList },
-                ...previewTasks.map(task => h('li', { key: task.id, style: S.dockTaskItem },
-                  h('span', { style: S.dockTaskSubject, title: `${task.id} — ${task.subject || ''}` },
-                    `${task.id} — ${task.subject || ''}`),
-                  h('span', { style: { ...S.pill, ...S.dockPill } }, String(task.status || 'pending')))))
+                ...previewTasks.map(task => {
+                  const duration = formatWireDuration(resolveTaskDurationMs(task, nowMs))
+                  return h('li', { key: task.id, style: S.dockTaskItem },
+                    h('span', { style: S.dockTaskSubject, title: `${task.id} — ${task.subject || ''}` },
+                      `${task.id} — ${task.subject || ''}`),
+                    h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', flexShrink: 0 } },
+                      duration ? h('span', { style: { ...S.pill, ...S.dockPill } }, duration) : null,
+                      h('span', { style: { ...taskStatusStyle(task.status), ...S.dockPill } }, String(task.status || 'pending'))))
+                }))
               : null)
           : null)
+    }
+
+    function formatArtifactTimestamp(value, localeId) {
+      if (typeof value !== 'number' || !Number.isFinite(value)) return null
+      try {
+        return new Date(value).toLocaleTimeString(normalizeLocaleId(localeId) === 'vi' ? 'vi-VN' : 'en-US')
+      } catch {
+        return new Date(value).toLocaleTimeString()
+      }
+    }
+
+    function formatArtifactText(kind, text) {
+      const raw = String(text ?? '')
+      if (kind !== 'tasks' || !raw) return raw
+      try {
+        return JSON.stringify(JSON.parse(raw), null, 2)
+      } catch {
+        return raw
+      }
+    }
+
+    function formatArtifactTabTitleText(parsed, t) {
+      if (!parsed) return t('artifact.tabTitle')
+      if (parsed.name) return t('artifact.tabTitleReport', { kind: parsed.kind, name: parsed.name })
+      return t('artifact.tabTitleKind', { kind: parsed.kind })
     }
 
     function MissionArtifactTab({ ctx, sessionId, useResource, useTabInfo, t: propT }) {
@@ -2215,10 +2723,25 @@ window.__ModuleLoader__.load({
       // address must not change React's hook order.
       const resource = typeof useResource === 'function' ? useResource(address || '') : null
       const foreign = Boolean(parsed && sessionId && parsed.sessionId !== sessionId)
+      const canReload = typeof info?.tab?.actions?.reload === 'function'
+      const updatedTime = formatArtifactTimestamp(resource?.value?.updatedAt, activeLocaleOf(ctx))
       return h('div', { style: S.boardWrap, 'data-mission-artifact': foreign ? 'foreign' : (parsed?.kind ?? 'invalid') },
-        h('p', { style: S.title }, t('artifact.tabTitle')),
+        h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+          h('p', { style: S.title }, formatArtifactTabTitleText(parsed, t)),
+          h('button', {
+            type: 'button',
+            className: 'mp-control',
+            style: S.buttonCompact,
+            disabled: !canReload || resource?.status === 'loading',
+            title: canReload ? t('artifact.refresh') : t('artifact.refreshUnavailable'),
+            onClick: () => { info?.tab?.actions?.reload?.() },
+          }, t('artifact.refresh'))),
         parsed
-          ? h('p', { style: S.note }, `${parsed.kind}${parsed.name ? ` · ${parsed.name}` : ''}`)
+          ? h('div', { style: S.row },
+            h('span', { style: S.note }, `${parsed.kind}${parsed.name ? ` · ${parsed.name}` : ''}`),
+            updatedTime
+              ? h('span', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('artifact.updatedAt', { time: updatedTime }))
+              : null)
           : h('p', { style: S.error, role: 'alert' }, t('artifact.errorInvalid')),
         foreign
           ? h('p', { style: S.error, role: 'alert' }, t('artifact.unavailable'))
@@ -2235,12 +2758,35 @@ window.__ModuleLoader__.load({
                       role: 'region',
                       'aria-live': 'polite',
                       style: { margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: '12px', fontFamily: 'monospace' },
-                    }, String(resource.value.text)))
+                    }, formatArtifactText(parsed?.kind, resource.value.text)))
     }
 
-    function MissionArtifactTabTitle({ ctx, t: propT }) {
+    function MissionArtifactTabTitle({ ctx, useTabInfo, tab, address: propAddress, t: propT }) {
       const t = useMissionT(ctx, propT)
-      return t('artifact.tabTitle')
+      const info = typeof useTabInfo === 'function' ? useTabInfo() : null
+      const address = info?.tab?.navigation?.address ?? tab?.navigation?.address ?? propAddress ?? ''
+      const parsed = parseMissionArtifactAddress(address)
+      return h('span', null, formatArtifactTabTitleText(parsed, t))
+    }
+
+    function BoardSection({ id, title, badge, open, onToggle, children }) {
+      const panelId = `mp-board-section-${id}`
+      return h('section', { style: S.section, 'data-mission-board-section': id },
+        h('button', {
+          type: 'button',
+          className: 'mp-control',
+          style: S.disclosure,
+          'aria-expanded': Boolean(open),
+          'aria-controls': panelId,
+          onClick: onToggle,
+        },
+          h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', minWidth: 0, flexWrap: 'wrap' } },
+            h('span', null, title),
+            badge || null),
+          h('span', { 'aria-hidden': true }, open ? '▾' : '▸')),
+        open
+          ? h('div', { id: panelId, style: { display: 'flex', flexDirection: 'column', gap: '8px' } }, children)
+          : null)
     }
 
     function MissionBoardTab({ ctx, sessionId, onOpenArtifact, useProjection, useTabInfo, missionFace, sessions, onRunCommand, t: propT }) {
@@ -2249,19 +2795,21 @@ window.__ModuleLoader__.load({
       const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
       const [pending, setPending] = React.useState(false)
       const [actionError, setActionError] = React.useState(null)
+      const [taskFilter, setTaskFilter] = React.useState('all')
+      const [sectionsOpen, setSectionsOpen] = React.useState(() => ({
+        milestones: false,
+        contract: false,
+        artifacts: false,
+        tasks: true,
+        validation: true,
+        validationHistory: false,
+        integration: false,
+      }))
+      useLiveTick(isMissionRunning(mission))
 
-      if (!mission) {
-        return h('div', { style: S.boardWrap, 'data-mission-board': 'empty' },
-          h('p', { style: S.title }, t('board.title')),
-          h('p', { style: S.note }, t('board.empty')))
+      const toggleSection = key => {
+        setSectionsOpen(current => ({ ...current, [key]: !current[key] }))
       }
-
-      const { done, total, tasks } = missionTaskStats(mission)
-      const runningWorkers = Number(mission.runningWorkers ?? 0)
-      const maxWorkers = Number(mission.maxWorkers ?? DEFAULTS.maxWorkers)
-      const runningValidators = Number(mission.runningValidators ?? 0)
-      const val = validationMeta(mission, t)
-      const keptCount = Number(mission.keptWorktreesCount ?? 0)
 
       const run = async line => {
         if (pending) return
@@ -2279,10 +2827,69 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const renderQuickActions = () => h('div', { style: S.row },
+        h('button', {
+          type: 'button',
+          className: 'mp-control',
+          style: S.buttonCompact,
+          disabled: pending,
+          onClick: () => { void run('/mission models') },
+        }, t('board.quickModels')),
+        h('button', {
+          type: 'button',
+          className: 'mp-control',
+          style: S.buttonCompact,
+          disabled: pending,
+          onClick: () => { void run('/mission worktrees') },
+        }, t('board.quickWorktrees')),
+        h('button', {
+          type: 'button',
+          className: 'mp-control',
+          style: S.buttonCompact,
+          disabled: pending,
+          onClick: () => { void run('/mission history') },
+        }, t('board.quickHistory')))
+
+      if (!mission) {
+        return h('div', { style: S.boardWrap, 'data-mission-board': 'empty', 'aria-busy': pending },
+          h('p', { style: S.title }, t('board.title')),
+          h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('board.empty')),
+          h('p', { style: S.note }, t('board.startGuide')),
+          renderQuickActions(),
+          actionError ? h('p', { style: S.error, role: 'alert' }, actionError) : null)
+      }
+
+      const { done, total, tasks } = missionTaskStats(mission)
+      const runningWorkers = Number(mission.runningWorkers ?? 0)
+      const maxWorkers = Number(mission.maxWorkers ?? DEFAULTS.maxWorkers)
+      const runningValidators = Number(mission.runningValidators ?? 0)
+      const val = validationMeta(mission, t)
+      const keptCount = Number(mission.keptWorktreesCount ?? 0)
+      const nowMs = Date.now()
+      const milestones = Array.isArray(mission.milestones) ? mission.milestones : []
+      const assertions = Array.isArray(mission.validationContract) ? mission.validationContract : []
+      const validationHistory = Array.isArray(mission.validationHistory) ? mission.validationHistory : []
+      const filteredTasks = filterMissionTasks(tasks, taskFilter)
+      const blockers = Array.isArray(mission.lastValidation?.blockers)
+        ? mission.lastValidation.blockers.map(item => String(item ?? '').trim()).filter(Boolean)
+        : []
+      const notes = Array.isArray(mission.lastValidation?.notes)
+        ? mission.lastValidation.notes.map(item => String(item ?? '').trim()).filter(Boolean)
+        : []
+      const integrationBranch = typeof mission.integration?.branch === 'string' && mission.integration.branch.trim()
+        ? mission.integration.branch.trim()
+        : null
+      const conflictIds = Array.isArray(mission.integration?.conflictTaskIds)
+        ? mission.integration.conflictTaskIds.map(id => String(id ?? '').trim()).filter(Boolean)
+        : []
+      const outOfScopeIds = tasks
+        .filter(task => task?.integrationStatus === 'out_of_scope' && task?.id)
+        .map(task => String(task.id))
+
       return h('div', { style: S.boardWrap, 'data-mission-board': 'active', 'aria-busy': pending },
         h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 } },
           h('p', { style: { ...S.title, minWidth: 0, overflowWrap: 'anywhere' } }, mission.title || t('board.title')),
-          h('span', { style: phasePillStyle(mission) }, missionPhaseText(mission, t))),
+          h('span', { style: phasePillStyle(mission), role: 'status', 'aria-live': 'polite' }, missionPhaseText(mission, t))),
         mission.objective
           ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, `${t('board.objective')}: ${mission.objective}`)
           : null,
@@ -2292,8 +2899,7 @@ window.__ModuleLoader__.load({
           runningValidators > 0
             ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('dock.validators', { running: runningValidators }))
             : null,
-          h('span', { style: S.pill, title: val.tooltip },
-            t('dock.validation', { used: val.roundsUsed, max: val.maxValidationRounds })),
+          h('span', { style: S.pill, title: val.tooltip }, val.validationLabel),
           val.hasAttemptMismatch
             ? h('span', {
               style: { ...S.pill, ...val.attemptsTone },
@@ -2301,57 +2907,6 @@ window.__ModuleLoader__.load({
               title: val.tooltip,
             }, val.attemptsLabel)
             : null),
-        Array.isArray(mission.milestones) && mission.milestones.length > 0
-          ? h('section', { style: S.section },
-            h('p', { style: S.title }, t('board.milestonesHeading', { count: mission.milestones.length })),
-            h('ul', { style: S.taskList },
-              ...mission.milestones.map(milestone => h('li', { key: milestone.id, style: S.taskCard },
-                h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
-                  h('strong', { style: { fontSize: '12px' }, title: milestone.title || '' },
-                    t('board.milestoneTitle', { id: milestone.id, title: milestone.title || '' })),
-                  h('span', { style: milestoneStatusStyle(milestone.status) },
-                    t(milestone.status === 'validated' ? 'board.milestoneValidated' : milestone.status === 'failed' ? 'board.milestoneFailed' : milestone.status === 'active' ? 'board.milestoneActive' : 'board.milestonePending'))),
-                h('div', { style: S.row },
-                  h('span', { style: S.pill }, t('board.milestoneTasks', { done: Number(milestone.completed ?? 0), total: Number(milestone.total ?? 0) })),
-                  h('span', { style: verdictPillStyle(milestone.scrutiny?.verdict) },
-                    `${t('board.validator.scrutiny')}: ${milestone.scrutiny?.verdict || t('board.validator.pending')}`),
-                  h('span', { style: verdictPillStyle(milestone.userTesting?.verdict) },
-                    `${t('board.validator.userTesting')}: ${milestone.userTesting?.verdict || (milestone.userTesting?.skipped ? t('board.validator.skipped') : t('board.validator.pending'))}`))))))
-          : null,
-        Array.isArray(mission.validationContract) && mission.validationContract.length > 0
-          ? h('section', { style: S.section },
-            h('p', { style: S.title }, t('board.assertionsHeading', { count: mission.validationContract.length })),
-            h('ul', { style: S.taskList },
-              ...mission.validationContract.map(assertion => h('li', { key: assertion.id, style: S.taskCard },
-                h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
-                  h('strong', { style: { fontSize: '12px' } }, `${assertion.id} — ${assertion.description || ''}`),
-                  h('span', { style: assertionStatusStyle(assertion.status) }, String(assertion.status || 'pending').toUpperCase())),
-                h('div', { style: S.row },
-                  h('span', { style: S.pill }, `${assertion.milestoneId || 'M1'}`),
-                  h('span', { style: S.pill }, String(assertion.verifier || 'both')),
-                  assertion.required !== false ? h('span', { style: S.pill }, t('board.assertionRequired')) : null),
-                assertion.evidence
-                  ? h('p', { style: S.note }, `${t('board.assertionEvidence')}: ${assertion.evidence}`)
-                  : null))))
-          : null,
-        h('section', { style: S.section },
-          h('p', { style: S.title }, t('board.artifactsHeading')),
-          h('div', { style: S.row },
-            ...[
-              ['plan', t('board.artifactPlan')],
-              ['contract', t('board.artifactContract')],
-              ['tasks', t('board.artifactTasks')],
-              ['knowledge', t('board.artifactKnowledge')],
-            ].map(([kind, label]) => h('button', {
-              key: kind,
-              type: 'button',
-              className: 'mp-control',
-              style: S.buttonCompact,
-              disabled: !sessionId || typeof onOpenArtifact !== 'function',
-              title: label,
-              'aria-label': label,
-              onClick: () => { onOpenArtifact?.(kind, undefined, tabInfo) },
-            }, label)))),
         mission.stoppingUnconfirmed
           ? h('p', { style: S.warnNotice, role: 'alert' }, t('board.stoppingWarning'))
           : null,
@@ -2381,38 +2936,151 @@ window.__ModuleLoader__.load({
             onClick: () => { void run('/mission status') },
           }, t('board.status'))),
         actionError ? h('p', { style: S.error, role: 'alert' }, actionError) : null,
-        h('section', { style: S.section },
-          h('p', { style: S.title }, t('board.tasksHeading', { count: tasks.length })),
-          tasks.length === 0
-            ? h('p', { style: S.note }, t('board.noTasks'))
+        h(BoardSection, {
+          id: 'milestones',
+          title: t('board.milestonesHeading', { count: milestones.length }),
+          open: sectionsOpen.milestones,
+          onToggle: () => toggleSection('milestones'),
+        },
+          milestones.length === 0
+            ? h('p', { style: S.note }, t('board.noMilestones'))
             : h('ul', { style: S.taskList },
-              ...tasks.map(task => {
-                const integration = taskIntegrationBadge(task, t)
-                const commit = shortCommit(task.integratedHead || task.gitSummary?.head)
-                const duration = formatWireDuration(task.durationMs)
-                return h('li', { key: task.id, style: S.taskCard },
+              ...milestones.map(milestone => {
+                const msAttempts = Number.isFinite(Number(milestone.attempts)) ? Number(milestone.attempts) : 0
+                const msMaxAttempts = Number.isFinite(Number(milestone.maxAttempts))
+                  ? Number(milestone.maxAttempts)
+                  : val.maxValidationRounds
+                return h('li', { key: milestone.id, style: S.taskCard },
                   h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
-                    h('strong', { style: { fontSize: '12px' } }, `${task.id} — ${task.subject || ''}`),
-                    h('span', { style: S.pill }, String(task.status || 'pending'))),
+                    h('strong', { style: { fontSize: '12px' }, title: milestone.title || '' },
+                      t('board.milestoneTitle', { id: milestone.id, title: milestone.title || '' })),
+                    h('span', { style: milestoneStatusStyle(milestone.status) },
+                      t(milestone.status === 'validated' ? 'board.milestoneValidated' : milestone.status === 'failed' ? 'board.milestoneFailed' : milestone.status === 'active' ? 'board.milestoneActive' : 'board.milestonePending'))),
                   h('div', { style: S.row },
-                    h('span', { style: S.pill }, String(task.mode || 'readonly')),
-                    task.route?.model
-                      ? h('span', {
-                        style: S.pill,
-                        title: `${task.route.provider || '?'}/${task.route.model}${task.route.reasoningEffort ? `@${task.route.reasoningEffort}` : ''}`,
-                      }, String(task.route.model))
+                    h('span', { style: S.pill }, t('board.milestoneTasks', { done: Number(milestone.completed ?? 0), total: Number(milestone.total ?? 0) })),
+                    h('span', { style: S.pill }, t('board.milestoneBudget', { attempts: msAttempts, max: msMaxAttempts })),
+                    milestone.budgetExhausted
+                      ? h('span', { style: { ...S.pill, ...S.pillWarn } }, t('board.milestoneBudgetExhausted'))
                       : null,
-                    task.workerName ? h('span', { style: S.pill }, `@${task.workerName}`) : null,
-                    task.branch ? h('span', { style: S.pill }, task.branch) : null,
-                    integration ? h('span', { style: integration.style, title: integration.title || '' }, integration.label) : null,
-                    commit ? h('span', { style: S.pill, title: task.integratedHead || task.gitSummary?.head || '' }, t('board.commit', { sha: commit })) : null,
-                    duration ? h('span', { style: S.pill }, duration) : null,
-                    task.usage?.totalTokens !== undefined
-                      ? h('span', { style: S.pill }, `${task.usage.totalTokens} tok`)
-                      : null))
+                    h('span', { style: verdictPillStyle(milestone.scrutiny?.verdict) },
+                      `${t('board.validator.scrutiny')}: ${milestone.scrutiny?.verdict || t('board.validator.pending')}`),
+                    h('span', { style: verdictPillStyle(milestone.userTesting?.verdict) },
+                      `${t('board.validator.userTesting')}: ${milestone.userTesting?.verdict || (milestone.userTesting?.skipped ? t('board.validator.skipped') : t('board.validator.pending'))}`)))
               }))),
-        h('section', { style: S.section },
-          h('p', { style: S.title }, t('board.validationHeading')),
+        h(BoardSection, {
+          id: 'contract',
+          title: t('board.assertionsHeading', { count: assertions.length }),
+          open: sectionsOpen.contract,
+          onToggle: () => toggleSection('contract'),
+        },
+          assertions.length === 0
+            ? h('p', { style: S.note }, t('board.noAssertions'))
+            : h('ul', { style: S.taskList },
+              ...assertions.map(assertion => h('li', { key: assertion.id, style: S.taskCard },
+                h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                  h('strong', { style: { fontSize: '12px' } }, `${assertion.id} — ${assertion.description || ''}`),
+                  h('span', { style: assertionStatusStyle(assertion.status) }, String(assertion.status || 'pending').toUpperCase())),
+                h('div', { style: S.row },
+                  h('span', { style: S.pill }, `${assertion.milestoneId || 'M1'}`),
+                  h('span', { style: S.pill }, String(assertion.verifier || 'both')),
+                  assertion.required !== false ? h('span', { style: S.pill }, t('board.assertionRequired')) : null),
+                assertion.evidence
+                  ? h('p', { style: S.note }, `${t('board.assertionEvidence')}: ${assertion.evidence}`)
+                  : null)))),
+        h(BoardSection, {
+          id: 'artifacts',
+          title: t('board.artifactsHeading'),
+          open: sectionsOpen.artifacts,
+          onToggle: () => toggleSection('artifacts'),
+        },
+          h('div', { style: S.row },
+            ...[
+              ['plan', t('board.artifactPlan')],
+              ['contract', t('board.artifactContract')],
+              ['tasks', t('board.artifactTasks')],
+              ['knowledge', t('board.artifactKnowledge')],
+            ].map(([kind, label]) => h('button', {
+              key: kind,
+              type: 'button',
+              className: 'mp-control',
+              style: S.buttonCompact,
+              disabled: !sessionId || typeof onOpenArtifact !== 'function',
+              title: label,
+              'aria-label': label,
+              onClick: () => { onOpenArtifact?.(kind, undefined, tabInfo) },
+            }, label)))),
+        h(BoardSection, {
+          id: 'tasks',
+          title: t('board.tasksHeading', { count: tasks.length }),
+          open: sectionsOpen.tasks,
+          onToggle: () => toggleSection('tasks'),
+        },
+          tasks.length === 0
+            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+              h('p', { style: S.note }, t('board.noTasks')),
+              renderQuickActions())
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+              h('div', { style: S.row },
+                ...[
+                  ['all', t('board.filterAll')],
+                  ['running', t('board.filterRunning')],
+                  ['problems', t('board.filterProblems')],
+                ].map(([key, label]) => h('button', {
+                  key,
+                  type: 'button',
+                  className: 'mp-control',
+                  'aria-pressed': taskFilter === key,
+                  style: taskFilter === key ? { ...S.buttonCompact, ...S.dockBtnAccent } : S.buttonCompact,
+                  onClick: () => { setTaskFilter(key) },
+                }, label))),
+              filteredTasks.length === 0
+                ? h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('board.noFilteredTasks'))
+                : h('ul', { style: S.taskList },
+                  ...filteredTasks.map(task => {
+                    const integration = taskIntegrationBadge(task, t)
+                    const commit = shortCommit(task.integratedHead || task.gitSummary?.head)
+                    const duration = formatWireDuration(resolveTaskDurationMs(task, nowMs))
+                    const secondary = taskSecondaryText(task, t)
+                    return h('li', { key: task.id, style: S.taskCard },
+                      h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                        h('strong', { style: { fontSize: '12px' } }, `${task.id} — ${task.subject || ''}`),
+                        h('span', { style: taskStatusStyle(task.status) }, String(task.status || 'pending'))),
+                      secondary
+                        ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, secondary)
+                        : null,
+                      h('div', { style: S.row },
+                        h('span', { style: S.pill }, String(task.mode || 'readonly')),
+                        task.route?.model
+                          ? h('span', {
+                            style: S.pill,
+                            title: `${task.route.provider || '?'}/${task.route.model}${task.route.reasoningEffort ? `@${task.route.reasoningEffort}` : ''}`,
+                          }, String(task.route.model))
+                          : null,
+                        task.workerName ? h('span', { style: S.pill }, `@${task.workerName}`) : null,
+                        task.branch ? h('span', { style: S.pill }, task.branch) : null,
+                        integration ? h('span', { style: integration.style, title: integration.title || '' }, integration.label) : null,
+                        commit ? h('span', { style: S.pill, title: task.integratedHead || task.gitSummary?.head || '' }, t('board.commit', { sha: commit })) : null,
+                        duration ? h('span', { style: S.pill }, duration) : null,
+                        task.usage?.totalTokens !== undefined
+                          ? h('span', { style: S.pill }, `${task.usage.totalTokens} tok`)
+                          : null,
+                        task.reportName
+                          ? h('button', {
+                            type: 'button',
+                            className: 'mp-control',
+                            style: S.buttonCompact,
+                            disabled: typeof onOpenArtifact !== 'function',
+                            title: task.reportName,
+                            onClick: () => { onOpenArtifact?.('report', task.reportName, tabInfo) },
+                          }, t('board.taskReport'))
+                          : null))
+                  })))),
+        h(BoardSection, {
+          id: 'validation',
+          title: t('board.validationHeading'),
+          open: sectionsOpen.validation,
+          onToggle: () => toggleSection('validation'),
+        },
           mission.lastValidation
             ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
               h('div', { style: S.row },
@@ -2423,6 +3091,16 @@ window.__ModuleLoader__.load({
                   : null,
                 mission.lastValidation.milestoneId
                   ? h('span', { style: S.pill }, String(mission.lastValidation.milestoneId))
+                  : null,
+                mission.lastValidation.reportName
+                  ? h('button', {
+                    type: 'button',
+                    className: 'mp-control',
+                    style: S.buttonCompact,
+                    disabled: typeof onOpenArtifact !== 'function',
+                    title: mission.lastValidation.reportName,
+                    onClick: () => { onOpenArtifact?.('report', mission.lastValidation.reportName, tabInfo) },
+                  }, t('board.openVerdictReport'))
                   : null),
               mission.scrutinyValidation || mission.userTestingValidation
                 ? h('div', { style: S.row },
@@ -2432,13 +3110,39 @@ window.__ModuleLoader__.load({
                     `${t('board.validator.userTesting')}: ${mission.userTestingValidation?.verdict || (mission.userTestingValidation?.skipped ? t('board.validator.skipped') : t('board.validator.pending'))}`))
                 : null,
               mission.lastValidation.summary
-                ? h('p', { style: S.note }, mission.lastValidation.summary)
+                ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, mission.lastValidation.summary)
+                : null,
+              blockers.length > 0
+                ? h('ul', {
+                  style: { listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: '3px' },
+                  'aria-label': t('board.validationBlockers'),
+                },
+                  ...blockers.map((item, idx) => h('li', {
+                    key: `blocker-${idx}`,
+                    style: { ...S.error, overflowWrap: 'anywhere', wordBreak: 'break-word' },
+                  }, `• ${item}`)))
+                : null,
+              notes.length > 0
+                ? h('ul', {
+                  style: { listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: '3px' },
+                  'aria-label': t('board.validationNotes'),
+                },
+                  ...notes.map((item, idx) => h('li', {
+                    key: `note-${idx}`,
+                    style: { ...S.note, overflowWrap: 'anywhere', wordBreak: 'break-word' },
+                  }, `• ${item}`)))
                 : null)
-            : h('p', { style: S.note }, t('board.noValidation')),
-          Array.isArray(mission.validationHistory) && mission.validationHistory.length > 0
-            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '8px' } },
-              h('p', { style: S.title }, t('board.validationHistoryHeading', { count: mission.validationHistory.length })),
-              ...mission.validationHistory.slice(-8).reverse().map((item, index) => {
+            : h('p', { style: S.note }, t('board.noValidation'))),
+        h(BoardSection, {
+          id: 'validationHistory',
+          title: t('board.validationHistoryHeading', { count: validationHistory.length }),
+          open: sectionsOpen.validationHistory,
+          onToggle: () => toggleSection('validationHistory'),
+        },
+          validationHistory.length === 0
+            ? h('p', { style: S.note }, t('board.noValidationHistory'))
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+              ...validationHistory.slice(-8).reverse().map((item, index) => {
                 const duration = formatWireDuration(item.durationMs)
                 const sha = shortCommit(item.headSha)
                 return h('div', { key: `${item.kind}-${item.round}-${item.attempt}-${index}`, style: S.row },
@@ -2447,9 +3151,45 @@ window.__ModuleLoader__.load({
                   h('span', { style: S.pill }, t('board.validationMeta', { round: item.round ?? '—', attempt: item.attempt ?? '—' })),
                   item.route ? h('span', { style: S.pill, title: String(item.route) }, String(item.route)) : null,
                   sha ? h('span', { style: S.pill }, sha) : null,
-                  duration ? h('span', { style: S.pill }, duration) : null)
-              }))
-            : h('p', { style: S.note }, t('board.noValidationHistory'))))
+                  duration ? h('span', { style: S.pill }, duration) : null,
+                  item.reportName
+                    ? h('button', {
+                      type: 'button',
+                      className: 'mp-control',
+                      style: S.buttonCompact,
+                      disabled: typeof onOpenArtifact !== 'function',
+                      title: item.reportName,
+                      onClick: () => { onOpenArtifact?.('report', item.reportName, tabInfo) },
+                    }, t('board.taskReport'))
+                    : null)
+              }))),
+        integrationBranch
+          ? h(BoardSection, {
+            id: 'integration',
+            title: t('board.integrationHeading'),
+            badge: h('code', { style: { ...S.pill, fontFamily: 'monospace' } }, integrationBranch),
+            open: sectionsOpen.integration,
+            onToggle: () => toggleSection('integration'),
+          },
+            h('div', { style: S.row },
+              h('span', { style: S.label }, `${t('board.integrationBranch')}:`),
+              h('code', { style: { fontFamily: 'monospace', fontSize: '12px', overflowWrap: 'anywhere' } }, integrationBranch)),
+            h('p', { style: { ...S.note, fontFamily: 'monospace' } },
+              t('board.integrationCommits', {
+                base: shortCommit(mission.integration?.baseHead) || '—',
+                head: shortCommit(mission.integration?.headSha) || '—',
+              })),
+            h('div', { style: S.row },
+              h('span', { style: conflictIds.length > 0 ? { ...S.pill, ...S.pillWarn } : S.pill },
+                conflictIds.length > 0
+                  ? t('board.integrationConflictsList', { count: conflictIds.length, ids: conflictIds.join(', ') })
+                  : t('board.integrationConflicts', { count: 0 })),
+              h('span', { style: outOfScopeIds.length > 0 ? { ...S.pill, ...S.pillError } : S.pill },
+                outOfScopeIds.length > 0
+                  ? t('board.integrationOutOfScopeList', { count: outOfScopeIds.length, ids: outOfScopeIds.join(', ') })
+                  : t('board.integrationOutOfScope', { count: 0 }))),
+            h('p', { style: S.note }, t('board.integrationLeadUnchanged')))
+          : null)
     }
 
     function MissionBoardTabTitle({ ctx, sessionId, useProjection, missionFace, sessions, t: propT }) {
@@ -2725,7 +3465,7 @@ window.__ModuleLoader__.load({
               },
               title: address => {
                 const parsed = parseMissionArtifactAddress(address)
-                return `${translateFor(ctx, 'artifact.tabTitle')}${parsed ? ` · ${parsed.kind}` : ''}`
+                return formatArtifactTabTitleText(parsed, (key, params) => translateFor(ctx, key, params))
               },
             })
           } catch {
@@ -2820,8 +3560,16 @@ window.__ModuleLoader__.load({
         missionArtifactAddress,
         parseMissionArtifactAddress,
         openMissionArtifact,
+        formatArtifactText,
+        formatArtifactTabTitleText,
         MissionArtifactTab,
         MissionArtifactTabTitle,
+        taskStatusStyle,
+        isProblemTask,
+        filterMissionTasks,
+        taskSecondaryText,
+        resolveTaskDurationMs,
+        validationMeta,
         DEFAULTS,
         ROLES,
         S,

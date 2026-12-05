@@ -549,3 +549,60 @@ test('actual host LlmRuntime validates provider-owned efforts per exact model', 
     await assert.rejects(validateLiveRoute(ctx, route, agent), error => error.code === code)
   }
 })
+
+test('readSubagentModelSelectionSetting and policy helpers expose actionable remediation', async () => {
+  const { readSubagentModelSelectionSetting, policyAllowsRoute, policyRemediationHint } = models
+
+  // Absent service / unready / throwing readings degrade to null (advisory path).
+  assert.equal(readSubagentModelSelectionSetting({ get: () => undefined }), null)
+  assert.equal(readSubagentModelSelectionSetting(null), null)
+  assert.equal(readSubagentModelSelectionSetting({ get: () => ({ current: () => { throw new Error('unready') } }) }), null)
+  assert.equal(readSubagentModelSelectionSetting({ get: () => ({ current: () => null }) }), null)
+
+  // Profile-level setting is normalized to provider/model pairs only.
+  const setting = readSubagentModelSelectionSetting({
+    get: () => ({
+      current: () => ({
+        enabled: true,
+        allowedModels: [
+          { provider: 'p', model: 'a', extra: 'dropped' },
+          { provider: 'q', model: 'b' },
+          { provider: 'broken' },
+          null,
+        ],
+      }),
+    }),
+  })
+  assert.deepEqual(setting, { enabled: true, allowedModels: [{ provider: 'p', model: 'a' }, { provider: 'q', model: 'b' }] })
+
+  assert.equal(readSubagentModelSelectionSetting({ get: () => ({ current: () => ({ enabled: false, allowedModels: [] }) }) })
+    .enabled, false)
+
+  assert.equal(policyAllowsRoute([{ provider: 'p', model: 'a' }], { provider: 'p', model: 'a', reasoningEffort: 'high' }), true)
+  assert.equal(policyAllowsRoute([{ provider: 'p', model: 'a' }], { provider: 'p', model: 'b' }), false)
+  assert.equal(policyAllowsRoute([], { provider: 'p', model: 'a' }), false)
+
+  const hint = policyRemediationHint({ allowed: [{ provider: 'p', model: 'a' }] })
+  assert.match(hint, /model-selection-settings/)
+  assert.match(hint, /allowedModels/)
+  assert.match(hint, /p\/a/)
+  assert.match(policyRemediationHint({ allowed: [] }), /chưa ghi nhận allowlist/)
+})
+
+test('enforceSessionModelPolicy only blocks explicitly configured routes, not inherited ones', async () => {
+  const ctx = context([{ provider: 'p', model: 'a' }])
+  // Inherited worker/validator (same as Lead session route p/root) stays allowed.
+  const inherited = await validateLiveConfig(ctx, { enforceSessionModelPolicy: true }, agent)
+  assert.equal(inherited.enforceSessionModelPolicy, true)
+  assert.deepEqual(inherited.policyWarnings, [])
+
+  // An explicitly configured route outside the allowlist fails closed.
+  await assert.rejects(
+    validateLiveConfig(ctx, { worker: { provider: 'z', model: 'x' }, enforceSessionModelPolicy: true }, agent),
+    /allowlist của phiên.*allowedModels/s,
+  )
+  // Advisory mode keeps it usable and records why.
+  const advisory = await validateLiveConfig(ctx, { worker: { provider: 'z', model: 'x' } }, agent)
+  assert.deepEqual(advisory.worker, { provider: 'z', model: 'x' })
+  assert.ok(advisory.policyWarnings.some(entry => entry.role === 'worker' && entry.advisory === true))
+})

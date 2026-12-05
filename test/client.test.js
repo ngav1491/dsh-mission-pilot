@@ -1286,14 +1286,30 @@ test('WebUI slots, MissionDock, MissionBoardTab, commandUi.decorate, session bad
   // Render MissionBoardTab & MissionBoardTabTitle.
   const boardSlot = registeredSlots.get('sidebar.right.pane.tab')
   const boardView = mount(boardSlot.render, { sessionId: 'sess-1', ...boardSlot.entry.inject('sess-1') })
+  const sectionToggle = id => findAll(boardView.tree, n => n.type === 'button' && n.props?.['aria-controls'] === `mp-board-section-${id}`)[0]
+  assert.equal(sectionToggle('tasks').props['aria-expanded'], true)
+  assert.equal(sectionToggle('validation').props['aria-expanded'], true)
+  for (const collapsedId of ['milestones', 'contract', 'artifacts', 'validationHistory', 'integration']) {
+    assert.equal(sectionToggle(collapsedId).props['aria-expanded'], false)
+  }
+  const initialBoardText = textOf(boardView.tree)
+  assert.ok(initialBoardText.includes('Patch token parser'))
+  assert.ok(initialBoardText.includes('@mw-t2-b'))
+  assert.ok(initialBoardText.includes('mission/m-42/t2'))
+  assert.ok(initialBoardText.includes('RETRY'))
+  assert.ok(initialBoardText.includes('Missing edge test'))
+  assert.ok(initialBoardText.includes('Validation history (1)'))
+  assert.ok(initialBoardText.includes('integrated'))
+  assert.ok(initialBoardText.includes('commit abcdef12'))
+  assert.ok(initialBoardText.includes('42s'))
+  assert.ok(initialBoardText.includes('deepseek-v4.1-flash'))
+
+  // Expand collapsed sections and verify all P1-7 observability details.
+  for (const collapsedId of ['milestones', 'contract', 'artifacts', 'validationHistory']) {
+    sectionToggle(collapsedId).props.onClick()
+  }
+  boardView.rerender()
   const boardText = textOf(boardView.tree)
-  assert.ok(boardText.includes('Patch token parser'))
-  assert.ok(boardText.includes('@mw-t2-b'))
-  assert.ok(boardText.includes('mission/m-42/t2'))
-  assert.ok(boardText.includes('RETRY'))
-  assert.ok(boardText.includes('Missing edge test'))
-  // P1-7 observability: milestone pills, dual validator badges, history rows,
-  // assertion evidence breakdown, and task integration/commit/duration badges.
   assert.ok(boardText.includes('M1 — Core refactor'))
   assert.ok(boardText.includes('1/2 tasks'))
   assert.ok(boardText.includes('Scrutiny: PASS'))
@@ -1959,4 +1975,495 @@ test('MissionDock and MissionBoardTab surface validation attemptsRun alongside V
   const dockClean = mount(MissionDock, { ctx: ctxEn, sessionId: 's-att', missionFace: face })
   assert.equal(findAll(dockClean.tree, n => n.props?.['data-mission-validation-attempts'] !== undefined).length, 0)
   dockClean.unmount()
+})
+
+test('taskStatusStyle, taskSecondaryText, task filters, and live elapsed ticker compute semantic styles and durations', () => {
+  const { React, mount } = createReactHarness()
+  const intervals = []
+  let nowValue = 10_000
+  const fakeDate = Object.assign(function FakeDate(...args) { return new Date(...args) }, {
+    now: () => nowValue,
+  })
+  const { mod } = loadClient(React, {
+    Date: fakeDate,
+    setInterval(fn, ms) {
+      const entry = { fn, ms, cleared: false }
+      intervals.push(entry)
+      return entry
+    },
+    clearInterval(entry) {
+      if (entry) entry.cleared = true
+    },
+  })
+  const {
+    S,
+    taskStatusStyle,
+    taskSecondaryText,
+    resolveTaskDurationMs,
+    MissionBoardTab,
+    MissionDock,
+    createLocalTranslator,
+  } = mod.__internals
+
+  assert.deepEqual(plain(taskStatusStyle('in_progress')), plain({ ...S.pill, ...S.pillActive }))
+  assert.deepEqual(plain(taskStatusStyle('completed')), plain({ ...S.pill, ...S.pillSuccess }))
+  assert.deepEqual(plain(taskStatusStyle('failed')), plain({ ...S.pill, ...S.pillError }))
+  assert.equal(taskStatusStyle('pending'), S.pill)
+  assert.equal(taskStatusStyle('blocked'), S.pill)
+  assert.equal(taskStatusStyle(undefined), S.pill)
+
+  const tEn = createLocalTranslator('en')
+  assert.equal(taskSecondaryText({ blockedBy: ['t1', 't2'], origin: 'fix', fixForAssertions: ['A1'] }, tEn), 'waiting: t1, t2 · origin: fix (A1)')
+  assert.equal(taskSecondaryText({ origin: 'fix', fixForAssertions: [] }, tEn), 'origin: fix')
+  assert.equal(taskSecondaryText({ origin: 'plan', lastSummary: 'ignored' }, tEn), null)
+
+  assert.equal(resolveTaskDurationMs({ status: 'in_progress', startedAt: 4_000, finishedAt: null, durationMs: 1_000 }, 10_000), 6_000)
+  assert.equal(resolveTaskDurationMs({ status: 'completed', startedAt: 4_000, finishedAt: 9_000, durationMs: 5_000 }, 25_000), 5_000)
+
+  const face = createObservable({
+    id: 'm-live',
+    title: 'Live run',
+    phase: 'executing',
+    paused: false,
+    approved: true,
+    maxWorkers: 3,
+    runningWorkers: 1,
+    runningValidators: 0,
+    stoppingUnconfirmed: 0,
+    roundsUsed: 0,
+    attemptsRun: 0,
+    maxValidationRounds: 3,
+    tasks: [
+      { id: 't1', subject: 'Running worker', status: 'in_progress', startedAt: 5_000, finishedAt: null, durationMs: 1_000 },
+      { id: 't2', subject: 'Done worker', status: 'completed', startedAt: 1_000, finishedAt: 4_000, durationMs: 3_000 },
+      { id: 't3', subject: 'Conflicted fix', status: 'completed', origin: 'fix', fixForAssertions: ['A2'], blockedBy: ['t2'], integrationStatus: 'conflict', conflictFiles: ['a.js'], durationMs: 2_000 },
+    ],
+  })
+
+  const ctx = createMockCtx()
+  const board = mount(MissionBoardTab, { ctx, sessionId: 's1', missionFace: face })
+  const dock = mount(MissionDock, { ctx, sessionId: 's1', missionFace: face })
+  findAll(dock.tree, n => n.props?.['data-mission-dock-toggle'] !== undefined)[0].props.onClick()
+  dock.rerender()
+
+  assert.equal(intervals.filter(i => !i.cleared).length, 2, 'Board and Dock each register a 1s live ticker while workers run')
+  assert.ok(textOf(board.tree).includes('5s'))
+  assert.ok(textOf(board.tree).includes('waiting: t2 · origin: fix (A2)'))
+  assert.ok(textOf(dock.tree).includes('5s'))
+
+  // Advance clock and fire interval tick -> running task updates to 12s while finished task stays 3s.
+  nowValue = 17_000
+  for (const timer of intervals) if (!timer.cleared) timer.fn()
+  board.rerender()
+  dock.rerender()
+  assert.ok(textOf(board.tree).includes('12s'))
+  assert.ok(textOf(board.tree).includes('3s'))
+  assert.ok(textOf(dock.tree).includes('12s'))
+
+  // Task filters: Running / Problems / All only filter the task list, keeping 2/3 tasks header count intact.
+  const filterBtn = label => findAll(board.tree, n => n.type === 'button' && textOf(n) === label)[0]
+  assert.equal(filterBtn('All').props.style.color, S.dockBtnAccent.color)
+  filterBtn('Running').props.onClick()
+  board.rerender()
+  assert.equal(filterBtn('Running').props['aria-pressed'], true)
+  assert.ok(textOf(board.tree).includes('Running worker'))
+  assert.equal(textOf(board.tree).includes('Conflicted fix'), false)
+  assert.ok(textOf(board.tree).includes('2/3 tasks'))
+
+  filterBtn('Problems').props.onClick()
+  board.rerender()
+  assert.ok(textOf(board.tree).includes('Conflicted fix'))
+  assert.equal(textOf(board.tree).includes('Running worker'), false)
+
+  // Stopping workers clears tickers automatically.
+  face.set({ ...face.getSnapshot(), runningWorkers: 0, runningValidators: 0 })
+  board.rerender()
+  dock.rerender()
+  assert.equal(intervals.filter(i => !i.cleared).length, 0)
+  board.unmount()
+  dock.unmount()
+})
+
+test('Integration section shows branch, short SHAs, conflict/out_of_scope tasks, and never renders diff or copy-git buttons', () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { MissionBoardTab } = mod.__internals
+
+  const face = createObservable({
+    id: 'm-int',
+    title: 'Worktree mission',
+    objective: 'Integrate branches safely',
+    phase: 'completed',
+    paused: false,
+    approved: true,
+    maxWorkers: 2,
+    runningWorkers: 0,
+    runningValidators: 0,
+    stoppingUnconfirmed: 0,
+    roundsUsed: 1,
+    attemptsRun: 1,
+    maxValidationRounds: 3,
+    integration: {
+      branch: 'mission/m-int-integration',
+      baseHead: '1111222233334444',
+      headSha: '9999aaaabbbbcccc',
+      worktreePath: '/tmp/wt/m-int',
+      conflictTaskIds: ['t-conflict'],
+    },
+    tasks: [
+      { id: 't-ok', subject: 'Clean change', status: 'completed', mode: 'worktree', integrationStatus: 'integrated', changedFiles: ['secret-changed-file.js'] },
+      { id: 't-conflict', subject: 'Conflict change', status: 'completed', mode: 'worktree', integrationStatus: 'conflict', conflictFiles: ['x.js'] },
+      { id: 't-oos', subject: 'Scope violation', status: 'completed', mode: 'worktree', integrationStatus: 'out_of_scope', scopeViolation: { violatingPaths: ['y.js'] } },
+    ],
+  })
+
+  for (const localeActive of ['en', 'vi']) {
+    const ctx = createMockCtx({ localeActive })
+    const board = mount(MissionBoardTab, { ctx, sessionId: 's-int', missionFace: face })
+
+    // Collapsed by default, yet header badge already exposes the branch name in monospace.
+    const getToggle = () => findAll(board.tree, n => n.type === 'button' && n.props?.['aria-controls'] === 'mp-board-section-integration')[0]
+    const toggle = getToggle()
+    assert.ok(toggle, 'Integration section disclosure must render when integration.branch exists')
+    assert.equal(toggle.props['aria-expanded'], false)
+    assert.ok(textOf(board.tree).includes('mission/m-int-integration'))
+
+    toggle.props.onClick()
+    board.rerender()
+    assert.equal(getToggle().props['aria-expanded'], true)
+
+    const intSection = findAll(board.tree, n => n.props?.['data-mission-board-section'] === 'integration')[0]
+    const intText = textOf(intSection)
+    assert.ok(intText.includes('mission/m-int-integration'))
+    assert.ok(intText.includes('11112222 → 9999aaaa'))
+    assert.ok(intText.includes('1 (t-conflict)'))
+    assert.ok(intText.includes('1 (t-oos)'))
+    const monoBranch = findAll(intSection, n => n.type === 'code' && textOf(n) === 'mission/m-int-integration')[0]
+    assert.ok(monoBranch && monoBranch.props.style?.fontFamily === 'monospace')
+
+    // User constraint: NO diff text, NO git merge / checkout command, NO changed-file list, NO copy button.
+    const fullBoardText = textOf(board.tree)
+    assert.equal(/git\s+(merge|checkout|cherry-pick|diff)/i.test(fullBoardText), false)
+    assert.equal(/\bdiff\b/i.test(intText), false)
+    assert.equal(fullBoardText.includes('secret-changed-file.js'), false)
+    const buttons = findAll(intSection, n => n.type === 'button')
+    assert.equal(buttons.length, 1, 'Integration section must have only its collapse/expand disclosure button')
+    board.unmount()
+  }
+})
+
+test('MissionDock renders dismissible completed summary only when integration/finalSummary exists and requires confirm for non-stuck Rescue', async () => {
+  const { React, mount } = createReactHarness()
+  let nowValue = 50_000
+  const timers = []
+  const fakeDate = Object.assign(function FakeDate(...args) { return new Date(...args) }, {
+    now: () => nowValue,
+  })
+  const { mod } = loadClient(React, {
+    Date: fakeDate,
+    setTimeout(fn, ms) {
+      const entry = { fn, ms, cleared: false }
+      timers.push(entry)
+      return entry
+    },
+    clearTimeout(entry) {
+      if (entry) entry.cleared = true
+    },
+  })
+  const { MissionDock, S } = mod.__internals
+
+  // 1. Completed WITHOUT integration.branch or finalSummary -> renders nothing.
+  const face = createObservable({
+    id: 'm-done-empty',
+    title: 'Readonly finished',
+    phase: 'completed',
+    paused: false,
+    approved: true,
+    maxWorkers: 2,
+    runningWorkers: 0,
+    runningValidators: 0,
+    stoppingUnconfirmed: 0,
+    roundsUsed: 1,
+    attemptsRun: 1,
+    maxValidationRounds: 3,
+    lastValidation: { verdict: 'PASS' },
+    tasks: [],
+  })
+  const ctx = createMockCtx()
+  const dock = mount(MissionDock, { ctx, sessionId: 's1', missionFace: face })
+  assert.equal(dock.tree, null)
+
+  // 2. Completed WITH integration.branch -> renders single compact summary row with Board + dismiss, keyed by mission.id.
+  face.set({
+    ...face.getSnapshot(),
+    id: 'm-done-wt',
+    title: 'Shipped feature',
+    integration: { branch: 'mission/m-done-wt', headSha: 'deadbeef1234' },
+  })
+  dock.rerender()
+  assert.ok(dock.tree, 'completed mission with integration.branch must render compact dock summary')
+  assert.equal(dock.tree.props['data-mission-dock'], 'completed')
+  const summaryText = textOf(dock.tree)
+  assert.ok(summaryText.includes('Completed'))
+  assert.ok(summaryText.includes('Shipped feature'))
+  assert.ok(summaryText.includes('PASS'))
+  assert.equal(findAll(dock.tree, n => n.type === 'button' && textOf(n) === 'Pause').length, 0)
+  assert.equal(findAll(dock.tree, n => n.type === 'button' && textOf(n) === 'Rescue').length, 0)
+
+  const boardBtn = findAll(dock.tree, n => n.type === 'button' && textOf(n) === 'Board')[0]
+  assert.ok(boardBtn)
+  boardBtn.props.onClick()
+  assert.equal(ctx.openedTabs.at(-1).kind, 'missionBoard')
+
+  // Dismiss hides summary for m-done-wt, then a new completed mission id shows again.
+  const dismissBtn = findAll(dock.tree, n => n.type === 'button' && n.props['aria-label'] === 'Dismiss completed Mission summary')[0]
+  assert.ok(dismissBtn)
+  dismissBtn.props.onClick()
+  dock.rerender()
+  assert.equal(dock.tree, null)
+
+  face.set({ ...face.getSnapshot(), id: 'm-done-wt-2', integration: null, finalSummary: 'All checks passed' })
+  dock.rerender()
+  assert.ok(dock.tree, 'new mission.id with finalSummary must render summary again')
+
+  // 3. Rescue confirm when stoppingUnconfirmed === 0 and workers are running.
+  face.set({
+    id: 'm-active-rescue',
+    title: 'Active run',
+    phase: 'executing',
+    paused: false,
+    approved: true,
+    maxWorkers: 2,
+    runningWorkers: 1,
+    runningValidators: 0,
+    stoppingUnconfirmed: 0,
+    roundsUsed: 0,
+    attemptsRun: 0,
+    maxValidationRounds: 3,
+    tasks: [{ id: 't1', subject: 'Work', status: 'in_progress' }],
+  })
+  dock.rerender()
+  const rescueBtn1 = findAll(dock.tree, n => n.type === 'button' && textOf(n) === 'Rescue')[0]
+  assert.equal(rescueBtn1.props.style, S.dockBtn, 'Rescue must use plain S.dockBtn')
+  rescueBtn1.props.onClick()
+  dock.rerender()
+  assert.equal(ctx.executedCommands.filter(c => c.line === '/mission rescue').length, 0, 'first Rescue click must only arm confirm')
+  assert.ok(findAll(dock.tree, n => n.type === 'button' && textOf(n) === 'Confirm rescue')[0])
+
+  // Any other action (e.g. Board) resets the Rescue confirm state.
+  findAll(dock.tree, n => n.type === 'button' && textOf(n) === 'Board')[0].props.onClick()
+  dock.rerender()
+  assert.ok(findAll(dock.tree, n => n.type === 'button' && textOf(n) === 'Rescue')[0])
+
+  // Re-arm and expire after 5s -> resets without running; second click within 5s executes '/mission rescue'.
+  findAll(dock.tree, n => n.type === 'button' && textOf(n) === 'Rescue')[0].props.onClick()
+  dock.rerender()
+  nowValue += 6_000
+  for (const t of timers) if (!t.cleared) t.fn()
+  dock.rerender()
+  assert.ok(findAll(dock.tree, n => n.type === 'button' && textOf(n) === 'Rescue')[0])
+
+  findAll(dock.tree, n => n.type === 'button' && textOf(n) === 'Rescue')[0].props.onClick()
+  dock.rerender()
+  nowValue += 1_000
+  findAll(dock.tree, n => n.type === 'button' && textOf(n) === 'Confirm rescue')[0].props.onClick()
+  await flush()
+  assert.equal(ctx.executedCommands.at(-1).line, '/mission rescue')
+  dock.unmount()
+})
+
+test('Validation budget scope pills, per-milestone attempts/maxAttempts + budgetExhausted warn pill, and empty/no-tasks quick actions', async () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { MissionDock, MissionBoardTab, S } = mod.__internals
+
+  // 1. Empty board (no mission) renders Start guidance + Models/Worktrees/History quick actions.
+  const ctxEn = createMockCtx({ localeActive: 'en' })
+  const emptyBoard = mount(MissionBoardTab, { ctx: ctxEn, sessionId: 's-empty', missionFace: createObservable(null) })
+  assert.equal(emptyBoard.tree.props['data-mission-board'], 'empty')
+  assert.ok(textOf(emptyBoard.tree).includes('Start:'))
+  for (const [label, cmd] of [['Models', '/mission models'], ['Worktrees', '/mission worktrees'], ['History', '/mission history']]) {
+    const btn = findAll(emptyBoard.tree, n => n.type === 'button' && textOf(n) === label)[0]
+    assert.ok(btn, `empty board must render ${label} quick action`)
+    await btn.props.onClick()
+    assert.equal(ctxEn.executedCommands.at(-1).line, cmd)
+  }
+  emptyBoard.unmount()
+
+  // 2. Active mission with tasks.length === 0 also renders quick actions, budget scope pill, and milestone budget pills.
+  const face = createObservable({
+    id: 'm-budget',
+    title: 'Scoped budget mission',
+    phase: 'validating',
+    paused: false,
+    approved: false,
+    maxWorkers: 2,
+    runningWorkers: 0,
+    runningValidators: 1,
+    stoppingUnconfirmed: 0,
+    roundsUsed: 1,
+    attemptsRun: 2,
+    maxValidationRounds: 3,
+    validationBudget: { scope: 'milestone', maxRounds: 3, used: 2, rounds: 1 },
+    milestones: [
+      { id: 'M1', title: 'Setup', status: 'validated', completed: 2, total: 2, attempts: 1, maxAttempts: 3, budgetExhausted: false },
+      { id: 'M2', title: 'Hard gate', status: 'failed', completed: 1, total: 1, attempts: 3, maxAttempts: 3, budgetExhausted: true },
+    ],
+    tasks: [],
+  })
+
+  const dockVi = mount(MissionDock, { ctx: createMockCtx({ localeActive: 'vi' }), sessionId: 's-b', missionFace: face })
+  assert.ok(textOf(dockVi.tree).includes('KĐ 1/3 · theo milestone'))
+  dockVi.unmount()
+
+  const board = mount(MissionBoardTab, { ctx: ctxEn, sessionId: 's-b', missionFace: face })
+  assert.ok(textOf(board.tree).includes('Val 1/3 · per milestone'))
+  assert.ok(textOf(board.tree).includes('Plan not yet approved'))
+  assert.ok(findAll(board.tree, n => n.type === 'button' && textOf(n) === 'Models')[0])
+
+  // Switch scope to mission -> updates pill label.
+  face.set({ ...face.getSnapshot(), validationBudget: { scope: 'mission', maxRounds: 3, used: 2, rounds: 1 } })
+  board.rerender()
+  assert.ok(textOf(board.tree).includes('Val 1/3 · whole mission'))
+
+  // Expand Milestones and verify attempts/maxAttempts + warn pill on budgetExhausted.
+  findAll(board.tree, n => n.type === 'button' && n.props?.['aria-controls'] === 'mp-board-section-milestones')[0].props.onClick()
+  board.rerender()
+  const msText = textOf(board.tree)
+  assert.ok(msText.includes('Budget 1/3'))
+  assert.ok(msText.includes('Budget 3/3'))
+  const exhaustedPill = findAll(board.tree, n => n.type === 'span' && textOf(n) === 'budget exhausted')[0]
+  assert.ok(exhaustedPill)
+  assert.equal(exhaustedPill.props.style.color, S.pillWarn.color)
+  board.unmount()
+})
+
+test('Report buttons on task, lastValidation, and validationHistory open report artifacts, and MissionArtifactTab handles titles, JSON, and reload', () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const {
+    MissionBoardTab,
+    MissionArtifactTab,
+    MissionArtifactTabTitle,
+    missionArtifactAddress,
+    parseMissionArtifactAddress,
+  } = mod.__internals
+
+  // Worker report basenames round-trip cleanly through parseMissionArtifactAddress.
+  const workerAddr = missionArtifactAddress('s1', 'report', 'worker-t1-a1.md')
+  assert.deepEqual(plain(parseMissionArtifactAddress(workerAddr)), {
+    sessionId: 's1',
+    kind: 'report',
+    name: 'worker-t1-a1.md',
+  })
+
+  const opened = []
+  const fakeTabInfo = { tab: { id: 'tab-board' } }
+  const face = createObservable({
+    id: 'm-rep',
+    title: 'Report deep links',
+    phase: 'executing',
+    paused: false,
+    approved: true,
+    maxWorkers: 2,
+    runningWorkers: 0,
+    runningValidators: 0,
+    stoppingUnconfirmed: 0,
+    roundsUsed: 2,
+    attemptsRun: 2,
+    maxValidationRounds: 3,
+    lastValidation: {
+      validatorName: 'mv-1',
+      verdict: 'RETRY',
+      summary: 'Needs fix',
+      blockers: ['Missing auth header check'],
+      notes: ['Consider caching JWKS'],
+      reportName: 'validator-m1-r2.md',
+    },
+    validationHistory: [
+      { kind: 'scrutiny', verdict: 'PASS', round: 1, attempt: 1, headSha: '1234567890', durationMs: 12_000, reportName: 'validator-m1-r1.md' },
+      { kind: 'user-testing', verdict: 'RETRY', round: 2, attempt: 2, headSha: 'abcdef1234', durationMs: 18_000, reportName: 'validator-m1-r2-ut.md' },
+    ],
+    tasks: [
+      { id: 't1', subject: 'Implement auth', status: 'completed', mode: 'worktree', reportName: 'worker-t1-a1.md' },
+    ],
+  })
+
+  const ctx = createMockCtx()
+  const board = mount(MissionBoardTab, {
+    ctx,
+    sessionId: 's1',
+    missionFace: face,
+    useTabInfo: () => fakeTabInfo,
+    onOpenArtifact: (kind, name, info) => opened.push({ kind, name, info }),
+  })
+
+  const boardText = textOf(board.tree)
+  assert.ok(boardText.includes('Missing auth header check'))
+  assert.ok(boardText.includes('Consider caching JWKS'))
+
+  // 1. Task Report button
+  const taskReportBtn = findAll(board.tree, n => n.type === 'button' && n.props?.title === 'worker-t1-a1.md')[0]
+  assert.ok(taskReportBtn, 'task with reportName must render a Report button')
+  taskReportBtn.props.onClick()
+  assert.deepEqual(plain(opened.at(-1)), { kind: 'report', name: 'worker-t1-a1.md', info: fakeTabInfo })
+
+  // 2. Last validation Open verdict report button
+  const verdictReportBtn = findAll(board.tree, n => n.type === 'button' && textOf(n) === 'Open verdict report')[0]
+  assert.ok(verdictReportBtn)
+  verdictReportBtn.props.onClick()
+  assert.deepEqual(plain(opened.at(-1)), { kind: 'report', name: 'validator-m1-r2.md', info: fakeTabInfo })
+
+  // 3. Validation history (newest first) report buttons
+  findAll(board.tree, n => n.type === 'button' && n.props?.['aria-controls'] === 'mp-board-section-validationHistory')[0].props.onClick()
+  board.rerender()
+  const histSection = findAll(board.tree, n => n.props?.['data-mission-board-section'] === 'validationHistory')[0]
+  assert.ok(textOf(histSection).indexOf('round 2') < textOf(histSection).indexOf('round 1'), 'validationHistory must render newest first')
+  const histReportBtn = findAll(histSection, n => n.type === 'button' && n.props?.title === 'validator-m1-r2-ut.md')[0]
+  assert.ok(histReportBtn)
+  histReportBtn.props.onClick()
+  assert.deepEqual(plain(opened.at(-1)), { kind: 'report', name: 'validator-m1-r2-ut.md', info: fakeTabInfo })
+  board.unmount()
+
+  // 4. MissionArtifactTabTitle uses navigation address when present and falls back to static title.
+  const titleReport = mount(MissionArtifactTabTitle, {
+    ctx,
+    useTabInfo: () => ({ tab: { navigation: { address: workerAddr } } }),
+  })
+  assert.equal(textOf(titleReport.tree), 'Mission artifact · report · worker-t1-a1.md')
+  titleReport.unmount()
+
+  const titleFallback = mount(MissionArtifactTabTitle, { ctx })
+  assert.equal(textOf(titleFallback.tree), 'Mission artifact')
+  titleFallback.unmount()
+
+  // 5. MissionArtifactTab pretty-prints tasks JSON, renders updatedAt, and wires/disables Refresh cleanly.
+  const tasksAddr = missionArtifactAddress('s1', 'tasks')
+  let reloaded = 0
+  const tabWithReload = mount(MissionArtifactTab, {
+    ctx,
+    sessionId: 's1',
+    useTabInfo: () => ({ tab: { navigation: { address: tasksAddr }, actions: { reload: () => { reloaded += 1 } } } }),
+    useResource: () => ({ status: 'live', value: { text: '{"tasks":[{"id":"t1"}]}', updatedAt: 1_700_000_000_000 } }),
+  })
+  const pre = findAll(tabWithReload.tree, n => n.type === 'pre')[0]
+  assert.equal(textOf(pre), '{\n  "tasks": [\n    {\n      "id": "t1"\n    }\n  ]\n}')
+  assert.ok(textOf(tabWithReload.tree).includes('Updated '))
+  const refreshBtn = findAll(tabWithReload.tree, n => n.type === 'button' && textOf(n) === 'Refresh')[0]
+  assert.equal(refreshBtn.props.disabled, false)
+  refreshBtn.props.onClick()
+  assert.equal(reloaded, 1)
+  tabWithReload.unmount()
+
+  const tabNoReload = mount(MissionArtifactTab, {
+    ctx,
+    sessionId: 's1',
+    useTabInfo: () => ({ tab: { navigation: { address: tasksAddr }, actions: {} } }),
+    useResource: () => ({ status: 'live', value: { text: '{broken-json' } }),
+  })
+  assert.equal(textOf(findAll(tabNoReload.tree, n => n.type === 'pre')[0]), '{broken-json')
+  const disabledRefresh = findAll(tabNoReload.tree, n => n.type === 'button' && textOf(n) === 'Refresh')[0]
+  assert.equal(disabledRefresh.props.disabled, true)
+  assert.ok(disabledRefresh.props.title.includes('unavailable'))
+  tabNoReload.unmount()
 })

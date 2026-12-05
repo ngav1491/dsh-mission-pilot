@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Mission pilot",
-    "description": "Interactive WebUI Mission orchestration for DSH: plan review card, milestone-gated parallel Workers (read-only or auto-managed Git worktrees) with a prioritized multi-model Worker Pool and automatic tier failover, dual independent Scrutiny + User Testing validators with assertion-level evidence and milestone validation gates, externalized mission artifacts (plan.md, validation-contract.md, knowledge.md), a durable bounded mission history index (/mission history, /mission resume <id>), deep WebUI observability (task commit/duration/integration badges, validation history, assertion evidence), and per-role model routing.",
+    "description": "Interactive WebUI Mission orchestration for DSH: plan review card, milestone-gated parallel Workers (read-only or auto-managed Git worktrees) with a prioritized multi-model Worker Pool and automatic tier failover, dual independent Scrutiny + User Testing validators with assertion-level evidence and milestone validation gates, externalized mission artifacts (plan.md, validation-contract.md, knowledge.md), a durable bounded mission history index (/mission history, /mission resume <id>), deep WebUI observability (task commit/duration/integration badges, validation history, assertion evidence), and per-role model routing. Per-milestone validation budget with a readable Validator verdict report per round and Worker report deep-links.",
     "detail": "docs/DETAIL.md"
   }
 }

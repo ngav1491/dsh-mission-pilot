@@ -1,0 +1,267 @@
+    function MissionDock({ ctx, sessionId, useProjection, missionFace, sessions, onRunCommand, onOpenBoard, t: propT }) {
+      const t = useMissionT(ctx, propT)
+      const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
+      const [pending, setPending] = React.useState(false)
+      const [actionError, setActionError] = React.useState(null)
+      const [expanded, setExpanded] = React.useState(false)
+      const [dismissedMissionId, setDismissedMissionId] = React.useState(null)
+      const [rescueConfirmUntil, setRescueConfirmUntil] = React.useState(0)
+      const rescueTimerRef = React.useRef(null)
+      useLiveTick(isMissionRunning(mission))
+
+      const clearRescueConfirm = React.useCallback(() => {
+        if (rescueTimerRef.current !== null) {
+          if (clearTimer) clearTimer(rescueTimerRef.current)
+          rescueTimerRef.current = null
+        }
+        setRescueConfirmUntil(0)
+      }, [])
+
+      React.useEffect(() => clearRescueConfirm, [clearRescueConfirm, mission?.id])
+
+      if (!mission) return null
+
+      const run = async line => {
+        if (pending) return
+        setPending(true)
+        setActionError(null)
+        try {
+          const res = onRunCommand
+            ? await onRunCommand(line)
+            : await executeMissionCommand(ctx, sessionId, line)
+          if (res && res.ok === false) setActionError(res.message || 'Command failed')
+        } catch (error) {
+          setActionError(error?.message || String(error))
+        } finally {
+          setPending(false)
+        }
+      }
+
+      const openBoard = () => {
+        clearRescueConfirm()
+        if (typeof onOpenBoard === 'function') {
+          const maybe = onOpenBoard()
+          if (maybe && typeof maybe.then === 'function') {
+            void maybe.then(res => {
+              if (res && res.ok === false) setActionError(res.message || 'Command failed')
+            }).catch(error => {
+              setActionError(error?.message || String(error))
+            })
+          }
+          return
+        }
+        if (!openMissionBoard(ctx, sessionId)) {
+          void run('/mission board')
+        }
+      }
+
+      const titleText = mission.title || mission.objective || mission.id
+
+      if (mission.phase === 'completed') {
+        const hasCompletedSummary = Boolean(mission.integration?.branch || mission.finalSummary)
+        if (!hasCompletedSummary || dismissedMissionId === mission.id) return null
+        return h('div', {
+          style: S.dock,
+          'data-mission-dock': 'completed',
+          role: 'region',
+          'aria-label': t('dock.aria'),
+          'aria-busy': pending,
+        },
+          h('div', { style: S.dockHeader },
+            h('div', { style: S.dockMain },
+              h('span', { style: { ...phasePillStyle(mission), ...S.dockPill }, role: 'status', 'aria-live': 'polite' }, missionPhaseText(mission, t)),
+              h('span', { style: S.dockTitle, title: mission.finalSummary || mission.objective || mission.title || '' }, titleText),
+              mission.lastValidation?.verdict
+                ? h('span', { style: { ...verdictPillStyle(mission.lastValidation.verdict), ...S.dockPill } },
+                  mission.lastValidation.verdict)
+                : null),
+            h('div', { style: S.dockActions },
+              h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: S.dockBtn,
+                disabled: pending,
+                onClick: openBoard,
+              }, t('dock.board')),
+              h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: S.dockToggle,
+                'aria-label': t('dock.dismiss'),
+                title: t('dock.dismiss'),
+                onClick: () => { setDismissedMissionId(mission.id) },
+              }, '×'))),
+          actionError ? h('p', { style: S.dockError, role: 'alert', 'data-mission-dock-error': '' }, actionError) : null)
+      }
+
+      const { done, total, tasks } = missionTaskStats(mission)
+      const runningWorkers = Number(mission.runningWorkers ?? 0)
+      const maxWorkers = Number(mission.maxWorkers ?? DEFAULTS.maxWorkers)
+      const runningValidators = Number(mission.runningValidators ?? 0)
+      const stoppingCount = typeof mission.stoppingUnconfirmed === 'boolean'
+        ? (mission.stoppingUnconfirmed ? 1 : 0)
+        : Number(mission.stoppingUnconfirmed ?? 0)
+      const needsRescueConfirm = stoppingCount === 0 && (runningWorkers > 0 || runningValidators > 0)
+      const nowMs = Date.now()
+      const rescueArmed = needsRescueConfirm && rescueConfirmUntil > nowMs
+      const val = validationMeta(mission, t)
+      const keptCount = Number(mission.keptWorktreesCount ?? 0)
+      const objectiveText = mission.objective && mission.objective !== titleText ? mission.objective : ''
+      const previewTasks = tasks.length > 0
+        ? [
+            ...tasks.filter(task => task?.status !== 'completed'),
+            ...tasks.filter(task => task?.status === 'completed'),
+          ].slice(0, 5)
+        : []
+      const hasDetails = Boolean(
+        titleText
+        || objectiveText
+        || mission.lastValidation?.summary
+        || mission.stoppingUnconfirmed
+        || keptCount > 0
+        || previewTasks.length > 0,
+      )
+
+      const handleRescue = () => {
+        if (!needsRescueConfirm || rescueConfirmUntil > Date.now()) {
+          clearRescueConfirm()
+          void run('/mission rescue')
+          return
+        }
+        if (rescueTimerRef.current !== null && clearTimer) clearTimer(rescueTimerRef.current)
+        setRescueConfirmUntil(Date.now() + 5_000)
+        if (setTimer) {
+          rescueTimerRef.current = setTimer(() => {
+            rescueTimerRef.current = null
+            setRescueConfirmUntil(0)
+          }, 5_000)
+        }
+      }
+
+      return h('div', {
+        style: S.dock,
+        'data-mission-dock': '',
+        role: 'region',
+        'aria-label': t('dock.aria'),
+        'aria-busy': pending,
+      },
+        h('div', { style: S.dockHeader },
+          h('div', { style: S.dockMain },
+            h('span', { style: { ...phasePillStyle(mission), ...S.dockPill }, role: 'status', 'aria-live': 'polite' }, missionPhaseText(mission, t)),
+            h('span', { style: S.dockTitle, title: mission.objective || mission.title || '' }, titleText),
+            mission.lastValidation?.verdict
+              ? h('span', { style: { ...verdictPillStyle(mission.lastValidation.verdict), ...S.dockPill } },
+                mission.lastValidation.verdict)
+              : null),
+          h('div', { style: S.dockActions },
+            h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: mission.paused ? { ...S.dockBtn, ...S.dockBtnAccent } : S.dockBtn,
+              disabled: pending,
+              onClick: () => {
+                clearRescueConfirm()
+                void run(mission.paused ? '/mission resume' : '/mission pause')
+              },
+            }, mission.paused ? t('dock.resume') : t('dock.pause')),
+            h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.dockBtn,
+              disabled: pending,
+              onClick: handleRescue,
+            }, rescueArmed ? t('dock.rescueConfirm') : t('dock.rescue')),
+            h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.dockBtn,
+              disabled: pending,
+              onClick: openBoard,
+            }, t('dock.board')),
+            hasDetails
+              ? h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: S.dockToggle,
+                'data-mission-dock-toggle': '',
+                'aria-expanded': expanded,
+                'aria-controls': 'mp-dock-details',
+                'aria-label': expanded ? t('dock.collapse') : t('dock.expand'),
+                title: expanded ? t('dock.collapse') : t('dock.expand'),
+                onClick: () => {
+                  clearRescueConfirm()
+                  setExpanded(open => !open)
+                },
+              }, expanded ? '▾' : '▸')
+              : null)),
+        h('div', { style: S.dockMeta },
+          h('span', { style: { ...S.pill, ...S.dockPill } }, t('dock.tasks', { done, total })),
+          h('span', { style: { ...S.pill, ...S.dockPill } }, t('dock.workers', { running: runningWorkers, max: maxWorkers })),
+          runningValidators > 0
+            ? h('span', { style: { ...S.pill, ...S.pillActive, ...S.dockPill } }, t('dock.validators', { running: runningValidators }))
+            : null,
+          h('span', { style: { ...S.pill, ...S.dockPill }, title: val.tooltip }, val.validationLabel),
+          val.hasAttemptMismatch
+            ? h('span', {
+              style: { ...S.pill, ...val.attemptsTone, ...S.dockPill },
+              'data-mission-validation-attempts': '',
+              title: val.tooltip,
+            }, val.attemptsLabel)
+            : null,
+          keptCount > 0
+            ? h('span', { style: { ...S.pill, ...S.pillWarn, ...S.dockPill } }, t('board.keptWorktrees', { count: keptCount }))
+            : null),
+        actionError ? h('p', { style: S.dockError, role: 'alert', 'data-mission-dock-error': '' }, actionError) : null,
+        expanded && hasDetails
+          ? h('div', { id: 'mp-dock-details', style: S.dockDetails, 'data-mission-dock-details': '' },
+            titleText
+              ? h('p', { style: { ...S.dockDetailText, fontWeight: 500, color: 'var(--dsw-alias-label-primary)' } }, titleText)
+              : null,
+            objectiveText
+              ? h('p', { style: S.dockDetailText }, `${t('dock.objective')}: ${objectiveText}`)
+              : null,
+            mission.lastValidation?.summary
+              ? h('p', { style: S.dockDetailText }, `${t('dock.validationSummary')}: ${mission.lastValidation.summary}`)
+              : null,
+            mission.stoppingUnconfirmed
+              ? h('p', { style: { ...S.warnNotice, padding: '4px 8px', fontSize: '11px' }, role: 'alert' }, t('board.stoppingWarning'))
+              : null,
+            previewTasks.length > 0
+              ? h('ul', { style: S.dockTaskList },
+                ...previewTasks.map(task => {
+                  const duration = formatWireDuration(resolveTaskDurationMs(task, nowMs))
+                  return h('li', { key: task.id, style: S.dockTaskItem },
+                    h('span', { style: S.dockTaskSubject, title: `${task.id} — ${task.subject || ''}` },
+                      `${task.id} — ${task.subject || ''}`),
+                    h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', flexShrink: 0 } },
+                      duration ? h('span', { style: { ...S.pill, ...S.dockPill } }, duration) : null,
+                      h('span', { style: { ...taskStatusStyle(task.status), ...S.dockPill } }, String(task.status || 'pending'))))
+                }))
+              : null)
+          : null)
+    }
+
+    function formatArtifactTimestamp(value, localeId) {
+      if (typeof value !== 'number' || !Number.isFinite(value)) return null
+      try {
+        return new Date(value).toLocaleTimeString(normalizeLocaleId(localeId) === 'vi' ? 'vi-VN' : 'en-US')
+      } catch {
+        return new Date(value).toLocaleTimeString()
+      }
+    }
+
+    function formatArtifactText(kind, text) {
+      const raw = String(text ?? '')
+      if (kind !== 'tasks' || !raw) return raw
+      try {
+        return JSON.stringify(JSON.parse(raw), null, 2)
+      } catch {
+        return raw
+      }
+    }
+
+    function formatArtifactTabTitleText(parsed, t) {
+      if (!parsed) return t('artifact.tabTitle')
+      if (parsed.name) return t('artifact.tabTitleReport', { kind: parsed.kind, name: parsed.name })
+      return t('artifact.tabTitleKind', { kind: parsed.kind })
+    }
