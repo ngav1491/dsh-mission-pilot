@@ -447,25 +447,35 @@ export function policyRemediationHint({ allowed = [] } = {}) {
  * Returns a normalized non-empty array of `{ provider, model }` routes when a
  * session policy is configured, or `null` when absent/unavailable (no-op).
  */
-export function readSessionModelPolicy(ctx, agent) {
+/**
+ * Read the session policy *and* whether the allowlist mechanism is available.
+ * `available: false` means the Host does not expose the projection at all, so
+ * nothing can be asserted; `available: true, routes: null` is DSH's real
+ * "no allowlist recorded → parent route only" state.
+ */
+export function readSessionModelPolicyInfo(ctx, agent) {
   let raw
+  let available = false
   try {
     const projections = ctx?.get?.('sessionProjections')
     if (agent?.session && typeof projections?.stateOf === 'function') {
       raw = projections.stateOf(agent.session, SESSION_MODEL_POLICY_KEY)
+      available = true
     }
   } catch {
     raw = undefined
   }
-  if (raw === undefined || raw === null) {
-    raw = agent?.session?.subagentModelSelectionPolicy
+  if (!available && agent?.session?.subagentModelSelectionPolicy !== undefined) {
+    raw = agent.session.subagentModelSelectionPolicy
+    available = true
   }
+  if (!available) return { available: false, routes: null }
   const list = Array.isArray(raw)
     ? raw
     : (Array.isArray(raw?.allowedModels)
       ? raw.allowedModels
       : (Array.isArray(raw?.routes) ? raw.routes : null))
-  if (!list || list.length === 0) return null
+  if (!list || list.length === 0) return { available: true, routes: null }
   const normalized = []
   const seen = new Set()
   for (const entry of list) {
@@ -477,8 +487,13 @@ export function readSessionModelPolicy(ctx, agent) {
     seen.add(key)
     normalized.push({ provider: entry.provider, model: entry.model })
   }
-  return normalized.length > 0 ? normalized : null
+  return { available: true, routes: normalized.length > 0 ? normalized : null }
 }
+
+export function readSessionModelPolicy(ctx, agent) {
+  return readSessionModelPolicyInfo(ctx, agent).routes
+}
+
 
 /** Optional helper kept for checking generic subagent-tool policy lists when needed. */
 export function assertChildRouteAllowed(policy, parent, route) {
@@ -555,7 +570,8 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     enforceSessionModelPolicy,
   } = normalizeConfig(config)
   const sessionRoute = currentSessionRoute(agent)
-  const sessionPolicy = readSessionModelPolicy(ctx, agent)
+  const policyInfo = readSessionModelPolicyInfo(ctx, agent)
+  const sessionPolicy = policyInfo.routes
   // DSH only enforces `subagent/model-selection-policy` for the model-facing
   // `subagent` tool; Mission starts children through `subagents.startActivation`
   // with explicit Host-selected routes. Treating a (possibly stale) allowlist as
@@ -563,7 +579,21 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
   // is advisory by default and only hard-fails when the user opts in.
   const enforcePolicy = enforceSessionModelPolicy === true
   const checkPolicy = route => {
-    if (!sessionPolicy) return null
+    if (!policyInfo.available) return null
+    // No allowlist recorded is a real DSH state (parent route only), not "no
+    // restriction". Without this branch `enforceSessionModelPolicy: true` would
+    // fail open in exactly the strictest case.
+    if (sessionPolicy === null) {
+      if (sameRoute(route, sessionRoute)) return null
+      if (!enforcePolicy) return null
+      const denied = new Error(
+        `Model ${route.provider}/${route.model} khác route của phiên và phiên chưa ghi nhận allowlist model cho subagent `
+        + '(DSH chỉ cho phép route của phiên khi không có allowlist). '
+        + policyRemediationHint({ allowed: [] }),
+      )
+      denied.code = 'MODEL_SELECTION_POLICY_DENIED'
+      return denied
+    }
     try {
       assertChildRouteAllowed(sessionPolicy, sessionRoute, route)
       return null
@@ -709,15 +739,18 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     }
   }
 
-  if (sessionPolicy) {
-    // Only explicitly configured routes represent a child model *selection*; an
-    // inherited route is the parent's own route and needs no authorization in DSH
-    // either (no explicit selection is performed for it).
+  if (policyInfo.available) {
+    // Any effective route that differs from the session route is an explicit
+    // child selection — including one inherited from a configured `lead`.
     const roleChecks = [
-      ...(!poolConfigured && configuredWorker ? [{ role: 'worker', route: worker }] : []),
-      ...(configuredValidator ? [{ role: 'validator', route: validator }] : []),
-      ...(configuredScrutiny ? [{ role: 'scrutinyValidator', route: scrutinyValidator }] : []),
-      ...(configuredUserTesting ? [{ role: 'userTestingValidator', route: userTestingValidator }] : []),
+      ...(!poolConfigured && !sameRoute(worker, sessionRoute) ? [{ role: 'worker', route: worker }] : []),
+      ...(!sameRoute(validator, sessionRoute) ? [{ role: 'validator', route: validator }] : []),
+      ...(configuredScrutiny && !sameRoute(scrutinyValidator, validator)
+        ? [{ role: 'scrutinyValidator', route: scrutinyValidator }]
+        : []),
+      ...(configuredUserTesting && !sameRoute(userTestingValidator, validator)
+        ? [{ role: 'userTestingValidator', route: userTestingValidator }]
+        : []),
     ]
     const deniedRoles = []
     for (const entry of roleChecks) {
@@ -738,7 +771,7 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     if (enforcePolicy && deniedRoles.length > 0) {
       throw new Error(
         `enforceSessionModelPolicy đang bật nhưng ${deniedRoles.length} vai trò không nằm trong allowlist của phiên: `
-        + `${deniedRoles.join(', ')}. ${policyRemediationHint({ allowed: sessionPolicy })}`,
+        + `${deniedRoles.join(', ')}. ${policyRemediationHint({ allowed: sessionPolicy ?? [] })}`,
       )
     }
   }
@@ -787,6 +820,7 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     validationBudgetScope,
     enforceSessionModelPolicy: enforcePolicy,
     sessionPolicy: sessionPolicy ?? null,
+    sessionPolicyAvailable: policyInfo.available,
     policyRemediation: sessionPolicy ? policyRemediationHint({ allowed: sessionPolicy }) : null,
     sessionRoute,
     leadNeedsSwitch,

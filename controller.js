@@ -690,11 +690,13 @@ export function createController(
               const maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
               recordValidationBudgetRound(
                 plan,
-                validationBudgetKey({
-                  scope: plan.validationBudget?.scope,
-                  milestoneId: job.milestoneId ?? null,
-                  cumulative: !job.milestoneId,
-                }),
+                typeof job.budgetKey === 'string' && job.budgetKey
+                  ? job.budgetKey
+                  : validationBudgetKey({
+                    scope: plan.validationBudget?.scope,
+                    milestoneId: job.milestoneId ?? null,
+                    cumulative: Boolean(job.cumulativeRound) || !job.milestoneId,
+                  }),
                 { defaultMax: maxRounds },
               )
             }
@@ -2012,13 +2014,18 @@ export function createController(
         const budgetLabel = budgetView.scope === 'milestone'
           ? `${budgetTarget.cumulative ? 'vòng nghiệm thu cuối' : `milestone ${budgetTarget.milestoneId}`}`
           : 'toàn Mission'
+        const budgetUsed = Math.max(budgetView.attempts, budgetView.rounds)
+        // Absolute next ceiling: never lower an already-granted bucket, never
+        // hand out +N rounds because the plan ceiling drifted upward.
+        const nextCeiling = Math.max(budgetView.max, budgetView.attempts, budgetView.rounds) + 1
         if (!isValidationBudgetExhausted(plan, { defaultMax: maxRounds })) {
           const currentVerdict = plan.lastValidation?.verdict ?? 'CHƯA KIỂM ĐỊNH'
           const diagnosticNote = plan.lastValidationDiagnostic
             ? ' Lần kiểm định gần nhất dùng allow_unmerged (chẩn đoán trên nhánh chưa gộp) nên KHÔNG thể dùng để đóng Mission; hãy tích hợp sạch vào HEAD rồi chạy mission_validate lại.'
             : ''
           throw new Error(
-            `Chưa qua cổng kiểm định Validator cho chu kỳ hiện tại (trạng thái: ${currentVerdict}, vòng ${roundsUsed}/${maxRounds}, lượt chạy ${attemptsRun}/${maxRounds}).${diagnosticNote} `
+            `Chưa qua cổng kiểm định Validator cho chu kỳ hiện tại (trạng thái: ${currentVerdict}, `
+            + `ngân sách ${budgetLabel} ${budgetUsed}/${budgetView.max}, tổng ${roundsUsed} vòng/${attemptsRun} lượt).${diagnosticNote} `
             + 'Bắt buộc gọi mission_validate và đạt PASS hoặc PASS_WITH_NOTES trước khi gọi mission_complete.',
           )
         }
@@ -2030,11 +2037,11 @@ export function createController(
               agent,
               plan,
               'validation-limit-reached',
-              `Mission đã dùng hết ngân sách ${budgetLabel} ${Math.max(attemptsRun, roundsUsed)}/${maxRounds} lượt kiểm định và không có thẻ tương tác WebUI; cần /mission clear thủ công.`,
+              `Mission đã dùng hết ngân sách ${budgetLabel} ${budgetUsed}/${budgetView.max} lượt kiểm định và không có thẻ tương tác WebUI; cần /mission clear thủ công.`,
             )
           }
           throw new Error(
-            `Đã dùng hết ngân sách ${budgetLabel} ${Math.max(attemptsRun, roundsUsed)}/${maxRounds} lượt kiểm định (trạng thái gần nhất: ${plan.lastValidation?.verdict ?? 'RETRY'}) `
+            `Đã dùng hết ngân sách ${budgetLabel} ${budgetUsed}/${budgetView.max} lượt kiểm định (trạng thái gần nhất: ${plan.lastValidation?.verdict ?? 'RETRY'}) `
             + 'nhưng không có thẻ tương tác WebUI (userQuestions) để xin quyết định người dùng. Dùng /mission clear nếu muốn đóng thủ công.',
           )
         }
@@ -2046,7 +2053,7 @@ export function createController(
             agent,
             plan,
             'validation-limit-reached',
-            `Mission đã dùng hết ngân sách ${budgetLabel} ${Math.max(attemptsRun, roundsUsed)}/${maxRounds} lượt kiểm định; đang chờ người dùng quyết định trên thẻ escalation.`,
+            `Mission đã dùng hết ngân sách ${budgetLabel} ${budgetUsed}/${budgetView.max} lượt kiểm định; đang chờ người dùng quyết định trên thẻ escalation.`,
           )
         }
 
@@ -2066,7 +2073,8 @@ export function createController(
             questions: [{
               id: ESCALATE_QUESTION_ID,
               header: 'Quyết định cổng kiểm định Mission',
-              question: `Mission đã dùng hết ${attemptsRun}/${maxRounds} lượt kiểm định (${roundsUsed} vòng có verdict) mà Validator chưa trả PASS${incompleteHint}. Anh muốn xử lý thế nào?`,
+              question: `Mission đã dùng hết ngân sách ${budgetLabel} ${budgetUsed}/${budgetView.max} lượt kiểm định `
+                + `(tổng ${roundsUsed} vòng có verdict/${attemptsRun} lượt) mà Validator chưa trả PASS${incompleteHint}. Anh muốn xử lý thế nào?`,
               detail: `${buildEscalationMarkdown({ plan, summary })}${incompleteDetail}`,
               options: [
                 {
@@ -2075,7 +2083,7 @@ export function createController(
                 },
                 {
                   label: EXTEND_VALIDATION_LABEL,
-                  description: `Tăng giới hạn lên ${maxRounds + 1} vòng để Lead khắc phục tiếp rồi chạy Validator lại.`,
+                  description: `Tăng giới hạn lên ${nextCeiling} vòng để Lead khắc phục tiếp rồi chạy Validator lại.`,
                 },
                 {
                   label: ABORT_MISSION_LABEL,
@@ -2200,17 +2208,17 @@ export function createController(
         }
 
         if (isExtend) {
-          plan.maxValidationRounds = maxRounds + 1
           const target = currentValidationBudgetTarget(plan)
           const blockedKey = plan.validationBudget?.blockedBucket ?? null
-          // Absolute ceiling (not a relative +1 on top of the plan bump) so the
-          // grant cannot compound into two extra rounds. Raise whichever bucket
-          // actually refused the last attempt, not just the default target.
-          setValidationBudgetCeiling(plan, target.key, maxRounds + 1, { defaultMax: maxRounds })
+          // Raise whichever bucket actually refused the last attempt, not just
+          // the default target, and keep the plan ceiling monotonic so the grant
+          // is exactly one more round for the bucket that ran out.
+          setValidationBudgetCeiling(plan, target.key, nextCeiling, { defaultMax: maxRounds })
           if (blockedKey && blockedKey !== target.key) {
-            setValidationBudgetCeiling(plan, blockedKey, maxRounds + 1, { defaultMax: maxRounds })
+            setValidationBudgetCeiling(plan, blockedKey, nextCeiling, { defaultMax: maxRounds })
           }
-          clearValidationBudgetBlocked(plan, { defaultMax: maxRounds })
+          plan.maxValidationRounds = Math.max(maxRounds, nextCeiling)
+          clearValidationBudgetBlocked(plan, { defaultMax: plan.maxValidationRounds })
           persist(agent, plan)
           syncGoalResume(agent, plan)
           const customNote = String(item?.custom ?? '').trim()
@@ -2220,7 +2228,7 @@ export function createController(
             validator_verdict: plan.lastValidation?.verdict ?? 'RETRY',
             removed_worktrees: 0,
             kept_worktrees: 0,
-            message: `Người dùng chọn cấp thêm 1 vòng kiểm định (trần mới: ${plan.attemptsRun}/${plan.maxValidationRounds} lượt).${noteSuffix} Hãy khắc phục đúng các blocker rồi gọi lại mission_validate.`,
+            message: `Người dùng chọn cấp thêm 1 vòng kiểm định (trần mới ${nextCeiling} lượt cho ${budgetLabel}).${noteSuffix} Hãy khắc phục đúng các blocker rồi gọi lại mission_validate.`,
           }
         }
 

@@ -861,8 +861,12 @@ export function createValidatorRunner(svc) {
         snapshotPath = snap.path
         snapshotSha256 = snap.sha256
       }
+      let candidateSnapshotName = null
       if (snapshotPath) {
-        try { artifactsFor(sessionId)?.mirrorReport({ kind: 'candidate', runId, sourcePath: snapshotPath }) } catch { /* best-effort */ }
+        try {
+          const mirrored = artifactsFor(sessionId)?.mirrorReport({ kind: 'candidate', runId, sourcePath: snapshotPath })
+          candidateSnapshotName = mirrored ? String(mirrored).split(/[\\/]/u).pop() : null
+        } catch { /* best-effort */ }
       }
 
       const assertionScopeMilestoneId = isCumulativeRound ? null : targetMilestoneId
@@ -978,23 +982,28 @@ export function createValidatorRunner(svc) {
           skipped: Boolean(outcome.skipped),
           error: outcome.error ?? null,
         }
-        if (targetMilestoneId) {
-          const targetAssertionIds = isCumulativeRound
-            ? new Set(assertionsFor(plan, { milestoneId: targetMilestoneId }).map(item => item.id))
-            : null
-          const milestoneAssertions = targetAssertionIds
-            ? (outcome.assertionResults ?? []).filter(item => targetAssertionIds.has(item.id))
-            : (outcome.assertionResults ?? [])
-          recordMilestoneValidation(plan, targetMilestoneId, {
-            ...commonRecordArgs,
-            assertionResults: milestoneAssertions,
-          })
-        }
-        if (isCumulativeRound) {
-          recordCumulativeValidation(plan, {
-            ...commonRecordArgs,
-            assertionResults: outcome.assertionResults ?? [],
-          })
+        // Diagnostic runs (`allow_unmerged: true`) are evidence only: they must
+        // never mint a milestone unlock receipt, otherwise a PASS on unmerged
+        // work would open the next milestone (and skip the seal gate).
+        if (!allowUnmerged) {
+          if (targetMilestoneId) {
+            const targetAssertionIds = isCumulativeRound
+              ? new Set(assertionsFor(plan, { milestoneId: targetMilestoneId }).map(item => item.id))
+              : null
+            const milestoneAssertions = targetAssertionIds
+              ? (outcome.assertionResults ?? []).filter(item => targetAssertionIds.has(item.id))
+              : (outcome.assertionResults ?? [])
+            recordMilestoneValidation(plan, targetMilestoneId, {
+              ...commonRecordArgs,
+              assertionResults: milestoneAssertions,
+            })
+          }
+          if (isCumulativeRound) {
+            recordCumulativeValidation(plan, {
+              ...commonRecordArgs,
+              assertionResults: outcome.assertionResults ?? [],
+            })
+          }
         }
         appendValidationHistory(plan, makeValidationHistoryEntry({
           kind,
@@ -1074,10 +1083,10 @@ export function createValidatorRunner(svc) {
               headSha: validationTarget.headSha ?? null,
               planHash: plan.planHash ?? null,
               route: combinedKinds
-                .map(kind => roundState.results[kind]?.route)
+                .map(kind => (roundState.jobs?.[kind]?.route ? formatRoute(roundState.jobs[kind].route) : null))
                 .filter(Boolean)
                 .join(' + ') || null,
-              candidateReportName: snapshotPath ? null : null,
+              candidateReportName: typeof candidateSnapshotName === 'string' ? candidateSnapshotName : null,
               at: now(),
             }) ?? null
           } catch { /* best-effort report */ }
@@ -1101,6 +1110,17 @@ export function createValidatorRunner(svc) {
             validatedHeadSha: validationTarget.headSha ?? null,
             validatedPlanHash: plan.planHash ?? null,
             at: now(),
+          }
+          if (reportName && Array.isArray(plan.validationHistory)) {
+            // The per-kind history entries are appended in settleKind, before the
+            // combined report exists; attach it now so each round can open its
+            // verdict report from the WebUI.
+            for (let index = plan.validationHistory.length - 1; index >= 0; index--) {
+              const entry = plan.validationHistory[index]
+              if (!entry || entry.reportName) break
+              if (entry.round !== plan.roundsUsed || entry.attempt !== attemptAtStart) break
+              entry.reportName = reportName
+            }
           }
           if (plan.phase === 'validating') plan.phase = 'executing'
           plan.validatingStarting = false
@@ -1218,6 +1238,11 @@ export function createValidatorRunner(svc) {
           targetHeadSha: validationTarget.headSha ?? null,
           targetHeadSource: validationTarget.source,
           milestoneId: targetMilestoneId,
+          // Durable bucket key: a single-milestone cumulative round reserves in
+          // `__final__` while still reporting `milestoneId: 'M1'`, so settlement
+          // (including after HMR) must not re-derive the key from milestoneId.
+          budgetKey,
+          cumulativeRound: Boolean(isCumulativeRound),
           worktreeTop: null,
           leaseKey: null,
           lockAcquired: false,

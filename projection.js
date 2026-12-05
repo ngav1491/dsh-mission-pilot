@@ -6,6 +6,7 @@ import {
   syncMilestoneStatuses,
 } from './contract.js'
 import { MAX_VALIDATION_HISTORY } from './state.js'
+import { currentValidationBudgetTarget, validationBudgetState } from './contract.js'
 import { clipText, createMissionMessage, isPlainObject } from './util.js'
 
 export const MISSION_PROJECTION_KEY = 'mission'
@@ -169,8 +170,9 @@ export function buildMissionWireView(plan, {
             evidence: clipText(String(item?.evidence ?? ''), 400),
           }))
           : [],
-        reportName: reportBaseName(plan.lastValidation.reportName)
-          ?? reportBaseName(plan.lastValidation.snapshotPath),
+        // Never fall back to snapshotPath: candidate snapshots are named
+        // `<sessionKey>-candidate-…` and the artifact route rejects that prefix.
+        reportName: reportBaseName(plan.lastValidation.reportName),
         round: plan.lastValidation.round ?? null,
         attempt: plan.lastValidation.attempt ?? null,
         cycle: plan.lastValidation.cycle ?? null,
@@ -217,12 +219,28 @@ export function buildMissionWireView(plan, {
       route: entry?.route ?? null,
       at: entry?.at ?? null,
     })),
-    validationBudget: {
-      scope: plan.validationBudget?.scope === 'mission' ? 'mission' : 'milestone',
-      maxRounds: Number.isInteger(plan.maxValidationRounds) ? plan.maxValidationRounds : maxValidationRounds,
-      used: Number.isInteger(plan.attemptsRun) ? plan.attemptsRun : 0,
-      rounds: Number.isInteger(plan.roundsUsed) ? plan.roundsUsed : 0,
-    },
+    validationBudget: (() => {
+      const scope = plan.validationBudget?.scope === 'mission' ? 'mission' : 'milestone'
+      const max = Number.isInteger(plan.maxValidationRounds) ? plan.maxValidationRounds : maxValidationRounds
+      const target = currentValidationBudgetTarget(plan)
+      const active = validationBudgetState(plan, target.key, { defaultMax: max })
+      return {
+        scope,
+        maxRounds: max,
+        used: Number.isInteger(plan.attemptsRun) ? plan.attemptsRun : 0,
+        rounds: Number.isInteger(plan.roundsUsed) ? plan.roundsUsed : 0,
+        // The bucket the next mission_validate draws from: the only numbers that
+        // can legitimately be compared against `maxRounds`.
+        activeKey: target.cumulative ? null : target.milestoneId,
+        activeMilestoneId: target.milestoneId,
+        activeCumulative: target.cumulative,
+        activeUsed: Math.max(active.attempts, active.rounds),
+        activeRounds: active.rounds,
+        activeAttempts: active.attempts,
+        activeMax: active.max,
+        activeExhausted: active.exhausted,
+      }
+    })(),
     scrutinyValidation: plan.scrutinyValidation ?? null,
     userTestingValidation: plan.userTestingValidation ?? null,
     artifactsDir: plan.artifactsDir ?? null,

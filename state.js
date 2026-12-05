@@ -279,6 +279,10 @@ function normalizeActiveJob(job, now) {
     integrationWorktree: typeof job.integrationWorktree === 'string' && job.integrationWorktree ? job.integrationWorktree : null,
     milestoneId: typeof job.milestoneId === 'string' && job.milestoneId ? job.milestoneId : null,
     targetHeadSha: typeof job.targetHeadSha === 'string' && job.targetHeadSha ? job.targetHeadSha : null,
+    // Durable validation-budget bucket for a validator job, so an HMR/reload
+    // settlement books the round where the attempt was reserved.
+    budgetKey: typeof job.budgetKey === 'string' && job.budgetKey ? job.budgetKey : null,
+    cumulativeRound: job.cumulativeRound === true,
   }
 }
 
@@ -733,11 +737,17 @@ function migrateV3ToV4(v3, now) {
   return {
     ...v3,
     version: 4,
-    validationBudget: normalizeValidationBudgetState(null, {
-      maxRounds: v3.maxValidationRounds,
-      seedAttempts: attemptsRun,
-      seedRounds: roundsUsed,
-    }),
+    validationBudget: {
+      ...normalizeValidationBudgetState(null, {
+        maxRounds: v3.maxValidationRounds,
+        seedAttempts: attemptsRun,
+        seedRounds: roundsUsed,
+      }),
+      // Pre-v4 Missions were budgeted mission-wide; keep that even when no
+      // attempt has been spent yet, so an upgrade cannot hand out per-milestone
+      // allowances the user never configured.
+      scope: 'mission',
+    },
     validationBudgetSeededAt: Number.isFinite(v3.createdAt) ? v3.createdAt : now(),
   }
 }
@@ -918,6 +928,8 @@ export function serializePlan(plan, { now = Date.now } = {}) {
         integrationWorktree: job?.integrationWorktree ?? job?.leaseKey ?? null,
         milestoneId: job?.milestoneId ?? null,
         targetHeadSha: job?.targetHeadSha ?? null,
+        budgetKey: job?.budgetKey ?? null,
+        cumulativeRound: job?.cumulativeRound === true,
       }, () => timestamp))
       .filter(Boolean)
   } else if (Array.isArray(plan.activeJobs)) {
@@ -1097,6 +1109,13 @@ export function hydratePlan(snapshot, { now = Date.now } = {}) {
     roundsUsed: migrated.roundsUsed,
     attemptsRun: migrated.attemptsRun,
     maxValidationRounds: migrated.maxValidationRounds,
+    // Must be carried through hydration: dropping it would reset the durable
+    // per-bucket budget on every reload/HMR/resume (ADR-0001).
+    validationBudget: normalizeValidationBudgetState(migrated.validationBudget, {
+      maxRounds: migrated.maxValidationRounds,
+      seedAttempts: migrated.attemptsRun,
+      seedRounds: migrated.roundsUsed,
+    }),
     validationInterrupted,
     sealedWithWarning: migrated.sealedWithWarning,
     lastValidation: migrated.lastValidation ? { ...migrated.lastValidation } : null,

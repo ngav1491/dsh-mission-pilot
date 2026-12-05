@@ -75,3 +75,41 @@ test('artifact route is an exact POST path and allowlisted names only', () => {
     rmSync(base, { recursive: true, force: true })
   }
 })
+
+test('artifact route refuses symlinked reports and out-of-tree escapes', async () => {
+  const { mkdtempSync, symlinkSync, writeFileSync, rmSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const { tmpdir } = await import('node:os')
+  const base = mkdtempSync(join(tmpdir(), 'mission-artifact-symlink-'))
+  try {
+    const stateDir = join(base, 'state')
+    const sessionId = 'sess-symlink'
+    const dir = missionArtifactDir(stateDir, sessionId)
+    const reports = join(dir, ARTIFACT_FILES.reports)
+    mkdirSync(reports, { recursive: true })
+    const outside = join(base, 'outside.md')
+    writeFileSync(outside, 'secret outside the mission directory\n', 'utf8')
+    writeFileSync(join(reports, 'worker-real-a1.md'), 'legit\n', 'utf8')
+    let linked = false
+    try {
+      symlinkSync(outside, join(reports, 'worker-t1-a1.md'))
+      linked = true
+    } catch {
+      // Filesystems without symlink support: the real-path check is untested here.
+    }
+
+    // The legitimate report still reads.
+    assert.equal(readArtifact(stateDir, { sessionId, kind: 'report', name: 'worker-real-a1.md' }).ok, true)
+    if (linked) {
+      const escaped = readArtifact(stateDir, { sessionId, kind: 'report', name: 'worker-t1-a1.md' })
+      assert.equal(escaped.ok, false)
+      assert.match(escaped.error, /unavailable/)
+    }
+    // Lexical traversal is still rejected before any filesystem access.
+    for (const name of ['../outside.md', 'worker-../../outside.md', 'worker-t1-a1.md.bak']) {
+      assert.equal(resolveArtifactPath(stateDir, { sessionId, kind: 'report', name }), null)
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})

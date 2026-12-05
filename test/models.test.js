@@ -606,3 +606,48 @@ test('enforceSessionModelPolicy only blocks explicitly configured routes, not in
   assert.deepEqual(advisory.worker, { provider: 'z', model: 'x' })
   assert.ok(advisory.policyWarnings.some(entry => entry.role === 'worker' && entry.advisory === true))
 })
+
+test('enforceSessionModelPolicy fails closed when no allowlist is recorded, and checks inherited routes', async () => {
+  const { readSessionModelPolicyInfo } = models
+
+  // Projection available but no policy event => DSH "parent route only".
+  const noPolicyCtx = {
+    get(name) {
+      if (name === 'llm') return { resolveCallConfig: async route => ({ ...route }), listModels: async () => [] }
+      if (name === 'sessionProjections') return { stateOf: () => null }
+      return undefined
+    },
+  }
+  assert.deepEqual(readSessionModelPolicyInfo(noPolicyCtx, agent), { available: true, routes: null })
+  // Projection service missing => unknowable, never assert.
+  assert.deepEqual(readSessionModelPolicyInfo({ get: () => undefined }, agent), { available: false, routes: null })
+
+  // Advisory mode keeps an out-of-session route usable without warnings noise.
+  const advisory = await validateLiveConfig(noPolicyCtx, { worker: { provider: 'z', model: 'x' } }, agent)
+  assert.deepEqual(advisory.worker, { provider: 'z', model: 'x' })
+  assert.deepEqual(advisory.policyWarnings, [])
+  assert.equal(advisory.sessionPolicyAvailable, true)
+
+  // Enforcing without a recorded allowlist rejects any non-session child route.
+  await assert.rejects(
+    validateLiveConfig(noPolicyCtx, { worker: { provider: 'z', model: 'x' }, enforceSessionModelPolicy: true }, agent),
+    /chưa ghi nhận allowlist|allowlist model/i,
+  )
+  // ...but the session's own route is still allowed (no explicit selection).
+  const inherited = await validateLiveConfig(noPolicyCtx, { enforceSessionModelPolicy: true }, agent)
+  assert.deepEqual(inherited.worker, root)
+  assert.deepEqual(inherited.policyWarnings, [])
+
+  // An inherited route from a configured `lead` is an explicit child selection:
+  // it differs from the session route and must be checked.
+  const withPolicy = context([{ provider: 'p', model: 'a' }])
+  await assert.rejects(
+    validateLiveConfig(withPolicy, {
+      lead: { provider: 'z', model: 'x' },
+      enforceSessionModelPolicy: true,
+    }, agent),
+    /allowlist của phiên|allowedModels/i,
+  )
+  const advisoryLead = await validateLiveConfig(withPolicy, { lead: { provider: 'z', model: 'x' } }, agent)
+  assert.ok(advisoryLead.policyWarnings.some(entry => entry.role === 'validator' && entry.advisory === true))
+})

@@ -10,7 +10,7 @@
 //   history.js       — durable, bounded missions-index.json
 //   plus models/state/worktree/integration/guard/contract/artifacts/pool/dispatch/tools/util
 import { createHash } from 'node:crypto'
-import { readFileSync, statSync } from 'node:fs'
+import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { MISSION_RECORD_TYPE, MISSION_PROJECTION_KEY } from './projection.js'
 import { createController } from './controller.js'
@@ -64,13 +64,28 @@ export function resolveArtifactPath(stateDir, body) {
   return { full, label: relative }
 }
 
+function resolveMissionDir(stateDir, sessionId) {
+  if (typeof stateDir !== 'string' || !stateDir || typeof sessionId !== 'string' || !sessionId) return null
+  return missionArtifactDir(stateDir, sessionId)
+}
+
 export function readArtifact(stateDir, body) {
   const located = resolveArtifactPath(stateDir, body)
   if (!located) return { ok: false, error: 'invalid artifact address' }
   try {
-    const stat = statSync(located.full)
+    // Lexical containment is not enough: a symlink planted inside reports/
+    // (e.g. by a worktree Worker) would otherwise be followed out of the
+    // mission directory. Reject links and re-verify the real path.
+    const link = lstatSync(located.full)
+    if (link.isSymbolicLink()) return { ok: false, error: 'artifact unavailable' }
+    const realFile = realpathSync(located.full)
+    const realBase = realpathSync(resolveMissionDir(stateDir, body?.sessionId) ?? resolve(located.full, '..'))
+    if (realFile !== realBase && !realFile.startsWith(realBase + sep)) {
+      return { ok: false, error: 'artifact unavailable' }
+    }
+    const stat = statSync(realFile)
     if (!stat.isFile() || stat.size > MAX_ARTIFACT_BYTES) return { ok: false, error: 'artifact unavailable or too large' }
-    const text = readFileSync(located.full, 'utf8')
+    const text = readFileSync(realFile, 'utf8')
     return {
       ok: true,
       value: {
@@ -114,6 +129,16 @@ function parseMissionProjectionView(value) {
     }
     if (!Number.isInteger(budget.maxRounds)) {
       throw new Error('mission projection validationBudget.maxRounds must be an integer')
+    }
+    for (const key of ['activeUsed', 'activeRounds', 'activeAttempts', 'activeMax']) {
+      if (budget[key] !== undefined && !Number.isInteger(budget[key])) {
+        throw new Error(`mission projection validationBudget.${key} must be an integer`)
+      }
+    }
+    for (const key of ['activeExhausted', 'activeCumulative']) {
+      if (budget[key] !== undefined && typeof budget[key] !== 'boolean') {
+        throw new Error(`mission projection validationBudget.${key} must be a boolean`)
+      }
     }
   }
   if (value.lastValidation !== undefined && value.lastValidation !== null) {

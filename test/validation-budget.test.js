@@ -16,7 +16,7 @@ import {
   validationBudgetState,
   milestoneProgress,
 } from '../contract.js'
-import { SCHEMA_VERSION, migrateSnapshot, serializePlan } from '../state.js'
+import { SCHEMA_VERSION, hydratePlan, migrateSnapshot, serializePlan } from '../state.js'
 
 function makePlan(overrides = {}) {
   return {
@@ -174,8 +174,15 @@ test('snapshot schema v4 persists the budget per bucket and migrates v3 plans mi
   assert.equal(snapshot.validationBudget.scope, 'milestone')
   assert.deepEqual(snapshot.validationBudget.buckets.M2, { attempts: 1, rounds: 0 })
 
-  const hydrated = migrateSnapshot(snapshot, { now: () => 1 })
-  assert.equal(hydrated.version, 4)
+  const migratedBack = migrateSnapshot(snapshot, { now: () => 1 })
+  assert.equal(migratedBack.version, 4)
+  assert.deepEqual(migratedBack.validationBudget.buckets.M2, { attempts: 1, rounds: 0 })
+
+  // Hydration (HMR / restart / /mission resume) must keep the durable buckets.
+  const hydrated = hydratePlan(snapshot, { now: () => 1 })
+  assert.ok(hydrated)
+  assert.equal(hydrated.validationBudget.scope, 'milestone')
+  assert.equal(hydrated.validationBudget.maxRounds, 3)
   assert.deepEqual(hydrated.validationBudget.buckets.M2, { attempts: 1, rounds: 0 })
 
   // A v3 snapshot has no budget block: seed it mission-wide from the counters so
@@ -186,6 +193,12 @@ test('snapshot schema v4 persists the budget per bucket and migrates v3 plans mi
   assert.equal(migrated.version, 4)
   assert.equal(migrated.validationBudget.scope, 'mission')
   assert.deepEqual(migrated.validationBudget.buckets[MISSION_BUDGET_KEY], { attempts: 2, rounds: 2 })
+
+  // Zero-spend v3 snapshots still migrate to mission scope (no free milestones).
+  const freshV3 = { ...legacy, attemptsRun: 0, roundsUsed: 0, validationAttempts: 0 }
+  const migratedFresh = hydratePlan(freshV3, { now: () => 1 })
+  assert.equal(migratedFresh.validationBudget.scope, 'mission')
+  assert.deepEqual(migratedFresh.validationBudget.buckets, {})
 })
 
 test('an explicit re-validation of an exhausted earlier milestone cannot wedge the Mission', () => {
@@ -217,4 +230,18 @@ test('an explicit re-validation of an exhausted earlier milestone cannot wedge t
   ensureValidationBudget(freed, { maxRounds: 2, scope: 'milestone' })
   markValidationBudgetBlocked(freed, 'M1', { defaultMax: 2 })
   assert.equal(isValidationBudgetExhausted(freed, { defaultMax: 2 }), false)
+})
+
+test('diagnostic validation must not mint a milestone unlock receipt', async () => {
+  // Guarded by validation.js: `allow_unmerged` runs record only lastValidation /
+  // validationHistory. Asserted here at the contract level so the invariant is
+  // documented next to the budget rules it protects.
+  const plan = makePlan()
+  ensureValidationBudget(plan, { maxRounds: 2, scope: 'milestone' })
+  const before = JSON.stringify(plan.milestoneValidations.M1)
+  // A diagnostic run reserves an attempt but leaves M1/M2 receipts untouched.
+  reserveValidationAttempt(plan, 'M2', { defaultMax: 2 })
+  assert.equal(JSON.stringify(plan.milestoneValidations.M1), before)
+  assert.equal(plan.milestoneValidations.M2, undefined)
+  assert.equal(currentValidationBudgetTarget(plan).key, 'M2')
 })

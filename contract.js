@@ -662,7 +662,10 @@ export function milestoneProgress(plan) {
     const completed = group.filter(task => task.status === 'completed').length
     const record = milestoneValidationRecord(plan, milestone.id)
     const unlocked = isMilestoneRecordUnlocked(record)
-    const budgetState = validationBudgetState(plan, milestone.id, {
+    // Mission-wide scope has a single bucket: every milestone reports the shared
+    // usage instead of a permanent 0/max that never reflects the real budget.
+    const budgetKey = plan?.validationBudget?.scope === 'mission' ? MISSION_BUDGET_KEY : milestone.id
+    const budgetState = validationBudgetState(plan, budgetKey, {
       defaultMax: positiveInt(plan?.maxValidationRounds, 3),
     })
     return {

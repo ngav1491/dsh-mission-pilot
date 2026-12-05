@@ -1581,6 +1581,61 @@ test('C6: >140-char clipped goal edit event does not false-revoke approval, whil
   }
 })
 
+test('P0.7: a diagnostic validation (allow_unmerged) never unlocks the next milestone', async () => {
+  const { base, main, stateDir } = makeGitRepo()
+  const h = await setupHarness({ repoDir: main, stateDir, checkpointEvery: 0 })
+  try {
+    await h.cmd('Diagnostic must not unlock M2')
+    h.nextAnswers.push({ answers: [{ id: 'mission-plan-review', selected: ['Duyệt & Chạy Mission'] }] })
+    await h.callTool('mission_propose_plan', {
+      title: 'Diagnostic gate',
+      summary: 'M1 validated only by a diagnostic pass.',
+      milestones: [
+        { id: 'M1', title: 'Audit' },
+        { id: 'M2', title: 'Ship' },
+      ],
+      tasks: [
+        { id: 'm1-audit', subject: 'Audit M1', description: 'Check', mode: 'readonly', milestone_id: 'M1' },
+        { id: 'm2-ship', subject: 'Ship M2', description: 'Ship it', mode: 'readonly', milestone_id: 'M2', blocked_by: ['m1-audit'] },
+      ],
+    })
+    const plan = h.control.getPlan(h.agent)
+    await h.callTool('mission_dispatch', {})
+    await settleJobs(plan, jobs => {
+      h.pendingActivations.get(jobs[0].name).resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'M1 ok' }] })
+    })
+
+    // Diagnostic PASS on unmerged work: recorded as evidence, NOT as a receipt.
+    const diag = await h.callTool('mission_validate', { candidate_report: 'M1 diag', milestone_id: 'M1', allow_unmerged: true })
+    assert.equal(diag.entry.isError, false)
+    await settleJobs(plan, jobs => {
+      h.pendingActivations.get(jobs[0].name).resolve({
+        stopReason: 'completed',
+        output: [{ type: 'text', text: 'looks fine\nMISSION_VERDICT: PASS' }],
+      })
+    })
+    assert.equal(plan.lastValidation.verdict, 'PASS')
+    assert.equal(plan.lastValidationDiagnostic, true)
+    assert.notEqual(plan.milestoneValidations.M1?.status, 'validated')
+    assert.equal(plan.milestoneValidations.M1?.unlocked, undefined)
+
+    // The milestone gate therefore still blocks M2 dispatch.
+    const dispatch = await h.callTool('mission_dispatch', { task_ids: ['m2-ship'] })
+    assert.equal(dispatch.entry.isError, true)
+    assert.match(dispatch.entry.content[0].text, /chưa được mở|milestone/i)
+    assert.equal(plan.tasks.find(t => t.id === 'm2-ship').status, 'pending')
+
+    // And no seal can happen: M2 is incomplete and M1 has no receipt.
+    const seal = await h.callTool('mission_complete', { summary: 'Diag only' })
+    assert.equal(seal.entry.isError, true)
+    assert.match(JSON.stringify(seal.entry), /Còn 1 task chưa hoàn tất|Chưa qua cổng kiểm định|chưa được cả hai validator/i)
+    assert.notEqual(plan.phase, 'completed')
+  } finally {
+    await h.dispose()
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
 test('P0.4: exhausted validation budget breaks incomplete-milestone deadlock via escalation (ABORT / EXTEND / SEAL_WITH_WARNING) and blocks DSH Goal', async () => {
   const { base, main, stateDir } = makeGitRepo()
   const h = await setupHarness({ repoDir: main, stateDir, maxValidationRounds: 1 })
