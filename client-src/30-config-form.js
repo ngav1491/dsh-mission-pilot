@@ -13,6 +13,7 @@
       const snapshot = React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
       const catalog = useCatalog(ctx)
       const policy = useRoutePolicy(ctx)
+      const advancedPanelId = usePanelId('mp-advanced-panel')
 
       const [draft, setDraft] = React.useState(null)
       const [baseDraft, setBaseDraft] = React.useState(null)
@@ -522,16 +523,17 @@
         h('section', { style: S.section, key: 'advanced' },
           h('button', {
             type: 'button',
+            id: 'mp-advanced-toggle',
             className: 'mp-control',
             style: S.disclosure,
             'aria-expanded': advancedOpen,
-            'aria-controls': 'mp-advanced-panel',
+            'aria-controls': advancedOpen ? advancedPanelId : undefined,
             onClick: () => setAdvancedOpen(open => !open),
           },
             h('span', null, t('advanced.toggle')),
             h('span', { 'aria-hidden': true }, advancedOpen ? '▾' : '▸')),
           h('p', { style: S.note }, t('advanced.hint')),
-          advancedOpen ? h('div', { id: 'mp-advanced-panel', style: { display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '4px' } },
+          advancedOpen ? h('div', { id: advancedPanelId, style: { display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '4px' } },
             h(NumberField, {
               id: 'mp-worker-timeout-ms',
               label: t('advanced.workerTimeoutMs.label'),

@@ -386,7 +386,7 @@
         ? DEFAULTS.enforceSessionModelPolicy
         : draft.enforceSessionModelPolicy
       if (typeof enforceSessionModelPolicy !== 'boolean') {
-        throw new Error(t('error.autoEnableTeams'))
+        throw new Error(t('error.enforceSessionModelPolicy'))
       }
       if (baseDraft
         ? enforceSessionModelPolicy !== baseDraft.enforceSessionModelPolicy
@@ -457,39 +457,81 @@
     const ROUTE_POLICY_ROUTE = '/api/mission-pilot/route-policy'
 
     /**
-     * Read the Host session allowlist for child model routes. Only used to
-     * explain configuration choices: the Host still owns preflight decisions.
+     * Read the active session's recorded child-route allowlist alongside the
+     * profile-level subagent model-selection setting. Only used to explain
+     * configuration choices: the Host still owns preflight decisions.
      */
     function useRoutePolicy(ctx) {
-      const [state, setState] = React.useState({ status: 'loading', setting: null, sessionPolicy: null })
+      const empty = {
+        status: 'unavailable',
+        sessionId: null,
+        sessionPolicyAvailable: false,
+        sessionPolicy: null,
+        sessionRoute: null,
+        setting: null,
+      }
+      const [state, setState] = React.useState({ ...empty, status: 'loading' })
+      const reqIdRef = React.useRef(0)
       const mountedRef = React.useRef(true)
       React.useEffect(() => {
         mountedRef.current = true
         return () => { mountedRef.current = false }
       }, [])
       const load = React.useCallback(async () => {
+        const reqId = ++reqIdRef.current
+        const rawKey = readService(ctx, 'uiSession')?.adapter?.current?.getSnapshot?.()?.key
+        const activeSessionId = typeof rawKey === 'string' && rawKey ? rawKey : null
         try {
+          if (typeof fetch !== 'function') {
+            if (mountedRef.current && reqIdRef.current === reqId) setState(empty)
+            return
+          }
           const response = await fetch(ROUTE_POLICY_ROUTE, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({}),
+            body: JSON.stringify(activeSessionId ? { sessionId: activeSessionId } : {}),
           })
           const result = await response.json()
-          if (!mountedRef.current) return
+          if (!mountedRef.current || reqIdRef.current !== reqId) return
           if (!response.ok || !result?.ok) {
-            setState({ status: 'unavailable', setting: null, sessionPolicy: null })
+            setState(empty)
             return
           }
+          const value = result.value ?? {}
+          const resolvedSessionId = typeof value.sessionId === 'string' && value.sessionId
+            ? value.sessionId
+            : activeSessionId
+          const sessionPolicy = Array.isArray(value.sessionPolicy) ? value.sessionPolicy : null
+          const sessionRoute = value.sessionRoute && typeof value.sessionRoute === 'object'
+            ? value.sessionRoute
+            : null
+          const sessionPolicyAvailable = typeof value.sessionPolicyAvailable === 'boolean'
+            ? value.sessionPolicyAvailable
+            : Boolean(sessionPolicy !== null || sessionRoute !== null)
           setState({
             status: 'ready',
-            setting: result.value?.setting ?? null,
-            sessionPolicy: Array.isArray(result.value?.sessionPolicy) ? result.value.sessionPolicy : null,
+            sessionId: resolvedSessionId,
+            sessionPolicyAvailable,
+            sessionPolicy,
+            sessionRoute,
+            setting: value.setting ?? null,
           })
         } catch {
-          if (mountedRef.current) setState({ status: 'unavailable', setting: null, sessionPolicy: null })
+          if (mountedRef.current && reqIdRef.current === reqId) setState(empty)
         }
-      }, [])
+      }, [ctx])
       React.useEffect(() => { void load() }, [load])
+      React.useEffect(() => {
+        const disposers = []
+        if (typeof ctx?.on === 'function') {
+          disposers.push(ctx.on('connection/reset', load))
+        }
+        const currentStore = readService(ctx, 'uiSession')?.adapter?.current
+        if (typeof currentStore?.subscribe === 'function') {
+          disposers.push(currentStore.subscribe(load))
+        }
+        return () => disposers.forEach(dispose => { try { dispose?.() } catch { /* late unload */ } })
+      }, [ctx, load])
       return { ...state, reload: load }
     }
 
@@ -539,20 +581,51 @@
 
     function PolicyBanner({ policy, t }) {
       if (policy.status === 'loading') return h('p', { style: S.note }, t('policy.loading'))
-      if (policy.status !== 'ready') {
+      const hasSession = Boolean(policy.sessionPolicyAvailable)
+      const setting = policy.setting && typeof policy.setting === 'object' ? policy.setting : null
+      if (policy.status !== 'ready' || (!hasSession && !setting)) {
         return h('p', { style: S.note }, t('policy.unavailable'))
       }
-      const setting = policy.setting
-      const allowed = Array.isArray(setting?.allowedModels) ? setting.allowedModels : []
-      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-        h('p', { style: S.note }, setting?.enabled ? t('policy.enabled') : t('policy.disabled')),
-        h('p', { style: S.note }, t('policy.allowed')),
-        allowed.length > 0
-          ? h('div', { style: S.row }, ...allowed.map(route => h('span', {
-            key: `${route.provider}/${route.model}`,
-            style: S.pill,
-          }, `${route.provider}/${route.model}`)))
-          : h('p', { style: S.note }, t('policy.none')),
+      const sessionRoutes = Array.isArray(policy.sessionPolicy) ? policy.sessionPolicy : null
+      const parentRouteLabel = policy.sessionRoute?.provider && policy.sessionRoute?.model
+        ? `${policy.sessionRoute.provider}/${policy.sessionRoute.model}`
+        : null
+      const profileRoutes = Array.isArray(setting?.allowedModels) ? setting.allowedModels : []
+
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+        h('div', {
+          style: { display: 'flex', flexDirection: 'column', gap: '4px' },
+          'data-mission-policy-session': '',
+        },
+          h('strong', { style: { fontSize: '12px' } }, t('policy.sessionHeading')),
+          !hasSession
+            ? h('p', { style: S.note }, policy.sessionId ? t('policy.sessionUnavailable') : t('policy.sessionNoActive'))
+            : sessionRoutes && sessionRoutes.length > 0
+              ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+                h('p', { style: S.note }, t('policy.sessionAllowed')),
+                h('div', { style: S.row }, ...sessionRoutes.map(route => h('span', {
+                  key: `session-${route.provider}/${route.model}`,
+                  style: S.pill,
+                }, `${route.provider}/${route.model}`))))
+              : h('p', { style: S.note }, parentRouteLabel
+                ? t('policy.sessionParentOnlyRoute', { route: parentRouteLabel })
+                : t('policy.sessionParentOnly'))),
+        h('div', {
+          style: { display: 'flex', flexDirection: 'column', gap: '4px' },
+          'data-mission-policy-profile': '',
+        },
+          h('strong', { style: { fontSize: '12px' } }, t('policy.profileHeading')),
+          !setting
+            ? h('p', { style: S.note }, t('policy.profileUnavailable'))
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+              h('p', { style: S.note }, setting.enabled ? t('policy.enabled') : t('policy.disabled')),
+              h('p', { style: S.note }, t('policy.allowed')),
+              profileRoutes.length > 0
+                ? h('div', { style: S.row }, ...profileRoutes.map(route => h('span', {
+                  key: `profile-${route.provider}/${route.model}`,
+                  style: S.pill,
+                }, `${route.provider}/${route.model}`)))
+                : h('p', { style: S.note }, t('policy.none')))),
         h('p', { style: S.note }, t('policy.grantHint')))
     }
 

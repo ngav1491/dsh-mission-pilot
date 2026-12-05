@@ -917,11 +917,11 @@ test('MissionForm supports en vs vi localization, collapsible Advanced fields, a
   assert.ok(enText.includes('Advanced'))
 
   // Open collapsible Advanced section and verify all 5 volatile fields.
-  const advBtn = findAll(view.tree, n => n.type === 'button' && n.props['aria-controls'] === 'mp-advanced-panel')[0]
+  const advBtn = findAll(view.tree, n => n.type === 'button' && n.props.id === 'mp-advanced-toggle')[0]
   assert.equal(advBtn.props['aria-expanded'], false)
   advBtn.props.onClick()
   view.rerender()
-  const advBtnOpen = findAll(view.tree, n => n.type === 'button' && n.props['aria-controls'] === 'mp-advanced-panel')[0]
+  const advBtnOpen = findAll(view.tree, n => n.type === 'button' && n.props.id === 'mp-advanced-toggle')[0]
   assert.equal(advBtnOpen.props['aria-expanded'], true)
 
   for (const fieldId of [
@@ -987,7 +987,7 @@ test('MissionForm sets aria-busy while saving, saves changed Advanced fields cle
   view.rerender()
 
   // Open Advanced and edit workerTimeoutMs + autoEnableTeams.
-  findAll(view.tree, n => n.type === 'button' && n.props['aria-controls'] === 'mp-advanced-panel')[0].props.onClick()
+  findAll(view.tree, n => n.type === 'button' && n.props.id === 'mp-advanced-toggle')[0].props.onClick()
   view.rerender()
   findAll(view.tree, n => n.props?.id === 'mp-worker-timeout-ms')[0].props.onChange({ target: { value: '300000' } })
   view.rerender()
@@ -1320,7 +1320,7 @@ test('WebUI slots, MissionDock, MissionBoardTab, commandUi.decorate, session bad
   // Render MissionBoardTab & MissionBoardTabTitle.
   const boardSlot = registeredSlots.get('sidebar.right.pane.tab')
   const boardView = mount(boardSlot.render, { sessionId: 'sess-1', ...boardSlot.entry.inject('sess-1') })
-  const sectionToggle = id => findAll(boardView.tree, n => n.type === 'button' && n.props?.['aria-controls'] === `mp-board-section-${id}`)[0]
+  const sectionToggle = id => findAll(boardView.tree, n => n.type === 'button' && n.props?.['data-mission-board-toggle'] === id)[0]
   assert.equal(sectionToggle('tasks').props['aria-expanded'], true)
   assert.equal(sectionToggle('validation').props['aria-expanded'], true)
   for (const collapsedId of ['milestones', 'contract', 'artifacts', 'validationHistory', 'integration']) {
@@ -2156,7 +2156,7 @@ test('Integration section shows branch, short SHAs, conflict/out_of_scope tasks,
     const board = mount(MissionBoardTab, { ctx, sessionId: 's-int', missionFace: face })
 
     // Collapsed by default, yet header badge already exposes the branch name in monospace.
-    const getToggle = () => findAll(board.tree, n => n.type === 'button' && n.props?.['aria-controls'] === 'mp-board-section-integration')[0]
+    const getToggle = () => findAll(board.tree, n => n.type === 'button' && n.props?.['data-mission-board-toggle'] === 'integration')[0]
     const toggle = getToggle()
     assert.ok(toggle, 'Integration section disclosure must render when integration.branch exists')
     assert.equal(toggle.props['aria-expanded'], false)
@@ -2361,7 +2361,7 @@ test('Validation budget scope pills, per-milestone attempts/maxAttempts + budget
   assert.ok(textOf(board.tree).includes('Val 1/3 · whole mission'))
 
   // Expand Milestones and verify attempts/maxAttempts + warn pill on budgetExhausted.
-  findAll(board.tree, n => n.type === 'button' && n.props?.['aria-controls'] === 'mp-board-section-milestones')[0].props.onClick()
+  findAll(board.tree, n => n.type === 'button' && n.props?.['data-mission-board-toggle'] === 'milestones')[0].props.onClick()
   board.rerender()
   const msText = textOf(board.tree)
   assert.ok(msText.includes('Budget 1/3'))
@@ -2449,7 +2449,7 @@ test('Report buttons on task, lastValidation, and validationHistory open report 
   assert.deepEqual(plain(opened.at(-1)), { kind: 'report', name: 'validator-m1-r2.md', info: fakeTabInfo })
 
   // 3. Validation history (newest first) report buttons
-  findAll(board.tree, n => n.type === 'button' && n.props?.['aria-controls'] === 'mp-board-section-validationHistory')[0].props.onClick()
+  findAll(board.tree, n => n.type === 'button' && n.props?.['data-mission-board-toggle'] === 'validationHistory')[0].props.onClick()
   board.rerender()
   const histSection = findAll(board.tree, n => n.props?.['data-mission-board-section'] === 'validationHistory')[0]
   assert.ok(textOf(histSection).indexOf('round 2') < textOf(histSection).indexOf('round 1'), 'validationHistory must render newest first')
@@ -2541,12 +2541,16 @@ test('MissionForm renders the validation-budget controls, the session allowlist 
   assert.ok(text.includes('Rounds per budget unit'))
   assert.ok(text.includes('The whole Mission shares 4 validation rounds.'))
 
-  // Session allowlist banner lists the authorized routes from the Host probe.
+  // Session allowlist banner lists the authorized routes from the Host probe and
+  // keeps the session record distinct from the profile setting.
   assert.equal(fetchCalls.length >= 1, true)
   assert.equal(fetchCalls[0].url, '/api/mission-pilot/route-policy')
-  assert.ok(text.includes('Session model allowlist'))
+  assert.ok(text.includes('Child model allowlist (session & profile)'))
+  assert.ok(text.includes('Current session allowlist'))
+  assert.ok(text.includes('Profile setting (applies to new sessions only)'))
   assert.ok(text.includes('codex/gpt-6.1-terra'))
   assert.ok(text.includes('model-selection-settings'))
+  assert.ok(text.includes('only affects sessions created afterwards'))
 
   // The enforce switch is a real checkbox with a hint that states its effect.
   const enforce = findAll(view.tree, n => n.type === 'input' && n.props.id === 'mp-enforce-model-policy')[0]
@@ -2587,4 +2591,183 @@ test('MissionForm warns when an effective Validator route collides with an enabl
   const warnings = findAll(view.tree, n => n.props?.['data-mission-validator-collision'] !== undefined)
   assert.equal(warnings.length, 1)
   assert.match(textOf(warnings[0]), /same model as Worker/)
+})
+
+test('milestone-scope budget labels come from the active bucket, never from cross-milestone totals', () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { MissionBoardTab } = mod.__internals
+
+  // Four milestones already validated on their first round each, the fifth live
+  // and untouched: global totals (4) exceed the per-milestone ceiling (3).
+  const face = createObservable({
+    id: 'm-budget',
+    title: 'Four down, one live',
+    objective: 'Per-milestone accounting',
+    phase: 'executing',
+    paused: false,
+    approved: true,
+    maxWorkers: 2,
+    runningWorkers: 1,
+    runningValidators: 0,
+    stoppingUnconfirmed: 0,
+    keptWorktreesCount: 0,
+    roundsUsed: 4,
+    attemptsRun: 5,
+    maxValidationRounds: 3,
+    validationBudget: {
+      scope: 'milestone',
+      maxRounds: 3,
+      used: 5,
+      rounds: 4,
+      activeKey: 'M5',
+      activeMilestoneId: 'M5',
+      activeCumulative: false,
+      activeUsed: 0,
+      activeRounds: 0,
+      activeAttempts: 0,
+      activeMax: 3,
+      activeExhausted: false,
+    },
+    tasks: [],
+    milestones: [],
+    validationContract: [],
+    validationHistory: [],
+    lastValidation: null,
+    integration: null,
+  })
+  const ctx = createMockCtx({ localeActive: 'en' })
+  const board = mount(MissionBoardTab, { ctx, sessionId: 's-budget', missionFace: face })
+  const text = textOf(board.tree)
+
+  // Live bucket is displayed, so 4/3 (impossible) can never appear.
+  assert.ok(text.includes('Val 0/3'), `expected the active bucket label, got: ${text.slice(0, 400)}`)
+  assert.equal(text.includes('Val 4/3'), false)
+  assert.equal(text.includes('Val 5/3'), false)
+  // Totals remain available in the tooltip.
+  const budgetPill = findAll(board.tree, n => n.type === 'span' && /Val 0\/3/.test(textOf(n)))[0]
+  assert.ok(budgetPill)
+  assert.match(String(budgetPill.props.title || ''), /4|5/)
+
+  // Mission scope keeps the global counters compared against the shared ceiling.
+  face.set({
+    ...face.getSnapshot(),
+    roundsUsed: 2,
+    attemptsRun: 2,
+    validationBudget: { scope: 'mission', maxRounds: 3, used: 2, rounds: 2, activeMax: 3, activeUsed: 2 },
+  })
+  board.rerender()
+  const missionText = textOf(board.tree)
+  assert.ok(missionText.includes('Val 2/3'))
+  board.unmount()
+})
+
+test('Mission Board Rescue requires a second click while healthy workers run', async () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { MissionBoardTab } = mod.__internals
+
+  const face = createObservable({
+    id: 'm-rescue',
+    title: 'Rescue guard',
+    objective: 'Do not abort healthy workers',
+    phase: 'executing',
+    paused: false,
+    approved: true,
+    maxWorkers: 2,
+    runningWorkers: 1,
+    runningValidators: 0,
+    stoppingUnconfirmed: 0,
+    keptWorktreesCount: 0,
+    roundsUsed: 0,
+    attemptsRun: 0,
+    maxValidationRounds: 3,
+    tasks: [],
+    milestones: [],
+    validationContract: [],
+    validationHistory: [],
+    lastValidation: null,
+    integration: null,
+  })
+  const ctx = createMockCtx({ localeActive: 'en' })
+  const board = mount(MissionBoardTab, { ctx, sessionId: 's-rescue', missionFace: face })
+
+  const rescue = () => findAll(board.tree, n => n.type === 'button' && /Rescue|Confirm rescue/.test(textOf(n)))[0]
+  const first = rescue()
+  assert.ok(first)
+  assert.equal(first.props['aria-pressed'], undefined)
+  first.props.onClick()
+  board.rerender()
+  // Nothing ran on the first click; the button is armed for confirmation.
+  assert.equal(ctx.executedCommands.length, 0)
+  const armed = rescue()
+  assert.equal(armed.props['aria-pressed'], true)
+  assert.match(textOf(armed), /Confirm rescue/i)
+  armed.props.onClick()
+  await flush()
+  board.rerender()
+  assert.equal(ctx.executedCommands.at(-1)?.line, '/mission rescue')
+
+  // When something is genuinely stuck, one click is enough (no confirmation).
+  face.set({ ...face.getSnapshot(), stoppingUnconfirmed: 2 })
+  board.rerender()
+  ctx.executedCommands.length = 0
+  const stuck = rescue()
+  assert.equal(stuck.props['aria-pressed'], undefined)
+  stuck.props.onClick()
+  await flush()
+  board.rerender()
+  assert.equal(ctx.executedCommands.at(-1)?.line, '/mission rescue')
+  board.unmount()
+})
+
+test('disclosure toggles only reference mounted panels and expose stable hooks', () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { MissionBoardTab, DICT_EN, DICT_VI } = mod.__internals
+
+  const face = createObservable({
+    id: 'm-a11y',
+    title: 'A11y',
+    objective: 'Disclosure semantics',
+    phase: 'executing',
+    paused: false,
+    approved: true,
+    maxWorkers: 2,
+    runningWorkers: 0,
+    runningValidators: 0,
+    stoppingUnconfirmed: 0,
+    keptWorktreesCount: 0,
+    roundsUsed: 0,
+    attemptsRun: 0,
+    maxValidationRounds: 3,
+    tasks: [],
+    milestones: [],
+    validationContract: [],
+    validationHistory: [],
+    lastValidation: null,
+    integration: { branch: 'mission/m-a11y/integration', baseHead: 'a'.repeat(40), headSha: 'b'.repeat(40), conflictTaskIds: [] },
+  })
+  const ctx = createMockCtx({ localeActive: 'en' })
+  const board = mount(MissionBoardTab, { ctx, sessionId: 's-a11y', missionFace: face })
+
+  // Collapsed sections must not point at an unmounted panel.
+  const integrationToggle = findAll(board.tree, n => n.type === 'button' && n.props?.['data-mission-board-toggle'] === 'integration')[0]
+  assert.ok(integrationToggle)
+  assert.equal(integrationToggle.props['aria-expanded'], false)
+  assert.equal(integrationToggle.props['aria-controls'], undefined)
+  integrationToggle.props.onClick()
+  board.rerender()
+  const expanded = findAll(board.tree, n => n.type === 'button' && n.props?.['data-mission-board-toggle'] === 'integration')[0]
+  assert.equal(expanded.props['aria-expanded'], true)
+  const panelId = expanded.props['aria-controls']
+  assert.equal(typeof panelId, 'string')
+  assert.ok(panelId.includes('s-a11y'), 'panel ids must be scoped per session')
+  assert.ok(findAll(board.tree, n => n.props?.id === panelId).length > 0, 'aria-controls must reference a mounted panel')
+
+  // The dedicated boolean-field error key exists in both dictionaries.
+  for (const dict of [DICT_EN, DICT_VI]) {
+    assert.equal(typeof dict['error.enforceSessionModelPolicy'], 'string')
+  }
+  board.unmount()
 })

@@ -241,6 +241,8 @@
         poolPreview,
         normalizePoolDraft,
         useCatalog,
+        useRoutePolicy,
+        PolicyBanner,
         RoleSection,
         MissionForm,
         Summary,

@@ -143,19 +143,28 @@ window.__ModuleLoader__.load({
       'budget.scope.mission': 'Whole Mission',
       'budget.scope.summary': 'Each milestone gets {max} validation rounds of its own.',
       'budget.scope.summaryMission': 'The whole Mission shares {max} validation rounds.',
-      'policy.title': 'Session model allowlist',
-      'policy.loading': 'Reading the session model allowlist…',
-      'policy.unavailable': 'The Host did not expose the subagent model-selection setting; route checks stay advisory.',
-      'policy.enabled': 'Subagent model selection is enabled in this profile.',
-      'policy.disabled': 'Subagent model selection is disabled in this profile, so only the session route is selectable for children.',
-      'policy.allowed': 'Authorized child routes:',
-      'policy.none': 'No models authorized — only the Lead session route can be used for children.',
+      'policy.title': 'Child model allowlist (session & profile)',
+      'policy.loading': 'Reading active session and profile model allowlists…',
+      'policy.unavailable': 'The Host did not expose session or profile model-selection state; route checks stay advisory.',
+      'policy.sessionHeading': 'Current session allowlist',
+      'policy.sessionNoActive': 'No active chat session selected — open a session to inspect its recorded allowlist.',
+      'policy.sessionUnavailable': 'The Host did not expose a recorded allowlist for this session; route checks stay advisory.',
+      'policy.sessionAllowed': 'Recorded child routes allowed in this session:',
+      'policy.sessionParentOnly': 'No allowlist recorded for this session — only the parent session route is allowed.',
+      'policy.sessionParentOnlyRoute': 'No allowlist recorded for this session — only the parent session route ({route}) is allowed.',
+      'policy.profileHeading': 'Profile setting (applies to new sessions only)',
+      'policy.profileUnavailable': 'Profile subagent model-selection setting is not exposed by the Host.',
+      'policy.enabled': 'Profile subagent model selection is enabled for new sessions.',
+      'policy.disabled': 'Profile subagent model selection is disabled, so new sessions only allow their own parent route.',
+      'policy.allowed': 'Profile routes configured for new sessions:',
+      'policy.none': 'No profile models configured — new sessions will only allow their Lead session route.',
       'policy.enforce.label': 'Enforce the session allowlist',
       'policy.enforce.hint': 'Off by default: DSH does not apply the allowlist to Host-selected Worker/Validator routes, so enforcing it here can silently disable valid Worker Pool tiers.',
       'policy.enforce.on': 'Routes outside the allowlist are rejected before dispatch.',
       'policy.enforce.off': 'Routes outside the allowlist are accepted with a warning.',
-      'policy.grantHint': 'To authorize more routes, edit the Host setting @deepseek-ai/dsh-tool-subagent/model-selection-settings (enabled + allowedModels) and restart DSH.',
+      'policy.grantHint': 'Adding routes to @deepseek-ai/dsh-tool-subagent/model-selection-settings (enabled + allowedModels) only affects sessions created afterwards; restart DSH and open a new session.',
       'error.maxValidationRounds': 'maxValidationRounds must be an integer from 1 to 12.',
+      'error.enforceSessionModelPolicy': 'enforceSessionModelPolicy must be a boolean.',
       'warn.validatorCollision': 'Validator ({validator}) uses the same model as Worker ({model}); self-review bias is possible.',
       'actions.save': 'Save configuration',
       'actions.saveAnyway': 'Save without catalog check',
@@ -191,8 +200,10 @@ window.__ModuleLoader__.load({
       'dock.validation': 'Val {used}/{max}',
       'dock.budgetScopeMilestone': 'per milestone',
       'dock.budgetScopeMission': 'whole mission',
+      'dock.budgetTargetFinal': 'final',
       'dock.validationAttempts': '{attempts} tries ({failed} err)',
       'dock.validationTooltip': '{used}/{max} completed validation rounds; {attempts} total attempt(s) ({failed} errored without completing a round).',
+      'dock.validationMilestoneTooltip': 'Active budget: {activeUsed}/{activeMax} ({target}); Mission totals: {used} completed round(s), {attempts} attempt(s) ({failed} errored).',
       'dock.pause': 'Pause',
       'dock.resume': 'Resume',
       'dock.rescue': 'Rescue',
@@ -415,19 +426,28 @@ window.__ModuleLoader__.load({
       'budget.scope.mission': 'Toàn Mission',
       'budget.scope.summary': 'Mỗi milestone có {max} vòng kiểm định riêng.',
       'budget.scope.summaryMission': 'Cả Mission dùng chung {max} vòng kiểm định.',
-      'policy.title': 'Allowlist model của phiên',
-      'policy.loading': 'Đang đọc allowlist model của phiên…',
-      'policy.unavailable': 'Host không công bố cấu hình subagent model-selection; việc kiểm tra route chỉ mang tính cảnh báo.',
-      'policy.enabled': 'Hồ sơ này đang bật chọn model cho subagent.',
-      'policy.disabled': 'Hồ sơ này đang tắt chọn model cho subagent, nên subagent chỉ dùng được route của phiên.',
-      'policy.allowed': 'Các route được phép cho subagent:',
-      'policy.none': 'Chưa cấp route nào — subagent chỉ dùng được route của phiên Lead.',
+      'policy.title': 'Allowlist model cho subagent (phiên & hồ sơ)',
+      'policy.loading': 'Đang đọc allowlist model của phiên hiện tại và hồ sơ…',
+      'policy.unavailable': 'Host không công bố allowlist của phiên hay cấu hình chọn model của hồ sơ; việc kiểm tra route chỉ mang tính cảnh báo.',
+      'policy.sessionHeading': 'Allowlist ghi nhận trên phiên hiện tại',
+      'policy.sessionNoActive': 'Chưa có phiên chat đang mở — hãy mở một phiên để xem allowlist đã ghi nhận của phiên đó.',
+      'policy.sessionUnavailable': 'Host không công bố allowlist đã ghi nhận cho phiên này; việc kiểm tra route chỉ mang tính cảnh báo.',
+      'policy.sessionAllowed': 'Các route subagent đã ghi nhận cho phiên này:',
+      'policy.sessionParentOnly': 'Phiên này chưa ghi nhận allowlist — chỉ được phép dùng route của phiên cha.',
+      'policy.sessionParentOnlyRoute': 'Phiên này chưa ghi nhận allowlist — chỉ được phép dùng route của phiên cha ({route}).',
+      'policy.profileHeading': 'Cấu hình hồ sơ (chỉ áp dụng cho phiên mở mới)',
+      'policy.profileUnavailable': 'Host không công bố cấu hình chọn model subagent của hồ sơ.',
+      'policy.enabled': 'Hồ sơ đang bật chọn model subagent cho các phiên mở mới.',
+      'policy.disabled': 'Hồ sơ đang tắt chọn model subagent, nên các phiên mở mới chỉ dùng được route của phiên cha.',
+      'policy.allowed': 'Các route cấu hình trong hồ sơ cho phiên mới:',
+      'policy.none': 'Chưa cấu hình model nào trong hồ sơ — phiên mới sẽ chỉ dùng được route của phiên Lead.',
       'policy.enforce.label': 'Bắt buộc theo allowlist của phiên',
       'policy.enforce.hint': 'Mặc định tắt: DSH không áp allowlist cho route Worker/Validator do Host chỉ định, nên bật có thể vô hiệu hoá các bậc Worker Pool hợp lệ.',
       'policy.enforce.on': 'Route ngoài allowlist bị từ chối trước khi cấp việc.',
       'policy.enforce.off': 'Route ngoài allowlist vẫn được dùng kèm cảnh báo.',
-      'policy.grantHint': 'Muốn cấp thêm route, sửa cấu hình Host @deepseek-ai/dsh-tool-subagent/model-selection-settings (enabled + allowedModels) rồi khởi động lại DSH.',
+      'policy.grantHint': 'Việc thêm route vào @deepseek-ai/dsh-tool-subagent/model-selection-settings (enabled + allowedModels) chỉ áp dụng cho các phiên tạo sau đó; hãy khởi động lại DSH và mở phiên mới.',
       'error.maxValidationRounds': 'maxValidationRounds phải là số nguyên từ 1 đến 12.',
+      'error.enforceSessionModelPolicy': 'enforceSessionModelPolicy phải là kiểu boolean.',
       'warn.validatorCollision': 'Validator ({validator}) đang dùng cùng model với Worker ({model}); có thể thiên lệch tự đánh giá.',
       'actions.save': 'Lưu cấu hình',
       'actions.saveAnyway': 'Lưu bỏ qua kiểm tra catalog',
@@ -463,8 +483,10 @@ window.__ModuleLoader__.load({
       'dock.validation': 'KĐ {used}/{max}',
       'dock.budgetScopeMilestone': 'theo milestone',
       'dock.budgetScopeMission': 'toàn mission',
+      'dock.budgetTargetFinal': 'cuối',
       'dock.validationAttempts': '{attempts} lượt ({failed} lỗi)',
       'dock.validationTooltip': '{used}/{max} vòng kiểm định hoàn tất; đã chạy {attempts} lượt ({failed} lượt lỗi chưa tính vòng).',
+      'dock.validationMilestoneTooltip': 'Ngân sách hiện tại: {activeUsed}/{activeMax} ({target}); tổng toàn Mission: {used} vòng hoàn tất, {attempts} lượt ({failed} lỗi).',
       'dock.pause': 'Tạm dừng',
       'dock.resume': 'Tiếp tục',
       'dock.rescue': 'Cứu hộ',
@@ -692,6 +714,24 @@ window.__ModuleLoader__.load({
         React.useCallback(() => store.getSnapshot(), [store]),
       )
       return fromHook !== undefined ? fromHook : fromFace
+    }
+
+    let fallbackPanelSeq = 0
+
+    function sanitizeDomIdSegment(raw) {
+      return String(raw ?? '').replace(/[^A-Za-z0-9_-]/g, '_').replace(/^_+|_+$/g, '')
+    }
+
+    function usePanelId(prefix, sessionId) {
+      const reactId = typeof React.useId === 'function' ? React.useId() : null
+      const fallbackRef = React.useRef(null)
+      if (fallbackRef.current === null) {
+        fallbackPanelSeq += 1
+        fallbackRef.current = `p${fallbackPanelSeq}`
+      }
+      const instancePart = sanitizeDomIdSegment(reactId) || fallbackRef.current
+      const sessionPart = sessionId ? sanitizeDomIdSegment(sessionId) : ''
+      return sessionPart ? `${prefix}-${sessionPart}-${instancePart}` : `${prefix}-${instancePart}`
     }
 
     const FOCUS_CSS = [
@@ -1190,7 +1230,7 @@ window.__ModuleLoader__.load({
         ? DEFAULTS.enforceSessionModelPolicy
         : draft.enforceSessionModelPolicy
       if (typeof enforceSessionModelPolicy !== 'boolean') {
-        throw new Error(t('error.autoEnableTeams'))
+        throw new Error(t('error.enforceSessionModelPolicy'))
       }
       if (baseDraft
         ? enforceSessionModelPolicy !== baseDraft.enforceSessionModelPolicy
@@ -1261,39 +1301,81 @@ window.__ModuleLoader__.load({
     const ROUTE_POLICY_ROUTE = '/api/mission-pilot/route-policy'
 
     /**
-     * Read the Host session allowlist for child model routes. Only used to
-     * explain configuration choices: the Host still owns preflight decisions.
+     * Read the active session's recorded child-route allowlist alongside the
+     * profile-level subagent model-selection setting. Only used to explain
+     * configuration choices: the Host still owns preflight decisions.
      */
     function useRoutePolicy(ctx) {
-      const [state, setState] = React.useState({ status: 'loading', setting: null, sessionPolicy: null })
+      const empty = {
+        status: 'unavailable',
+        sessionId: null,
+        sessionPolicyAvailable: false,
+        sessionPolicy: null,
+        sessionRoute: null,
+        setting: null,
+      }
+      const [state, setState] = React.useState({ ...empty, status: 'loading' })
+      const reqIdRef = React.useRef(0)
       const mountedRef = React.useRef(true)
       React.useEffect(() => {
         mountedRef.current = true
         return () => { mountedRef.current = false }
       }, [])
       const load = React.useCallback(async () => {
+        const reqId = ++reqIdRef.current
+        const rawKey = readService(ctx, 'uiSession')?.adapter?.current?.getSnapshot?.()?.key
+        const activeSessionId = typeof rawKey === 'string' && rawKey ? rawKey : null
         try {
+          if (typeof fetch !== 'function') {
+            if (mountedRef.current && reqIdRef.current === reqId) setState(empty)
+            return
+          }
           const response = await fetch(ROUTE_POLICY_ROUTE, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({}),
+            body: JSON.stringify(activeSessionId ? { sessionId: activeSessionId } : {}),
           })
           const result = await response.json()
-          if (!mountedRef.current) return
+          if (!mountedRef.current || reqIdRef.current !== reqId) return
           if (!response.ok || !result?.ok) {
-            setState({ status: 'unavailable', setting: null, sessionPolicy: null })
+            setState(empty)
             return
           }
+          const value = result.value ?? {}
+          const resolvedSessionId = typeof value.sessionId === 'string' && value.sessionId
+            ? value.sessionId
+            : activeSessionId
+          const sessionPolicy = Array.isArray(value.sessionPolicy) ? value.sessionPolicy : null
+          const sessionRoute = value.sessionRoute && typeof value.sessionRoute === 'object'
+            ? value.sessionRoute
+            : null
+          const sessionPolicyAvailable = typeof value.sessionPolicyAvailable === 'boolean'
+            ? value.sessionPolicyAvailable
+            : Boolean(sessionPolicy !== null || sessionRoute !== null)
           setState({
             status: 'ready',
-            setting: result.value?.setting ?? null,
-            sessionPolicy: Array.isArray(result.value?.sessionPolicy) ? result.value.sessionPolicy : null,
+            sessionId: resolvedSessionId,
+            sessionPolicyAvailable,
+            sessionPolicy,
+            sessionRoute,
+            setting: value.setting ?? null,
           })
         } catch {
-          if (mountedRef.current) setState({ status: 'unavailable', setting: null, sessionPolicy: null })
+          if (mountedRef.current && reqIdRef.current === reqId) setState(empty)
         }
-      }, [])
+      }, [ctx])
       React.useEffect(() => { void load() }, [load])
+      React.useEffect(() => {
+        const disposers = []
+        if (typeof ctx?.on === 'function') {
+          disposers.push(ctx.on('connection/reset', load))
+        }
+        const currentStore = readService(ctx, 'uiSession')?.adapter?.current
+        if (typeof currentStore?.subscribe === 'function') {
+          disposers.push(currentStore.subscribe(load))
+        }
+        return () => disposers.forEach(dispose => { try { dispose?.() } catch { /* late unload */ } })
+      }, [ctx, load])
       return { ...state, reload: load }
     }
 
@@ -1343,20 +1425,51 @@ window.__ModuleLoader__.load({
 
     function PolicyBanner({ policy, t }) {
       if (policy.status === 'loading') return h('p', { style: S.note }, t('policy.loading'))
-      if (policy.status !== 'ready') {
+      const hasSession = Boolean(policy.sessionPolicyAvailable)
+      const setting = policy.setting && typeof policy.setting === 'object' ? policy.setting : null
+      if (policy.status !== 'ready' || (!hasSession && !setting)) {
         return h('p', { style: S.note }, t('policy.unavailable'))
       }
-      const setting = policy.setting
-      const allowed = Array.isArray(setting?.allowedModels) ? setting.allowedModels : []
-      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-        h('p', { style: S.note }, setting?.enabled ? t('policy.enabled') : t('policy.disabled')),
-        h('p', { style: S.note }, t('policy.allowed')),
-        allowed.length > 0
-          ? h('div', { style: S.row }, ...allowed.map(route => h('span', {
-            key: `${route.provider}/${route.model}`,
-            style: S.pill,
-          }, `${route.provider}/${route.model}`)))
-          : h('p', { style: S.note }, t('policy.none')),
+      const sessionRoutes = Array.isArray(policy.sessionPolicy) ? policy.sessionPolicy : null
+      const parentRouteLabel = policy.sessionRoute?.provider && policy.sessionRoute?.model
+        ? `${policy.sessionRoute.provider}/${policy.sessionRoute.model}`
+        : null
+      const profileRoutes = Array.isArray(setting?.allowedModels) ? setting.allowedModels : []
+
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+        h('div', {
+          style: { display: 'flex', flexDirection: 'column', gap: '4px' },
+          'data-mission-policy-session': '',
+        },
+          h('strong', { style: { fontSize: '12px' } }, t('policy.sessionHeading')),
+          !hasSession
+            ? h('p', { style: S.note }, policy.sessionId ? t('policy.sessionUnavailable') : t('policy.sessionNoActive'))
+            : sessionRoutes && sessionRoutes.length > 0
+              ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+                h('p', { style: S.note }, t('policy.sessionAllowed')),
+                h('div', { style: S.row }, ...sessionRoutes.map(route => h('span', {
+                  key: `session-${route.provider}/${route.model}`,
+                  style: S.pill,
+                }, `${route.provider}/${route.model}`))))
+              : h('p', { style: S.note }, parentRouteLabel
+                ? t('policy.sessionParentOnlyRoute', { route: parentRouteLabel })
+                : t('policy.sessionParentOnly'))),
+        h('div', {
+          style: { display: 'flex', flexDirection: 'column', gap: '4px' },
+          'data-mission-policy-profile': '',
+        },
+          h('strong', { style: { fontSize: '12px' } }, t('policy.profileHeading')),
+          !setting
+            ? h('p', { style: S.note }, t('policy.profileUnavailable'))
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+              h('p', { style: S.note }, setting.enabled ? t('policy.enabled') : t('policy.disabled')),
+              h('p', { style: S.note }, t('policy.allowed')),
+              profileRoutes.length > 0
+                ? h('div', { style: S.row }, ...profileRoutes.map(route => h('span', {
+                  key: `profile-${route.provider}/${route.model}`,
+                  style: S.pill,
+                }, `${route.provider}/${route.model}`)))
+                : h('p', { style: S.note }, t('policy.none')))),
         h('p', { style: S.note }, t('policy.grantHint')))
     }
 
@@ -1529,6 +1642,7 @@ window.__ModuleLoader__.load({
       const snapshot = React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
       const catalog = useCatalog(ctx)
       const policy = useRoutePolicy(ctx)
+      const advancedPanelId = usePanelId('mp-advanced-panel')
 
       const [draft, setDraft] = React.useState(null)
       const [baseDraft, setBaseDraft] = React.useState(null)
@@ -2038,16 +2152,17 @@ window.__ModuleLoader__.load({
         h('section', { style: S.section, key: 'advanced' },
           h('button', {
             type: 'button',
+            id: 'mp-advanced-toggle',
             className: 'mp-control',
             style: S.disclosure,
             'aria-expanded': advancedOpen,
-            'aria-controls': 'mp-advanced-panel',
+            'aria-controls': advancedOpen ? advancedPanelId : undefined,
             onClick: () => setAdvancedOpen(open => !open),
           },
             h('span', null, t('advanced.toggle')),
             h('span', { 'aria-hidden': true }, advancedOpen ? '▾' : '▸')),
           h('p', { style: S.note }, t('advanced.hint')),
-          advancedOpen ? h('div', { id: 'mp-advanced-panel', style: { display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '4px' } },
+          advancedOpen ? h('div', { id: advancedPanelId, style: { display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '4px' } },
             h(NumberField, {
               id: 'mp-worker-timeout-ms',
               label: t('advanced.workerTimeoutMs.label'),
@@ -2418,29 +2533,128 @@ window.__ModuleLoader__.load({
       return false
     }
 
+    function nonNegInt(value, fallback = 0) {
+      return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : fallback
+    }
+
+    function posInt(value, fallback = 1) {
+      return typeof value === 'number' && Number.isInteger(value) && value >= 1 ? value : fallback
+    }
+
+    function useRescueConfirm(mission) {
+      const [confirmUntil, setConfirmUntil] = React.useState(0)
+      const timerRef = React.useRef(null)
+      const runningWorkers = Number(mission?.runningWorkers ?? 0)
+      const runningValidators = Number(mission?.runningValidators ?? 0)
+      const stoppingCount = typeof mission?.stoppingUnconfirmed === 'boolean'
+        ? (mission.stoppingUnconfirmed ? 1 : 0)
+        : Number(mission?.stoppingUnconfirmed ?? 0)
+      const needsConfirm = Boolean(mission) && stoppingCount === 0 && (runningWorkers > 0 || runningValidators > 0)
+
+      const clear = React.useCallback(() => {
+        if (timerRef.current !== null) {
+          if (clearTimer) clearTimer(timerRef.current)
+          timerRef.current = null
+        }
+        setConfirmUntil(0)
+      }, [])
+
+      React.useEffect(() => clear, [clear, mission?.id])
+
+      const armed = needsConfirm && confirmUntil > Date.now()
+
+      const trigger = runRescue => {
+        if (!needsConfirm || confirmUntil > Date.now()) {
+          clear()
+          runRescue()
+          return
+        }
+        if (timerRef.current !== null && clearTimer) clearTimer(timerRef.current)
+        setConfirmUntil(Date.now() + 5_000)
+        if (setTimer) {
+          timerRef.current = setTimer(() => {
+            timerRef.current = null
+            setConfirmUntil(0)
+          }, 5_000)
+        }
+      }
+
+      return { needsConfirm, armed, clear, trigger }
+    }
+
     function validationMeta(mission, t) {
-      const roundsUsed = Number(mission?.roundsUsed ?? mission?.validationBudget?.rounds ?? 0)
-      const attemptsRun = Number(mission?.attemptsRun ?? mission?.validationBudget?.used ?? 0)
-      const maxValidationRounds = Number(mission?.maxValidationRounds ?? mission?.validationBudget?.maxRounds ?? 3)
-      const budgetScope = mission?.validationBudget?.scope === 'mission' ? 'mission' : 'milestone'
+      const vb = mission?.validationBudget && typeof mission.validationBudget === 'object'
+        ? mission.validationBudget
+        : null
+      const roundsUsed = nonNegInt(mission?.roundsUsed, nonNegInt(vb?.rounds, 0))
+      const attemptsRun = nonNegInt(mission?.attemptsRun, nonNegInt(vb?.used, 0))
+      const maxValidationRounds = posInt(vb?.maxRounds, posInt(mission?.maxValidationRounds, DEFAULTS.maxValidationRounds))
+      const budgetScope = vb?.scope === 'mission' ? 'mission' : 'milestone'
       const scopeLabel = budgetScope === 'mission' ? t('dock.budgetScopeMission') : t('dock.budgetScopeMilestone')
-      const validationLabel = `${t('dock.validation', { used: roundsUsed, max: maxValidationRounds })} · ${scopeLabel}`
       const failedAttempts = Math.max(0, attemptsRun - roundsUsed)
       const hasAttemptMismatch = attemptsRun > roundsUsed
-      const tooltip = hasAttemptMismatch
-        ? t('dock.validationTooltip', {
+
+      const hasActiveBucket = budgetScope === 'milestone' && vb !== null && (
+        typeof vb.activeUsed === 'number'
+        || typeof vb.activeMax === 'number'
+        || typeof vb.activeRounds === 'number'
+        || typeof vb.activeAttempts === 'number'
+        || typeof vb.activeExhausted === 'boolean'
+      )
+
+      const activeRounds = hasActiveBucket ? nonNegInt(vb.activeRounds, 0) : roundsUsed
+      const activeAttempts = hasActiveBucket ? nonNegInt(vb.activeAttempts, 0) : attemptsRun
+      const activeUsed = hasActiveBucket
+        ? nonNegInt(vb.activeUsed, Math.max(activeAttempts, activeRounds))
+        : roundsUsed
+      const activeMax = hasActiveBucket
+        ? posInt(vb.activeMax, maxValidationRounds)
+        : maxValidationRounds
+      const activeExhausted = hasActiveBucket
+        ? (vb.activeExhausted === true || activeUsed >= activeMax)
+        : (attemptsRun >= maxValidationRounds || roundsUsed >= maxValidationRounds)
+
+      const displayUsed = budgetScope === 'milestone' ? activeUsed : roundsUsed
+      const displayMax = budgetScope === 'milestone' ? activeMax : maxValidationRounds
+      const validationLabel = `${t('dock.validation', { used: displayUsed, max: displayMax })} · ${scopeLabel}`
+
+      const targetLabel = vb?.activeCumulative
+        ? t('dock.budgetTargetFinal')
+        : (typeof vb?.activeMilestoneId === 'string' && vb.activeMilestoneId
+          ? vb.activeMilestoneId
+          : t('dock.budgetScopeMilestone'))
+
+      const tooltip = budgetScope === 'milestone' && hasActiveBucket
+        ? t('dock.validationMilestoneTooltip', {
+          activeUsed,
+          activeMax,
+          target: targetLabel,
           used: roundsUsed,
-          max: maxValidationRounds,
           attempts: attemptsRun,
           failed: failedAttempts,
         })
-        : undefined
+        : (hasAttemptMismatch
+          ? t('dock.validationTooltip', {
+            used: roundsUsed,
+            max: maxValidationRounds,
+            attempts: attemptsRun,
+            failed: failedAttempts,
+          })
+          : undefined)
+
+      const attemptsTone = budgetScope === 'milestone'
+        ? (activeExhausted ? S.pillError : S.pillWarn)
+        : (attemptsRun >= maxValidationRounds ? S.pillError : S.pillWarn)
+
       return {
         roundsUsed,
         attemptsRun,
         maxValidationRounds,
         budgetScope,
         scopeLabel,
+        activeUsed,
+        activeMax,
+        activeExhausted,
         validationLabel,
         failedAttempts,
         hasAttemptMismatch,
@@ -2448,7 +2662,7 @@ window.__ModuleLoader__.load({
         attemptsLabel: hasAttemptMismatch
           ? t('dock.validationAttempts', { attempts: attemptsRun, failed: failedAttempts, max: maxValidationRounds })
           : null,
-        attemptsTone: attemptsRun >= maxValidationRounds ? S.pillError : S.pillWarn,
+        attemptsTone,
       }
     }
 
@@ -2459,19 +2673,9 @@ window.__ModuleLoader__.load({
       const [actionError, setActionError] = React.useState(null)
       const [expanded, setExpanded] = React.useState(false)
       const [dismissedMissionId, setDismissedMissionId] = React.useState(null)
-      const [rescueConfirmUntil, setRescueConfirmUntil] = React.useState(0)
-      const rescueTimerRef = React.useRef(null)
+      const rescue = useRescueConfirm(mission)
+      const detailsPanelId = usePanelId('mp-dock-details', sessionId)
       useLiveTick(isMissionRunning(mission))
-
-      const clearRescueConfirm = React.useCallback(() => {
-        if (rescueTimerRef.current !== null) {
-          if (clearTimer) clearTimer(rescueTimerRef.current)
-          rescueTimerRef.current = null
-        }
-        setRescueConfirmUntil(0)
-      }, [])
-
-      React.useEffect(() => clearRescueConfirm, [clearRescueConfirm, mission?.id])
 
       if (!mission) return null
 
@@ -2492,7 +2696,7 @@ window.__ModuleLoader__.load({
       }
 
       const openBoard = () => {
-        clearRescueConfirm()
+        rescue.clear()
         if (typeof onOpenBoard === 'function') {
           const maybe = onOpenBoard()
           if (maybe && typeof maybe.then === 'function') {
@@ -2552,12 +2756,7 @@ window.__ModuleLoader__.load({
       const runningWorkers = Number(mission.runningWorkers ?? 0)
       const maxWorkers = Number(mission.maxWorkers ?? DEFAULTS.maxWorkers)
       const runningValidators = Number(mission.runningValidators ?? 0)
-      const stoppingCount = typeof mission.stoppingUnconfirmed === 'boolean'
-        ? (mission.stoppingUnconfirmed ? 1 : 0)
-        : Number(mission.stoppingUnconfirmed ?? 0)
-      const needsRescueConfirm = stoppingCount === 0 && (runningWorkers > 0 || runningValidators > 0)
       const nowMs = Date.now()
-      const rescueArmed = needsRescueConfirm && rescueConfirmUntil > nowMs
       const val = validationMeta(mission, t)
       const keptCount = Number(mission.keptWorktreesCount ?? 0)
       const objectiveText = mission.objective && mission.objective !== titleText ? mission.objective : ''
@@ -2575,22 +2774,7 @@ window.__ModuleLoader__.load({
         || keptCount > 0
         || previewTasks.length > 0,
       )
-
-      const handleRescue = () => {
-        if (!needsRescueConfirm || rescueConfirmUntil > Date.now()) {
-          clearRescueConfirm()
-          void run('/mission rescue')
-          return
-        }
-        if (rescueTimerRef.current !== null && clearTimer) clearTimer(rescueTimerRef.current)
-        setRescueConfirmUntil(Date.now() + 5_000)
-        if (setTimer) {
-          rescueTimerRef.current = setTimer(() => {
-            rescueTimerRef.current = null
-            setRescueConfirmUntil(0)
-          }, 5_000)
-        }
-      }
+      const detailsOpen = expanded && hasDetails
 
       return h('div', {
         style: S.dock,
@@ -2614,7 +2798,7 @@ window.__ModuleLoader__.load({
               style: mission.paused ? { ...S.dockBtn, ...S.dockBtnAccent } : S.dockBtn,
               disabled: pending,
               onClick: () => {
-                clearRescueConfirm()
+                rescue.clear()
                 void run(mission.paused ? '/mission resume' : '/mission pause')
               },
             }, mission.paused ? t('dock.resume') : t('dock.pause')),
@@ -2623,8 +2807,9 @@ window.__ModuleLoader__.load({
               className: 'mp-control',
               style: S.dockBtn,
               disabled: pending,
-              onClick: handleRescue,
-            }, rescueArmed ? t('dock.rescueConfirm') : t('dock.rescue')),
+              'aria-pressed': rescue.armed,
+              onClick: () => { rescue.trigger(() => { void run('/mission rescue') }) },
+            }, rescue.armed ? t('dock.rescueConfirm') : t('dock.rescue')),
             h('button', {
               type: 'button',
               className: 'mp-control',
@@ -2638,15 +2823,15 @@ window.__ModuleLoader__.load({
                 className: 'mp-control',
                 style: S.dockToggle,
                 'data-mission-dock-toggle': '',
-                'aria-expanded': expanded,
-                'aria-controls': 'mp-dock-details',
-                'aria-label': expanded ? t('dock.collapse') : t('dock.expand'),
-                title: expanded ? t('dock.collapse') : t('dock.expand'),
+                'aria-expanded': detailsOpen,
+                'aria-controls': detailsOpen ? detailsPanelId : undefined,
+                'aria-label': detailsOpen ? t('dock.collapse') : t('dock.expand'),
+                title: detailsOpen ? t('dock.collapse') : t('dock.expand'),
                 onClick: () => {
-                  clearRescueConfirm()
+                  rescue.clear()
                   setExpanded(open => !open)
                 },
-              }, expanded ? '▾' : '▸')
+              }, detailsOpen ? '▾' : '▸')
               : null)),
         h('div', { style: S.dockMeta },
           h('span', { style: { ...S.pill, ...S.dockPill } }, t('dock.tasks', { done, total })),
@@ -2666,8 +2851,8 @@ window.__ModuleLoader__.load({
             ? h('span', { style: { ...S.pill, ...S.pillWarn, ...S.dockPill } }, t('board.keptWorktrees', { count: keptCount }))
             : null),
         actionError ? h('p', { style: S.dockError, role: 'alert', 'data-mission-dock-error': '' }, actionError) : null,
-        expanded && hasDetails
-          ? h('div', { id: 'mp-dock-details', style: S.dockDetails, 'data-mission-dock-details': '' },
+        detailsOpen
+          ? h('div', { id: detailsPanelId, style: S.dockDetails, 'data-mission-dock-details': '' },
             titleText
               ? h('p', { style: { ...S.dockDetailText, fontWeight: 500, color: 'var(--dsw-alias-label-primary)' } }, titleText)
               : null,
@@ -2775,22 +2960,24 @@ window.__ModuleLoader__.load({
       return h('span', null, formatArtifactTabTitleText(parsed, t))
     }
 
-    function BoardSection({ id, title, badge, open, onToggle, children }) {
-      const panelId = `mp-board-section-${id}`
+    function BoardSection({ id, sessionId, title, badge, open, onToggle, children }) {
+      const panelId = usePanelId(`mp-board-section-${id}`, sessionId)
+      const isOpen = Boolean(open)
       return h('section', { style: S.section, 'data-mission-board-section': id },
         h('button', {
           type: 'button',
           className: 'mp-control',
           style: S.disclosure,
-          'aria-expanded': Boolean(open),
-          'aria-controls': panelId,
+          'data-mission-board-toggle': id,
+          'aria-expanded': isOpen,
+          'aria-controls': isOpen ? panelId : undefined,
           onClick: onToggle,
         },
           h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', minWidth: 0, flexWrap: 'wrap' } },
             h('span', null, title),
             badge || null),
-          h('span', { 'aria-hidden': true }, open ? '▾' : '▸')),
-        open
+          h('span', { 'aria-hidden': true }, isOpen ? '▾' : '▸')),
+        isOpen
           ? h('div', { id: panelId, style: { display: 'flex', flexDirection: 'column', gap: '8px' } }, children)
           : null)
     }
@@ -2811,9 +2998,11 @@ window.__ModuleLoader__.load({
         validationHistory: false,
         integration: false,
       }))
+      const rescue = useRescueConfirm(mission)
       useLiveTick(isMissionRunning(mission))
 
       const toggleSection = key => {
+        rescue.clear()
         setSectionsOpen(current => ({ ...current, [key]: !current[key] }))
       }
 
@@ -2839,21 +3028,30 @@ window.__ModuleLoader__.load({
           className: 'mp-control',
           style: S.buttonCompact,
           disabled: pending,
-          onClick: () => { void run('/mission models') },
+          onClick: () => {
+            rescue.clear()
+            void run('/mission models')
+          },
         }, t('board.quickModels')),
         h('button', {
           type: 'button',
           className: 'mp-control',
           style: S.buttonCompact,
           disabled: pending,
-          onClick: () => { void run('/mission worktrees') },
+          onClick: () => {
+            rescue.clear()
+            void run('/mission worktrees')
+          },
         }, t('board.quickWorktrees')),
         h('button', {
           type: 'button',
           className: 'mp-control',
           style: S.buttonCompact,
           disabled: pending,
-          onClick: () => { void run('/mission history') },
+          onClick: () => {
+            rescue.clear()
+            void run('/mission history')
+          },
         }, t('board.quickHistory')))
 
       if (!mission) {
@@ -2925,25 +3123,33 @@ window.__ModuleLoader__.load({
             className: 'mp-control',
             style: S.buttonCompact,
             disabled: pending,
-            onClick: () => { void run(mission.paused ? '/mission resume' : '/mission pause') },
+            onClick: () => {
+              rescue.clear()
+              void run(mission.paused ? '/mission resume' : '/mission pause')
+            },
           }, mission.paused ? t('dock.resume') : t('dock.pause')),
           h('button', {
             type: 'button',
             className: 'mp-control',
             style: S.buttonCompact,
             disabled: pending,
-            onClick: () => { void run('/mission rescue') },
-          }, t('dock.rescue')),
+            'aria-pressed': rescue.armed || undefined,
+            onClick: () => { rescue.trigger(() => { void run('/mission rescue') }) },
+          }, rescue.armed ? t('dock.rescueConfirm') : t('dock.rescue')),
           h('button', {
             type: 'button',
             className: 'mp-control',
             style: S.buttonCompact,
             disabled: pending,
-            onClick: () => { void run('/mission status') },
+            onClick: () => {
+              rescue.clear()
+              void run('/mission status')
+            },
           }, t('board.status'))),
         actionError ? h('p', { style: S.error, role: 'alert' }, actionError) : null,
         h(BoardSection, {
           id: 'milestones',
+          sessionId,
           title: t('board.milestonesHeading', { count: milestones.length }),
           open: sectionsOpen.milestones,
           onToggle: () => toggleSection('milestones'),
@@ -2952,10 +3158,25 @@ window.__ModuleLoader__.load({
             ? h('p', { style: S.note }, t('board.noMilestones'))
             : h('ul', { style: S.taskList },
               ...milestones.map(milestone => {
-                const msAttempts = Number.isFinite(Number(milestone.attempts)) ? Number(milestone.attempts) : 0
-                const msMaxAttempts = Number.isFinite(Number(milestone.maxAttempts))
-                  ? Number(milestone.maxAttempts)
-                  : val.maxValidationRounds
+                const msAttempts = typeof milestone.attempts === 'number'
+                  && Number.isInteger(milestone.attempts)
+                  && milestone.attempts >= 0
+                  ? milestone.attempts
+                  : 0
+                const fallbackBudgetMax = typeof mission.validationBudget?.maxRounds === 'number'
+                  && Number.isInteger(mission.validationBudget.maxRounds)
+                  && mission.validationBudget.maxRounds >= 1
+                  ? mission.validationBudget.maxRounds
+                  : (typeof mission.maxValidationRounds === 'number'
+                    && Number.isInteger(mission.maxValidationRounds)
+                    && mission.maxValidationRounds >= 1
+                    ? mission.maxValidationRounds
+                    : null)
+                const msMaxAttempts = typeof milestone.maxAttempts === 'number'
+                  && Number.isInteger(milestone.maxAttempts)
+                  && milestone.maxAttempts >= 1
+                  ? milestone.maxAttempts
+                  : fallbackBudgetMax
                 return h('li', { key: milestone.id, style: S.taskCard },
                   h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
                     h('strong', { style: { fontSize: '12px' }, title: milestone.title || '' },
@@ -2964,7 +3185,9 @@ window.__ModuleLoader__.load({
                       t(milestone.status === 'validated' ? 'board.milestoneValidated' : milestone.status === 'failed' ? 'board.milestoneFailed' : milestone.status === 'active' ? 'board.milestoneActive' : 'board.milestonePending'))),
                   h('div', { style: S.row },
                     h('span', { style: S.pill }, t('board.milestoneTasks', { done: Number(milestone.completed ?? 0), total: Number(milestone.total ?? 0) })),
-                    h('span', { style: S.pill }, t('board.milestoneBudget', { attempts: msAttempts, max: msMaxAttempts })),
+                    typeof msMaxAttempts === 'number' && Number.isInteger(msMaxAttempts) && msMaxAttempts >= 1
+                      ? h('span', { style: S.pill }, t('board.milestoneBudget', { attempts: msAttempts, max: msMaxAttempts }))
+                      : null,
                     milestone.budgetExhausted
                       ? h('span', { style: { ...S.pill, ...S.pillWarn } }, t('board.milestoneBudgetExhausted'))
                       : null,
@@ -2975,6 +3198,7 @@ window.__ModuleLoader__.load({
               }))),
         h(BoardSection, {
           id: 'contract',
+          sessionId,
           title: t('board.assertionsHeading', { count: assertions.length }),
           open: sectionsOpen.contract,
           onToggle: () => toggleSection('contract'),
@@ -2995,6 +3219,7 @@ window.__ModuleLoader__.load({
                   : null)))),
         h(BoardSection, {
           id: 'artifacts',
+          sessionId,
           title: t('board.artifactsHeading'),
           open: sectionsOpen.artifacts,
           onToggle: () => toggleSection('artifacts'),
@@ -3013,10 +3238,14 @@ window.__ModuleLoader__.load({
               disabled: !sessionId || typeof onOpenArtifact !== 'function',
               title: label,
               'aria-label': label,
-              onClick: () => { onOpenArtifact?.(kind, undefined, tabInfo) },
+              onClick: () => {
+                rescue.clear()
+                onOpenArtifact?.(kind, undefined, tabInfo)
+              },
             }, label)))),
         h(BoardSection, {
           id: 'tasks',
+          sessionId,
           title: t('board.tasksHeading', { count: tasks.length }),
           open: sectionsOpen.tasks,
           onToggle: () => toggleSection('tasks'),
@@ -3037,7 +3266,10 @@ window.__ModuleLoader__.load({
                   className: 'mp-control',
                   'aria-pressed': taskFilter === key,
                   style: taskFilter === key ? { ...S.buttonCompact, ...S.dockBtnAccent } : S.buttonCompact,
-                  onClick: () => { setTaskFilter(key) },
+                  onClick: () => {
+                    rescue.clear()
+                    setTaskFilter(key)
+                  },
                 }, label))),
               filteredTasks.length === 0
                 ? h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('board.noFilteredTasks'))
@@ -3077,12 +3309,16 @@ window.__ModuleLoader__.load({
                             style: S.buttonCompact,
                             disabled: typeof onOpenArtifact !== 'function',
                             title: task.reportName,
-                            onClick: () => { onOpenArtifact?.('report', task.reportName, tabInfo) },
+                            onClick: () => {
+                              rescue.clear()
+                              onOpenArtifact?.('report', task.reportName, tabInfo)
+                            },
                           }, t('board.taskReport'))
                           : null))
                   })))),
         h(BoardSection, {
           id: 'validation',
+          sessionId,
           title: t('board.validationHeading'),
           open: sectionsOpen.validation,
           onToggle: () => toggleSection('validation'),
@@ -3105,7 +3341,10 @@ window.__ModuleLoader__.load({
                     style: S.buttonCompact,
                     disabled: typeof onOpenArtifact !== 'function',
                     title: mission.lastValidation.reportName,
-                    onClick: () => { onOpenArtifact?.('report', mission.lastValidation.reportName, tabInfo) },
+                    onClick: () => {
+                      rescue.clear()
+                      onOpenArtifact?.('report', mission.lastValidation.reportName, tabInfo)
+                    },
                   }, t('board.openVerdictReport'))
                   : null),
               mission.scrutinyValidation || mission.userTestingValidation
@@ -3141,6 +3380,7 @@ window.__ModuleLoader__.load({
             : h('p', { style: S.note }, t('board.noValidation'))),
         h(BoardSection, {
           id: 'validationHistory',
+          sessionId,
           title: t('board.validationHistoryHeading', { count: validationHistory.length }),
           open: sectionsOpen.validationHistory,
           onToggle: () => toggleSection('validationHistory'),
@@ -3165,13 +3405,17 @@ window.__ModuleLoader__.load({
                       style: S.buttonCompact,
                       disabled: typeof onOpenArtifact !== 'function',
                       title: item.reportName,
-                      onClick: () => { onOpenArtifact?.('report', item.reportName, tabInfo) },
+                      onClick: () => {
+                        rescue.clear()
+                        onOpenArtifact?.('report', item.reportName, tabInfo)
+                      },
                     }, t('board.taskReport'))
                     : null)
               }))),
         integrationBranch
           ? h(BoardSection, {
             id: 'integration',
+            sessionId,
             title: t('board.integrationHeading'),
             badge: h('code', { style: { ...S.pill, fontFamily: 'monospace' } }, integrationBranch),
             open: sectionsOpen.integration,
@@ -3590,6 +3834,8 @@ window.__ModuleLoader__.load({
         poolPreview,
         normalizePoolDraft,
         useCatalog,
+        useRoutePolicy,
+        PolicyBanner,
         RoleSection,
         MissionForm,
         Summary,

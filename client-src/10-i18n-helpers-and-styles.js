@@ -103,6 +103,24 @@
       return fromHook !== undefined ? fromHook : fromFace
     }
 
+    let fallbackPanelSeq = 0
+
+    function sanitizeDomIdSegment(raw) {
+      return String(raw ?? '').replace(/[^A-Za-z0-9_-]/g, '_').replace(/^_+|_+$/g, '')
+    }
+
+    function usePanelId(prefix, sessionId) {
+      const reactId = typeof React.useId === 'function' ? React.useId() : null
+      const fallbackRef = React.useRef(null)
+      if (fallbackRef.current === null) {
+        fallbackPanelSeq += 1
+        fallbackRef.current = `p${fallbackPanelSeq}`
+      }
+      const instancePart = sanitizeDomIdSegment(reactId) || fallbackRef.current
+      const sessionPart = sessionId ? sanitizeDomIdSegment(sessionId) : ''
+      return sessionPart ? `${prefix}-${sessionPart}-${instancePart}` : `${prefix}-${instancePart}`
+    }
+
     const FOCUS_CSS = [
       '.mp-control:focus-visible {',
       '  outline: 2px solid var(--dsw-alias-state-business-primary);',

@@ -285,29 +285,128 @@
       return false
     }
 
+    function nonNegInt(value, fallback = 0) {
+      return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : fallback
+    }
+
+    function posInt(value, fallback = 1) {
+      return typeof value === 'number' && Number.isInteger(value) && value >= 1 ? value : fallback
+    }
+
+    function useRescueConfirm(mission) {
+      const [confirmUntil, setConfirmUntil] = React.useState(0)
+      const timerRef = React.useRef(null)
+      const runningWorkers = Number(mission?.runningWorkers ?? 0)
+      const runningValidators = Number(mission?.runningValidators ?? 0)
+      const stoppingCount = typeof mission?.stoppingUnconfirmed === 'boolean'
+        ? (mission.stoppingUnconfirmed ? 1 : 0)
+        : Number(mission?.stoppingUnconfirmed ?? 0)
+      const needsConfirm = Boolean(mission) && stoppingCount === 0 && (runningWorkers > 0 || runningValidators > 0)
+
+      const clear = React.useCallback(() => {
+        if (timerRef.current !== null) {
+          if (clearTimer) clearTimer(timerRef.current)
+          timerRef.current = null
+        }
+        setConfirmUntil(0)
+      }, [])
+
+      React.useEffect(() => clear, [clear, mission?.id])
+
+      const armed = needsConfirm && confirmUntil > Date.now()
+
+      const trigger = runRescue => {
+        if (!needsConfirm || confirmUntil > Date.now()) {
+          clear()
+          runRescue()
+          return
+        }
+        if (timerRef.current !== null && clearTimer) clearTimer(timerRef.current)
+        setConfirmUntil(Date.now() + 5_000)
+        if (setTimer) {
+          timerRef.current = setTimer(() => {
+            timerRef.current = null
+            setConfirmUntil(0)
+          }, 5_000)
+        }
+      }
+
+      return { needsConfirm, armed, clear, trigger }
+    }
+
     function validationMeta(mission, t) {
-      const roundsUsed = Number(mission?.roundsUsed ?? mission?.validationBudget?.rounds ?? 0)
-      const attemptsRun = Number(mission?.attemptsRun ?? mission?.validationBudget?.used ?? 0)
-      const maxValidationRounds = Number(mission?.maxValidationRounds ?? mission?.validationBudget?.maxRounds ?? 3)
-      const budgetScope = mission?.validationBudget?.scope === 'mission' ? 'mission' : 'milestone'
+      const vb = mission?.validationBudget && typeof mission.validationBudget === 'object'
+        ? mission.validationBudget
+        : null
+      const roundsUsed = nonNegInt(mission?.roundsUsed, nonNegInt(vb?.rounds, 0))
+      const attemptsRun = nonNegInt(mission?.attemptsRun, nonNegInt(vb?.used, 0))
+      const maxValidationRounds = posInt(vb?.maxRounds, posInt(mission?.maxValidationRounds, DEFAULTS.maxValidationRounds))
+      const budgetScope = vb?.scope === 'mission' ? 'mission' : 'milestone'
       const scopeLabel = budgetScope === 'mission' ? t('dock.budgetScopeMission') : t('dock.budgetScopeMilestone')
-      const validationLabel = `${t('dock.validation', { used: roundsUsed, max: maxValidationRounds })} · ${scopeLabel}`
       const failedAttempts = Math.max(0, attemptsRun - roundsUsed)
       const hasAttemptMismatch = attemptsRun > roundsUsed
-      const tooltip = hasAttemptMismatch
-        ? t('dock.validationTooltip', {
+
+      const hasActiveBucket = budgetScope === 'milestone' && vb !== null && (
+        typeof vb.activeUsed === 'number'
+        || typeof vb.activeMax === 'number'
+        || typeof vb.activeRounds === 'number'
+        || typeof vb.activeAttempts === 'number'
+        || typeof vb.activeExhausted === 'boolean'
+      )
+
+      const activeRounds = hasActiveBucket ? nonNegInt(vb.activeRounds, 0) : roundsUsed
+      const activeAttempts = hasActiveBucket ? nonNegInt(vb.activeAttempts, 0) : attemptsRun
+      const activeUsed = hasActiveBucket
+        ? nonNegInt(vb.activeUsed, Math.max(activeAttempts, activeRounds))
+        : roundsUsed
+      const activeMax = hasActiveBucket
+        ? posInt(vb.activeMax, maxValidationRounds)
+        : maxValidationRounds
+      const activeExhausted = hasActiveBucket
+        ? (vb.activeExhausted === true || activeUsed >= activeMax)
+        : (attemptsRun >= maxValidationRounds || roundsUsed >= maxValidationRounds)
+
+      const displayUsed = budgetScope === 'milestone' ? activeUsed : roundsUsed
+      const displayMax = budgetScope === 'milestone' ? activeMax : maxValidationRounds
+      const validationLabel = `${t('dock.validation', { used: displayUsed, max: displayMax })} · ${scopeLabel}`
+
+      const targetLabel = vb?.activeCumulative
+        ? t('dock.budgetTargetFinal')
+        : (typeof vb?.activeMilestoneId === 'string' && vb.activeMilestoneId
+          ? vb.activeMilestoneId
+          : t('dock.budgetScopeMilestone'))
+
+      const tooltip = budgetScope === 'milestone' && hasActiveBucket
+        ? t('dock.validationMilestoneTooltip', {
+          activeUsed,
+          activeMax,
+          target: targetLabel,
           used: roundsUsed,
-          max: maxValidationRounds,
           attempts: attemptsRun,
           failed: failedAttempts,
         })
-        : undefined
+        : (hasAttemptMismatch
+          ? t('dock.validationTooltip', {
+            used: roundsUsed,
+            max: maxValidationRounds,
+            attempts: attemptsRun,
+            failed: failedAttempts,
+          })
+          : undefined)
+
+      const attemptsTone = budgetScope === 'milestone'
+        ? (activeExhausted ? S.pillError : S.pillWarn)
+        : (attemptsRun >= maxValidationRounds ? S.pillError : S.pillWarn)
+
       return {
         roundsUsed,
         attemptsRun,
         maxValidationRounds,
         budgetScope,
         scopeLabel,
+        activeUsed,
+        activeMax,
+        activeExhausted,
         validationLabel,
         failedAttempts,
         hasAttemptMismatch,
@@ -315,6 +414,6 @@
         attemptsLabel: hasAttemptMismatch
           ? t('dock.validationAttempts', { attempts: attemptsRun, failed: failedAttempts, max: maxValidationRounds })
           : null,
-        attemptsTone: attemptsRun >= maxValidationRounds ? S.pillError : S.pillWarn,
+        attemptsTone,
       }
     }

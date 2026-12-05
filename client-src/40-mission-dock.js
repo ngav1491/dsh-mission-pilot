@@ -5,19 +5,9 @@
       const [actionError, setActionError] = React.useState(null)
       const [expanded, setExpanded] = React.useState(false)
       const [dismissedMissionId, setDismissedMissionId] = React.useState(null)
-      const [rescueConfirmUntil, setRescueConfirmUntil] = React.useState(0)
-      const rescueTimerRef = React.useRef(null)
+      const rescue = useRescueConfirm(mission)
+      const detailsPanelId = usePanelId('mp-dock-details', sessionId)
       useLiveTick(isMissionRunning(mission))
-
-      const clearRescueConfirm = React.useCallback(() => {
-        if (rescueTimerRef.current !== null) {
-          if (clearTimer) clearTimer(rescueTimerRef.current)
-          rescueTimerRef.current = null
-        }
-        setRescueConfirmUntil(0)
-      }, [])
-
-      React.useEffect(() => clearRescueConfirm, [clearRescueConfirm, mission?.id])
 
       if (!mission) return null
 
@@ -38,7 +28,7 @@
       }
 
       const openBoard = () => {
-        clearRescueConfirm()
+        rescue.clear()
         if (typeof onOpenBoard === 'function') {
           const maybe = onOpenBoard()
           if (maybe && typeof maybe.then === 'function') {
@@ -98,12 +88,7 @@
       const runningWorkers = Number(mission.runningWorkers ?? 0)
       const maxWorkers = Number(mission.maxWorkers ?? DEFAULTS.maxWorkers)
       const runningValidators = Number(mission.runningValidators ?? 0)
-      const stoppingCount = typeof mission.stoppingUnconfirmed === 'boolean'
-        ? (mission.stoppingUnconfirmed ? 1 : 0)
-        : Number(mission.stoppingUnconfirmed ?? 0)
-      const needsRescueConfirm = stoppingCount === 0 && (runningWorkers > 0 || runningValidators > 0)
       const nowMs = Date.now()
-      const rescueArmed = needsRescueConfirm && rescueConfirmUntil > nowMs
       const val = validationMeta(mission, t)
       const keptCount = Number(mission.keptWorktreesCount ?? 0)
       const objectiveText = mission.objective && mission.objective !== titleText ? mission.objective : ''
@@ -121,22 +106,7 @@
         || keptCount > 0
         || previewTasks.length > 0,
       )
-
-      const handleRescue = () => {
-        if (!needsRescueConfirm || rescueConfirmUntil > Date.now()) {
-          clearRescueConfirm()
-          void run('/mission rescue')
-          return
-        }
-        if (rescueTimerRef.current !== null && clearTimer) clearTimer(rescueTimerRef.current)
-        setRescueConfirmUntil(Date.now() + 5_000)
-        if (setTimer) {
-          rescueTimerRef.current = setTimer(() => {
-            rescueTimerRef.current = null
-            setRescueConfirmUntil(0)
-          }, 5_000)
-        }
-      }
+      const detailsOpen = expanded && hasDetails
 
       return h('div', {
         style: S.dock,
@@ -160,7 +130,7 @@
               style: mission.paused ? { ...S.dockBtn, ...S.dockBtnAccent } : S.dockBtn,
               disabled: pending,
               onClick: () => {
-                clearRescueConfirm()
+                rescue.clear()
                 void run(mission.paused ? '/mission resume' : '/mission pause')
               },
             }, mission.paused ? t('dock.resume') : t('dock.pause')),
@@ -169,8 +139,9 @@
               className: 'mp-control',
               style: S.dockBtn,
               disabled: pending,
-              onClick: handleRescue,
-            }, rescueArmed ? t('dock.rescueConfirm') : t('dock.rescue')),
+              'aria-pressed': rescue.armed,
+              onClick: () => { rescue.trigger(() => { void run('/mission rescue') }) },
+            }, rescue.armed ? t('dock.rescueConfirm') : t('dock.rescue')),
             h('button', {
               type: 'button',
               className: 'mp-control',
@@ -184,15 +155,15 @@
                 className: 'mp-control',
                 style: S.dockToggle,
                 'data-mission-dock-toggle': '',
-                'aria-expanded': expanded,
-                'aria-controls': 'mp-dock-details',
-                'aria-label': expanded ? t('dock.collapse') : t('dock.expand'),
-                title: expanded ? t('dock.collapse') : t('dock.expand'),
+                'aria-expanded': detailsOpen,
+                'aria-controls': detailsOpen ? detailsPanelId : undefined,
+                'aria-label': detailsOpen ? t('dock.collapse') : t('dock.expand'),
+                title: detailsOpen ? t('dock.collapse') : t('dock.expand'),
                 onClick: () => {
-                  clearRescueConfirm()
+                  rescue.clear()
                   setExpanded(open => !open)
                 },
-              }, expanded ? '▾' : '▸')
+              }, detailsOpen ? '▾' : '▸')
               : null)),
         h('div', { style: S.dockMeta },
           h('span', { style: { ...S.pill, ...S.dockPill } }, t('dock.tasks', { done, total })),
@@ -212,8 +183,8 @@
             ? h('span', { style: { ...S.pill, ...S.pillWarn, ...S.dockPill } }, t('board.keptWorktrees', { count: keptCount }))
             : null),
         actionError ? h('p', { style: S.dockError, role: 'alert', 'data-mission-dock-error': '' }, actionError) : null,
-        expanded && hasDetails
-          ? h('div', { id: 'mp-dock-details', style: S.dockDetails, 'data-mission-dock-details': '' },
+        detailsOpen
+          ? h('div', { id: detailsPanelId, style: S.dockDetails, 'data-mission-dock-details': '' },
             titleText
               ? h('p', { style: { ...S.dockDetailText, fontWeight: 500, color: 'var(--dsw-alias-label-primary)' } }, titleText)
               : null,

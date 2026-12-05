@@ -14,9 +14,11 @@
         validationHistory: false,
         integration: false,
       }))
+      const rescue = useRescueConfirm(mission)
       useLiveTick(isMissionRunning(mission))
 
       const toggleSection = key => {
+        rescue.clear()
         setSectionsOpen(current => ({ ...current, [key]: !current[key] }))
       }
 
@@ -42,21 +44,30 @@
           className: 'mp-control',
           style: S.buttonCompact,
           disabled: pending,
-          onClick: () => { void run('/mission models') },
+          onClick: () => {
+            rescue.clear()
+            void run('/mission models')
+          },
         }, t('board.quickModels')),
         h('button', {
           type: 'button',
           className: 'mp-control',
           style: S.buttonCompact,
           disabled: pending,
-          onClick: () => { void run('/mission worktrees') },
+          onClick: () => {
+            rescue.clear()
+            void run('/mission worktrees')
+          },
         }, t('board.quickWorktrees')),
         h('button', {
           type: 'button',
           className: 'mp-control',
           style: S.buttonCompact,
           disabled: pending,
-          onClick: () => { void run('/mission history') },
+          onClick: () => {
+            rescue.clear()
+            void run('/mission history')
+          },
         }, t('board.quickHistory')))
 
       if (!mission) {
@@ -128,25 +139,33 @@
             className: 'mp-control',
             style: S.buttonCompact,
             disabled: pending,
-            onClick: () => { void run(mission.paused ? '/mission resume' : '/mission pause') },
+            onClick: () => {
+              rescue.clear()
+              void run(mission.paused ? '/mission resume' : '/mission pause')
+            },
           }, mission.paused ? t('dock.resume') : t('dock.pause')),
           h('button', {
             type: 'button',
             className: 'mp-control',
             style: S.buttonCompact,
             disabled: pending,
-            onClick: () => { void run('/mission rescue') },
-          }, t('dock.rescue')),
+            'aria-pressed': rescue.armed || undefined,
+            onClick: () => { rescue.trigger(() => { void run('/mission rescue') }) },
+          }, rescue.armed ? t('dock.rescueConfirm') : t('dock.rescue')),
           h('button', {
             type: 'button',
             className: 'mp-control',
             style: S.buttonCompact,
             disabled: pending,
-            onClick: () => { void run('/mission status') },
+            onClick: () => {
+              rescue.clear()
+              void run('/mission status')
+            },
           }, t('board.status'))),
         actionError ? h('p', { style: S.error, role: 'alert' }, actionError) : null,
         h(BoardSection, {
           id: 'milestones',
+          sessionId,
           title: t('board.milestonesHeading', { count: milestones.length }),
           open: sectionsOpen.milestones,
           onToggle: () => toggleSection('milestones'),
@@ -155,10 +174,25 @@
             ? h('p', { style: S.note }, t('board.noMilestones'))
             : h('ul', { style: S.taskList },
               ...milestones.map(milestone => {
-                const msAttempts = Number.isFinite(Number(milestone.attempts)) ? Number(milestone.attempts) : 0
-                const msMaxAttempts = Number.isFinite(Number(milestone.maxAttempts))
-                  ? Number(milestone.maxAttempts)
-                  : val.maxValidationRounds
+                const msAttempts = typeof milestone.attempts === 'number'
+                  && Number.isInteger(milestone.attempts)
+                  && milestone.attempts >= 0
+                  ? milestone.attempts
+                  : 0
+                const fallbackBudgetMax = typeof mission.validationBudget?.maxRounds === 'number'
+                  && Number.isInteger(mission.validationBudget.maxRounds)
+                  && mission.validationBudget.maxRounds >= 1
+                  ? mission.validationBudget.maxRounds
+                  : (typeof mission.maxValidationRounds === 'number'
+                    && Number.isInteger(mission.maxValidationRounds)
+                    && mission.maxValidationRounds >= 1
+                    ? mission.maxValidationRounds
+                    : null)
+                const msMaxAttempts = typeof milestone.maxAttempts === 'number'
+                  && Number.isInteger(milestone.maxAttempts)
+                  && milestone.maxAttempts >= 1
+                  ? milestone.maxAttempts
+                  : fallbackBudgetMax
                 return h('li', { key: milestone.id, style: S.taskCard },
                   h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
                     h('strong', { style: { fontSize: '12px' }, title: milestone.title || '' },
@@ -167,7 +201,9 @@
                       t(milestone.status === 'validated' ? 'board.milestoneValidated' : milestone.status === 'failed' ? 'board.milestoneFailed' : milestone.status === 'active' ? 'board.milestoneActive' : 'board.milestonePending'))),
                   h('div', { style: S.row },
                     h('span', { style: S.pill }, t('board.milestoneTasks', { done: Number(milestone.completed ?? 0), total: Number(milestone.total ?? 0) })),
-                    h('span', { style: S.pill }, t('board.milestoneBudget', { attempts: msAttempts, max: msMaxAttempts })),
+                    typeof msMaxAttempts === 'number' && Number.isInteger(msMaxAttempts) && msMaxAttempts >= 1
+                      ? h('span', { style: S.pill }, t('board.milestoneBudget', { attempts: msAttempts, max: msMaxAttempts }))
+                      : null,
                     milestone.budgetExhausted
                       ? h('span', { style: { ...S.pill, ...S.pillWarn } }, t('board.milestoneBudgetExhausted'))
                       : null,
@@ -178,6 +214,7 @@
               }))),
         h(BoardSection, {
           id: 'contract',
+          sessionId,
           title: t('board.assertionsHeading', { count: assertions.length }),
           open: sectionsOpen.contract,
           onToggle: () => toggleSection('contract'),
@@ -198,6 +235,7 @@
                   : null)))),
         h(BoardSection, {
           id: 'artifacts',
+          sessionId,
           title: t('board.artifactsHeading'),
           open: sectionsOpen.artifacts,
           onToggle: () => toggleSection('artifacts'),
@@ -216,10 +254,14 @@
               disabled: !sessionId || typeof onOpenArtifact !== 'function',
               title: label,
               'aria-label': label,
-              onClick: () => { onOpenArtifact?.(kind, undefined, tabInfo) },
+              onClick: () => {
+                rescue.clear()
+                onOpenArtifact?.(kind, undefined, tabInfo)
+              },
             }, label)))),
         h(BoardSection, {
           id: 'tasks',
+          sessionId,
           title: t('board.tasksHeading', { count: tasks.length }),
           open: sectionsOpen.tasks,
           onToggle: () => toggleSection('tasks'),
@@ -240,7 +282,10 @@
                   className: 'mp-control',
                   'aria-pressed': taskFilter === key,
                   style: taskFilter === key ? { ...S.buttonCompact, ...S.dockBtnAccent } : S.buttonCompact,
-                  onClick: () => { setTaskFilter(key) },
+                  onClick: () => {
+                    rescue.clear()
+                    setTaskFilter(key)
+                  },
                 }, label))),
               filteredTasks.length === 0
                 ? h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('board.noFilteredTasks'))
@@ -280,12 +325,16 @@
                             style: S.buttonCompact,
                             disabled: typeof onOpenArtifact !== 'function',
                             title: task.reportName,
-                            onClick: () => { onOpenArtifact?.('report', task.reportName, tabInfo) },
+                            onClick: () => {
+                              rescue.clear()
+                              onOpenArtifact?.('report', task.reportName, tabInfo)
+                            },
                           }, t('board.taskReport'))
                           : null))
                   })))),
         h(BoardSection, {
           id: 'validation',
+          sessionId,
           title: t('board.validationHeading'),
           open: sectionsOpen.validation,
           onToggle: () => toggleSection('validation'),
@@ -308,7 +357,10 @@
                     style: S.buttonCompact,
                     disabled: typeof onOpenArtifact !== 'function',
                     title: mission.lastValidation.reportName,
-                    onClick: () => { onOpenArtifact?.('report', mission.lastValidation.reportName, tabInfo) },
+                    onClick: () => {
+                      rescue.clear()
+                      onOpenArtifact?.('report', mission.lastValidation.reportName, tabInfo)
+                    },
                   }, t('board.openVerdictReport'))
                   : null),
               mission.scrutinyValidation || mission.userTestingValidation
@@ -344,6 +396,7 @@
             : h('p', { style: S.note }, t('board.noValidation'))),
         h(BoardSection, {
           id: 'validationHistory',
+          sessionId,
           title: t('board.validationHistoryHeading', { count: validationHistory.length }),
           open: sectionsOpen.validationHistory,
           onToggle: () => toggleSection('validationHistory'),
@@ -368,13 +421,17 @@
                       style: S.buttonCompact,
                       disabled: typeof onOpenArtifact !== 'function',
                       title: item.reportName,
-                      onClick: () => { onOpenArtifact?.('report', item.reportName, tabInfo) },
+                      onClick: () => {
+                        rescue.clear()
+                        onOpenArtifact?.('report', item.reportName, tabInfo)
+                      },
                     }, t('board.taskReport'))
                     : null)
               }))),
         integrationBranch
           ? h(BoardSection, {
             id: 'integration',
+            sessionId,
             title: t('board.integrationHeading'),
             badge: h('code', { style: { ...S.pill, fontFamily: 'monospace' } }, integrationBranch),
             open: sectionsOpen.integration,

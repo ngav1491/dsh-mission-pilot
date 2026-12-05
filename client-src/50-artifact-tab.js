@@ -53,22 +53,24 @@
       return h('span', null, formatArtifactTabTitleText(parsed, t))
     }
 
-    function BoardSection({ id, title, badge, open, onToggle, children }) {
-      const panelId = `mp-board-section-${id}`
+    function BoardSection({ id, sessionId, title, badge, open, onToggle, children }) {
+      const panelId = usePanelId(`mp-board-section-${id}`, sessionId)
+      const isOpen = Boolean(open)
       return h('section', { style: S.section, 'data-mission-board-section': id },
         h('button', {
           type: 'button',
           className: 'mp-control',
           style: S.disclosure,
-          'aria-expanded': Boolean(open),
-          'aria-controls': panelId,
+          'data-mission-board-toggle': id,
+          'aria-expanded': isOpen,
+          'aria-controls': isOpen ? panelId : undefined,
           onClick: onToggle,
         },
           h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', minWidth: 0, flexWrap: 'wrap' } },
             h('span', null, title),
             badge || null),
-          h('span', { 'aria-hidden': true }, open ? '▾' : '▸')),
-        open
+          h('span', { 'aria-hidden': true }, isOpen ? '▾' : '▸')),
+        isOpen
           ? h('div', { id: panelId, style: { display: 'flex', flexDirection: 'column', gap: '8px' } }, children)
           : null)
     }
