@@ -7,6 +7,7 @@ import {
   syncMilestoneStatuses,
 } from './contract.js'
 import { inspectGitRepo } from './worktree.js'
+import { currentValidationBudgetTarget, validationBudgetState } from './contract.js'
 import { formatRoute, resolveDisplayNames, validateLiveConfig } from './models.js'
 import { MAX_DISPATCH_PROMPT_CHARS } from './dispatch.js'
 import {
@@ -238,8 +239,15 @@ export function buildEscalationMarkdown({ plan, summary }) {
   const lastNotes = clipText(plan.lastValidation?.summary || '(không có trích đoạn)', 2_500)
   const roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? 0
   const attemptsRun = plan.attemptsRun ?? roundsUsed
+  const maxRounds = plan.maxValidationRounds ?? 3
+  const target = currentValidationBudgetTarget(plan)
+  const budget = validationBudgetState(plan, target.key, { defaultMax: maxRounds })
+  const budgetLabel = budget.scope === 'milestone'
+    ? (target.cumulative ? 'vòng nghiệm thu cuối' : `milestone ${target.milestoneId}`)
+    : 'toàn Mission'
   return [
-    `# Mission đã dùng hết ngân sách kiểm định (${attemptsRun}/${plan.maxValidationRounds} lượt, ${roundsUsed} vòng có verdict)`,
+    `# Mission đã dùng hết ngân sách kiểm định ${budgetLabel} `
+      + `(${Math.max(budget.attempts, budget.rounds)}/${budget.max} lượt; tổng ${roundsUsed} vòng/${attemptsRun} lượt có verdict)`,
     '',
     `**Mục tiêu:** ${plan.title || plan.objective}`,
     `**Trạng thái kiểm định gần nhất (@${validatorName}):** \`${verdict}\``,

@@ -87,9 +87,7 @@
     "client-src",
     "scripts",
     "docs",
-    "GLOSSARY.md",
-    "icon.svg",
-    "README.md"
+    "GLOSSARY.md"
   ],
   "dsh": {
     "bundle": {

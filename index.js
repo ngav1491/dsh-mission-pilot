@@ -285,6 +285,15 @@ export function apply(ctx, config) {
             : undefined
           if (session) {
             sessionPolicy = readSessionModelPolicy(policyCtx, { session })
+            const header = typeof session.requestHeader === 'function' ? session.requestHeader() : undefined
+            const route = header?.config ?? null
+            if (route?.provider && route?.model) {
+              sessionRoute = {
+                provider: route.provider,
+                model: route.model,
+                ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }),
+              }
+            }
           }
         } catch { /* policy unavailable */ }
         let setting = null
