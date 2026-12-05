@@ -160,10 +160,16 @@ window.__ModuleLoader__.load({
       'dock.workers': '{running}/{max} workers',
       'dock.validators': '{running} validator',
       'dock.validation': 'Val {used}/{max}',
+      'dock.validationAttempts': '{attempts} tries ({failed} err)',
+      'dock.validationTooltip': '{used}/{max} completed validation rounds; {attempts} total attempt(s) ({failed} errored without completing a round).',
       'dock.pause': 'Pause',
       'dock.resume': 'Resume',
       'dock.rescue': 'Rescue',
       'dock.board': 'Board',
+      'dock.expand': 'Show mission details',
+      'dock.collapse': 'Hide mission details',
+      'dock.objective': 'Objective',
+      'dock.validationSummary': 'Last validation',
       'board.title': 'Mission Board',
       'board.tabTitle': 'Mission · {done}/{total}',
       'board.guide.title': 'Mission Board',
@@ -369,10 +375,16 @@ window.__ModuleLoader__.load({
       'dock.workers': '{running}/{max} worker',
       'dock.validators': '{running} validator',
       'dock.validation': 'KĐ {used}/{max}',
+      'dock.validationAttempts': '{attempts} lượt ({failed} lỗi)',
+      'dock.validationTooltip': '{used}/{max} vòng kiểm định hoàn tất; đã chạy {attempts} lượt ({failed} lượt lỗi chưa tính vòng).',
       'dock.pause': 'Tạm dừng',
       'dock.resume': 'Tiếp tục',
       'dock.rescue': 'Cứu hộ',
       'dock.board': 'Bảng',
+      'dock.expand': 'Hiện chi tiết Mission',
+      'dock.collapse': 'Ẩn chi tiết Mission',
+      'dock.objective': 'Mục tiêu',
+      'dock.validationSummary': 'Kiểm định gần nhất',
       'board.title': 'Bảng Mission',
       'board.tabTitle': 'Mission · {done}/{total}',
       'board.guide.title': 'Bảng Mission',
@@ -475,8 +487,23 @@ window.__ModuleLoader__.load({
       return (key, params) => interpolate(dict[key] ?? DICT_EN[key] ?? key, params)
     }
 
+    function readService(ctx, name) {
+      if (!ctx) return undefined
+      if (typeof ctx.get === 'function') {
+        try {
+          const value = ctx.get(name)
+          if (value !== undefined) return value
+        } catch { /* ignore */ }
+      }
+      try {
+        return ctx[name]
+      } catch {
+        return undefined
+      }
+    }
+
     function activeLocaleOf(ctx) {
-      const locale = ctx?.locale ?? ctx?.get?.('locale')
+      const locale = readService(ctx, 'locale')
       const snap = typeof locale?.getSnapshot === 'function'
         ? locale.getSnapshot()
         : typeof locale?.getLocale === 'function'
@@ -486,7 +513,7 @@ window.__ModuleLoader__.load({
     }
 
     function translateFor(ctx, key, params) {
-      const locale = ctx?.locale ?? ctx?.get?.('locale')
+      const locale = readService(ctx, 'locale')
       if (typeof locale?.bind === 'function') {
         try {
           const bound = locale.bind(NS)
@@ -503,7 +530,7 @@ window.__ModuleLoader__.load({
     })
 
     function useMissionT(ctx, propT) {
-      const locale = ctx?.locale ?? ctx?.get?.('locale')
+      const locale = readService(ctx, 'locale')
       const subscribe = React.useCallback(
         listener => (typeof locale?.subscribe === 'function' ? locale.subscribe(listener) : () => {}),
         [locale],
@@ -608,10 +635,41 @@ window.__ModuleLoader__.load({
       conflictNotice: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', padding: '8px 10px', borderRadius: '6px', border: '1px solid var(--dsw-alias-state-error-primary)', background: 'var(--dsw-alias-bg-layer-2)' },
       stickyBar: { position: 'sticky', top: '0px', zIndex: 2, display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px 12px', borderRadius: '8px', border: '1px solid var(--dsw-alias-border-l2)', background: 'var(--dsw-alias-bg-layer-1)' },
       row: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' },
-      dock: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', padding: '6px 10px', borderRadius: '8px', border: '1px solid var(--dsw-alias-border-l2)', background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-primary)', fontSize: '12px' },
-      dockLeft: { display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: '1 1 auto', flexWrap: 'wrap' },
-      dockTitle: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '280px', fontWeight: 500, color: 'var(--dsw-alias-label-primary)' },
-      pill: { display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '2px 7px', borderRadius: '999px', fontSize: '11px', fontWeight: 500, background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-secondary)', border: '1px solid var(--dsw-alias-border-l1)' },
+      dock: {
+        boxSizing: 'border-box',
+        flex: 'none',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '4px',
+        width: 'calc(100% - var(--dsh-composer-side-clearance, 16px) * 2 - var(--dsh-composer-dock-inset, 8px) * 4)',
+        maxWidth: 'calc(var(--dsh-composer-card-max-width, 780px) - var(--dsh-composer-dock-inset, 8px) * 4)',
+        maxHeight: 'min(42vh, 280px)',
+        overflow: 'hidden',
+        margin: '0 auto',
+        padding: '6px 10px',
+        borderRadius: '10px',
+        border: '1px solid var(--dsw-alias-border-l2)',
+        background: 'var(--dsw-specific-menu)',
+        color: 'var(--dsw-alias-label-primary)',
+        fontSize: '12px',
+        lineHeight: '18px',
+      },
+      dockHeader: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', minWidth: 0 },
+      dockMain: { display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0, flex: '1 1 200px' },
+      dockTitle: { flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: '12px', lineHeight: '18px', fontWeight: 500, color: 'var(--dsw-alias-label-primary)' },
+      dockActions: { display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0, flexWrap: 'wrap' },
+      dockBtn: { padding: '2px 8px', fontSize: '11px', lineHeight: '16px', fontWeight: 500, borderRadius: '6px', border: '1px solid var(--dsw-alias-border-l2)', background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-primary)', cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0 },
+      dockBtnAccent: { background: 'var(--dsw-alias-state-business-tertiary)', color: 'var(--dsw-alias-state-business-primary)', borderColor: 'transparent' },
+      dockToggle: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: '22px', height: '22px', padding: 0, fontSize: '11px', lineHeight: '1', borderRadius: '6px', border: '1px solid var(--dsw-alias-border-l1)', background: 'transparent', color: 'var(--dsw-alias-label-tertiary)', cursor: 'pointer', flexShrink: 0 },
+      dockMeta: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', fontSize: '11px', lineHeight: '16px', fontVariantNumeric: 'tabular-nums', color: 'var(--dsw-alias-label-secondary)' },
+      dockPill: { padding: '1px 6px', lineHeight: '15px', whiteSpace: 'nowrap', flexShrink: 0 },
+      dockError: { margin: 0, fontSize: '11px', lineHeight: '15px', color: 'var(--dsw-alias-state-error-primary)', overflowWrap: 'anywhere', wordBreak: 'break-word', maxHeight: '46px', overflowY: 'auto' },
+      dockDetails: { display: 'flex', flexDirection: 'column', gap: '5px', paddingTop: '6px', marginTop: '2px', borderTop: '1px solid var(--dsw-alias-border-l1)', maxHeight: '140px', overflowY: 'auto', fontSize: '11px', lineHeight: '16px', color: 'var(--dsw-alias-label-secondary)' },
+      dockDetailText: { margin: 0, overflowWrap: 'anywhere', wordBreak: 'break-word' },
+      dockTaskList: { listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: '3px' },
+      dockTaskItem: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', minWidth: 0 },
+      dockTaskSubject: { flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--dsw-alias-label-primary)' },
+      pill: { display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '1px 7px', borderRadius: '999px', fontSize: '11px', lineHeight: '16px', fontWeight: 500, whiteSpace: 'nowrap', background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-secondary)', border: '1px solid var(--dsw-alias-border-l1)' },
       pillActive: { background: 'var(--dsw-alias-state-business-tertiary)', color: 'var(--dsw-alias-state-business-primary)', borderColor: 'transparent' },
       pillSuccess: { background: 'var(--dsw-alias-state-success-tertiary)', color: 'var(--dsw-alias-state-success-primary)', borderColor: 'transparent' },
       pillWarn: { background: 'var(--dsw-alias-state-warn-tertiary)', color: 'var(--dsw-alias-state-warn-label)', borderColor: 'transparent' },
@@ -1854,13 +1912,30 @@ window.__ModuleLoader__.load({
       return 'var(--dsw-alias-state-business-primary)'
     }
 
+    function resolveRemoteCommands(ctx) {
+      const direct = readService(ctx, 'remote.commands')
+      if (typeof direct?.execute === 'function') return direct
+      try {
+        const commands = ctx?.remote?.commands
+        if (typeof commands?.execute === 'function') return commands
+      } catch {
+        // Cordis throws `cannot get property "remote.commands" without inject` on un-injected proxies.
+      }
+      const remote = readService(ctx, 'remote')
+      if (typeof remote?.commands?.execute === 'function') return remote.commands
+      return undefined
+    }
+
     async function executeMissionCommand(ctx, sessionId, line) {
-      const exec = ctx?.remote?.commands?.execute
-      if (typeof exec !== 'function') {
+      if (typeof sessionId !== 'string' || !sessionId) {
+        return { ok: false, message: 'session unavailable' }
+      }
+      const commands = resolveRemoteCommands(ctx)
+      if (typeof commands?.execute !== 'function') {
         return { ok: false, message: 'remote.commands.execute unavailable' }
       }
       try {
-        const result = await exec(sessionId, line, [])
+        const result = await commands.execute(sessionId, line, [])
         if (result && result.ok === false) {
           return { ok: false, message: result.error?.message || result.error?.code || 'command failed' }
         }
@@ -1905,7 +1980,7 @@ window.__ModuleLoader__.load({
           actions.openResource(address, { preferNewPane: true })
           return true
         }
-        const sidebarRight = ctx?.sidebarRight ?? ctx?.get?.('sidebarRight')
+        const sidebarRight = readService(ctx, 'sidebarRight')
         if (typeof sidebarRight?.openResource === 'function') {
           sidebarRight.openResource(address, { preferNewPane: true })
           return true
@@ -1917,7 +1992,7 @@ window.__ModuleLoader__.load({
     }
 
     function openMissionBoard(ctx, sessionId) {
-      const sidebarRight = ctx?.sidebarRight ?? ctx?.get?.('sidebarRight')
+      const sidebarRight = readService(ctx, 'sidebarRight')
       if (!sidebarRight) return false
       if (sidebarRight.mounted !== undefined) {
         const mountedId = typeof sidebarRight.mounted?.getSnapshot === 'function'
@@ -1945,20 +2020,65 @@ window.__ModuleLoader__.load({
       return false
     }
 
+    function validationMeta(mission, t) {
+      const roundsUsed = Number(mission?.roundsUsed ?? 0)
+      const attemptsRun = Number(mission?.attemptsRun ?? 0)
+      const maxValidationRounds = Number(mission?.maxValidationRounds ?? 3)
+      const failedAttempts = Math.max(0, attemptsRun - roundsUsed)
+      const hasAttemptMismatch = attemptsRun > roundsUsed
+      const tooltip = hasAttemptMismatch
+        ? t('dock.validationTooltip', {
+          used: roundsUsed,
+          max: maxValidationRounds,
+          attempts: attemptsRun,
+          failed: failedAttempts,
+        })
+        : undefined
+      return {
+        roundsUsed,
+        attemptsRun,
+        maxValidationRounds,
+        failedAttempts,
+        hasAttemptMismatch,
+        tooltip,
+        attemptsLabel: hasAttemptMismatch
+          ? t('dock.validationAttempts', { attempts: attemptsRun, failed: failedAttempts, max: maxValidationRounds })
+          : null,
+        attemptsTone: attemptsRun >= maxValidationRounds ? S.pillError : S.pillWarn,
+      }
+    }
+
     function MissionDock({ ctx, sessionId, useProjection, missionFace, sessions, onRunCommand, onOpenBoard, t: propT }) {
       const t = useMissionT(ctx, propT)
       const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
       const [pending, setPending] = React.useState(false)
       const [actionError, setActionError] = React.useState(null)
+      const [expanded, setExpanded] = React.useState(false)
 
       if (!mission || mission.phase === 'completed') return null
 
-      const { done, total } = missionTaskStats(mission)
+      const { done, total, tasks } = missionTaskStats(mission)
       const runningWorkers = Number(mission.runningWorkers ?? 0)
       const maxWorkers = Number(mission.maxWorkers ?? DEFAULTS.maxWorkers)
       const runningValidators = Number(mission.runningValidators ?? 0)
-      const roundsUsed = Number(mission.roundsUsed ?? 0)
-      const maxValidationRounds = Number(mission.maxValidationRounds ?? 3)
+      const val = validationMeta(mission, t)
+      const keptCount = Number(mission.keptWorktreesCount ?? 0)
+      const titleText = mission.title || mission.objective || mission.id
+      const objectiveText = mission.objective && mission.objective !== titleText ? mission.objective : ''
+      const previewTasks = tasks.length > 0
+        ? [
+            ...tasks.filter(task => task?.status !== 'completed'),
+            ...tasks.filter(task => task?.status === 'completed'),
+          ].slice(0, 5)
+        : []
+      const hasDetails = Boolean(
+        titleText
+        || objectiveText
+        || mission.lastValidation?.summary
+        || mission.stoppingUnconfirmed
+        || keptCount > 0
+        || previewTasks.length > 0,
+      )
 
       const run = async line => {
         if (pending) return
@@ -1978,7 +2098,14 @@ window.__ModuleLoader__.load({
 
       const openBoard = () => {
         if (typeof onOpenBoard === 'function') {
-          onOpenBoard()
+          const maybe = onOpenBoard()
+          if (maybe && typeof maybe.then === 'function') {
+            void maybe.then(res => {
+              if (res && res.ok === false) setActionError(res.message || 'Command failed')
+            }).catch(error => {
+              setActionError(error?.message || String(error))
+            })
+          }
           return
         }
         if (!openMissionBoard(ctx, sessionId)) {
@@ -1993,42 +2120,90 @@ window.__ModuleLoader__.load({
         'aria-label': t('dock.aria'),
         'aria-busy': pending,
       },
-        h('div', { style: S.dockLeft },
-          h('span', { style: phasePillStyle(mission) }, missionPhaseText(mission, t)),
-          h('span', { style: S.dockTitle, title: mission.objective || mission.title || '' },
-            mission.title || mission.objective || mission.id),
-          h('span', { style: S.pill }, t('dock.tasks', { done, total })),
-          h('span', { style: S.pill }, t('dock.workers', { running: runningWorkers, max: maxWorkers })),
+        h('div', { style: S.dockHeader },
+          h('div', { style: S.dockMain },
+            h('span', { style: { ...phasePillStyle(mission), ...S.dockPill } }, missionPhaseText(mission, t)),
+            h('span', { style: S.dockTitle, title: mission.objective || mission.title || '' }, titleText),
+            mission.lastValidation?.verdict
+              ? h('span', { style: { ...verdictPillStyle(mission.lastValidation.verdict), ...S.dockPill } },
+                mission.lastValidation.verdict)
+              : null),
+          h('div', { style: S.dockActions },
+            h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: mission.paused ? { ...S.dockBtn, ...S.dockBtnAccent } : S.dockBtn,
+              disabled: pending,
+              onClick: () => { void run(mission.paused ? '/mission resume' : '/mission pause') },
+            }, mission.paused ? t('dock.resume') : t('dock.pause')),
+            h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.dockBtn,
+              disabled: pending,
+              onClick: () => { void run('/mission rescue') },
+            }, t('dock.rescue')),
+            h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.dockBtn,
+              disabled: pending,
+              onClick: openBoard,
+            }, t('dock.board')),
+            hasDetails
+              ? h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: S.dockToggle,
+                'data-mission-dock-toggle': '',
+                'aria-expanded': expanded,
+                'aria-controls': 'mp-dock-details',
+                'aria-label': expanded ? t('dock.collapse') : t('dock.expand'),
+                title: expanded ? t('dock.collapse') : t('dock.expand'),
+                onClick: () => { setExpanded(open => !open) },
+              }, expanded ? '▾' : '▸')
+              : null)),
+        h('div', { style: S.dockMeta },
+          h('span', { style: { ...S.pill, ...S.dockPill } }, t('dock.tasks', { done, total })),
+          h('span', { style: { ...S.pill, ...S.dockPill } }, t('dock.workers', { running: runningWorkers, max: maxWorkers })),
           runningValidators > 0
-            ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('dock.validators', { running: runningValidators }))
+            ? h('span', { style: { ...S.pill, ...S.pillActive, ...S.dockPill } }, t('dock.validators', { running: runningValidators }))
             : null,
-          h('span', { style: S.pill }, t('dock.validation', { used: roundsUsed, max: maxValidationRounds })),
-          mission.lastValidation?.verdict
-            ? h('span', { style: verdictPillStyle(mission.lastValidation.verdict) }, mission.lastValidation.verdict)
+          h('span', { style: { ...S.pill, ...S.dockPill }, title: val.tooltip },
+            t('dock.validation', { used: val.roundsUsed, max: val.maxValidationRounds })),
+          val.hasAttemptMismatch
+            ? h('span', {
+              style: { ...S.pill, ...val.attemptsTone, ...S.dockPill },
+              'data-mission-validation-attempts': '',
+              title: val.tooltip,
+            }, val.attemptsLabel)
+            : null,
+          keptCount > 0
+            ? h('span', { style: { ...S.pill, ...S.pillWarn, ...S.dockPill } }, t('board.keptWorktrees', { count: keptCount }))
             : null),
-        actionError ? h('span', { style: S.error, role: 'alert' }, actionError) : null,
-        h('div', { style: S.row },
-          h('button', {
-            type: 'button',
-            className: 'mp-control',
-            style: S.buttonCompact,
-            disabled: pending,
-            onClick: () => { void run(mission.paused ? '/mission resume' : '/mission pause') },
-          }, mission.paused ? t('dock.resume') : t('dock.pause')),
-          h('button', {
-            type: 'button',
-            className: 'mp-control',
-            style: S.buttonCompact,
-            disabled: pending,
-            onClick: () => { void run('/mission rescue') },
-          }, t('dock.rescue')),
-          h('button', {
-            type: 'button',
-            className: 'mp-control',
-            style: S.buttonCompact,
-            disabled: pending,
-            onClick: openBoard,
-          }, t('dock.board'))))
+        actionError ? h('p', { style: S.dockError, role: 'alert', 'data-mission-dock-error': '' }, actionError) : null,
+        expanded && hasDetails
+          ? h('div', { id: 'mp-dock-details', style: S.dockDetails, 'data-mission-dock-details': '' },
+            titleText
+              ? h('p', { style: { ...S.dockDetailText, fontWeight: 500, color: 'var(--dsw-alias-label-primary)' } }, titleText)
+              : null,
+            objectiveText
+              ? h('p', { style: S.dockDetailText }, `${t('dock.objective')}: ${objectiveText}`)
+              : null,
+            mission.lastValidation?.summary
+              ? h('p', { style: S.dockDetailText }, `${t('dock.validationSummary')}: ${mission.lastValidation.summary}`)
+              : null,
+            mission.stoppingUnconfirmed
+              ? h('p', { style: { ...S.warnNotice, padding: '4px 8px', fontSize: '11px' }, role: 'alert' }, t('board.stoppingWarning'))
+              : null,
+            previewTasks.length > 0
+              ? h('ul', { style: S.dockTaskList },
+                ...previewTasks.map(task => h('li', { key: task.id, style: S.dockTaskItem },
+                  h('span', { style: S.dockTaskSubject, title: `${task.id} — ${task.subject || ''}` },
+                    `${task.id} — ${task.subject || ''}`),
+                  h('span', { style: { ...S.pill, ...S.dockPill } }, String(task.status || 'pending')))))
+              : null)
+          : null)
     }
 
     function MissionArtifactTab({ ctx, sessionId, useResource, useTabInfo, t: propT }) {
@@ -2085,8 +2260,7 @@ window.__ModuleLoader__.load({
       const runningWorkers = Number(mission.runningWorkers ?? 0)
       const maxWorkers = Number(mission.maxWorkers ?? DEFAULTS.maxWorkers)
       const runningValidators = Number(mission.runningValidators ?? 0)
-      const roundsUsed = Number(mission.roundsUsed ?? 0)
-      const maxValidationRounds = Number(mission.maxValidationRounds ?? 3)
+      const val = validationMeta(mission, t)
       const keptCount = Number(mission.keptWorktreesCount ?? 0)
 
       const run = async line => {
@@ -2106,11 +2280,11 @@ window.__ModuleLoader__.load({
       }
 
       return h('div', { style: S.boardWrap, 'data-mission-board': 'active', 'aria-busy': pending },
-        h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
-          h('p', { style: S.title }, mission.title || t('board.title')),
+        h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 } },
+          h('p', { style: { ...S.title, minWidth: 0, overflowWrap: 'anywhere' } }, mission.title || t('board.title')),
           h('span', { style: phasePillStyle(mission) }, missionPhaseText(mission, t))),
         mission.objective
-          ? h('p', { style: S.note }, `${t('board.objective')}: ${mission.objective}`)
+          ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, `${t('board.objective')}: ${mission.objective}`)
           : null,
         h('div', { style: S.row },
           h('span', { style: S.pill }, t('dock.tasks', { done, total })),
@@ -2118,7 +2292,15 @@ window.__ModuleLoader__.load({
           runningValidators > 0
             ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('dock.validators', { running: runningValidators }))
             : null,
-          h('span', { style: S.pill }, t('dock.validation', { used: roundsUsed, max: maxValidationRounds }))),
+          h('span', { style: S.pill, title: val.tooltip },
+            t('dock.validation', { used: val.roundsUsed, max: val.maxValidationRounds })),
+          val.hasAttemptMismatch
+            ? h('span', {
+              style: { ...S.pill, ...val.attemptsTone },
+              'data-mission-validation-attempts': '',
+              title: val.tooltip,
+            }, val.attemptsLabel)
+            : null),
         Array.isArray(mission.milestones) && mission.milestones.length > 0
           ? h('section', { style: S.section },
             h('p', { style: S.title }, t('board.milestonesHeading', { count: mission.milestones.length })),
@@ -2420,12 +2602,12 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'configForms', 'remote', 'remote.session', 'sessions', 'sidebarRight', 'sidebarRightTabs', 'commandUi', 'locale', 'resources'],
+      inject: ['slots', 'configForms', 'remote', 'remote.commands', 'remote.session', 'sessions', 'sidebarRight', 'sidebarRightTabs', 'commandUi', 'locale', 'resources'],
       apply(ctx) {
         const disposers = []
         disposers.push(injectStyles())
 
-        const sessionsOf = () => ctx?.sessions ?? ctx?.get?.('sessions')
+        const sessionsOf = () => readService(ctx, 'sessions')
         const missionFaceOf = sessionId => {
           const sessions = sessionsOf()
           if (!sessionId || typeof sessions?.binding !== 'function') return null
@@ -2463,8 +2645,9 @@ window.__ModuleLoader__.load({
             onRunCommand: line => executeMissionCommand(ctx, sessionId, line),
             onOpenBoard: () => {
               if (!openMissionBoard(ctx, sessionId)) {
-                void executeMissionCommand(ctx, sessionId, '/mission board')
+                return executeMissionCommand(ctx, sessionId, '/mission board')
               }
+              return { ok: true }
             },
           }),
         }, props => h(MissionDock, { ...props, ctx })))
@@ -2537,8 +2720,7 @@ window.__ModuleLoader__.load({
               canOpen: address => {
                 const parsed = parseMissionArtifactAddress(address)
                 if (!parsed) return false
-                const current = ctx?.uiSession?.adapter?.current?.getSnapshot?.()?.key
-                  ?? ctx?.get?.('uiSession')?.adapter?.current?.getSnapshot?.()?.key
+                const current = readService(ctx, 'uiSession')?.adapter?.current?.getSnapshot?.()?.key
                 return current === undefined || current === parsed.sessionId
               },
               title: address => {
@@ -2595,8 +2777,9 @@ window.__ModuleLoader__.load({
             sessions: sessionsOf(),
             onOpenBoard: () => {
               if (!openMissionBoard(ctx, sessionId)) {
-                void executeMissionCommand(ctx, sessionId, '/mission board')
+                return executeMissionCommand(ctx, sessionId, '/mission board')
               }
+              return { ok: true }
             },
           }),
         }, props => h(MissionHeaderAction, { ...props, ctx })))
@@ -2662,6 +2845,8 @@ window.__ModuleLoader__.load({
         MissionHeaderAction,
         MissionSessionBadge,
         openMissionBoard,
+        executeMissionCommand,
+        resolveRemoteCommands,
         buildCommandOptions,
         createLocalTranslator,
         translateFor,

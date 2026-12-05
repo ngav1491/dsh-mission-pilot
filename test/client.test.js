@@ -1144,6 +1144,7 @@ test('WebUI slots, MissionDock, MissionBoardTab, commandUi.decorate, session bad
     'slots',
     'configForms',
     'remote',
+    'remote.commands',
     'remote.session',
     'sessions',
     'sidebarRight',
@@ -1696,4 +1697,266 @@ test('mission artifact address parser and openResource helper (deep-link)', () =
   assert.equal(opened.addr, 'dsh-resource://mission-pilot/sess-1/contract')
   assert.equal(opened.opts.preferNewPane, true)
   assert.equal(internals.openMissionArtifact({}, 'sess-1', 'bad', undefined, tabInfo), false)
+})
+
+test('Cordis inject enforcement: remote.commands and uiSession never throw without inject error', async () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { MissionDock, MissionBoardTab, executeMissionCommand } = mod.__internals
+
+  const face = createObservable({
+    id: 'm-cordis',
+    title: 'Cordis test',
+    phase: 'executing',
+    paused: true,
+    maxWorkers: 8,
+    runningWorkers: 0,
+    runningValidators: 0,
+    roundsUsed: 0,
+    maxValidationRounds: 3,
+    tasks: [],
+  })
+  const baseCtx = createMockCtx()
+  const injectedSet = new Set(mod.inject)
+  const services = {
+    slots: {
+      inject(_name, cb) { return cb() },
+      register(entry, render) { registeredSlots.set(entry.name, { entry, render }); return () => {} },
+    },
+    configForms: baseCtx.configForms,
+    'remote.commands': baseCtx.remote.commands,
+    'remote.session': baseCtx.remote.session,
+    sessions: {
+      binding: id => (id === 'sess-1' ? { session: { projections: { faceOf: key => (key === 'mission' ? face : null) } } } : undefined),
+      subagentAddress: () => undefined,
+    },
+    sidebarRight: baseCtx.sidebarRight,
+    sidebarRightTabs: { register: def => { registeredTabs.push(def); return () => {} } },
+    commandUi: { decorate: () => () => {} },
+    locale: baseCtx.locale,
+    resources: { register: () => () => {} },
+    uiSession: { adapter: { current: { getSnapshot: () => ({ key: 'sess-1' }) } } },
+  }
+  const registeredSlots = new Map()
+  const registeredTabs = []
+
+  const makeCordisProxy = allowed => {
+    const remoteProxy = new Proxy({}, {
+      get(_target, prop) {
+        if (prop === '$on') {
+          if (!allowed.has('remote')) throw new Error('cannot get property "remote" without inject')
+          return baseCtx.remote.$on
+        }
+        const key = `remote.${String(prop)}`
+        if (!allowed.has(key)) throw new Error(`cannot get property "${key}" without inject`)
+        return services[key]
+      },
+    })
+    return new Proxy({}, {
+      get(_target, prop) {
+        if (prop === 'get') return name => services[name]
+        if (prop === 'on') return baseCtx.on
+        if (prop === 'effect') return () => () => {}
+        if (prop === 'inject') {
+          return (deps, cb) => {
+            const childAllowed = new Set(allowed)
+            for (const dep of deps) childAllowed.add(dep)
+            cb(makeCordisProxy(childAllowed))
+            return { dispose() {} }
+          }
+        }
+        if (prop === 'remote') {
+          if (!allowed.has('remote')) throw new Error('cannot get property "remote" without inject')
+          return remoteProxy
+        }
+        if (!allowed.has(String(prop))) {
+          throw new Error(`cannot get property "${String(prop)}" without inject`)
+        }
+        return services[String(prop)]
+      },
+    })
+  }
+  const cordisCtx = makeCordisProxy(injectedSet)
+
+  assert.ok(mod.inject.includes('remote.commands'))
+  const dispose = mod.apply(cordisCtx)
+
+  // Artifact tab canOpen reads uiSession safely even though uiSession is not in mod.inject.
+  const artifactTab = registeredTabs.find(t => t.kind === 'missionArtifact')
+  assert.equal(artifactTab.canOpen('dsh-resource://mission-pilot/sess-1/plan'), true)
+  assert.equal(artifactTab.canOpen('dsh-resource://mission-pilot/sess-other/plan'), false)
+
+  // MissionDock Resume & Rescue execute through remote.commands without throwing.
+  const dockSlot = registeredSlots.get('conversation.input.dock')
+  const dock = mount(dockSlot.render, { sessionId: 'sess-1', ...dockSlot.entry.inject('sess-1') })
+  findAll(dock.tree, n => n.type === 'button' && textOf(n) === 'Resume')[0].props.onClick()
+  await flush()
+  assert.equal(baseCtx.executedCommands.at(-1).line, '/mission resume')
+  findAll(dock.tree, n => n.type === 'button' && textOf(n) === 'Rescue')[0].props.onClick()
+  await flush()
+  assert.equal(baseCtx.executedCommands.at(-1).line, '/mission rescue')
+  dock.unmount()
+
+  // MissionBoardTab also runs Resume/Rescue cleanly with cordisCtx.
+  const board = mount(MissionBoardTab, { ctx: cordisCtx, sessionId: 'sess-1', missionFace: face })
+  findAll(board.tree, n => n.type === 'button' && textOf(n) === 'Rescue')[0].props.onClick()
+  await flush()
+  assert.equal(baseCtx.executedCommands.at(-1).line, '/mission rescue')
+  board.unmount()
+
+  // Even on a strict un-injected proxy whose ctx.remote.commands throws, executeMissionCommand falls back to ctx.get('remote.commands').
+  const uninjectedCtx = {
+    get: name => (name === 'remote.commands' ? baseCtx.remote.commands : undefined),
+    remote: {
+      get commands() {
+        throw new Error('cannot get property "remote.commands" without inject')
+      },
+    },
+  }
+  const fallbackRes = await executeMissionCommand(uninjectedCtx, 'sess-1', '/mission resume')
+  assert.equal(fallbackRes.ok, true)
+  assert.equal(baseCtx.executedCommands.at(-1).line, '/mission resume')
+
+  // When genuinely unavailable, returns structured error rather than throwing.
+  const missingRes = await executeMissionCommand({}, 'sess-1', '/mission rescue')
+  assert.equal(missingRes.ok, false)
+  assert.match(missingRes.message, /unavailable/)
+
+  dispose()
+})
+
+test('MissionDock aligns width to chat composer, truncates long titles cleanly, and toggles bounded details drawer', async () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { MissionDock, S } = mod.__internals
+
+  // Width and max-height sizing align with DSH chat content / TodoPanel constraints.
+  assert.equal(S.dock.boxSizing, 'border-box')
+  assert.equal(S.dock.margin, '0 auto')
+  assert.ok(String(S.dock.width).includes('--dsh-composer-side-clearance'))
+  assert.ok(String(S.dock.width).includes('--dsh-composer-dock-inset'))
+  assert.ok(String(S.dock.maxWidth).includes('--dsh-composer-card-max-width'))
+  assert.ok(S.dock.maxHeight)
+  assert.equal(S.dockTitle.textOverflow, 'ellipsis')
+  assert.equal(S.dockTitle.whiteSpace, 'nowrap')
+  assert.equal(S.dockTitle.minWidth, 0)
+
+  const longTitle = 'Phân tích, đánh giá & hướng dẫn triển khai GithubStarsManager'
+  const face = createObservable({
+    id: 'm-long',
+    title: longTitle,
+    objective: 'Detailed architecture review and implementation guide for GithubStarsManager repository',
+    phase: 'executing',
+    paused: true,
+    approved: true,
+    maxWorkers: 8,
+    runningWorkers: 0,
+    runningValidators: 0,
+    stoppingUnconfirmed: true,
+    roundsUsed: 0,
+    attemptsRun: 1,
+    maxValidationRounds: 3,
+    lastValidation: { verdict: 'ERROR', summary: 'Validator timed out waiting on build step' },
+    tasks: [
+      { id: 't1', subject: 'Inspect repository structure', status: 'completed' },
+      { id: 't2', subject: 'Analyze star sync service and rate limiting', status: 'in_progress' },
+    ],
+    keptWorktreesCount: 1,
+    updatedAt: Date.now(),
+  })
+
+  const ctx = createMockCtx()
+  const dock = mount(MissionDock, {
+    ctx,
+    sessionId: 's-long',
+    missionFace: face,
+    onRunCommand: async () => ({ ok: false, message: 'remote.commands.execute unavailable' }),
+  })
+
+  // Collapsed by default: shows compact status, counts, verdict, and toggle button, but hides details drawer.
+  assert.equal(findAll(dock.tree, n => n.props?.['data-mission-dock-details'] !== undefined).length, 0)
+  const toggleBtn = findAll(dock.tree, n => n.props?.['data-mission-dock-toggle'] !== undefined)[0]
+  assert.ok(toggleBtn)
+  assert.equal(toggleBtn.props['aria-expanded'], false)
+  const collapsedText = textOf(dock.tree)
+  assert.ok(collapsedText.includes('5/7') === false && collapsedText.includes('1/2 tasks'))
+  assert.ok(collapsedText.includes('0/8 workers'))
+  assert.ok(collapsedText.includes('Val 0/3'))
+  assert.ok(collapsedText.includes('ERROR'))
+  assert.ok(collapsedText.includes('1 kept worktree'))
+
+  // Expanding reveals full wrapped title, objective, validation summary, stopping warning, and tasks.
+  toggleBtn.props.onClick()
+  dock.rerender()
+  const toggleBtnOpen = findAll(dock.tree, n => n.props?.['data-mission-dock-toggle'] !== undefined)[0]
+  assert.equal(toggleBtnOpen.props['aria-expanded'], true)
+  const details = findAll(dock.tree, n => n.props?.['data-mission-dock-details'] !== undefined)[0]
+  assert.ok(details)
+  assert.equal(details.props.style.overflowY, 'auto')
+  const detailsText = textOf(details)
+  assert.ok(detailsText.includes(longTitle))
+  assert.ok(detailsText.includes('Detailed architecture review'))
+  assert.ok(detailsText.includes('Validator timed out waiting on build step'))
+  assert.ok(detailsText.includes('t2 — Analyze star sync service'))
+
+  // Clicking Rescue surfaces inline error cleanly without breaking layout.
+  findAll(dock.tree, n => n.type === 'button' && textOf(n) === 'Rescue')[0].props.onClick()
+  await flush()
+  dock.rerender()
+  const errEl = findAll(dock.tree, n => n.props?.['data-mission-dock-error'] !== undefined)[0]
+  assert.ok(errEl)
+  assert.equal(errEl.props.role, 'alert')
+  assert.ok(textOf(errEl).includes('remote.commands.execute unavailable'))
+
+  dock.unmount()
+})
+
+test('MissionDock and MissionBoardTab surface validation attemptsRun alongside Val X/Y when attemptsRun > roundsUsed', () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { MissionDock, MissionBoardTab } = mod.__internals
+
+  const face = createObservable({
+    id: 'm-attempts',
+    title: 'Validation attempts display',
+    phase: 'executing',
+    paused: true,
+    maxWorkers: 8,
+    runningWorkers: 0,
+    runningValidators: 0,
+    roundsUsed: 0,
+    attemptsRun: 3,
+    maxValidationRounds: 3,
+    lastValidation: { verdict: 'ERROR', summary: 'Guard denied structured_output' },
+    tasks: [],
+  })
+
+  // English locale
+  const ctxEn = createMockCtx({ localeActive: 'en' })
+  const dockEn = mount(MissionDock, { ctx: ctxEn, sessionId: 's-att', missionFace: face })
+  const boardEn = mount(MissionBoardTab, { ctx: ctxEn, sessionId: 's-att', missionFace: face })
+  for (const view of [dockEn, boardEn]) {
+    const pill = findAll(view.tree, n => n.props?.['data-mission-validation-attempts'] !== undefined)[0]
+    assert.ok(pill, 'attempts pill must render when attemptsRun > roundsUsed')
+    assert.equal(textOf(pill), '3 tries (3 err)')
+    assert.ok(String(pill.props.title).includes('0/3'))
+    assert.ok(String(pill.props.title).includes('3'))
+  }
+  dockEn.unmount()
+  boardEn.unmount()
+
+  // Vietnamese locale
+  const ctxVi = createMockCtx({ localeActive: 'vi' })
+  const dockVi = mount(MissionDock, { ctx: ctxVi, sessionId: 's-att', missionFace: face })
+  const pillVi = findAll(dockVi.tree, n => n.props?.['data-mission-validation-attempts'] !== undefined)[0]
+  assert.ok(pillVi)
+  assert.equal(textOf(pillVi), '3 lượt (3 lỗi)')
+  assert.ok(String(pillVi.props.title).includes('0/3'))
+  dockVi.unmount()
+
+  // Hidden when attemptsRun === roundsUsed
+  face.set({ ...face.getSnapshot(), roundsUsed: 1, attemptsRun: 1 })
+  const dockClean = mount(MissionDock, { ctx: ctxEn, sessionId: 's-att', missionFace: face })
+  assert.equal(findAll(dockClean.tree, n => n.props?.['data-mission-validation-attempts'] !== undefined).length, 0)
+  dockClean.unmount()
 })
