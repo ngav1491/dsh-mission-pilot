@@ -444,6 +444,40 @@ test('toDraft & operations handle defaults, validation, and minimal changed-fiel
   assert.throws(() => operations({ ...base, disposeGraceMs: '1000' }, base), /5,000/)
   assert.throws(() => operations({ ...base, stateTtlDays: '400' }, base), /365/)
   assert.throws(() => operations({ ...base, lead: { provider: 'deepseek', model: '', reasoningEffort: '' } }, base), /provider and model/)
+
+  // Validation budget defaults ride the same draft/ops contract.
+  assert.equal(base.maxValidationRounds, String(DEFAULTS.maxValidationRounds))
+  assert.equal(base.validationBudgetScope, DEFAULTS.validationBudgetScope)
+  assert.equal(base.enforceSessionModelPolicy, DEFAULTS.enforceSessionModelPolicy)
+
+  const budgetOps = operations({
+    ...base,
+    maxValidationRounds: '6',
+    validationBudgetScope: 'mission',
+    enforceSessionModelPolicy: true,
+  }, base)
+  assert.deepEqual(plain(budgetOps), [
+    { op: 'set', path: ['maxValidationRounds'], value: 6 },
+    { op: 'set', path: ['validationBudgetScope'], value: 'mission' },
+    { op: 'set', path: ['enforceSessionModelPolicy'], value: true },
+  ])
+
+  // Bounds are enforced client-side as well as in the Host schema.
+  assert.throws(() => operations({ ...base, maxValidationRounds: '0' }, base), /1 to 12/)
+  assert.throws(() => operations({ ...base, maxValidationRounds: '13' }, base), /1 to 12/)
+  assert.throws(() => operations({ ...base, maxValidationRounds: 'abc' }, base), /1 to 12/)
+  // An unknown scope falls back to the documented default instead of being emitted.
+  assert.equal(operations({ ...base, validationBudgetScope: 'weird' }, base).length, 0)
+  // Reading a stored snapshot keeps only known values.
+  const stored = toDraft({ maxValidationRounds: 5, validationBudgetScope: 'mission', enforceSessionModelPolicy: true })
+  assert.equal(stored.maxValidationRounds, '5')
+  assert.equal(stored.validationBudgetScope, 'mission')
+  assert.equal(stored.enforceSessionModelPolicy, true)
+  // A stored out-of-range value is surfaced verbatim so Save reports the range
+  // error instead of silently rewriting the user's configuration.
+  const outOfRange = toDraft({ maxValidationRounds: 0 })
+  assert.equal(outOfRange.maxValidationRounds, '0')
+  assert.throws(() => operations(outOfRange, toDraft({})), /1 to 12/)
 })
 
 test('toDraft/operations normalize prioritized Worker Pool drafts and emit wholesale mutations', () => {
@@ -2466,4 +2500,91 @@ test('Report buttons on task, lastValidation, and validationHistory open report 
   assert.equal(disabledRefresh.props.disabled, true)
   assert.ok(disabledRefresh.props.title.includes('unavailable'))
   tabNoReload.unmount()
+})
+
+test('MissionForm renders the validation-budget controls, the session allowlist banner, and collision warning', async () => {
+  const { React, mount } = createReactHarness()
+  const fetchCalls = []
+  const { mod } = loadClient(React, {
+    fetch: async (url, init) => {
+      fetchCalls.push({ url, init })
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          value: {
+            setting: { enabled: true, allowedModels: [{ provider: 'codex', model: 'gpt-6.1-terra' }] },
+            sessionPolicy: [{ provider: 'codex', model: 'gpt-6.1-terra' }],
+          },
+        }),
+      }
+    },
+  })
+  const { MissionForm } = mod.__internals
+
+  const form = createMockForm({ maxWorkers: 2, maxValidationRounds: 4, validationBudgetScope: 'mission' }, 1)
+  const ctx = createMockCtx({
+    form,
+    localeActive: 'en',
+    catalogFn: async () => ({ ok: true, value: { groups: SAMPLE_GROUPS, failures: [] } }),
+  })
+  mod.apply({ ...ctx, slots: { inject() {}, register() {} } })
+
+  const view = mount(MissionForm, { ctx })
+  await flush()
+  view.rerender()
+  await flush()
+  const text = textOf(view.tree)
+
+  // Budget section reflects the stored values and explains the active scope.
+  assert.ok(text.includes('Validation budget'))
+  assert.ok(text.includes('Rounds per budget unit'))
+  assert.ok(text.includes('The whole Mission shares 4 validation rounds.'))
+
+  // Session allowlist banner lists the authorized routes from the Host probe.
+  assert.equal(fetchCalls.length >= 1, true)
+  assert.equal(fetchCalls[0].url, '/api/mission-pilot/route-policy')
+  assert.ok(text.includes('Session model allowlist'))
+  assert.ok(text.includes('codex/gpt-6.1-terra'))
+  assert.ok(text.includes('model-selection-settings'))
+
+  // The enforce switch is a real checkbox with a hint that states its effect.
+  const enforce = findAll(view.tree, n => n.type === 'input' && n.props.id === 'mp-enforce-model-policy')[0]
+  assert.equal(enforce.props.type, 'checkbox')
+  assert.equal(enforce.props.checked, false)
+  assert.ok(text.includes('Routes outside the allowlist are accepted with a warning.'))
+
+  // Budget inputs expose their bounds for keyboard/screen-reader users.
+  const rounds = findAll(view.tree, n => n.type === 'input' && n.props.id === 'mp-max-validation-rounds')[0]
+  assert.equal(rounds.props.min, 1)
+  assert.equal(rounds.props.max, 12)
+  const scope = findAll(view.tree, n => n.type === 'select' && n.props.id === 'mp-validation-budget-scope')[0]
+  assert.equal(scope.props.value, 'mission')
+})
+
+test('MissionForm warns when an effective Validator route collides with an enabled Worker Pool tier', async () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { MissionForm } = mod.__internals
+
+  const form = createMockForm({
+    lead: { provider: 'codex', model: 'gpt-6.1-terra', reasoningEffort: '' },
+    validator: { provider: 'codex', model: 'gpt-6.1-terra', reasoningEffort: '' },
+    workerPool: [{ provider: 'codex', model: 'gpt-6.1-terra', reasoningEffort: '', weight: 1 }],
+  }, 1)
+  const ctx = createMockCtx({
+    form,
+    localeActive: 'en',
+    catalogFn: async () => ({ ok: true, value: { groups: SAMPLE_GROUPS, failures: [] } }),
+  })
+  mod.apply({ ...ctx, slots: { inject() {}, register() {} } })
+
+  const view = mount(MissionForm, { ctx })
+  await flush()
+  view.rerender()
+  await flush()
+  view.rerender()
+  const warnings = findAll(view.tree, n => n.props?.['data-mission-validator-collision'] !== undefined)
+  assert.equal(warnings.length, 1)
+  assert.match(textOf(warnings[0]), /same model as Worker/)
 })

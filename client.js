@@ -1319,7 +1319,10 @@ window.__ModuleLoader__.load({
         const fallback = effectiveRoute(draft, 'worker')
         if (fallback?.provider && fallback?.model) workerRoutes.push(fallback)
       }
-      const warnings = []
+      // One warning per colliding *route*: dual mode inherits the primary
+      // validator route for both overrides, and repeating the same message for
+      // validator/scrutiny/user-testing is noise, not information.
+      const collisions = new Map()
       for (const role of ['validator', 'scrutinyValidator', 'userTestingValidator']) {
         const route = effectiveRoute(draft, role)
         if (!route?.provider || !route?.model) continue
@@ -1327,12 +1330,15 @@ window.__ModuleLoader__.load({
         if (role === 'userTestingValidator' && draft?.validatorMode === 'single') continue
         const hit = workerRoutes.find(worker => worker.provider === route.provider && worker.model === route.model)
         if (!hit) continue
-        warnings.push(t('warn.validatorCollision', {
-          validator: role,
-          model: `${hit.provider}/${hit.model}`,
-        }))
+        const key = `${hit.provider}/${hit.model}`
+        const roles = collisions.get(key) ?? []
+        roles.push(role)
+        collisions.set(key, roles)
       }
-      return [...new Set(warnings)]
+      return [...collisions.entries()].map(([model, roles]) => t('warn.validatorCollision', {
+        validator: roles.join(', '),
+        model,
+      }))
     }
 
     function PolicyBanner({ policy, t }) {
