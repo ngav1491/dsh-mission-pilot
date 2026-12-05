@@ -119,7 +119,9 @@ export function createController(
     acquireLock = acquireWorktreeLock,
     releaseLock = releaseWorktreeLock,
     stateDir = undefined,
-    maxValidationRounds = DEFAULT_MAX_VALIDATION_ROUNDS,
+    // Left undefined on purpose: an explicit option (tests/embedders) wins, and
+    // otherwise the Host configuration decides (see below).
+    maxValidationRounds = undefined,
     wakeBatchMs = DEFAULT_WAKE_BATCH_MS,
     now = Date.now,
   } = {},
@@ -1404,10 +1406,15 @@ export function createController(
     const roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? 0
     const attemptsRun = plan.attemptsRun ?? roundsUsed
     const maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
+    const budgetScope = plan.validationBudget?.scope === 'mission' ? 'mission' : 'milestone'
     const milestoneLines = milestonesProgress.map(milestone =>
       `- ${milestone.id} [${milestone.status}] ${milestone.completed}/${milestone.total} — ${milestone.title}`
       + `${milestone.scrutiny?.verdict ? ` scrutiny=${milestone.scrutiny.verdict}` : ''}`
-      + `${milestone.userTesting?.verdict ? ` user_testing=${milestone.userTesting.verdict}` : ''}`)
+      + `${milestone.userTesting?.verdict ? ` user_testing=${milestone.userTesting.verdict}` : ''}`
+      + `${Number.isInteger(milestone.attempts) || Number.isInteger(milestone.maxAttempts)
+        ? ` budget=${Math.max(Number(milestone.attempts ?? 0), Number(milestone.rounds ?? 0))}/${Number(milestone.maxAttempts ?? maxRounds)}`
+        : ''}`
+      + `${milestone.budgetExhausted ? ' BUDGET-EXHAUSTED' : ''}`)
     const summaryById = new Map(assertionSummary(plan).map(item => [item.id, item]))
     const failedAssertions = requiredAssertionsFor(plan).filter(assertion => {
       const status = summaryById.get(assertion.id)?.status
@@ -1424,8 +1431,15 @@ export function createController(
     const validationLine = plan.lastValidation
       ? `Validator gần nhất (${plan.lastValidation.validatorName}): verdict=${plan.lastValidation.verdict}${plan.lastValidationDiagnostic ? ' [allow_unmerged diagnostic — không thể seal thường]' : ''} (vòng ${roundsUsed}/${maxRounds}, lượt chạy ${attemptsRun}, cycle=${plan.lastValidation.cycle}/${plan.validationCycle})`
       : `Validator: chưa chạy cho chu kỳ hiện tại (vòng ${roundsUsed}/${maxRounds}, lượt chạy ${attemptsRun})`
-    const limitAlert = !passedCurrent && (attemptsRun >= maxRounds || roundsUsed >= maxRounds) && plan.jobs.size === 0
-      ? `⚠️ ĐÃ DÙNG HẾT NGÂN SÁCH KIỂM ĐỊNH (${Math.max(attemptsRun, roundsUsed)}/${maxRounds} lượt): hãy gọi mission_complete ngay để mở thẻ xin quyết định của người dùng (không gọi mission_validate thêm).`
+    // Budget is per bucket: comparing the global counters against maxRounds would
+    // announce exhaustion while the live milestone still has rounds left.
+    const budgetTarget = currentValidationBudgetTarget(plan)
+    const budgetView = validationBudgetState(plan, budgetTarget.key, { defaultMax: maxRounds })
+    const limitAlert = !passedCurrent && budgetView.exhausted && plan.jobs.size === 0
+      ? `⚠️ ĐÃ DÙNG HẾT NGÂN SÁCH KIỂM ĐỊNH ${budgetScope === 'mission'
+        ? 'toàn Mission'
+        : `của ${budgetTarget.cumulative ? 'vòng nghiệm thu cuối' : `milestone ${budgetTarget.milestoneId}`}`} `
+        + `(${Math.max(budgetView.attempts, budgetView.rounds)}/${budgetView.max} lượt): hãy gọi mission_complete ngay để mở thẻ xin quyết định của người dùng (không gọi mission_validate thêm).`
       : null
     const blockedLine = plan.blockedReason
       ? `Goal đang tạm chặn (${plan.blockedReason.code}): ${clipText(plan.blockedReason.message, 160)}`
@@ -1440,7 +1454,7 @@ export function createController(
           : '')
       : null
     return [
-      `<mission-state id="${plan.id}" phase="${plan.phase}" paused="${plan.paused}" maxWorkers="${maxWorkers}" runningJobs="${plan.jobs.size}" runningWorkers="${runningWorkers}" runningValidators="${runningValidators}" stoppingUnconfirmed="${stoppingUnconfirmed}" roundsUsed="${roundsUsed}" attemptsRun="${attemptsRun}" maxValidationRounds="${maxRounds}">`,
+      `<mission-state id="${plan.id}" phase="${plan.phase}" paused="${plan.paused}" maxWorkers="${maxWorkers}" runningJobs="${plan.jobs.size}" runningWorkers="${runningWorkers}" runningValidators="${runningValidators}" stoppingUnconfirmed="${stoppingUnconfirmed}" roundsUsed="${roundsUsed}" attemptsRun="${attemptsRun}" maxValidationRounds="${maxRounds}" validationBudgetScope="${budgetScope}" budgetUsed="${Math.max(budgetView.attempts, budgetView.rounds)}" budgetMax="${budgetView.max}" budgetExhausted="${budgetView.exhausted}">`,
       `Mục tiêu: ${objectiveLine}`,
       `Đang chạy (${runningWorkers} worker / trần ${maxWorkers}, ${runningValidators} validator${stoppingUnconfirmed ? `, ${stoppingUnconfirmed} stopping-unconfirmed` : ''}): ${running.length ? running.join(', ') : 'không có'}`,
       taskLines.length ? `Tasks (${plan.tasks.length}):\n${taskLines.join('\n')}` : 'Tasks: chưa lập kế hoạch (hãy gọi mission_propose_plan)',
@@ -2336,6 +2350,10 @@ export function createController(
     store,
     defaultMaxValidationRounds,
     defaultValidationBudgetScope,
+    controllerDefaults: Object.freeze({
+      maxValidationRounds: defaultMaxValidationRounds,
+      validationBudgetScope: defaultValidationBudgetScope,
+    }),
     plans,
     sessionGenerations,
     planningInFlight,
@@ -2421,6 +2439,10 @@ export function createController(
     onAgentDisposed,
     getPlan,
     getMissionView: agent => (agent?.session?.id ? (latestViews.get(agent.session.id) ?? null) : null),
+    controllerDefaults: Object.freeze({
+      maxValidationRounds: defaultMaxValidationRounds,
+      validationBudgetScope: defaultValidationBudgetScope,
+    }),
     stateDir: store.stateDir,
     flushStore: sessionId => store.flush(sessionId),
     forget,
