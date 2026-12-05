@@ -498,7 +498,17 @@ export function createValidatorRunner(svc) {
     dispatch,
     defaultMaxValidationRounds,
     isClosed,
+    onBudgetExhausted,
   } = svc
+
+  const notifyBudgetExhausted = (targetPlan, reason, targetAgent) => {
+    if (typeof onBudgetExhausted !== 'function') return
+    try {
+      onBudgetExhausted(targetPlan, reason, targetAgent)
+    } catch (error) {
+      ctx?.logger?.warn?.(`Mission: lỗi callback onBudgetExhausted: ${error?.message || String(error)}`)
+    }
+  }
 
   async function runValidator(agent, {
     candidateReport,
@@ -557,10 +567,11 @@ export function createValidatorRunner(svc) {
       maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
       const attemptsRun = plan.attemptsRun ?? roundsUsed
       if (attemptsRun >= maxRounds || roundsUsed >= maxRounds) {
-        throw new Error(
+        const reason =
           `Đã dùng hết ngân sách kiểm định ${Math.max(attemptsRun, roundsUsed)}/${maxRounds} lượt (roundsUsed=${roundsUsed}, attemptsRun=${attemptsRun}). `
-          + 'Mọi verdict ERROR/timeout đều tính vào trần này. Hãy gọi mission_complete ngay để hiển thị thẻ quyết định cho người dùng chọn "Chấp nhận & Đóng Mission (kèm cảnh báo)" hoặc "Chạy thêm 1 vòng kiểm định".',
-        )
+          + 'Mọi verdict ERROR/timeout đều tính vào trần này. Hãy gọi mission_complete ngay để hiển thị thẻ quyết định cho người dùng chọn "Chấp nhận & Đóng Mission (kèm cảnh báo)" hoặc "Chạy thêm 1 vòng kiểm định".'
+        notifyBudgetExhausted(plan, reason, agent)
+        throw new Error(reason)
       }
 
       const milestones = sortedMilestones(plan)
@@ -789,10 +800,11 @@ export function createValidatorRunner(svc) {
         const currentRounds = plan.roundsUsed ?? plan.validationAttempts ?? 0
         const currentAttempts = plan.attemptsRun ?? currentRounds
         if (currentAttempts >= maxRounds || currentRounds >= maxRounds) {
-          throw new Error(
-            `Đã dùng hết ngân sách kiểm định ${Math.max(currentAttempts, currentRounds)}/${maxRounds} lượt; không thể khởi chạy thêm Validator. `
-            + 'Hãy gọi mission_complete để mở thẻ quyết định của người dùng.',
-          )
+          const reason =
+            `Đã dùng hết ngân sách kiểm định ${Math.max(currentAttempts, currentRounds)}/${maxRounds} lượt (roundsUsed=${currentRounds}, attemptsRun=${currentAttempts}); không thể khởi chạy thêm Validator. `
+            + 'Hãy gọi mission_complete để mở thẻ quyết định của người dùng.'
+          notifyBudgetExhausted(plan, reason, agent)
+          throw new Error(reason)
         }
         plan.attemptsRun = currentAttempts + 1
         attemptAtStart = plan.attemptsRun
@@ -1051,6 +1063,15 @@ export function createValidatorRunner(svc) {
             milestoneId: targetMilestoneId,
             validatorKinds: Object.keys(roundState.results),
           }, { immediate: true })
+          const postAttempts = plan.attemptsRun ?? plan.roundsUsed ?? 0
+          const postRounds = plan.roundsUsed ?? 0
+          if (!allPassed && (postAttempts >= maxRounds || postRounds >= maxRounds)) {
+            const exhaustedReason =
+              `Đã dùng hết ngân sách kiểm định ${Math.max(postAttempts, postRounds)}/${maxRounds} lượt `
+              + `(verdict=${combined.verdict}, roundsUsed=${postRounds}, attemptsRun=${postAttempts}); `
+              + 'cần gọi mission_complete để mở thẻ quyết định của người dùng.'
+            notifyBudgetExhausted(plan, exhaustedReason, agent)
+          }
         } catch (error) {
           ctx.logger?.warn?.(`Mission: lỗi tổng hợp kết quả Validator: ${error?.message || String(error)}`)
           plan.validatingStarting = false
@@ -1093,11 +1114,12 @@ export function createValidatorRunner(svc) {
             return
           } catch (error) {
             ctx.logger?.warn?.(`Mission: không khởi chạy được ${nextKind} validator: ${error?.message || String(error)}`)
+            const errMsg = error?.message ? String(error.message) : String(error)
             roundState.results[nextKind] = {
               verdict: 'ERROR',
-              summaryText: error?.message ? String(error.message) : String(error),
+              summaryText: errMsg,
               assertionResults: [],
-              blockers: [],
+              blockers: [errMsg || `Validator ${nextKind} lỗi khi khởi chạy.`],
               notes: [],
               stopReason: 'error',
               name: nextKind,
@@ -1262,29 +1284,43 @@ export function createValidatorRunner(svc) {
                 }
               }
               // Fail-closed assertion evidence evaluator.
-              const verifier = kind === 'user_testing' ? 'user_testing' : 'scrutiny'
-              const evaluation = validateAssertionResults({
-                plan,
-                milestoneId: assertionScopeMilestoneId,
-                verifier,
-                results: outcome.assertionResults ?? [],
-              })
-              if (!evaluation.ok) {
-                const detail = evaluation.errors.slice(0, 20).join('; ')
+              // Skip when outcome.verdict === 'ERROR' so blockers reflect the real
+              // error instead of fake missing assertion errors.
+              if (outcome.verdict !== 'ERROR') {
+                const verifier = kind === 'user_testing' ? 'user_testing' : 'scrutiny'
+                const evaluation = validateAssertionResults({
+                  plan,
+                  milestoneId: assertionScopeMilestoneId,
+                  verifier,
+                  results: outcome.assertionResults ?? [],
+                })
+                if (!evaluation.ok) {
+                  const detail = evaluation.errors.slice(0, 20).join('; ')
+                  outcome = {
+                    ...outcome,
+                    verdict: isPassingValidatorVerdict(outcome.verdict) ? 'RETRY' : outcome.verdict,
+                    blockers: [...(outcome.blockers ?? []), ...evaluation.errors].slice(0, 40),
+                    summaryText: `${outcome.summaryText ?? ''}\n\n[ASSERTION EVIDENCE FAIL-CLOSED] ${detail}`.trim(),
+                  }
+                }
+                outcome.assertionResults = evaluation.results
+              } else if (!Array.isArray(outcome.blockers) || outcome.blockers.length === 0) {
+                const errDetail = clipText(String(outcome.summaryText ?? '').trim(), 240)
+                const errBlocker = errDetail
+                  ? `Validator ${kind} lỗi (stopReason=${outcome.stopReason ?? 'error'}): ${errDetail}`
+                  : `Validator ${kind} lỗi (stopReason=${outcome.stopReason ?? 'error'}).`
                 outcome = {
                   ...outcome,
-                  verdict: isPassingValidatorVerdict(outcome.verdict) ? 'RETRY' : outcome.verdict,
-                  blockers: [...(outcome.blockers ?? []), ...evaluation.errors].slice(0, 40),
-                  summaryText: `${outcome.summaryText ?? ''}\n\n[ASSERTION EVIDENCE FAIL-CLOSED] ${detail}`.trim(),
+                  blockers: [errBlocker],
                 }
               }
-              outcome.assertionResults = evaluation.results
             } catch (error) {
+              const errMsg = error?.message ? String(error.message) : String(error)
               outcome = {
                 verdict: 'ERROR',
-                summaryText: error?.message ? String(error.message) : String(error),
+                summaryText: errMsg,
                 assertionResults: [],
-                blockers: [],
+                blockers: [errMsg || `Validator ${kind} lỗi (stopReason=error).`],
                 notes: [],
                 stopReason: 'error',
                 name: job.name,
@@ -1299,7 +1335,7 @@ export function createValidatorRunner(svc) {
               verdict: 'ERROR',
               summaryText: msg,
               assertionResults: [],
-              blockers: [],
+              blockers: [msg || `Validator ${kind} lỗi (stopReason=error).`],
               notes: [],
               stopReason: 'error',
               name: job.name,
@@ -1323,10 +1359,12 @@ export function createValidatorRunner(svc) {
         cwd: validatorCwd,
         ...(snapshotPath ? { snapshot_path: snapshotPath } : {}),
         validation_round: nextRound,
+        validation_attempt: attemptAtStart,
+        rounds_used: roundsUsed,
         max_validation_rounds: maxRounds,
         ...(targetMilestoneId ? { milestone_id: targetMilestoneId } : {}),
         validator_kinds: kindPlan.kinds,
-        message: `Đã khởi chạy ${kindPlan.kinds.map(kind => kind === 'user_testing' ? 'User Testing' : 'Scrutiny').join(' + ')} Validator (vòng ${nextRound}/${maxRounds}) cho ${targetLabel}`
+        message: `Đã khởi chạy ${kindPlan.kinds.map(kind => kind === 'user_testing' ? 'User Testing' : 'Scrutiny').join(' + ')} Validator (lượt ${attemptAtStart}/${maxRounds}, đã có ${roundsUsed}/${maxRounds} vòng verdict) cho ${targetLabel}`
           + `${snapshotPath ? ` (bản chụp snapshot bất biến: ${snapshotPath})` : ''}`
           + ` trên ${validationTarget.source === 'integration' ? `integration worktree ${validatorCwd}` : 'workspace của Lead'}. `
           + 'Hãy kết thúc lượt hiện tại và KHÔNG chỉnh sửa tệp báo cáo trong lúc chờ; biên bản kiểm định sẽ tự động gửi về đánh thức phiên Lead khi hoàn tất.',

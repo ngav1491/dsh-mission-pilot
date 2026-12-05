@@ -510,9 +510,11 @@ export function createCommands(svc) {
     const subagents = ctx.get('subagents')
     const wtRoot = resolveWorktreeRoot(agent)
     const rescued = []
+    const rescuedJobs = []
     const keptToRecord = []
 
     for (const job of [...plan.jobs]) {
+      rescuedJobs.push(job)
       job.ctrl.abort()
       if (job.timer) {
         clearTimeout(job.timer)
@@ -548,6 +550,7 @@ export function createCommands(svc) {
         plan.phase = 'executing'
       }
       svc.untrackReadonlyChild(job.runId)
+      job.terminalSettled = true
       job.finished = true
       job.state = 'stopped'
       plan.jobs.delete(job)
@@ -563,13 +566,18 @@ export function createCommands(svc) {
       await store.recordKeptWorktrees(keptToRecord)
     }
     if (plan.validatingStarting) plan.validatingStarting = false
-    for (const job of [...plan.jobs]) {
+    const hadStoppingBlock = plan.blockedReason?.code === 'stopping-unconfirmed'
+    if (hadStoppingBlock) plan.blockedReason = null
+    for (const job of rescuedJobs) {
       if (job.role === 'validator' && typeof job.onTimeout === 'function') {
         try { job.onTimeout() } catch { /* best-effort settlement */ }
       }
     }
     plan.epoch++
     persist(agent, plan)
+    if (hadStoppingBlock && !plan.paused && !plan.blockedReason) {
+      syncGoalResume(agent, plan)
+    }
     const wtNote = keptToRecord.length ? ` Đã bảo toàn nguyên vẹn ${keptToRecord.length} worktree.` : ''
     return ok(`Đã giải cứu và giải phóng ${rescued.length} tác vụ (${rescued.join(', ')}).${wtNote}`)
   }

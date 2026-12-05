@@ -1,12 +1,14 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 process.env.DSH_INSTALL_DIR ||= '/usr/lib/node_modules/@deepseek-ai/dsh'
-const { dispatchRole, makeSubagentName } = await import('../dispatch.js')
+const { MAX_DISPATCH_PROMPT_CHARS, dispatchRole, makeSubagentName } = await import('../dispatch.js')
+const { createMissionArtifacts } = await import('../artifacts.js')
+const { createWorkerRunner } = await import('../worker-runner.js')
 
 const leadRoute = { provider: 'codex', model: 'gpt-6.1-terra', reasoningEffort: 'xhigh' }
 const workerRoute = { provider: 'dsh-opencode-go', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' }
@@ -323,4 +325,192 @@ test('forwards a caller-reserved childId to startActivation and rejects malforme
     )
     assert.equal(bad.calls.length, 0)
   } finally { rmSync(f.base, { recursive: true, force: true }) }
+})
+
+test('worker-runner persists full worker report, passes mode + reportPath in wake payload, and includes anti-polling prompt guidance', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'mission-worker-report-'))
+  try {
+    const stateDir = join(base, 'state')
+    const sessionId = 'sess-report-dispatch'
+    const artifacts = createMissionArtifacts({ stateDir, sessionId })
+    const agent = {
+      session: { id: sessionId, requestHeader: () => ({ config: leadRoute }) },
+      model: { current: () => leadRoute },
+    }
+    const wakes = []
+    const dispatched = []
+    const fullReport = `# Detailed Audit\n\n${'Finding detail line 1234567890.\n'.repeat(120)}`
+    assert.ok(fullReport.length > 2500)
+
+    let resolveWorker
+    const config = {
+      worker: workerRoute,
+      workerPool: [],
+      workerPoolMode: 'weighted',
+      maxWorkers: 2,
+      workerTimeoutMs: 60_000,
+      disposeGraceMs: 5_000,
+      autoEnableTeams: true,
+    }
+    const plan = {
+      id: 'm-report',
+      objective: 'Verify full worker report persistence and prompt guidance',
+      phase: 'executing',
+      approved: true,
+      paused: false,
+      completing: false,
+      validatingStarting: false,
+      generation: 1,
+      validationCycle: 0,
+      jobs: new Set(),
+      dispatchingTasks: new Set(),
+      protectedPaths: new Set(),
+      worktrees: {},
+      poolDegraded: {},
+      history: [],
+      milestones: [{ id: 'M1', title: 'M1', order: 0, status: 'active' }],
+      milestoneValidations: {},
+      tasks: [{
+        id: 'audit/docs',
+        subject: 'Audit documentation',
+        description: 'Inspect docs thoroughly.',
+        mode: 'readonly',
+        status: 'pending',
+        blockedBy: [],
+        writeScopes: [],
+        milestoneId: 'M1',
+        assertionIds: [],
+        attempts: 0,
+      }],
+    }
+    const ctx = {
+      get: key => (key === 'llm' ? { resolveCallConfig: async route => ({ ...route }) } : undefined),
+    }
+    const runner = createWorkerRunner({
+      ctx,
+      config,
+      now: () => 1_000,
+      rootIsLive: a => a === agent,
+      cwdOf: () => base,
+      withPlanLock: async (_id, fn) => fn(),
+      getPlan: () => plan,
+      safeConfigSnapshot: () => ({ ...config }),
+      usable: () => true,
+      persist: () => {},
+      resolveWorktreeRoot: () => join(base, 'wt'),
+      ensureTeamsEnabled: async () => {},
+      syncTeamTaskOnStart: async () => {},
+      syncTeamTaskOnFinish: async () => {},
+      requireGuardForReadonly: () => {},
+      trackReadonlyChild: () => {},
+      untrackReadonlyChild: () => {},
+      armJobDeadline: () => {},
+      finish: (_a, p, job) => {
+        if (job.finished) return false
+        job.terminalSettled = true
+        job.finished = true
+        p.jobs.delete(job)
+        return true
+      },
+      enqueueLeadWake: (_a, _p, event) => wakes.push(event),
+      prepareWorktreeLineage: async () => null,
+      artifactsFor: id => (id === sessionId ? artifacts : null),
+      syncMissionArtifacts: () => {},
+      readyTasksOf: p => p.tasks.filter(t => t.status === 'pending'),
+      dispatch: async (_ctx, _inv, spec) => {
+        dispatched.push(spec)
+        return {
+          name: spec.name,
+          childId: spec.childId,
+          dispose: async () => {},
+          result: new Promise(resolve => { resolveWorker = resolve }),
+        }
+      },
+      ensureWorktree: async () => { throw new Error('not expected') },
+      acquireLock: async () => {},
+      releaseLock: async () => {},
+      leases: new Map(),
+      isClosed: () => false,
+    })
+
+    const out = await runner.dispatchTasks(agent, {})
+    assert.equal(out.started.length, 1)
+    assert.match(out.message, /sleep|polling/i)
+    assert.equal(dispatched.length, 1)
+    assert.ok(dispatched[0].prompt.length <= MAX_DISPATCH_PROMPT_CHARS)
+    assert.match(dispatched[0].prompt, /sleep/i)
+    assert.match(dispatched[0].prompt, /cấu trúc/i)
+
+    const job = [...plan.jobs][0]
+    resolveWorker({ stopReason: 'completed', output: [{ type: 'text', text: fullReport }] })
+    await job.settled
+
+    const expectedPath = join(artifacts.reportsDir, 'worker-audit_docs-a1.md')
+    assert.equal(plan.tasks[0].lastReportPath, expectedPath)
+    assert.equal(readFileSync(expectedPath, 'utf8'), fullReport)
+    assert.equal(wakes.length, 1)
+    assert.equal(wakes[0].mode, 'readonly')
+    assert.equal(wakes[0].reportPath, expectedPath)
+    assert.ok(wakes[0].summary.length <= 2001)
+
+    // Gracefully skips report persistence when artifacts dir is unavailable.
+    plan.tasks[0].status = 'pending'
+    plan.tasks[0].lastReportPath = undefined
+    plan.artifactsDir = null
+    const wakesNoDir = []
+    let resolveNoDir
+    const runnerNoDir = createWorkerRunner({
+      ctx,
+      config,
+      now: () => 2_000,
+      rootIsLive: a => a === agent,
+      cwdOf: () => base,
+      withPlanLock: async (_id, fn) => fn(),
+      getPlan: () => plan,
+      safeConfigSnapshot: () => ({ ...config }),
+      usable: () => true,
+      persist: () => {},
+      resolveWorktreeRoot: () => join(base, 'wt'),
+      ensureTeamsEnabled: async () => {},
+      syncTeamTaskOnStart: async () => {},
+      syncTeamTaskOnFinish: async () => {},
+      requireGuardForReadonly: () => {},
+      trackReadonlyChild: () => {},
+      untrackReadonlyChild: () => {},
+      armJobDeadline: () => {},
+      finish: (_a, p, j) => {
+        if (j.finished) return false
+        j.terminalSettled = true
+        j.finished = true
+        p.jobs.delete(j)
+        return true
+      },
+      enqueueLeadWake: (_a, _p, event) => wakesNoDir.push(event),
+      prepareWorktreeLineage: async () => null,
+      artifactsFor: () => null,
+      syncMissionArtifacts: () => {},
+      readyTasksOf: p => p.tasks.filter(t => t.status === 'pending'),
+      dispatch: async (_ctx, _inv, spec) => ({
+        name: spec.name,
+        childId: spec.childId,
+        dispose: async () => {},
+        result: new Promise(resolve => { resolveNoDir = resolve }),
+      }),
+      ensureWorktree: async () => { throw new Error('not expected') },
+      acquireLock: async () => {},
+      releaseLock: async () => {},
+      leases: new Map(),
+      isClosed: () => false,
+    })
+    await runnerNoDir.dispatchTasks(agent, {})
+    const job2 = [...plan.jobs][0]
+    resolveNoDir({ stopReason: 'completed', output: [{ type: 'text', text: 'Short report' }] })
+    await job2.settled
+    assert.equal(plan.tasks[0].lastReportPath, undefined)
+    assert.equal(wakesNoDir.length, 1)
+    assert.equal(wakesNoDir[0].mode, 'readonly')
+    assert.equal('reportPath' in wakesNoDir[0], false)
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
 })

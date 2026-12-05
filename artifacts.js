@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { randomBytes } from 'node:crypto'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve, sep } from 'node:path'
 import { sanitizeFileKey } from './state.js'
 import { sortedMilestones, milestoneProgress, assertionSummary } from './contract.js'
 
@@ -51,6 +51,43 @@ function formatTime(value) {
 export function missionArtifactDir(stateDir, sessionId) {
   if (typeof stateDir !== 'string' || !stateDir.trim() || typeof sessionId !== 'string' || !sessionId) return null
   return join(stateDir, 'sessions', sanitizeFileKey(sessionId), MISSION_DIR_NAME)
+}
+
+/** Sanitize a task identifier for safe use inside `reports/worker-<id>-a<attempt>.md`. */
+export function sanitizeReportTaskId(taskId) {
+  const cleaned = String(taskId ?? 'task')
+    .replace(/[^a-zA-Z0-9_-]/gu, '_')
+    .replace(/^_+|_+$/gu, '')
+    .slice(0, 48)
+  return cleaned || 'task'
+}
+
+/**
+ * Persist a worker's full markdown report to
+ * `<artifactsDir>/reports/worker-<sanitized-taskId>-a<attempt>.md`.
+ * Best-effort: returns the written path, or `null` when `artifactsDir` is
+ * unavailable, `content` is empty, or writing fails.
+ */
+export function writeWorkerReport(artifactsDir, { taskId, attempt = 1, content, logger = null } = {}) {
+  if (typeof artifactsDir !== 'string' || !artifactsDir.trim()) return null
+  if (typeof content !== 'string' || !content.trim()) return null
+  try {
+    const baseDir = resolve(artifactsDir)
+    const baseReportsDir = resolve(baseDir, ARTIFACT_FILES.reports)
+    const safeTask = sanitizeReportTaskId(taskId)
+    const safeAttempt = Number.isSafeInteger(attempt) && attempt >= 1 ? attempt : 1
+    const target = resolve(baseReportsDir, `worker-${safeTask}-a${safeAttempt}.md`)
+    if (!target.startsWith(baseReportsDir + sep)) return null
+    mkdirSync(baseDir, { recursive: true, mode: DIR_MODE })
+    mkdirSync(baseReportsDir, { recursive: true, mode: DIR_MODE })
+    atomicWriteSync(target, content)
+    return target
+  } catch (error) {
+    try {
+      logger?.warn?.(`Mission artifacts: không ghi được worker report (${taskId}): ${error?.message || String(error)}`)
+    } catch { /* ignore logger */ }
+    return null
+  }
 }
 
 function atomicWriteSync(filePath, content) {
@@ -180,6 +217,7 @@ export function renderTasksJson(plan) {
       conflictFiles: Array.isArray(task.conflictFiles) ? task.conflictFiles : [],
       changedFiles: Array.isArray(task.changedFiles) ? task.changedFiles : [],
       lastSummary: task.lastSummary ?? null,
+      lastReportPath: task.lastReportPath ?? null,
     })),
     integration: plan?.integration
       ? {
@@ -351,6 +389,10 @@ export function createMissionArtifacts({ stateDir, sessionId, now = Date.now, lo
       } catch {
         return null
       }
+    },
+    /** Persist full worker output to `reports/worker-<sanitized-taskId>-a<attempt>.md`. */
+    writeWorkerReport({ taskId, attempt = 1, content } = {}) {
+      return writeWorkerReport(dir, { taskId, attempt, content, logger })
     },
     /** Mirror an immutable report snapshot into the mission reports/ directory. */
     mirrorReport({ kind = 'candidate', runId = null, sourcePath = null, content = null } = {}) {

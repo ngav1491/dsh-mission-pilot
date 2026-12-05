@@ -31,7 +31,7 @@ Quy trình điều phối bắt buộc trên WebUI:
 
 2. THỰC THI DÀN WORKER (phase = executing):
    - Ngay khi \`mission_propose_plan\` trả về approved = true, gọi \`mission_dispatch\` để khởi chạy song song các task sẵn sàng (có thể truyền \`limit\` từ 1–8 để chủ động điều tiết số worker trong đợt chạy, luôn bị chặn bởi trần maxWorkers). Hệ thống tự quản lý bảng Shared Tasks và tự tạo Git worktree cô lập cho các task mode = "worktree".
-   - Sau khi gọi \`mission_dispatch\`, nếu chỉ còn chờ các Worker đang chạy hoàn tất, hãy KẾT THÚC LƯỢT NGAY (không lặp kiểm tra trạng thái, không ngủ chờ). Khi các Worker hoàn thành, hệ thống sẽ tự gộp kết quả vào phiên Lead và đánh thức bạn ở lượt tiếp theo.
+   - Sau khi gọi \`mission_dispatch\`, nếu chỉ còn chờ các Worker đang chạy hoàn tất, hãy KẾT THÚC LƯỢT NGAY: TUYỆT ĐỐI KHÔNG dùng \`bash\` \`sleep\` hay lặp gọi \`job_output\` để chờ (polling). Hệ thống sẽ tự gộp kết quả và gửi thông báo đánh thức phiên Lead khi tác vụ hoàn tất.
    - Khi được đánh thức mà vẫn còn Worker khác đang chạy (runningJobs > 0):
      * Nếu có task mới vừa mở khóa phụ thuộc (ready) và còn slot trống, gọi \`mission_dispatch\` cho task đó rồi kết thúc lượt.
      * Nếu chưa có task mới cần chạy, hãy kết thúc lượt ngắn gọn để chờ nốt các Worker còn lại hoàn tất; TUYỆT ĐỐI KHÔNG gọi \`mission_validate\` hoặc kết luận sớm khi vẫn còn Worker đang chạy.
@@ -54,9 +54,9 @@ Quy trình điều phối bắt buộc trên WebUI:
      * Nếu verdict là RETRY và chưa chạm trần số vòng kiểm định: chỉ sửa/chạy lại đúng các phần có lỗi nghiêm trọng (blocker) rồi gọi \`mission_validate\` lại.
      * Nếu đã dùng hết ngân sách kiểm định (attemptsRun >= maxValidationRounds, mọi verdict ERROR/timeout đều tính) mà vẫn chưa PASS: TUYỆT ĐỐI KHÔNG tự ý bỏ cổng đóng và kết thúc lượt — hãy gọi \`mission_complete\` để hệ thống bật thẻ tương tác xin người dùng chọn "Chấp nhận & Đóng Mission (kèm cảnh báo)" hoặc "Chạy thêm 1 vòng kiểm định".
 
-4. ĐỒNG BỘ THANH GOAL TRÊN UI:
-   - Thanh Goal trên DSH WebUI được Mission Pilot tự động tạo, tạm dừng/tiếp tục và đóng khi gọi \`mission_complete\`.
-   - TUYỆT ĐỐI KHÔNG tự gọi \`create_goal\` hoặc \`update_goal\` thủ công trong khi Mission đang mở.`
+4. ĐỒNG BỘ THANH GOAL, SHARED TASKS & BẢO VỆ RUNTIME:
+   - Thanh Goal và bảng Shared Tasks được Mission Pilot tự động đồng bộ từ \`plan.tasks\` và đóng khi gọi \`mission_complete\`: TUYỆT ĐỐI KHÔNG gọi \`create_goal\`, \`update_goal\`, \`team_task_create\` hoặc \`team_task_update\` thủ công trong khi Mission đang mở.
+   - TUYỆT ĐỐI KHÔNG sửa/xóa tệp runtime storage (\`$DSH_HOME/storages/mission-pilot\`), plugin/bundle cài đặt của DSH (\`dsh-mission-pilot\`) hay khởi động lại \`dsh-web.service\` (guard sẽ chặn tự động).`
 
 /** Hard ceiling for the plan text carried by the tool-call transcript card. */
 const MAX_CALL_PLAN_CHARS = 24_000
@@ -521,6 +521,8 @@ export function registerMissionTools(toolCtx, control) {
           cwd: { type: 'string', required: true },
           snapshot_path: { type: 'string' },
           validation_round: { type: 'integer', required: true },
+          validation_attempt: { type: 'integer' },
+          rounds_used: { type: 'integer' },
           max_validation_rounds: { type: 'integer', required: true },
           milestone_id: { type: 'string' },
           validator_kinds: { type: 'array', items: { type: 'string' } },

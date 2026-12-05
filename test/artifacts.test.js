@@ -10,6 +10,8 @@ import {
   createMissionArtifacts,
   missionArtifactDir,
   renderKnowledgeMarkdown,
+  sanitizeReportTaskId,
+  writeWorkerReport,
 } from '../artifacts.js'
 import { checkReadonlyTool, checkUserTestingTool } from '../guard.js'
 
@@ -158,5 +160,50 @@ test('readonly guard can read the mission artifact directory but remains contain
   } finally {
     rmSync(stateDir, { recursive: true, force: true })
     rmSync(other, { recursive: true, force: true })
+  }
+})
+
+test('writeWorkerReport persists full untruncated worker output safely with 0600 permissions and skips empty/unavailable targets', () => {
+  const stateDir = tempState()
+  try {
+    const artifacts = createMissionArtifacts({ stateDir, sessionId: 's-report' })
+    const longBody = `# Worker Report\n\n${'Evidence line\n'.repeat(300)}`
+    assert.ok(longBody.length > 2000)
+
+    const writtenPath = artifacts.writeWorkerReport({
+      taskId: '../arch/map:v1',
+      attempt: 2,
+      content: longBody,
+    })
+    assert.ok(writtenPath)
+    assert.equal(sanitizeReportTaskId('../arch/map:v1'), 'arch_map_v1')
+    assert.equal(writtenPath, join(artifacts.reportsDir, 'worker-arch_map_v1-a2.md'))
+    assert.equal(readFileSync(writtenPath, 'utf8'), longBody)
+    assert.equal(statSync(writtenPath).mode & 0o777, 0o600)
+    assert.equal(statSync(artifacts.reportsDir).mode & 0o777, 0o700)
+
+    // Empty/whitespace content or unavailable artifactsDir gracefully no-op.
+    assert.equal(artifacts.writeWorkerReport({ taskId: 't1', attempt: 1, content: '' }), null)
+    assert.equal(artifacts.writeWorkerReport({ taskId: 't1', attempt: 1, content: '   \n\t ' }), null)
+    assert.equal(writeWorkerReport(null, { taskId: 't1', attempt: 1, content: 'hello' }), null)
+    assert.equal(writeWorkerReport('', { taskId: 't1', attempt: 1, content: 'hello' }), null)
+
+    // Standalone helper also writes cleanly when given artifactsDir directly.
+    const directPath = writeWorkerReport(artifacts.dir, {
+      taskId: 'build-verify',
+      attempt: 1,
+      content: 'All checks passed.',
+    })
+    assert.equal(directPath, join(artifacts.reportsDir, 'worker-build-verify-a1.md'))
+    assert.equal(readFileSync(directPath, 'utf8'), 'All checks passed.')
+
+    // syncPlan records task.lastReportPath in tasks.json.
+    const plan = samplePlan()
+    plan.tasks[0].lastReportPath = directPath
+    artifacts.syncPlan(plan)
+    const tasks = JSON.parse(readFileSync(join(artifacts.dir, ARTIFACT_FILES.tasks), 'utf8'))
+    assert.equal(tasks.tasks.find(t => t.id === 't1').lastReportPath, directPath)
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true })
   }
 })

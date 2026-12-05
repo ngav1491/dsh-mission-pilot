@@ -341,6 +341,46 @@ export function currentSessionRoute(agent) {
   throw new Error('Không xác định được model hiện tại của phiên Lead.')
 }
 
+const SESSION_MODEL_POLICY_KEY = 'subagentModelSelectionPolicy'
+
+/**
+ * Safely read the active session's `subagent/model-selection-policy` allowlist.
+ * Returns a normalized non-empty array of `{ provider, model }` routes when a
+ * session policy is configured, or `null` when absent/unavailable (no-op).
+ */
+export function readSessionModelPolicy(ctx, agent) {
+  let raw
+  try {
+    const projections = ctx?.get?.('sessionProjections')
+    if (agent?.session && typeof projections?.stateOf === 'function') {
+      raw = projections.stateOf(agent.session, SESSION_MODEL_POLICY_KEY)
+    }
+  } catch {
+    raw = undefined
+  }
+  if (raw === undefined || raw === null) {
+    raw = agent?.session?.subagentModelSelectionPolicy
+  }
+  const list = Array.isArray(raw)
+    ? raw
+    : (Array.isArray(raw?.allowedModels)
+      ? raw.allowedModels
+      : (Array.isArray(raw?.routes) ? raw.routes : null))
+  if (!list || list.length === 0) return null
+  const normalized = []
+  const seen = new Set()
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    if (typeof entry.provider !== 'string' || typeof entry.model !== 'string') continue
+    if (!EXACT_ID.test(entry.provider) || !EXACT_ID.test(entry.model)) continue
+    const key = JSON.stringify([entry.provider, entry.model])
+    if (seen.has(key)) continue
+    seen.add(key)
+    normalized.push({ provider: entry.provider, model: entry.model })
+  }
+  return normalized.length > 0 ? normalized : null
+}
+
 /** Optional helper kept for checking generic subagent-tool policy lists when needed. */
 export function assertChildRouteAllowed(policy, parent, route) {
   readRoute(route, 'child route')
@@ -413,6 +453,21 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     stateTtlDays,
   } = normalizeConfig(config)
   const sessionRoute = currentSessionRoute(agent)
+  const sessionPolicy = readSessionModelPolicy(ctx, agent)
+  const checkPolicy = route => {
+    if (!sessionPolicy) return null
+    try {
+      assertChildRouteAllowed(sessionPolicy, sessionRoute, route)
+      return null
+    } catch (error) {
+      const denied = new Error(
+        `Model ${route.provider}/${route.model} bị chặn bởi subagent/model-selection-policy của phiên: ${error?.message || String(error)}`,
+        { cause: error },
+      )
+      denied.code = 'MODEL_SELECTION_POLICY_DENIED'
+      return denied
+    }
+  }
   const targetLead = configuredLead ?? sessionRoute
   // Name the failing role in every preflight error: a stale route in Settings
   // otherwise surfaces as a bare adapter message and blocks the plan card with
@@ -440,6 +495,7 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
   let worker
   let workerPool
   let workerPoolWarnings = []
+  const policyWarnings = []
 
   if (!poolConfigured) {
     // Backward compatibility: one Worker route exactly as before (`worker || lead`).
@@ -461,14 +517,18 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
       )
     }
 
-    // Preflight every enabled tier independently: one stale/offline tier must
-    // never suppress the plan card or crash the whole mission.
+    // Preflight every enabled tier independently against both session model-selection
+    // policy (when present) and live adapter resolution: one disallowed or offline
+    // tier must never suppress the plan card or crash the whole mission.
     const settled = await Promise.allSettled(enabled.map(async ({ tier, priority }) => {
+      signal?.throwIfAborted()
       const route = {
         provider: tier.provider,
         model: tier.model,
         ...(tier.reasoningEffort === undefined ? {} : { reasoningEffort: tier.reasoningEffort }),
       }
+      const policyError = checkPolicy(route)
+      if (policyError) throw policyError
       const resolved = await resolveRoute(ctx, route, signal)
       return {
         ...resolved,
@@ -487,13 +547,22 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
         return
       }
       const detail = result.reason?.message || String(result.reason)
+      const routeLabel = routeKey(tier) || formatRoute(tier)
       workerPoolWarnings.push({
         priority,
-        route: routeKey(tier) || formatRoute(tier),
+        route: routeLabel,
         error: detail,
       })
+      if (result.reason?.code === 'MODEL_SELECTION_POLICY_DENIED') {
+        policyWarnings.push({
+          role: `workerPool#${priority}`,
+          priority,
+          route: routeLabel,
+          error: detail,
+        })
+      }
       ctx?.logger?.warn?.(
-        `Mission: Worker Pool #${priority} (${routeKey(tier) || formatRoute(tier)}) bị bỏ qua vì preflight lỗi: ${detail}`,
+        `Mission: Worker Pool #${priority} (${routeLabel}) bị bỏ qua vì preflight lỗi: ${detail}`,
       )
     })
 
@@ -514,6 +583,28 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
       provider: first.provider,
       model: first.model,
       ...(first.reasoningEffort === undefined ? {} : { reasoningEffort: first.reasoningEffort }),
+    }
+  }
+
+  if (sessionPolicy) {
+    const roleChecks = [
+      ...(!poolConfigured ? [{ role: 'worker', route: worker }] : []),
+      { role: 'validator', route: validator },
+      ...(configuredScrutiny ? [{ role: 'scrutinyValidator', route: scrutinyValidator }] : []),
+      ...(configuredUserTesting ? [{ role: 'userTestingValidator', route: userTestingValidator }] : []),
+    ]
+    for (const entry of roleChecks) {
+      const policyError = checkPolicy(entry.route)
+      if (!policyError) continue
+      const routeLabel = routeKey(entry.route) || formatRoute(entry.route)
+      policyWarnings.push({
+        role: entry.role,
+        route: routeLabel,
+        error: policyError.message,
+      })
+      ctx?.logger?.warn?.(
+        `Mission: vai trò ${entry.role} (${routeLabel}) không nằm trong subagent/model-selection-policy của phiên: ${policyError.message}`,
+      )
     }
   }
 
@@ -549,6 +640,7 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     workerPoolConfigured: poolConfigured,
     workerPoolMode,
     workerPoolWarnings,
+    policyWarnings,
     maxWorkers,
     workerTimeoutMs,
     validatorTimeoutMs,

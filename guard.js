@@ -5,7 +5,8 @@
 // policies pure and synchronous so they are easy to test and safe to evaluate
 // on every tool invocation.
 import { lstatSync, realpathSync, statSync } from 'node:fs'
-import { extname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { homedir } from 'node:os'
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 /** Tools a read-only Worker or read-only Validator may call (fail-closed). */
 export const READONLY_ALLOWED_TOOLS = Object.freeze(new Set([
@@ -18,6 +19,8 @@ export const READONLY_ALLOWED_TOOLS = Object.freeze(new Set([
   'web_search',
   'web_fetch',
   'skill',
+  // Structured output reporting (required by DSH outputSchema on Validators).
+  'structured_output',
   // Presentation + ordinary read-only inspection.
   'present',
   'list_agents',
@@ -243,7 +246,7 @@ export const USER_TESTING_DENIED_COMMAND_RE = new RegExp([
 
 function shellCommandOf(args) {
   if (!args || typeof args !== 'object') return null
-  for (const key of ['command', 'cmd', 'script', 'commandLine', 'input']) {
+  for (const key of ['command', 'cmd', 'script', 'commandLine', 'CommandLine', 'input']) {
     const value = args[key]
     if (typeof value === 'string' && value.trim()) return value
     if (Array.isArray(value) && value.every(item => typeof item === 'string')) return value.join(' ')
@@ -271,6 +274,9 @@ export function checkUserTestingTool(toolName, args, { allowedRoots = [], integr
       'MissionUserTestingGuardError',
       'MISSION_USER_TESTING_DENIED',
     )
+  }
+  if (toolName === 'structured_output') {
+    return undefined
   }
   if (READONLY_ALLOWED_TOOLS.has(toolName)) {
     const pathReason = checkReadonlyPathArgs(toolName, args, allowedRoots)
@@ -336,6 +342,397 @@ export function checkGoalTool(toolName, { isMissionLead = false, plan = null } =
     'MissionGoalGuardError',
     'MISSION_GOAL_MANAGED',
   )
+}
+
+// ---------------------------------------------------------------------------
+// Mission Lead runtime protection & Shared Tasks guard (P1.6)
+// ---------------------------------------------------------------------------
+
+/** Shared Tasks tools Mission owns via one-way projection from `plan.tasks`. */
+export const MISSION_TEAM_TASK_TOOLS = Object.freeze(new Set([
+  'team_task_create',
+  'team_task_update',
+]))
+
+/** File-mutating tools checked against Mission runtime/plugin directories on Lead. */
+export const LEAD_FILE_MUTATING_TOOLS = Object.freeze(new Set([
+  'write',
+  'write_file',
+  'create_file',
+  'edit',
+  'edit_file',
+  'multi_edit',
+  'str_replace_editor',
+  'apply_patch',
+  'patch_file',
+  'delete',
+  'delete_file',
+  'remove_file',
+  'move_file',
+  'rename_file',
+  'mkdir',
+  'notebook_edit',
+]))
+
+/** Shell tools checked against Mission runtime/plugin directories and dsh-web.service on Lead. */
+export const LEAD_SHELL_TOOLS = Object.freeze(new Set([
+  'bash',
+  'bash_persistent',
+  'pwsh',
+  'pwsh_persistent',
+  'execute',
+  'shell',
+  'run_command',
+  'terminal',
+  'terminal_open',
+  'terminal_send',
+]))
+
+const LEAD_MUTATING_PATH_KEYS = [
+  'file_path', 'path', 'filepath', 'file', 'filename',
+  'target_path', 'target', 'target_file', 'TargetFile', 'Path',
+  'source', 'source_path', 'src', 'destination', 'destination_path', 'dest', 'dst',
+  'from', 'to', 'old_path', 'new_path', 'old_file', 'new_file',
+  'notebook_path',
+]
+
+const DSH_WEB_SERVICE_RE = /(?:\bdsh-web\.service\b|\bsystemctl\b[^\n]*\bdsh-web\b|\bservice\s+dsh-web\b)/iu
+
+function tryRealpath(target) {
+  try {
+    return realpathSync(target)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Resolve symlinks on the nearest existing ancestor so symlink escapes to a
+ * not-yet-created file inside a protected directory are still detected.
+ */
+function resolveRealpathWithMissingTail(target) {
+  let cursor = resolve(target)
+  const tail = []
+  for (let i = 0; i < 64; i++) {
+    const real = tryRealpath(cursor)
+    if (real) return tail.length > 0 ? resolve(real, ...tail.reverse()) : real
+    const parent = dirname(cursor)
+    if (parent === cursor) return null
+    tail.push(relative(parent, cursor))
+    cursor = parent
+  }
+  return null
+}
+
+function expandPathVars(raw, dshHome) {
+  let value = String(raw ?? '').trim()
+  if (!value) return ''
+  const home = homedir()
+  value = value.replace(/\$\{DSH_HOME\}|\$DSH_HOME\b|%DSH_HOME%/g, dshHome)
+  value = value.replace(/\$\{HOME\}|\$HOME\b/g, home)
+  if (value === '~') return home
+  if (value.startsWith('~/') || value.startsWith('~\\')) {
+    return join(home, value.slice(2))
+  }
+  return value
+}
+
+function uniqueResolvedRoots(paths) {
+  const seen = new Set()
+  for (const item of paths) {
+    if (typeof item !== 'string' || !item.trim()) continue
+    const resolved = resolve(item.trim())
+    seen.add(resolved)
+    const real = tryRealpath(resolved)
+    if (real) seen.add(real)
+  }
+  return [...seen]
+}
+
+function matchProtectedZone(candidate, { dshHomes, storageDirs }) {
+  for (const sDir of storageDirs) {
+    if (isPathInside(candidate, sDir)) return 'Mission Pilot runtime storage'
+  }
+  for (const home of dshHomes) {
+    if (isPathInside(candidate, join(home, 'storages', 'mission-pilot'))) {
+      return 'Mission Pilot runtime storage'
+    }
+    const bundlesDir = join(home, 'bundles')
+    if (isPathInside(candidate, bundlesDir)) {
+      const rel = relative(bundlesDir, candidate)
+      if (rel) {
+        const first = rel.split(sep)[0]
+        if (first && first.startsWith('dsh-mission-pilot')) {
+          return 'DSH Mission Pilot bundle'
+        }
+      }
+    }
+    const profilesDir = join(home, 'profiles')
+    if (isPathInside(candidate, profilesDir)) {
+      const rel = relative(profilesDir, candidate)
+      if (rel) {
+        const parts = rel.split(sep)
+        if (parts.length >= 4 && parts[0] && parts[1] === 'node_modules' && parts[2] === '@local'
+          && parts[3].startsWith('dsh-mission-pilot')) {
+          return 'DSH Mission Pilot installed plugin'
+        }
+        if (parts.length >= 3 && parts[0] && parts[1] === 'node_modules'
+          && parts[2].startsWith('dsh-mission-pilot')) {
+          return 'DSH Mission Pilot installed plugin'
+        }
+      }
+    }
+  }
+  return null
+}
+
+function checkProtectedCandidate(rawPath, { dshHome, dshHomes, storageDirs, baseDirs }) {
+  const expanded = expandPathVars(rawPath, dshHome)
+  if (!expanded || expanded.includes('\0')) return null
+  const candidates = isAbsolute(expanded)
+    ? [resolve(expanded)]
+    : baseDirs.map(base => resolve(base, expanded))
+  for (const candidate of candidates) {
+    const lexicalHit = matchProtectedZone(candidate, { dshHomes, storageDirs })
+    if (lexicalHit) return { zone: lexicalHit, target: candidate }
+    const real = resolveRealpathWithMissingTail(candidate)
+    if (real && real !== candidate) {
+      const realHit = matchProtectedZone(real, { dshHomes, storageDirs })
+      if (realHit) return { zone: realHit, target: real }
+    }
+  }
+  return null
+}
+
+function collectMutatingPaths(toolName, input) {
+  const paths = []
+  if (!input || typeof input !== 'object') return paths
+  const readObj = obj => {
+    if (!obj || typeof obj !== 'object') return
+    for (const key of LEAD_MUTATING_PATH_KEYS) {
+      if (typeof obj[key] === 'string' && obj[key].trim()) {
+        paths.push(obj[key].trim())
+      }
+    }
+  }
+  readObj(input)
+  for (const listKey of ['edits', 'files', 'paths', 'targets', 'operations', 'changes']) {
+    const list = input[listKey]
+    if (!Array.isArray(list)) continue
+    for (const item of list) {
+      if (typeof item === 'string' && item.trim()) paths.push(item.trim())
+      else if (item && typeof item === 'object') readObj(item)
+    }
+  }
+  if (toolName === 'apply_patch' || toolName === 'patch_file') {
+    for (const key of ['patch', 'diff', 'input', 'patchText', 'content']) {
+      const text = input[key]
+      if (typeof text !== 'string') continue
+      for (const line of text.split(/\r?\n/)) {
+        const starMatch = /^\*\*\*\s+(?:(?:Update|Add|Delete)\s+File|Move\s+to):\s*(.+)$/i.exec(line.trim())
+        if (starMatch && starMatch[1]?.trim()) {
+          paths.push(starMatch[1].trim())
+          continue
+        }
+        const diffMatch = /^(?:\+\+\+|---)\s+(?:[ab]\/)?([^\t\r\n]+)/.exec(line.trim())
+        if (diffMatch && diffMatch[1] && diffMatch[1] !== '/dev/null') {
+          paths.push(diffMatch[1].trim())
+        }
+      }
+    }
+  }
+  return paths
+}
+
+function extractShellPathTokens(command) {
+  const tokens = new Set()
+  const add = raw => {
+    const trimmed = String(raw ?? '').trim()
+    if (!trimmed) return
+    tokens.add(trimmed)
+    const stripped = trimmed.replace(/[.,;:!?]+$/u, '')
+    if (stripped && stripped !== trimmed) tokens.add(stripped)
+  }
+  // Preserve quoted paths (including spaces inside nested single/double quotes).
+  for (const match of command.matchAll(/"((?:[^"\\]|\\.)*)"/g)) {
+    add((match[1] ?? '').replace(/\\(["\\ ])/g, '$1'))
+  }
+  for (const match of command.matchAll(/'((?:[^'\\]|\\.)*)'/g)) {
+    add((match[1] ?? '').replace(/\\(['\\ ])/g, '$1'))
+  }
+  // Split unquoted / code-embedded tokens on shell and JS/Python delimiters.
+  for (const part of command.split(/[\s"'`<>|;&(),={}\[\]]+/)) {
+    if (!part) continue
+    add(part)
+    if (part.includes(':')) {
+      for (const sub of part.split(':')) add(sub)
+    }
+  }
+  return [...tokens]
+}
+
+function extractShellCdDirs(command, dshHome, initialBaseDirs) {
+  const dirs = []
+  for (const match of command.matchAll(/(?:^|[;&|(\n])\s*cd\s+(?:--?\s+)?(?:"([^"]+)"|'([^']+)'|([^\s;&|)]+))/g)) {
+    const raw = (match[1] ?? match[2] ?? match[3] ?? '').trim()
+    if (!raw || raw === '-') continue
+    const expanded = expandPathVars(raw, dshHome)
+    if (!expanded) continue
+    if (isAbsolute(expanded)) {
+      dirs.push(resolve(expanded))
+    } else {
+      for (const base of initialBaseDirs) dirs.push(resolve(base, expanded))
+    }
+  }
+  return dirs
+}
+
+function mentionsProgrammaticProtectedRuntime(command, dshHome) {
+  const escapedHome = dshHome.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const hasHomeMarker = new RegExp(`(?:\\bDSH_HOME\\b|\\.dsh\\b|${escapedHome})`, 'i').test(command)
+  if (!hasHomeMarker) return false
+  if (/\bstorages\b/i.test(command) && /\bmission-pilot\b/i.test(command)) {
+    return 'Mission Pilot runtime storage'
+  }
+  if (/\bbundles\b/i.test(command) && /\bdsh-mission-pilot\b/i.test(command)) {
+    return 'DSH Mission Pilot bundle'
+  }
+  if (/@local\b/i.test(command) && /\bdsh-mission-pilot\b/i.test(command)) {
+    return 'DSH Mission Pilot installed plugin'
+  }
+  return null
+}
+
+/**
+ * Policy for the Mission Lead session (P1.6):
+ *  - Denies manual `team_task_create` / `team_task_update` so Shared Tasks
+ *    cannot drift from `plan.tasks` (`MISSION_TEAM_TASK_DENIED`).
+ *  - Denies file-mutating tools and shell commands targeting Mission Pilot's
+ *    runtime storage (`<dshHome>/storages/mission-pilot`, `opts.storageDir`),
+ *    installed DSH bundles/plugins under `dshHome`, or `dsh-web.service`
+ *    (`MISSION_RUNTIME_PROTECTED`).
+ *  - Allows normal repository edits outside `dshHome` (even when the workspace
+ *    is named `dsh-mission-pilot`) and allows read-only tools.
+ *
+ * @returns {{ allowed: true } | { allowed: false, code: string, reason: string }}
+ */
+export function checkMissionLeadTool(toolName, input, opts = {}) {
+  if (typeof toolName !== 'string' || !toolName) return { allowed: true }
+
+  if (MISSION_TEAM_TASK_TOOLS.has(toolName)) {
+    return {
+      allowed: false,
+      code: 'MISSION_TEAM_TASK_DENIED',
+      reason: `Mission Pilot tự quản lý đồng bộ Shared Tasks từ plan.tasks; Lead không được gọi "${toolName}" thủ công. Hãy dùng mission_propose_plan, mission_dispatch hoặc mission_add_fix_tasks.`,
+    }
+  }
+
+  const isMutating = LEAD_FILE_MUTATING_TOOLS.has(toolName)
+  const isShell = LEAD_SHELL_TOOLS.has(toolName)
+  if (!isMutating && !isShell) return { allowed: true }
+
+  const rawDshHome = typeof opts?.dshHome === 'string' && opts.dshHome.trim()
+    ? opts.dshHome.trim()
+    : (process.env.DSH_HOME?.trim() || join(homedir(), '.dsh'))
+  const dshHome = resolve(expandPathVars(rawDshHome, homedir()))
+  const dshHomes = uniqueResolvedRoots([dshHome])
+  const storageDirs = uniqueResolvedRoots([
+    typeof opts?.storageDir === 'string' && opts.storageDir.trim()
+      ? expandPathVars(opts.storageDir.trim(), dshHome)
+      : null,
+  ])
+  const baseCwd = typeof opts?.cwd === 'string' && opts.cwd.trim()
+    ? resolve(expandPathVars(opts.cwd.trim(), dshHome))
+    : process.cwd()
+  const baseDirs = [baseCwd]
+
+  if (isMutating) {
+    const paths = collectMutatingPaths(toolName, input)
+    for (const rawPath of paths) {
+      const hit = checkProtectedCandidate(rawPath, { dshHome, dshHomes, storageDirs, baseDirs })
+      if (hit) {
+        return {
+          allowed: false,
+          code: 'MISSION_RUNTIME_PROTECTED',
+          reason: `Mission từ chối "${toolName}": không được sửa/xóa ${hit.zone} ("${hit.target}") trong khi Mission đang hoạt động.`,
+        }
+      }
+    }
+    return { allowed: true }
+  }
+
+  // Shell tool check
+  if (input && typeof input === 'object') {
+    for (const cwdKey of ['cwd', 'workdir', 'working_directory']) {
+      if (typeof input[cwdKey] === 'string' && input[cwdKey].trim()) {
+        const hit = checkProtectedCandidate(input[cwdKey], { dshHome, dshHomes, storageDirs, baseDirs })
+        if (hit) {
+          return {
+            allowed: false,
+            code: 'MISSION_RUNTIME_PROTECTED',
+            reason: `Mission từ chối "${toolName}": thư mục chạy lệnh trỏ vào ${hit.zone} ("${hit.target}").`,
+          }
+        }
+        const expandedCwd = expandPathVars(input[cwdKey], dshHome)
+        if (expandedCwd) {
+          baseDirs.push(isAbsolute(expandedCwd) ? resolve(expandedCwd) : resolve(baseCwd, expandedCwd))
+        }
+      }
+    }
+  }
+
+  const command = shellCommandOf(input)
+  if (!command) return { allowed: true }
+
+  if (DSH_WEB_SERVICE_RE.test(command)) {
+    return {
+      allowed: false,
+      code: 'MISSION_RUNTIME_PROTECTED',
+      reason: `Mission từ chối "${toolName}": không được tác động/khởi động lại dịch vụ dsh-web.service trong phiên Mission.`,
+    }
+  }
+
+  const cdDirs = extractShellCdDirs(command, dshHome, baseDirs)
+  for (const dir of cdDirs) {
+    const hit = checkProtectedCandidate(dir, { dshHome, dshHomes, storageDirs, baseDirs })
+    if (hit) {
+      return {
+        allowed: false,
+        code: 'MISSION_RUNTIME_PROTECTED',
+        reason: `Mission từ chối "${toolName}": lệnh shell truy cập ${hit.zone} ("${hit.target}").`,
+      }
+    }
+  }
+  const allBaseDirs = [...new Set([...baseDirs, ...cdDirs])]
+
+  const checkBareNames = allBaseDirs.some(dir =>
+    dshHomes.some(h => isPathInside(dir, h) || isPathInside(h, dir))
+    || storageDirs.some(s => isPathInside(dir, s) || isPathInside(s, dir)))
+
+  for (const token of extractShellPathTokens(command)) {
+    if (!/[\\/~$]/.test(token) && !checkBareNames) {
+      continue
+    }
+    const hit = checkProtectedCandidate(token, { dshHome, dshHomes, storageDirs, baseDirs: allBaseDirs })
+    if (hit) {
+      return {
+        allowed: false,
+        code: 'MISSION_RUNTIME_PROTECTED',
+        reason: `Mission từ chối "${toolName}": lệnh shell tác động vào ${hit.zone} ("${hit.target}").`,
+      }
+    }
+  }
+
+  const programmaticHit = mentionsProgrammaticProtectedRuntime(command, dshHome)
+  if (programmaticHit) {
+    return {
+      allowed: false,
+      code: 'MISSION_RUNTIME_PROTECTED',
+      reason: `Mission từ chối "${toolName}": lệnh shell có dấu hiệu truy cập trực tiếp ${programmaticHit} dưới DSH_HOME.`,
+    }
+  }
+
+  return { allowed: true }
 }
 
 // ---------------------------------------------------------------------------

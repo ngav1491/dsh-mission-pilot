@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 process.env.DSH_INSTALL_DIR ||= '/usr/lib/node_modules/@deepseek-ai/dsh'
@@ -9,12 +9,14 @@ const {
   READONLY_ALLOWED_TOOLS,
   assertReportPathContained,
   checkGoalTool,
+  checkMissionLeadTool,
   checkPlanningTool,
   checkReadonlyPathArgs,
   checkReadonlyTool,
   checkUserTestingTool,
   isPathInside,
 } = await import('../guard.js')
+const { MISSION_POLICY } = await import('../tools.js')
 const { createController, computePlanHash } = await import('../index.js')
 
 test('readonly guard is a strict allowlist: read tools pass, mutation/shell/MCP/delegation and unknown tools fail closed', () => {
@@ -263,4 +265,135 @@ test('C3-guard: User Testing allows bash_persistent/pwsh_persistent, JS arrow/nu
   // Strictly read-only worker/scrutiny still denies bash_persistent & pwsh_persistent
   assert.equal(checkReadonlyTool('bash_persistent', { command: 'npm test' }, { allowedRoots })?.info?.code, 'MISSION_READONLY_DENIED')
   assert.equal(checkReadonlyTool('pwsh_persistent', { command: 'npm test' }, { allowedRoots })?.info?.code, 'MISSION_READONLY_DENIED')
+})
+
+test('P0.1: structured_output is allowed in READONLY_ALLOWED_TOOLS, checkReadonlyTool, and checkUserTestingTool', () => {
+  assert.ok(READONLY_ALLOWED_TOOLS.has('structured_output'))
+  const args = { verdict: 'PASS', summary: 'ok', blockers: [], notes: [], assertion_results: [], knowledge_notes: [] }
+  assert.equal(checkReadonlyTool('structured_output', args, { allowedRoots: ['/repo'] }), undefined)
+  assert.equal(checkUserTestingTool('structured_output', args, { allowedRoots: ['/repo'], integrationWorktree: null }), undefined)
+  assert.equal(checkUserTestingTool('structured_output', args, { allowedRoots: ['/repo'], integrationWorktree: '/tmp/wt' }), undefined)
+})
+
+test('P1.6: checkMissionLeadTool denies team_task_create/update while allowing team_task_list', () => {
+  for (const name of ['team_task_create', 'team_task_update']) {
+    const res = checkMissionLeadTool(name, { task_id: '1', status: 'completed' })
+    assert.equal(res.allowed, false, `${name} must be denied on Mission Lead`)
+    assert.equal(res.code, 'MISSION_TEAM_TASK_DENIED')
+    assert.ok(typeof res.reason === 'string' && res.reason.length > 0)
+  }
+  assert.deepEqual(checkMissionLeadTool('team_task_list', {}), { allowed: true })
+})
+
+test('P1.6: checkMissionLeadTool blocks mutating runtime storage, installed plugin/bundle dirs, and dsh-web.service without blocking normal repos', () => {
+  const base = mkdtempSync(join(tmpdir(), 'mission-lead-guard-'))
+  try {
+    const dshHome = join(base, '.dsh')
+    const storageDir = join(base, 'custom-storage')
+    const normalRepo = join(base, 'dsh-mission-pilot')
+    mkdirSync(join(dshHome, 'storages', 'mission-pilot', 'sessions'), { recursive: true })
+    mkdirSync(join(dshHome, 'bundles', 'dsh-mission-pilot-0.3.0'), { recursive: true })
+    mkdirSync(join(dshHome, 'profiles', 'web', 'node_modules', '@local', 'dsh-mission-pilot'), { recursive: true })
+    mkdirSync(join(dshHome, 'profiles', 'web', 'node_modules', '@local', 'other-plugin'), { recursive: true })
+    mkdirSync(storageDir, { recursive: true })
+    mkdirSync(normalRepo, { recursive: true })
+
+    // Symlink inside normal repo pointing into protected storage must also be blocked on write.
+    const symlinkIntoStorage = join(normalRepo, 'escape-storage')
+    symlinkSync(join(dshHome, 'storages', 'mission-pilot'), symlinkIntoStorage)
+
+    const opts = { dshHome, storageDir, cwd: normalRepo }
+
+    // File-mutating tools targeting protected zones -> DENIED
+    const blockedFileCalls = [
+      ['write', { file_path: join(dshHome, 'storages', 'mission-pilot', 'sessions', 's1.json') }],
+      ['edit', { file_path: join(dshHome, 'bundles', 'dsh-mission-pilot-0.3.0', 'guard.js') }],
+      ['edit', { file_path: join(dshHome, 'profiles', 'web', 'node_modules', '@local', 'dsh-mission-pilot', 'guard.js') }],
+      ['multi_edit', { edits: [{ file_path: join(normalRepo, 'ok.js') }, { file_path: join(dshHome, 'bundles', 'dsh-mission-pilot', 'index.js') }] }],
+      ['delete', { path: join(storageDir, 'sessions', 's1.json') }],
+      ['notebook_edit', { notebook_path: join(dshHome, 'storages', 'mission-pilot', 'state.ipynb') }],
+      ['apply_patch', { patch: `*** Begin Patch\n*** Update File: ${join(dshHome, 'bundles', 'dsh-mission-pilot-0.3.0', 'guard.js')}\n*** End Patch` }],
+      ['write', { file_path: join(symlinkIntoStorage, 'sessions', 'new.json') }],
+      ['edit', { file_path: '$DSH_HOME/storages/mission-pilot/sessions/s1.json' }],
+      ['edit', { file_path: join(dshHome, 'bundles', 'other', '..', 'dsh-mission-pilot-0.3.0', 'guard.js') }],
+    ]
+    for (const [tool, input] of blockedFileCalls) {
+      const res = checkMissionLeadTool(tool, input, opts)
+      assert.equal(res.allowed, false, `${tool} ${JSON.stringify(input)} must be denied`)
+      assert.equal(res.code, 'MISSION_RUNTIME_PROTECTED')
+      assert.ok(res.reason.length > 0)
+    }
+
+    // Shell tools targeting protected zones or dsh-web.service -> DENIED
+    const blockedShellCalls = [
+      ['bash', { command: `node -e "require('fs').writeFileSync('${join(dshHome, 'storages', 'mission-pilot', 'sessions', 's1.json')}', '{}')"` }],
+      ['bash', { command: `sed -i 's/a/b/' "${join(dshHome, 'bundles', 'dsh-mission-pilot-0.3.0', 'guard.js')}"` }],
+      ['run_command', { command: `cp /tmp/x.js "${join(dshHome, 'profiles', 'web', 'node_modules', '@local', 'dsh-mission-pilot', 'guard.js')}"` }],
+      ['bash', { command: `rm -rf "${join(storageDir, 'sessions')}"` }],
+      ['bash', { command: `cd "${dshHome}" && rm -rf storages/mission-pilot` }],
+      ['bash', { command: 'rm -rf "$DSH_HOME/bundles/dsh-mission-pilot-0.3.0"' }],
+      ['bash', { command: 'systemctl restart dsh-web.service' }],
+      ['bash', { command: 'systemd-run --on-active=12s systemctl restart dsh-web' }],
+      ['run_command', { command: 'systemctl stop dsh-web' }],
+      ['bash', { command: 'rm -f s1.json', cwd: join(dshHome, 'storages', 'mission-pilot') }],
+    ]
+    for (const [tool, input] of blockedShellCalls) {
+      const res = checkMissionLeadTool(tool, input, opts)
+      assert.equal(res.allowed, false, `${tool} ${JSON.stringify(input)} must be denied`)
+      assert.equal(res.code, 'MISSION_RUNTIME_PROTECTED')
+      assert.ok(res.reason.length > 0)
+    }
+
+    // Normal repository edits & shell commands in a workspace named `dsh-mission-pilot` outside dshHome -> ALLOWED
+    const allowedCalls = [
+      ['write', { file_path: join(normalRepo, 'guard.js') }],
+      ['edit', { file_path: join(normalRepo, 'validation.js') }],
+      ['edit', { file_path: 'guard.js' }],
+      ['multi_edit', { edits: [{ file_path: join(normalRepo, 'tools.js') }] }],
+      ['delete', { path: join(normalRepo, 'tmp.txt') }],
+      ['read', { file_path: join(dshHome, 'storages', 'mission-pilot', 'sessions', 's1.json') }],
+      ['read', { file_path: join(dshHome, 'bundles', 'dsh-mission-pilot-0.3.0', 'guard.js') }],
+      ['edit', { file_path: join(dshHome, 'profiles', 'web', 'node_modules', '@local', 'other-plugin', 'index.js') }],
+      ['bash', { command: `cd "${normalRepo}" && node --test test/guard.test.js` }],
+      ['run_command', { command: 'git status && npm test' }],
+      ['bash', { command: `echo ok > "${join(normalRepo, 'notes.md')}"` }],
+    ]
+    for (const [tool, input] of allowedCalls) {
+      assert.deepEqual(checkMissionLeadTool(tool, input, opts), { allowed: true }, `${tool} ${JSON.stringify(input)} must be allowed`)
+    }
+
+    // Default dshHome resolution when opts is omitted (process.env.DSH_HOME || ~/.dsh)
+    const prevDshHome = process.env.DSH_HOME
+    try {
+      process.env.DSH_HOME = dshHome
+      assert.equal(
+        checkMissionLeadTool('edit', { file_path: join(dshHome, 'storages', 'mission-pilot', 's.json') }).code,
+        'MISSION_RUNTIME_PROTECTED',
+      )
+      delete process.env.DSH_HOME
+      assert.equal(
+        checkMissionLeadTool('edit', { file_path: join(homedir(), '.dsh', 'storages', 'mission-pilot', 's.json') }).code,
+        'MISSION_RUNTIME_PROTECTED',
+      )
+      assert.equal(
+        checkMissionLeadTool('bash', { command: 'rm -rf ~/.dsh/bundles/dsh-mission-pilot-0.3.0' }).code,
+        'MISSION_RUNTIME_PROTECTED',
+      )
+    } finally {
+      if (prevDshHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = prevDshHome
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('P2.11: MISSION_POLICY forbids sleep/job_output polling loops, manual team_task edits, and runtime storage/plugin tampering', () => {
+  assert.match(MISSION_POLICY, /sleep/i)
+  assert.match(MISSION_POLICY, /job_output/i)
+  assert.match(MISSION_POLICY, /team_task_create/)
+  assert.match(MISSION_POLICY, /team_task_update/)
+  assert.match(MISSION_POLICY, /storages\/mission-pilot/)
+  assert.match(MISSION_POLICY, /dsh-mission-pilot/)
+  assert.match(MISSION_POLICY, /dsh-web\.service/)
 })

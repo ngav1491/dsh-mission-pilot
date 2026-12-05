@@ -15,6 +15,7 @@ import {
   ensureMissionRoutes,
   inspectConfig,
   normalizeConfig,
+  readSessionModelPolicy,
   validateLiveConfig,
   validateLiveRoute,
 } from '../models.js'
@@ -287,6 +288,89 @@ test('Mission Pilot routes validate against live LLM runtime even when frozen se
   const live = await validateLiveConfig(ctx, config, agent)
   assert.deepEqual(live.worker, worker)
   assert.deepEqual(live.validator, validator)
+  assert.ok(live.policyWarnings.some(w => w.role === 'validator' && w.route === 'q/judge'))
+})
+
+test('readSessionModelPolicy safely reads session allowlists and no-ops when absent or throwing', () => {
+  assert.equal(readSessionModelPolicy(null, agent), null)
+  assert.equal(readSessionModelPolicy({ get: () => undefined }, agent), null)
+  assert.equal(readSessionModelPolicy(context(null), agent), null)
+  assert.equal(readSessionModelPolicy({ get: key => (key === 'sessionProjections' ? { stateOf: () => undefined } : undefined) }, agent), null)
+  assert.equal(readSessionModelPolicy(context([]), agent), null)
+
+  const throwingCtx = {
+    get: key => (key === 'sessionProjections'
+      ? { stateOf: () => { throw new Error('unready session') } }
+      : undefined),
+  }
+  assert.equal(readSessionModelPolicy(throwingCtx, agent), null)
+
+  const wrappedCtx = context({
+    allowedModels: [
+      { provider: 'p', model: 'worker', extra: 'ignored' },
+      { provider: 'p', model: 'worker' },
+      { provider: 'q', model: 'judge' },
+    ],
+  })
+  assert.deepEqual(readSessionModelPolicy(wrappedCtx, agent), [worker, validator])
+
+  const directSessionAgent = {
+    options: {},
+    session: {
+      requestHeader: () => ({ config: root }),
+      subagentModelSelectionPolicy: [worker],
+    },
+  }
+  assert.deepEqual(readSessionModelPolicy({ get: () => undefined }, directSessionAgent), [worker])
+})
+
+test('validateLiveConfig filters workerPool tiers disallowed by subagent/model-selection-policy before dispatch', async () => {
+  const warnings = []
+  const allowedA = { provider: 'p', model: 'a' }
+  const disallowedB = { provider: 'clinepass', model: 'google/gemini-4-hydrogen' }
+  const allowedC = { provider: 'r', model: 'c', reasoningEffort: 'high' }
+  const ctx = context([allowedA, { provider: 'r', model: 'c' }])
+  ctx.logger = { warn: msg => warnings.push(msg) }
+
+  const live = await validateLiveConfig(ctx, {
+    workerPool: [
+      { ...allowedA, weight: 3 },
+      { ...disallowedB, weight: 2 },
+      { ...allowedC, weight: 2 },
+    ],
+    workerPoolMode: 'weighted',
+  }, agent)
+
+  assert.equal(live.workerPoolConfigured, true)
+  assert.deepEqual(live.workerPool.map(t => [t.priority, t.provider, t.model]), [
+    [1, 'p', 'a'],
+    [3, 'r', 'c'],
+  ])
+  assert.equal(live.workerPoolWarnings.length, 1)
+  assert.equal(live.workerPoolWarnings[0].priority, 2)
+  assert.equal(live.workerPoolWarnings[0].route, 'clinepass/google/gemini-4-hydrogen')
+  assert.match(live.workerPoolWarnings[0].error, /subagent\/model-selection-policy|not allowed/i)
+  assert.ok(live.policyWarnings.some(w => w.role === 'workerPool#2' && w.route === 'clinepass/google/gemini-4-hydrogen'))
+  assert.ok(warnings.some(msg => msg.includes('clinepass/google/gemini-4-hydrogen')))
+  // Disallowed tier was filtered before calling llm.resolveCallConfig.
+  assert.equal(ctx.lookups.some(r => r.model === 'google/gemini-4-hydrogen'), false)
+
+  // Rejects when every enabled pool tier is disallowed by session policy.
+  await assert.rejects(
+    validateLiveConfig(ctx, { workerPool: [{ ...disallowedB, weight: 1 }] }, agent),
+    /Không có model Worker nào trong Worker Pool khả dụng.*subagent\/model-selection-policy/s,
+  )
+
+  // Gracefully no-ops when sessionProjections service is absent.
+  const noPolicyCtx = {
+    get: key => (key === 'llm' ? { resolveCallConfig: async route => route } : undefined),
+  }
+  const openLive = await validateLiveConfig(noPolicyCtx, {
+    workerPool: [{ ...disallowedB, weight: 1 }],
+  }, agent)
+  assert.equal(openLive.workerPool.length, 1)
+  assert.deepEqual(openLive.workerPoolWarnings, [])
+  assert.deepEqual(openLive.policyWarnings, [])
 })
 
 test('dispatch preflight propagates adapter failures or inconsistent replies', async () => {

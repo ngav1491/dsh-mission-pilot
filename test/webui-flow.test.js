@@ -948,3 +948,115 @@ test('Plan approval hardening: durable approval despite board failure and action
     rmSync(base, { recursive: true, force: true })
   }
 })
+
+test('P1.7 + P1.8 + P2.11: flushLeadWake gates mission_integrate by mode, surfaces reportPath, and compresses validated completed tasks in <mission-state> & projection', async () => {
+  const { base, main, stateDir, git } = makeGitRepo()
+  const config = { lead: leadRoute, worker: workerRoute, validator: validatorRoute, validatorMode: 'single', maxWorkers: 4 }
+  const h = await setupHarness({ repoDir: main, stateDir, config })
+  try {
+    await h.control.handler({
+      agent: h.agent,
+      rawInput: 'Wake mode gating & compact state',
+      attachments: [],
+      signal: new AbortController().signal,
+      commandId: 'wake-mode',
+    })
+    h.nextAnswers.push({ answers: [{ id: 'mission-plan-review', selected: ['Duyệt & Chạy Mission'] }] })
+    await h.callTool('mission_propose_plan', {
+      title: 'Wake & Compact',
+      summary: 'M1 has 2 readonly tasks; M2 has 1 worktree task.',
+      milestones: [
+        { id: 'M1', title: 'Audit' },
+        { id: 'M2', title: 'Apply' },
+      ],
+      tasks: [
+        { id: 'ro-1', subject: 'Audit 1', description: 'Long audit description. '.repeat(30), mode: 'readonly', milestone_id: 'M1' },
+        { id: 'ro-2', subject: 'Audit 2', description: 'Long audit description 2. '.repeat(30), mode: 'readonly', milestone_id: 'M1' },
+        { id: 'wt-1', subject: 'Patch README', description: 'Update README', mode: 'worktree', write_scopes: ['README.md'], milestone_id: 'M2' },
+      ],
+    })
+    const plan = h.control.getPlan(h.agent)
+
+    // 1. Dispatch readonly M1 tasks -> Lead wake MUST NOT suggest `mission_integrate`!
+    const followupsBeforeRo = h.sentFollowups.length
+    await h.callTool('mission_dispatch', {})
+    await settleJobs(plan, jobs => {
+      for (const j of jobs) {
+        h.pendingActivations.get(j.name).resolve({ stopReason: 'completed', output: [{ type: 'text', text: `Report for ${j.taskId}` }] })
+      }
+    })
+    const roWakeText = h.sentFollowups.slice(followupsBeforeRo).map(m => m.content?.[0]?.text ?? '').join('\n')
+    assert.match(roWakeText, /ro-1/)
+    assert.equal(roWakeText.includes('mission_integrate'), false, 'readonly worker wake must not suggest mission_integrate')
+
+    // Projection clips long description for already-completed tasks (P2.11).
+    const view = h.control.getMissionView(h.agent)
+    const ro1View = view.tasks.find(t => t.id === 'ro-1')
+    assert.ok(ro1View.description.length <= 241)
+
+    // 2. Validate M1 -> M1 becomes validated -> <mission-state> collapses clean M1 completed tasks into 1 concise line!
+    await h.callTool('mission_validate', { candidate_report: 'M1 complete', milestone_id: 'M1' })
+    await settleJobs(plan, jobs => {
+      h.pendingActivations.get(jobs[0].name).resolve({
+        stopReason: 'completed',
+        output: [{ type: 'text', text: 'M1 PASS' }],
+        structured: { verdict: 'PASS', summary: 'M1 verified', blockers: [], notes: [], assertion_results: [], knowledge_notes: [] },
+      })
+    })
+    const stateAfterM1 = h.control.renderPromptContext(h.agent)
+    assert.match(stateAfterM1, /\[M1 validated\] completed \(2\): ro-1, ro-2/)
+    assert.equal(stateAfterM1.includes('\n\n'), false, '<mission-state> should not emit empty blank lines')
+
+    // 3. Dispatch M2 worktree task -> Lead wake MUST suggest `mission_integrate`!
+    const followupsBeforeWt = h.sentFollowups.length
+    const wtDisp = await h.callTool('mission_dispatch', {})
+    assert.equal(wtDisp.entry.isError, false)
+    const wtCwd = wtDisp.entry.value.started[0].cwd
+    writeFileSync(join(wtCwd, 'README.md'), '# Updated\n', 'utf8')
+    git(wtCwd, 'add', 'README.md')
+    git(wtCwd, 'commit', '-qm', 'update readme')
+    await settleJobs(plan, jobs => {
+      h.pendingActivations.get(jobs[0].name).resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'Patched README' }] })
+    })
+    const wtWakeText = h.sentFollowups.slice(followupsBeforeWt).map(m => m.content?.[0]?.text ?? '').join('\n')
+    assert.match(wtWakeText, /mission_integrate/)
+
+    // 4. Integrate wt-1 -> <mission-state> omits redundant branch/sha once cleanly integrated!
+    const integrated = await h.callTool('mission_integrate', {})
+    assert.equal(integrated.entry.isError, false)
+    const stateIntegrated = h.control.renderPromptContext(h.agent)
+    const wtLine = stateIntegrated.split('\n').find(l => l.includes('- wt-1:'))
+    assert.ok(wtLine)
+    assert.match(wtLine, /integration=integrated/)
+    assert.equal(wtLine.includes('branch='), false)
+    assert.equal(wtLine.includes('sha='), false)
+
+    // 5. HMR wake with task.lastReportPath surfaces `Báo cáo đầy đủ: <reportPath>` in flushLeadWake!
+    const fakeReportPath = join(stateDir, 'reports', 'worker-ro-1-a1.md')
+    plan.tasks[0].lastReportPath = fakeReportPath
+    plan.jobs.add({
+      runId: 'hmr-rep-1',
+      name: 'mw-ro-1-hmr',
+      role: 'worker',
+      mode: 'readonly',
+      taskId: 'ro-1',
+      childId: 'child-hmr-rep',
+      state: 'running',
+      ctrl: new AbortController(),
+      survivedHmr: true,
+      finished: false,
+    })
+    const beforeRep = h.sentFollowups.length
+    h.control.onSubagentEnd({
+      id: 'child-hmr-rep',
+      stopReason: 'completed',
+      lastAssistantMessage: [{ type: 'text', text: 'Done with full report' }],
+    })
+    const repWakeText = h.sentFollowups.slice(beforeRep).map(m => m.content?.[0]?.text ?? '').join('\n')
+    assert.match(repWakeText, new RegExp(`Báo cáo đầy đủ: ${fakeReportPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
+    assert.equal(repWakeText.includes('mission_integrate'), false)
+  } finally {
+    await h.dispose()
+    rmSync(base, { recursive: true, force: true })
+  }
+})

@@ -1,7 +1,8 @@
 // Mission controller core: per-root state, session persistence, job lifecycle,
 // integration/lineage, completion/seal, and wiring of the extracted modules.
 import { existsSync } from 'node:fs'
-import { isAbsolute } from 'node:path'
+import { homedir } from 'node:os'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import { dispatchRole } from './dispatch.js'
 import {
   acquireWorktreeLock,
@@ -19,10 +20,12 @@ import {
   checkTaskScopeDiff,
   ensureIntegrationWorktree,
   inspectMissionIntegration,
+  inspectUserTestingMutations,
   isCommitAncestor,
   mergeTaskBranch,
   resolveGitHead,
   resolveGitRev,
+  restoreUserTestingWorktree,
   retireIntegrationWorktree,
   topologicalTaskOrder,
 } from './integration.js'
@@ -39,6 +42,7 @@ import {
   requiredAssertionsFor,
   sortedMilestones,
   syncMilestoneStatuses,
+  validateAssertionResults,
 } from './contract.js'
 import { createValidatorRunner, extractValidatorOutcome, isPassingValidatorVerdict } from './validation.js'
 import { createMissionArtifacts } from './artifacts.js'
@@ -52,6 +56,7 @@ import {
 } from './state.js'
 import {
   checkGoalTool,
+  checkMissionLeadTool,
   checkPlanningTool,
   checkReadonlyTool,
   checkUserTestingTool,
@@ -86,6 +91,7 @@ import { inspectConfig as inspectConfigLocal } from './models.js'
 const ESCALATE_QUESTION_ID = 'mission-validation-escalation'
 const SEAL_WITH_WARNING_LABEL = 'Chấp nhận & Đóng Mission (kèm cảnh báo)'
 const EXTEND_VALIDATION_LABEL = 'Chạy thêm 1 vòng kiểm định'
+const ABORT_MISSION_LABEL = 'Tạm dừng Mission (chờ xử lý thủ công)'
 const DEFAULT_WAKE_BATCH_MS = 150
 const MAX_SESSION_CACHE_ENTRIES = 500
 const LAZY_GC_INTERVAL_MS = 12 * 60 * 60 * 1000
@@ -212,6 +218,24 @@ export function createController(
     return null
   }
 
+  function resolveDshHome() {
+    const profileContext = ctx?.get?.('profileContext')
+    if (typeof profileContext?.home === 'string' && profileContext.home.trim()) {
+      return profileContext.home.trim()
+    }
+    if (typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME.trim()) {
+      return process.env.DSH_HOME.trim()
+    }
+    const profileDir = profileContext?.dir ?? process.env.DSH_PROFILE_DIR
+    if (typeof profileDir === 'string' && profileDir.trim()) {
+      const clean = profileDir.trim().replace(/[\\/]+$/, '')
+      if (basename(dirname(clean)) === 'profiles') {
+        return dirname(dirname(clean))
+      }
+    }
+    return join(homedir(), '.dsh')
+  }
+
   function maybeRunLazyGc() {
     if (!store.stateDir) return
     const current = now()
@@ -331,10 +355,12 @@ export function createController(
       const allowedRoots = []
       if (typeof job.cwd === 'string' && job.cwd) allowedRoots.push(job.cwd)
       if (typeof store.reportsDir === 'string' && store.reportsDir) allowedRoots.push(store.reportsDir)
-      const artifacts = artifactsFor(job.sessionId ?? job.agentSessionId ?? null)
+      const sessionId = job.sessionId ?? job.agentSessionId ?? null
+      const artifacts = artifactsFor(sessionId)
       if (artifacts?.dir) allowedRoots.push(artifacts.dir)
       readonlyChildren.set(job.runId, {
         childId: job.childId ?? null,
+        sessionId,
         name: job.name,
         role: job.role,
         allowedRoots,
@@ -359,12 +385,46 @@ export function createController(
     return null
   }
 
+  function findPlanForTrackedChild(tracked) {
+    if (!tracked) return undefined
+    if (tracked.sessionId) {
+      for (const [rootAgent, candidate] of plans.entries()) {
+        if (rootAgent?.session?.id === tracked.sessionId) return candidate
+      }
+    }
+    for (const candidate of plans.values()) {
+      for (const job of candidate.jobs ?? []) {
+        if ((tracked.childId && job.childId === tracked.childId) || (tracked.name && job.name === tracked.name)) {
+          return candidate
+        }
+      }
+    }
+    return undefined
+  }
+
   function checkToolGuard(exec) {
     if (!exec?.agent || !exec?.name) return undefined
     const plan = getPlan(exec.agent)
     if (isMissionLead(exec.agent)) {
       const goalDenial = checkGoalTool(exec.name, { isMissionLead: true, plan })
       if (goalDenial) return goalDenial
+      const leadCheck = checkMissionLeadTool(exec.name, exec.arguments ?? exec.input, {
+        dshHome: resolveDshHome(),
+        storageDir: store.stateDir ?? undefined,
+        cwd: cwdOf(exec.agent),
+      })
+      if (leadCheck && leadCheck.allowed === false) {
+        return {
+          reason: leadCheck.reason,
+          info: {
+            name: 'MissionLeadGuardError',
+            code: leadCheck.code || 'MISSION_LEAD_TOOL_DENIED',
+          },
+        }
+      }
+      if (leadCheck && leadCheck.allowed === undefined && leadCheck.reason) {
+        return leadCheck
+      }
       const planningDenial = checkPlanningTool(exec.name, {
         approved: Boolean(plan?.approved),
         phase: plan?.phase ?? 'planning',
@@ -374,10 +434,12 @@ export function createController(
     }
     const tracked = findReadonlyChild(exec.agent)
     if (tracked) {
-      const plan = getPlan(exec.agent)
+      const childPlan = findPlanForTrackedChild(tracked)
       if (tracked.validatorKind === 'user_testing') {
         const integrationWorktree = tracked.integrationWorktree
-          ?? (plan?.integration?.worktreePath && existsSync(plan.integration.worktreePath) ? plan.integration.worktreePath : null)
+          ?? (childPlan?.integration?.worktreePath && existsSync(childPlan.integration.worktreePath)
+            ? childPlan.integration.worktreePath
+            : null)
         return checkUserTestingTool(exec.name, exec.arguments, {
           allowedRoots: tracked.allowedRoots,
           integrationWorktree,
@@ -503,7 +565,8 @@ export function createController(
 
   function onSubagentEnd(info) {
     const childId = info?.id
-    if (!childId) return
+    if (!childId) return undefined
+    const pendingSettlements = []
     for (const [agent, plan] of plans.entries()) {
       for (const job of [...plan.jobs]) {
         if (job.childId !== childId) continue
@@ -522,59 +585,231 @@ export function createController(
             task.finishedAt = now()
             task.lastSummary = sum.text
           }
-        } else if (job.role === 'validator' && job.survivedHmr) {
-          // A surviving HMR child must settle with the SAME structured outcome
-          // path as a normal validator: plain-text verdict parsing used to drop
-          // assertion_results and silently downgraded a dual gate (C3).
+          // Force-settle even if job.finished was previously set during stopping-unconfirmed.
+          job.finished = false
+          job.terminalSettled = false
+          finish(agent, plan, job, sum, { terminalState: 'settled' })
+          if (job.survivedHmr && rootIsLive(agent)) {
+            enqueueLeadWake(agent, plan, {
+              role: job.role,
+              name: job.name,
+              taskId: job.taskId,
+              mode: task?.mode ?? job.mode,
+              branch: task?.gitSummary?.branch ?? task?.branch ?? null,
+              reportPath: task?.lastReportPath ?? null,
+              stopReason: sum.reason,
+              summary: sum.text,
+              verdict: null,
+            }, { immediate: plan.jobs.size === 0 })
+          }
+          continue
+        }
+
+        if (job.role === 'validator' && job.survivedHmr) {
+          // A surviving HMR child must settle with the SAME structured outcome,
+          // assertion evaluator, and user-testing mutation checks as a normal
+          // validator (C3 / P1.9).
           const outcome = extractValidatorOutcome({
             stopReason: sum.reason,
             output: outputBlocks,
             structured: info?.structured,
           })
-          const verdict = outcome.verdict
-          if (verdict !== 'ERROR') {
-            plan.roundsUsed = (plan.roundsUsed ?? 0) + 1
-            plan.validationAttempts = plan.roundsUsed
-          }
           const headSha = job.targetHeadSha ?? plan.integration?.headSha ?? null
-          const planHash = plan.planHash ?? null
-          plan.lastValidation = {
-            validatorName: job.name,
-            validatorKind: job.validatorKind ?? null,
-            stopReason: sum.reason,
-            verdict,
-            summary: outcome.summaryText || sum.text,
-            blockers: [...outcome.blockers],
+          const validatorKind = job.validatorKind ?? 'scrutiny'
+
+          const applyAssertionCheck = (currentVerdict, currentBlockers, currentSummary, currentAssertions) => {
+            if (currentVerdict === 'ERROR') {
+              return {
+                verdict: currentVerdict,
+                blockers: currentBlockers,
+                summaryText: currentSummary,
+                assertionResults: currentAssertions,
+              }
+            }
+            const verifier = validatorKind === 'user_testing' ? 'user_testing' : 'scrutiny'
+            const evaluation = validateAssertionResults({
+              plan,
+              milestoneId: job.milestoneId ?? null,
+              verifier,
+              results: currentAssertions,
+            })
+            let nextVerdict = currentVerdict
+            let nextBlockers = currentBlockers
+            let nextSummary = currentSummary
+            if (!evaluation.ok) {
+              const detail = evaluation.errors.slice(0, 20).join('; ')
+              if (isPassingValidatorVerdict(nextVerdict)) nextVerdict = 'RETRY'
+              nextBlockers = [...nextBlockers, ...evaluation.errors].slice(0, 40)
+              nextSummary = `${nextSummary}\n\n[ASSERTION EVIDENCE FAIL-CLOSED] ${detail}`.trim()
+            }
+            return {
+              verdict: nextVerdict,
+              blockers: nextBlockers,
+              summaryText: nextSummary,
+              assertionResults: evaluation.results,
+            }
+          }
+
+          const finalizeValidator = ({ verdict, blockers, notes, summaryText, assertionResults }) => {
+            if (verdict !== 'ERROR') {
+              plan.roundsUsed = (plan.roundsUsed ?? 0) + 1
+              plan.validationAttempts = plan.roundsUsed
+            }
+            const planHash = plan.planHash ?? null
+            const side = {
+              kind: validatorKind,
+              verdict,
+              summary: summaryText,
+              assertionResults: assertionResults.map(item => ({ ...item })),
+              at: now(),
+              headSha,
+              planHash,
+              skipped: false,
+            }
+            if (validatorKind === 'user_testing') plan.userTestingValidation = side
+            else plan.scrutinyValidation = side
+            plan.lastValidation = {
+              validatorName: job.name,
+              validatorKind: job.validatorKind ?? null,
+              milestoneId: job.milestoneId ?? null,
+              stopReason: sum.reason,
+              verdict,
+              summary: summaryText,
+              blockers: [...blockers],
+              notes: [...notes],
+              assertionResults: assertionResults.map(item => ({ ...item })),
+              cycle: plan.validationCycle,
+              round: plan.roundsUsed,
+              attempt: plan.attemptsRun,
+              snapshotPath: null,
+              headSha,
+              planHash,
+              at: now(),
+            }
+            const recordOptions = {
+              kind: validatorKind,
+              verdict,
+              assertionResults,
+              headSha,
+              planHash,
+              at: now(),
+              summary: summaryText,
+            }
+            try {
+              if (job.milestoneId) recordMilestoneValidation(plan, job.milestoneId, recordOptions)
+              else recordCumulativeValidation(plan, recordOptions)
+              syncMilestoneStatuses(plan)
+            } catch (error) {
+              ctx.logger?.warn?.(`Mission: không ghi nhận kết quả validator sau HMR: ${error?.message || String(error)}`)
+            }
+            if (isPassingVerdict(verdict)) {
+              plan.validatedCycle = plan.validationCycle
+              plan.validatedHeadSha = headSha
+              plan.validatedPlanHash = planHash
+            } else {
+              plan.validatedCycle = -1
+            }
+            if (plan.phase === 'validating') plan.phase = 'executing'
+
+            // Force-settle even if job.finished was previously set during stopping-unconfirmed.
+            job.finished = false
+            job.terminalSettled = false
+            finish(agent, plan, job, { reason: sum.reason, text: summaryText }, { terminalState: 'settled' })
+            const maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
+            if (!isPassingVerdict(verdict)
+              && ((plan.attemptsRun ?? 0) >= maxRounds || (plan.roundsUsed ?? 0) >= maxRounds)
+              && plan.jobs.size === 0) {
+              onBudgetExhausted(
+                agent,
+                plan,
+                `Validator sau HMR kết thúc (${verdict}) và đã chạm trần ngân sách kiểm định (${Math.max(plan.attemptsRun ?? 0, plan.roundsUsed ?? 0)}/${maxRounds} lượt).`,
+              )
+            }
+            if (job.survivedHmr && rootIsLive(agent)) {
+              enqueueLeadWake(agent, plan, {
+                role: job.role,
+                name: job.name,
+                taskId: job.taskId,
+                stopReason: sum.reason,
+                summary: summaryText,
+                blockers,
+                notes,
+                verdict: plan.lastValidation?.verdict ?? verdict,
+              }, { immediate: true })
+            }
+          }
+
+          const mutationCwd = validatorKind === 'user_testing'
+            ? (job.integrationWorktree
+              ?? (plan.integration?.worktreePath && existsSync(plan.integration.worktreePath)
+                ? plan.integration.worktreePath
+                : null))
+            : null
+
+          if (mutationCwd) {
+            if (job.settlingHmr) continue
+            job.settlingHmr = true
+            pendingSettlements.push((async () => {
+              let verdict = outcome.verdict
+              let blockers = [...outcome.blockers]
+              const notes = [...outcome.notes]
+              let summaryText = outcome.summaryText || sum.text
+              let assertionResults = outcome.assertionResults.map(item => ({ ...item }))
+              try {
+                const mutations = await inspectUserTestingMutations(mutationCwd).catch(error => ({
+                  ok: false,
+                  clean: false,
+                  trackedMutations: [],
+                  error: error?.message || String(error),
+                }))
+                if (!mutations.ok) {
+                  const files = (mutations.trackedMutations ?? []).map(item => `${item.status} ${item.file}`).join(', ')
+                  const detail = mutations.clean === false
+                    ? `User Testing đã thay đổi tệp tracked trong integration worktree: ${files || mutations.error || 'không rõ'}.`
+                    : `Không xác minh được trạng thái checkout sau User Testing: ${mutations.error || 'git status lỗi'}.`
+                  await restoreUserTestingWorktree(mutationCwd, headSha).catch(() => {})
+                  verdict = 'RETRY'
+                  blockers = [...blockers, detail, 'Integration worktree đã được khôi phục về HEAD đã kiểm định.']
+                  summaryText = `${summaryText}\n\n[FAIL-CLOSED] ${detail}`.trim()
+                }
+                const checked = applyAssertionCheck(verdict, blockers, summaryText, assertionResults)
+                finalizeValidator({
+                  verdict: checked.verdict,
+                  blockers: checked.blockers,
+                  notes,
+                  summaryText: checked.summaryText,
+                  assertionResults: checked.assertionResults,
+                })
+              } catch (error) {
+                finalizeValidator({
+                  verdict: 'ERROR',
+                  blockers: [error?.message || String(error)],
+                  notes,
+                  summaryText: error?.message || String(error),
+                  assertionResults: [],
+                })
+              }
+            })())
+            continue
+          }
+
+          const checked = applyAssertionCheck(
+            outcome.verdict,
+            [...outcome.blockers],
+            outcome.summaryText || sum.text,
+            outcome.assertionResults.map(item => ({ ...item })),
+          )
+          finalizeValidator({
+            verdict: checked.verdict,
+            blockers: checked.blockers,
             notes: [...outcome.notes],
-            assertionResults: outcome.assertionResults.map(item => ({ ...item })),
-            cycle: plan.validationCycle,
-            round: plan.roundsUsed,
-            attempt: plan.attemptsRun,
-            snapshotPath: null,
-            headSha,
-            planHash,
-            at: now(),
-          }
-          const recordOptions = {
-            kind: job.validatorKind ?? 'scrutiny',
-            verdict,
-            assertionResults: outcome.assertionResults,
-            headSha,
-            planHash,
-            at: now(),
-            summary: outcome.summaryText || sum.text,
-          }
-          try {
-            if (job.milestoneId) recordMilestoneValidation(plan, job.milestoneId, recordOptions)
-            else recordCumulativeValidation(plan, recordOptions)
-          } catch (error) {
-            ctx.logger?.warn?.(`Mission: không ghi nhận kết quả validator sau HMR: ${error?.message || String(error)}`)
-          }
-          if (isPassingVerdict(verdict)) plan.validatedCycle = plan.validationCycle
-          if (plan.phase === 'validating') plan.phase = 'executing'
+            summaryText: checked.summaryText,
+            assertionResults: checked.assertionResults,
+          })
+          continue
         }
 
-        // Force-settle even if job.finished was previously set during stopping-unconfirmed.
+        // Force-settle stopping-unconfirmed jobs that did not originate from HMR.
         job.finished = false
         job.terminalSettled = false
         finish(agent, plan, job, sum, { terminalState: 'settled' })
@@ -583,6 +818,7 @@ export function createController(
             role: job.role,
             name: job.name,
             taskId: job.taskId,
+            mode: job.mode,
             stopReason: sum.reason,
             summary: sum.text,
             verdict: job.role === 'validator' ? plan.lastValidation?.verdict : null,
@@ -590,6 +826,7 @@ export function createController(
         }
       }
     }
+    return pendingSettlements.length > 0 ? Promise.all(pendingSettlements).then(() => undefined) : undefined
   }
 
   function getPlan(agent) {
@@ -664,6 +901,37 @@ export function createController(
   } = goalSync
   const { ensureTeamsEnabled, syncTeamTaskOnStart, syncTeamTaskOnFinish } = createTeamSync({ ctx })
 
+  function findAgentForPlan(targetPlan) {
+    if (!targetPlan) return null
+    for (const [candidateAgent, candidatePlan] of plans.entries()) {
+      if (candidatePlan === targetPlan) return candidateAgent
+    }
+    return null
+  }
+
+  function onBudgetExhausted(first, second, third) {
+    // Accepts (plan, reason, agent?), (plan, reason), or (agent, plan, reason).
+    let agent = null
+    let plan = null
+    let reason = null
+    if (first && typeof first === 'object' && 'tasks' in first) {
+      plan = first
+      reason = typeof second === 'string' ? second : null
+      agent = (third && typeof third === 'object' ? third : null) ?? findAgentForPlan(plan)
+    } else {
+      agent = first
+      plan = second
+      reason = typeof third === 'string' ? third : null
+    }
+    if (!agent || !plan || !isCurrentPlan(agent, plan)) return
+    const roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? 0
+    const attemptsRun = plan.attemptsRun ?? roundsUsed
+    const maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
+    const msg = reason
+      || `Mission đã dùng hết ngân sách kiểm định (${Math.max(attemptsRun, roundsUsed)}/${maxRounds} lượt); đang chờ người dùng quyết định qua thẻ escalation hoặc /mission clear.`
+    syncGoalBlock(agent, plan, 'validation-budget-exhausted', msg)
+  }
+
   const usable = (agent, plan, signal) =>
     !signal?.aborted && rootIsLive(agent) && isCurrentPlan(agent, plan) && !plan.paused && plan.phase !== 'completed'
 
@@ -701,12 +969,16 @@ export function createController(
           ? ` [branch=${ev.branch}${ev.commits ? `, ${ev.commits} commit` : ''}${ev.dirtyCount ? `, ${ev.dirtyCount} dirty` : ''}]`
           : ''
         lines.push(`- Worker @${ev.name}${ev.taskId ? ` (task ${ev.taskId})` : ''}: ${ev.stopReason}${ev.model ? ` [model=${ev.model}]` : ''}${gitBit}`)
+        const isWorktreeTask = ev.mode === 'worktree' || (ev.mode == null && Boolean(ev.branch))
         if (ev.integrationStatus === INTEGRATION_TASK_STATUS.outOfScope) {
           lines.push(`  ⚠️ OUT_OF_SCOPE: task sửa tệp ngoài write_scopes — ${ev.violatingPaths?.join(', ') || 'không rõ tệp'}. Hãy sửa/re-run trong phạm vi hoặc re-plan; task này bị giữ ngoài integration và chặn validation.`)
         } else if (ev.integrationStatus === INTEGRATION_TASK_STATUS.conflict) {
           lines.push(`  ⚠️ INTEGRATION CONFLICT: ${ev.conflictFiles?.join(', ') || 'không rõ tệp'}. Nhánh Worker vẫn được giữ nguyên; hãy xử lý rồi chạy mission_integrate.`)
-        } else if (ev.taskId && ev.stopReason === 'completed') {
+        } else if (ev.taskId && ev.stopReason === 'completed' && isWorktreeTask) {
           lines.push('  → Hãy gọi `mission_integrate` để gộp task này vào integration branch trước khi kiểm định.')
+        }
+        if (ev.reportPath) {
+          lines.push(`  Báo cáo đầy đủ: ${ev.reportPath}`)
         }
         if (ev.summary) lines.push(`  Tóm tắt: ${clipText(ev.summary, 1000)}`)
       }
@@ -902,9 +1174,23 @@ export function createController(
         finish(agent, plan, job, { reason: 'timeout', text: timeoutMsg }, {
           terminalState: unconfirmed ? 'stopping-unconfirmed' : 'stopped',
         })
+        if (unconfirmed && isCurrentPlan(agent, plan)) {
+          syncGoalBlock(
+            agent,
+            plan,
+            'stopping-unconfirmed',
+            `Tác vụ @${job.name} ở trạng thái stopping-unconfirmed; cần người dùng chạy /mission rescue hoặc /mission clear --force.`,
+          )
+        }
         if (typeof job.onTimeout === 'function') {
           try { job.onTimeout() } catch (error) {
             ctx.logger?.warn?.(`Mission: lỗi xử lý timeout Validator: ${error?.message || String(error)}`)
+          }
+        }
+        if (job.role === 'validator' && plan.jobs.size === 0) {
+          const maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
+          if ((plan.attemptsRun ?? 0) >= maxRounds || (plan.roundsUsed ?? 0) >= maxRounds) {
+            onBudgetExhausted(agent, plan, timeoutMsg)
           }
         }
         enqueueLeadWake(agent, plan, {
@@ -1023,26 +1309,62 @@ export function createController(
     const { runningWorkers, runningValidators, stoppingUnconfirmed } = jobCountsOf(plan)
     const running = [...plan.jobs].map(j => `${j.name} (${j.role}${j.taskId ? ` · ${j.taskId}` : ''}${j.state === 'stopping-unconfirmed' ? ' · stopping-unconfirmed' : ''})`)
 
-    const taskLines = (plan.tasks ?? []).map(t => {
+    const milestonesProgress = milestoneProgress(plan)
+    const validatedMilestoneIds = new Set(
+      milestonesProgress.filter(m => m.status === 'validated').map(m => m.id),
+    )
+    const collapsedByMilestone = new Map()
+    const visibleTasks = []
+    for (const t of plan.tasks ?? []) {
+      const mId = t.milestoneId ?? DEFAULT_MILESTONE_ID
+      const isCleanCompleted = t.status === 'completed'
+        && t.integrationStatus !== INTEGRATION_TASK_STATUS.conflict
+        && t.integrationStatus !== INTEGRATION_TASK_STATUS.outOfScope
+        && (t.mode !== 'worktree' || t.integrationStatus === INTEGRATION_TASK_STATUS.integrated)
+      if (isCleanCompleted && validatedMilestoneIds.has(mId)) {
+        let bucket = collapsedByMilestone.get(mId)
+        if (!bucket) {
+          bucket = []
+          collapsedByMilestone.set(mId, bucket)
+        }
+        bucket.push(t)
+      } else {
+        visibleTasks.push(t)
+      }
+    }
+
+    const taskLines = []
+    for (const [mId, bucket] of collapsedByMilestone.entries()) {
+      if (bucket.length >= 2) {
+        taskLines.push(`  - [${mId} validated] completed (${bucket.length}): ${bucket.map(t => t.id).join(', ')}`)
+      } else {
+        visibleTasks.unshift(...bucket)
+      }
+    }
+    for (const t of visibleTasks) {
       const model = t.route ? ` model=${modelLabel(t.route)}` : ''
       if (t.status === 'completed') {
-        const branch = t.branch ? ` branch=${t.branch}` : ''
-        const sha = t.gitSummary?.head ? ` sha=${t.gitSummary.head.slice(0, 10)}` : ''
+        const integratedClean = t.integrationStatus === INTEGRATION_TASK_STATUS.integrated
+          && (!Array.isArray(t.conflictFiles) || t.conflictFiles.length === 0)
+          && !t.scopeViolation?.violatingPaths?.length
+        const branch = !integratedClean && t.branch ? ` branch=${t.branch}` : ''
+        const sha = !integratedClean && t.gitSummary?.head ? ` sha=${t.gitSummary.head.slice(0, 10)}` : ''
         const integration = t.integrationStatus
           ? ` integration=${t.integrationStatus}${Array.isArray(t.conflictFiles) && t.conflictFiles.length ? ` conflicts=[${t.conflictFiles.join(',')}]` : ''}${t.scopeViolation?.violatingPaths?.length ? ` outOfScope=[${t.scopeViolation.violatingPaths.join(',')}]` : ''}`
           : ''
-        return `  - ${t.id}: status=completed${model}${branch}${sha}${integration}`
+        taskLines.push(`  - ${t.id}: status=completed${model}${branch}${sha}${integration}`)
+      } else {
+        const deps = t.blockedBy?.length ? ` blockedBy=[${t.blockedBy.join(',')}]` : ''
+        const branch = t.branch ? ` branch=${t.branch}` : ''
+        const worker = t.workerName ? ` worker=${t.workerName}` : ''
+        taskLines.push(`  - ${t.id}: status=${t.status} mode=${t.mode}${model}${deps}${worker}${branch} — ${clipText(t.subject, 140)}`)
       }
-      const deps = t.blockedBy?.length ? ` blockedBy=[${t.blockedBy.join(',')}]` : ''
-      const branch = t.branch ? ` branch=${t.branch}` : ''
-      const worker = t.workerName ? ` worker=${t.workerName}` : ''
-      return `  - ${t.id}: status=${t.status} mode=${t.mode}${model}${deps}${worker}${branch} — ${t.subject}`
-    })
+    }
 
     const roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? 0
     const attemptsRun = plan.attemptsRun ?? roundsUsed
     const maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
-    const milestoneLines = milestoneProgress(plan).map(milestone =>
+    const milestoneLines = milestonesProgress.map(milestone =>
       `- ${milestone.id} [${milestone.status}] ${milestone.completed}/${milestone.total} — ${milestone.title}`
       + `${milestone.scrutiny?.verdict ? ` scrutiny=${milestone.scrutiny.verdict}` : ''}`
       + `${milestone.userTesting?.verdict ? ` user_testing=${milestone.userTesting.verdict}` : ''}`)
@@ -1065,6 +1387,9 @@ export function createController(
     const limitAlert = !passedCurrent && (attemptsRun >= maxRounds || roundsUsed >= maxRounds) && plan.jobs.size === 0
       ? `⚠️ ĐÃ DÙNG HẾT NGÂN SÁCH KIỂM ĐỊNH (${Math.max(attemptsRun, roundsUsed)}/${maxRounds} lượt): hãy gọi mission_complete ngay để mở thẻ xin quyết định của người dùng (không gọi mission_validate thêm).`
       : null
+    const blockedLine = plan.blockedReason
+      ? `Goal đang tạm chặn (${plan.blockedReason.code}): ${clipText(plan.blockedReason.message, 160)}`
+      : null
     const objectiveLine = plan.phase === 'planning' ? plan.objective : clipText(plan.objective, 200)
     const conflicts = Object.keys(plan.integration?.conflicts ?? {})
     const integrationLine = plan.integration
@@ -1082,10 +1407,11 @@ export function createController(
       milestoneLines.length ? `Milestones (${milestoneLines.length}):\n${milestoneLines.join('\n')}` : null,
       assertionLine,
       validationLine,
-      ...(integrationLine ? [integrationLine] : []),
-      ...(limitAlert ? [limitAlert] : []),
+      integrationLine,
+      blockedLine,
+      limitAlert,
       '</mission-state>',
-    ].join('\n')
+    ].filter(Boolean).join('\n')
   }
 
   // -------------------------------------------------------------------------
@@ -1528,6 +1854,8 @@ export function createController(
     let startCycle
     let startEpoch
     let startGen
+    let incompleteAtStart = []
+    let taskStatusesAtStart = ''
 
     await withPlanLock(sessionId, async () => {
       plan = getPlan(agent)
@@ -1541,10 +1869,20 @@ export function createController(
       if (plan.jobs.size > 0 || plan.dispatchingTasks.size > 0 || plan.validatingStarting) {
         throw new Error('Vẫn còn Worker/Validator đang chạy; không thể đóng Mission.')
       }
+      const roundsUsedAtStart = plan.roundsUsed ?? plan.validationAttempts ?? 0
+      const attemptsRunAtStart = plan.attemptsRun ?? roundsUsedAtStart
+      const maxRoundsAtStart = plan.maxValidationRounds ?? defaultMaxValidationRounds
+      const passedAtStart = plan.validatedCycle === plan.validationCycle
+        && isPassingValidatorVerdict(plan.lastValidation?.verdict)
+        && !plan.lastValidationDiagnostic
+      const budgetExhaustedAtStart = !passedAtStart
+        && (attemptsRunAtStart >= maxRoundsAtStart || roundsUsedAtStart >= maxRoundsAtStart)
       const incomplete = (plan.tasks ?? []).filter(t => t.status !== 'completed')
-      if (incomplete.length > 0) {
+      if (incomplete.length > 0 && !budgetExhaustedAtStart) {
         throw new Error(`Còn ${incomplete.length} task chưa hoàn tất (${incomplete.map(t => t.id).join(', ')}).`)
       }
+      incompleteAtStart = incomplete
+      taskStatusesAtStart = (plan.tasks ?? []).map(t => `${t.id}:${t.status}`).join(',')
       plan.completing = true
       startCycle = plan.validationCycle
       startEpoch = plan.epoch
@@ -1555,15 +1893,18 @@ export function createController(
       const milestones = sortedMilestones(plan)
       const missingMilestones = milestones.filter(milestone =>
         !isMilestoneRecordUnlocked(plan.milestoneValidations?.[milestone.id]))
-      const budgetExhausted = (plan.attemptsRun ?? 0) >= (plan.maxValidationRounds ?? defaultMaxValidationRounds)
-        || (plan.roundsUsed ?? 0) >= (plan.maxValidationRounds ?? defaultMaxValidationRounds)
+      const roundsUsedNow = plan.roundsUsed ?? plan.validationAttempts ?? 0
+      const attemptsRunNow = plan.attemptsRun ?? roundsUsedNow
+      const maxRoundsNow = plan.maxValidationRounds ?? defaultMaxValidationRounds
+      const budgetExhausted = attemptsRunNow >= maxRoundsNow || roundsUsedNow >= maxRoundsNow
       if (milestones.length > 0 && missingMilestones.length > 0 && !budgetExhausted) {
         throw new Error(
           `Chưa thể đóng Mission: ${missingMilestones.length} milestone chưa được cả hai validator xác nhận `
           + `(${missingMilestones.map(m => m.id).join(', ')}). Hãy chạy mission_validate cho từng milestone còn lại trước khi seal.`,
         )
       }
-      const passed = plan.validatedCycle === plan.validationCycle
+      const passed = incompleteAtStart.length === 0
+        && plan.validatedCycle === plan.validationCycle
         && isPassingValidatorVerdict(plan.lastValidation?.verdict)
         && !plan.lastValidationDiagnostic
       let sealedWithWarning = false
@@ -1624,11 +1965,40 @@ export function createController(
 
         const interaction = ctx.get('userQuestions')
         if (typeof interaction?.ask !== 'function') {
+          if (isCurrentPlan(agent, plan)) {
+            syncGoalBlock(
+              agent,
+              plan,
+              'validation-limit-reached',
+              `Mission đã dùng hết ngân sách ${attemptsRun}/${maxRounds} lượt kiểm định và không có thẻ tương tác WebUI; cần /mission clear thủ công.`,
+            )
+          }
           throw new Error(
             `Đã dùng hết ngân sách ${attemptsRun}/${maxRounds} lượt kiểm định (trạng thái gần nhất: ${plan.lastValidation?.verdict ?? 'RETRY'}) `
             + 'nhưng không có thẻ tương tác WebUI (userQuestions) để xin quyết định người dùng. Dùng /mission clear nếu muốn đóng thủ công.',
           )
         }
+
+        // Disarm/block DSH Goal while awaiting human escalation decision so
+        // DSH never burns idle Goal Rounds if the user pauses or dismisses.
+        if (isCurrentPlan(agent, plan)) {
+          syncGoalBlock(
+            agent,
+            plan,
+            'validation-limit-reached',
+            `Mission đã dùng hết ngân sách ${attemptsRun}/${maxRounds} lượt kiểm định; đang chờ người dùng quyết định trên thẻ escalation.`,
+          )
+        }
+
+        const incompleteDetail = incompleteAtStart.length > 0
+          ? `\n\n### Task chưa hoàn tất (${incompleteAtStart.length})\n`
+            + incompleteAtStart
+              .map(t => `- \`${t.id}\` (${t.milestoneId ?? DEFAULT_MILESTONE_ID}, status=${t.status}) — ${t.subject}`)
+              .join('\n')
+          : ''
+        const incompleteHint = incompleteAtStart.length > 0
+          ? ` (còn ${incompleteAtStart.length} task chưa hoàn tất: ${incompleteAtStart.map(t => t.id).join(', ')})`
+          : ''
 
         let answer
         try {
@@ -1636,8 +2006,8 @@ export function createController(
             questions: [{
               id: ESCALATE_QUESTION_ID,
               header: 'Quyết định cổng kiểm định Mission',
-              question: `Mission đã dùng hết ${attemptsRun}/${maxRounds} lượt kiểm định (${roundsUsed} vòng có verdict) mà Validator chưa trả PASS. Anh muốn xử lý thế nào?`,
-              detail: buildEscalationMarkdown({ plan, summary }),
+              question: `Mission đã dùng hết ${attemptsRun}/${maxRounds} lượt kiểm định (${roundsUsed} vòng có verdict) mà Validator chưa trả PASS${incompleteHint}. Anh muốn xử lý thế nào?`,
+              detail: `${buildEscalationMarkdown({ plan, summary })}${incompleteDetail}`,
               options: [
                 {
                   label: SEAL_WITH_WARNING_LABEL,
@@ -1646,6 +2016,10 @@ export function createController(
                 {
                   label: EXTEND_VALIDATION_LABEL,
                   description: `Tăng giới hạn lên ${maxRounds + 1} vòng để Lead khắc phục tiếp rồi chạy Validator lại.`,
+                },
+                {
+                  label: ABORT_MISSION_LABEL,
+                  description: 'Tạm dừng Mission và khóa tự động lặp Goal để anh kiểm tra/xử lý thủ công (hoặc dùng /mission clear).',
                 },
               ],
             }],
@@ -1691,15 +2065,35 @@ export function createController(
             }
           }
           if (code === 'ASK_ABORTED') {
+            if (isCurrentPlan(agent, plan)) {
+              syncGoalBlock(
+                agent,
+                plan,
+                'validation-limit-reached',
+                `Thẻ quyết định tại trần kiểm định (${attemptsRun}/${maxRounds}) đã bị hủy giữa chừng (ASK_ABORTED).`,
+              )
+            }
             throw new Error('Thẻ quyết định tại trần kiểm định đã bị hủy giữa chừng (ASK_ABORTED).')
+          }
+          if (isCurrentPlan(agent, plan)) {
+            syncGoalBlock(
+              agent,
+              plan,
+              'validation-limit-reached',
+              `Lỗi khi mở thẻ quyết định tại trần kiểm định (${attemptsRun}/${maxRounds}): ${cause?.message || String(cause)}`,
+            )
           }
           throw cause
         }
 
         // BUG-P1-04: Re-verify ALL invariants after await ask().
         const allCompleted = (plan.tasks ?? []).every(t => t.status === 'completed')
+        const taskStatusesNow = (plan.tasks ?? []).map(t => `${t.id}:${t.status}`).join(',')
+        const tasksInvariantBroken = incompleteAtStart.length === 0
+          ? !allCompleted
+          : taskStatusesNow !== taskStatusesAtStart
         if (closed || !rootIsLive(agent) || !isCurrentPlan(agent, plan) || plan.generation !== startGen
-          || plan.paused || plan.phase === 'completed' || plan.jobs.size > 0 || !allCompleted
+          || plan.paused || plan.phase === 'completed' || plan.jobs.size > 0 || tasksInvariantBroken
           || plan.validationCycle !== startCycle || plan.epoch !== startEpoch) {
           throw new Error('Trạng thái Mission đã thay đổi trong lúc chờ quyết định kiểm định; từ chối áp dụng câu trả lời cũ.')
         }
@@ -1711,14 +2105,37 @@ export function createController(
         const selected = Array.isArray(item?.selected) ? item.selected : []
         const isSeal = selected.length === 1 && selected[0] === SEAL_WITH_WARNING_LABEL
         const isExtend = selected.length === 1 && selected[0] === EXTEND_VALIDATION_LABEL
+        const isAbort = selected.length === 1 && selected[0] === ABORT_MISSION_LABEL
 
-        if (!isSeal && !isExtend) {
+        if (!isSeal && !isExtend && !isAbort) {
           return {
             status: 'invalid_answer',
             validator_verdict: plan.lastValidation?.verdict ?? 'RETRY',
             removed_worktrees: 0,
             kept_worktrees: 0,
             message: 'Phản hồi từ thẻ quyết định kiểm định không khớp lựa chọn hợp lệ (trống hoặc sai ID); giữ nguyên trần kiểm định hiện tại.',
+          }
+        }
+
+        if (isAbort) {
+          exec?.concludeTurn?.()
+          plan.paused = true
+          plan.epoch++
+          persist(agent, plan)
+          syncGoalBlock(
+            agent,
+            plan,
+            'validation-limit-aborted',
+            `Người dùng chọn tạm dừng Mission tại trần kiểm định (${attemptsRun}/${maxRounds}); chờ xử lý thủ công hoặc /mission clear.`,
+          )
+          const customNote = String(item?.custom ?? '').trim()
+          const noteSuffix = customNote ? ` Ghi chú: "${customNote}".` : ''
+          return {
+            status: 'paused_at_limit',
+            validator_verdict: plan.lastValidation?.verdict ?? 'RETRY',
+            removed_worktrees: 0,
+            kept_worktrees: 0,
+            message: `Người dùng đã chọn tạm dừng Mission tại trần kiểm định (${attemptsRun}/${maxRounds}). Đã khóa tự động lặp Goal và tạm dừng điều phối; dùng /mission resume hoặc /mission clear khi sẵn sàng.${noteSuffix}`,
           }
         }
 
@@ -1739,7 +2156,11 @@ export function createController(
 
         sealedWithWarning = true
         finalVerdict = 'PASSED_WITH_WARNING'
-        warningNote = String(item?.custom ?? '').trim()
+        const userWarning = String(item?.custom ?? '').trim()
+        const incompleteWarning = incompleteAtStart.length > 0
+          ? `Đóng khi còn ${incompleteAtStart.length} task chưa hoàn tất (${incompleteAtStart.map(t => t.id).join(', ')})`
+          : ''
+        warningNote = [userWarning, incompleteWarning].filter(Boolean).join(' — ')
       }
 
       const rootCwd = cwdOf(agent)
@@ -1896,6 +2317,7 @@ export function createController(
     syncGoalBlock,
     syncGoalComplete,
     syncGoalClear,
+    onBudgetExhausted,
     requireGuardForReadonly,
     trackReadonlyChild,
     untrackReadonlyChild,

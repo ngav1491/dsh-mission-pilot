@@ -1572,3 +1572,355 @@ test('C6: >140-char clipped goal edit event does not false-revoke approval, whil
     rmSync(base, { recursive: true, force: true })
   }
 })
+
+test('P0.4: exhausted validation budget breaks incomplete-milestone deadlock via escalation (ABORT / EXTEND / SEAL_WITH_WARNING) and blocks DSH Goal', async () => {
+  const { base, main, stateDir } = makeGitRepo()
+  const h = await setupHarness({ repoDir: main, stateDir, maxValidationRounds: 1 })
+  try {
+    await h.cmd('Multi-milestone deadlock & goal block test')
+    h.nextAnswers.push({ answers: [{ id: 'mission-plan-review', selected: ['Duyệt & Chạy Mission'] }] })
+    await h.callTool('mission_propose_plan', {
+      title: 'Two-milestone plan',
+      summary: 'M1 blocks M2.',
+      milestones: [
+        { id: 'M1', title: 'Audit' },
+        { id: 'M2', title: 'Write docs' },
+      ],
+      tasks: [
+        { id: 'm1-audit', subject: 'Audit M1', description: 'Check repo', mode: 'readonly', milestone_id: 'M1' },
+        { id: 'm2-docs', subject: 'Docs M2', description: 'Write guide', mode: 'readonly', milestone_id: 'M2', blocked_by: ['m1-audit'] },
+      ],
+    })
+    const plan = h.control.getPlan(h.agent)
+
+    // Finish M1 only; M2 task remains pending and locked behind M1 validation.
+    await h.callTool('mission_dispatch', {})
+    await settleJobs(plan, jobs => {
+      h.pendingActivations.get(jobs[0].name).resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'M1 ok' }] })
+    })
+    assert.equal(plan.tasks.find(t => t.id === 'm2-docs').status, 'pending')
+
+    // Before validation budget is exhausted, mission_complete MUST preserve the normal incomplete-tasks error.
+    const prematureComplete = await h.callTool('mission_complete', { summary: 'Too early' })
+    assert.equal(prematureComplete.entry.isError, true)
+    assert.match(prematureComplete.entry.content[0].text, /Còn 1 task chưa hoàn tất \(m2-docs\)/)
+    assert.equal(h.goals.get(h.agent).phase, 'active')
+
+    // Exhaust validation budget (1/1) with an ERROR attempt on M1 -> Goal MUST auto-block via onBudgetExhausted.
+    const v1 = await h.callTool('mission_validate', { candidate_report: 'M1 report', milestone_id: 'M1' })
+    assert.equal(v1.entry.isError, false)
+    await settleJobs(plan, jobs => {
+      h.pendingActivations.get(jobs[0].name).resolve({ stopReason: 'error', output: [{ type: 'text', text: 'validator crashed' }] })
+    })
+    assert.equal(plan.attemptsRun, 1)
+    assert.equal(plan.roundsUsed, 0)
+    assert.equal(h.goals.get(h.agent).phase, 'blocked')
+    assert.equal(h.goals.get(h.agent).activation, 'disarmed')
+
+    // Calling mission_complete while m2-docs is still pending MUST enter escalation instead of throwing incomplete!
+    // 1. User chooses ABORT -> pauses Mission, keeps Goal blocked, concludes turn.
+    h.nextAnswers.push({
+      answers: [{ id: 'mission-validation-escalation', selected: ['Tạm dừng Mission (chờ xử lý thủ công)'] }],
+    })
+    const abortedChoice = await h.callTool('mission_complete', { summary: 'Escalate on M1 budget' })
+    assert.equal(abortedChoice.entry.isError, false)
+    assert.equal(abortedChoice.entry.value.status, 'paused_at_limit')
+    assert.equal(abortedChoice.batch.concluded, true)
+    assert.equal(plan.paused, true)
+    assert.equal(h.goals.get(h.agent).phase, 'blocked')
+    const escalationQ = h.questionRequests.at(-1).questions[0]
+    assert.equal(escalationQ.options.length, 3)
+    assert.match(escalationQ.question, /m2-docs/)
+    assert.match(escalationQ.detail, /m2-docs/)
+
+    // 2. Resume Mission, re-enter escalation, choose EXTEND -> cap increases to 2 and Goal resumes.
+    await h.cmd('resume')
+    assert.equal(plan.paused, false)
+    assert.equal(h.goals.get(h.agent).phase, 'active')
+    h.nextAnswers.push({
+      answers: [{ id: 'mission-validation-escalation', selected: ['Chạy thêm 1 vòng kiểm định'] }],
+    })
+    const extended = await h.callTool('mission_complete', { summary: 'Need 1 more try' })
+    assert.equal(extended.entry.isError, false)
+    assert.equal(extended.entry.value.status, 'continue')
+    assert.equal(plan.maxValidationRounds, 2)
+    assert.equal(h.goals.get(h.agent).phase, 'active')
+    assert.equal(h.goals.get(h.agent).activation, 'armed')
+
+    // 3. Second ERROR attempt exhausts budget again (2/2) -> SEAL_WITH_WARNING closes Mission cleanly even with pending m2-docs.
+    await h.callTool('mission_validate', { candidate_report: 'M1 report retry', milestone_id: 'M1' })
+    await settleJobs(plan, jobs => {
+      h.pendingActivations.get(jobs[0].name).resolve({ stopReason: 'error', output: [{ type: 'text', text: 'still failing' }] })
+    })
+    assert.equal(h.goals.get(h.agent).phase, 'blocked')
+
+    h.nextAnswers.push({
+      answers: [{
+        id: 'mission-validation-escalation',
+        selected: ['Chấp nhận & Đóng Mission (kèm cảnh báo)'],
+        custom: 'Đóng sớm do lỗi validator',
+      }],
+    })
+    const sealed = await h.callTool('mission_complete', { summary: 'Partial completion summary' })
+    assert.equal(sealed.entry.isError, false)
+    assert.equal(sealed.entry.value.status, 'completed')
+    assert.equal(sealed.entry.value.validator_verdict, 'PASSED_WITH_WARNING')
+    assert.equal(plan.phase, 'completed')
+    assert.match(plan.finalSummary, /m2-docs/)
+    assert.match(plan.finalSummary, /Đóng sớm do lỗi validator/)
+    assert.equal(h.goals.get(h.agent).phase, 'complete')
+  } finally {
+    await h.dispose()
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('P1.5: /mission rescue on an active validator triggers job.onTimeout() and settles the validation round as ERROR', async () => {
+  const { base, main, stateDir } = makeGitRepo()
+  const h = await setupHarness({ repoDir: main, stateDir, maxValidationRounds: 2 })
+  try {
+    await h.cmd('Rescue live validator')
+    h.nextAnswers.push({ answers: [{ id: 'mission-plan-review', selected: ['Duyệt & Chạy Mission'] }] })
+    await h.callTool('mission_propose_plan', {
+      title: 'Live rescue',
+      summary: '1 task',
+      tasks: [{ id: 't1', subject: 'T1', description: 'D1', mode: 'readonly' }],
+    })
+    const plan = h.control.getPlan(h.agent)
+    await h.callTool('mission_dispatch', {})
+    await settleJobs(plan, jobs => {
+      h.pendingActivations.get(jobs[0].name).resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'OK' }] })
+    })
+
+    const vStarted = await h.callTool('mission_validate', { candidate_report: 'Draft' })
+    assert.equal(vStarted.entry.isError, false)
+    assert.equal(plan.phase, 'validating')
+    assert.equal(plan.jobs.size, 1)
+
+    const followupsBefore = h.sentFollowups.length
+    const rescued = await h.cmd('rescue')
+    assert.equal(rescued.kind, 'success')
+    assert.equal(plan.jobs.size, 0)
+    assert.equal(plan.validatingStarting, false)
+    assert.equal(plan.phase, 'executing')
+    // Crucially, job.onTimeout() executed and settled the round into lastValidation!
+    assert.equal(plan.lastValidation?.verdict, 'ERROR')
+    assert.equal(plan.lastValidation?.stopReason, 'error')
+    assert.ok(h.sentFollowups.length > followupsBefore)
+    assert.match(h.sentFollowups.at(-1).content[0].text, /verdict=ERROR/)
+  } finally {
+    await h.dispose()
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('P1.6: checkToolGuard applies checkMissionLeadTool both before and after plan approval and lifts after completion', async () => {
+  const { base, main, stateDir } = makeGitRepo()
+  const fakeDshHome = join(base, 'fake-dsh-home')
+  const prevDshHome = process.env.DSH_HOME
+  process.env.DSH_HOME = fakeDshHome
+  const h = await setupHarness({ repoDir: main, stateDir })
+  try {
+    await h.cmd('Lead guard enforcement')
+
+    // Before approval (planning phase): team_task_* and runtime storage tampering are denied by checkMissionLeadTool.
+    const teamPre = h.root.tools.checkGuards({ name: 'team_task_update', agent: h.agent, arguments: { task_id: '1' } })
+    assert.equal(teamPre?.info?.code, 'MISSION_TEAM_TASK_DENIED')
+    const teamCreatePre = h.root.tools.checkGuards({ name: 'team_task_create', agent: h.agent, arguments: { subject: 'x' } })
+    assert.equal(teamCreatePre?.info?.code, 'MISSION_TEAM_TASK_DENIED')
+    const storagePre = h.root.tools.checkGuards({
+      name: 'write',
+      agent: h.agent,
+      arguments: { file_path: join(stateDir, 'sessions', 'session-res-1.json') },
+    })
+    assert.equal(storagePre?.info?.code, 'MISSION_RUNTIME_PROTECTED')
+
+    // Approve plan (executing phase): team_task_* and runtime/plugin/service tampering stay blocked!
+    h.nextAnswers.push({ answers: [{ id: 'mission-plan-review', selected: ['Duyệt & Chạy Mission'] }] })
+    await h.callTool('mission_propose_plan', {
+      title: 'Lead guard executing',
+      summary: '1 task',
+      tasks: [{ id: 't1', subject: 'T1', description: 'D1', mode: 'readonly' }],
+    })
+    const plan = h.control.getPlan(h.agent)
+    assert.equal(plan.approved, true)
+
+    assert.equal(h.root.tools.checkGuards({ name: 'team_task_create', agent: h.agent, arguments: {} })?.info?.code, 'MISSION_TEAM_TASK_DENIED')
+    assert.equal(h.root.tools.checkGuards({ name: 'team_task_update', agent: h.agent, arguments: {} })?.info?.code, 'MISSION_TEAM_TASK_DENIED')
+    assert.equal(
+      h.root.tools.checkGuards({
+        name: 'edit',
+        agent: h.agent,
+        arguments: { file_path: join(fakeDshHome, 'bundles', 'dsh-mission-pilot-0.3.0', 'guard.js') },
+      })?.info?.code,
+      'MISSION_RUNTIME_PROTECTED',
+    )
+    assert.equal(
+      h.root.tools.checkGuards({
+        name: 'bash',
+        agent: h.agent,
+        arguments: { command: 'systemctl restart dsh-web.service' },
+      })?.info?.code,
+      'MISSION_RUNTIME_PROTECTED',
+    )
+
+    // Normal repo edits AFTER plan approval are NOT blocked by checkMissionLeadTool.
+    assert.equal(
+      h.root.tools.checkGuards({
+        name: 'edit',
+        agent: h.agent,
+        arguments: { file_path: join(main, 'README.md') },
+      }),
+      undefined,
+    )
+
+    // Complete mission -> Lead guards lift cleanly.
+    plan.phase = 'completed'
+    assert.equal(h.root.tools.checkGuards({ name: 'team_task_update', agent: h.agent, arguments: {} }), undefined)
+  } finally {
+    if (prevDshHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevDshHome
+    await h.dispose()
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('P1.9: findReadonlyChild resolves plan via tracked session and onSubagentEnd runs validateAssertionResults + inspectUserTestingMutations on survivedHmr validators', async () => {
+  const { base, main, stateDir, git } = makeGitRepo()
+  const headSha = git(main, 'rev-parse', 'HEAD').trim()
+  const h = await setupHarness({ repoDir: main, stateDir })
+  try {
+    // 1. Sub-case A: HMR-surviving scrutiny validator missing required assertion A1 -> downgraded to RETRY;
+    //    and ERROR stopReason skips validateAssertionResults (no fake A1 blocker).
+    const hmrScrutinyId = 'hmr-scrutiny-1'
+    const hmrStateDirA = join(base, 'hmr-p19-a')
+    mkdirSync(join(hmrStateDirA, 'sessions'), { recursive: true })
+    const makeScrutinySnapshot = () => ({
+      version: 3,
+      sessionId: 'session-res-1',
+      id: 'hmr-p19a',
+      objective: 'HMR assertion parity',
+      phase: 'validating',
+      approved: true,
+      paused: false,
+      milestones: [{ id: 'M1', title: 'M1', order: 0, status: 'active' }],
+      validationContract: [{ id: 'A1', milestoneId: 'M1', description: 'Must verify A1', verifier: 'both', required: true }],
+      tasks: [{ id: 't1', subject: 'T1', description: 'D1', status: 'completed', mode: 'readonly', milestoneId: 'M1', blockedBy: [] }],
+      activeJobs: [{
+        childId: hmrScrutinyId,
+        taskId: null,
+        role: 'validator',
+        validatorKind: 'scrutiny',
+        milestoneId: 'M1',
+        targetHeadSha: headSha,
+        worktreeTop: null,
+        state: 'running',
+        startedAt: Date.now(),
+      }],
+    })
+
+    const makeReloaded = (dir, childId) => createController({
+      get: k => {
+        if (k === 'agents') return { get: id => (id === 'session-res-1' ? h.agent : id === childId ? { id: childId } : undefined) }
+        if (k === 'subagents') return { rootOf: target => (target === h.agent ? h.agent : undefined), listDescendants: async () => [{ kind: 'child', id: childId, activity: 'running' }] }
+        if (k === 'workingDirectory') return { get: () => main }
+        return undefined
+      },
+      logger: { warn: () => {} },
+    }, { lead: leadRoute, worker: workerRoute, validator: validatorRoute, validatorMode: 'dual', maxWorkers: 2 }, { stateDir: dir, wakeBatchMs: 0 })
+
+    writeFileSync(join(hmrStateDirA, 'sessions', `${sanitizeFileKey('session-res-1')}.json`), JSON.stringify(makeScrutinySnapshot()), 'utf8')
+    const c1 = makeReloaded(hmrStateDirA, hmrScrutinyId)
+    const p1 = c1.getPlan(h.agent)
+    await Promise.resolve(); await Promise.resolve()
+    c1.onSubagentEnd({
+      id: hmrScrutinyId,
+      stopReason: 'completed',
+      structured: { verdict: 'PASS', summary: 'Claimed pass', blockers: [], notes: [], assertion_results: [], knowledge_notes: [] },
+    })
+    assert.equal(p1.lastValidation.verdict, 'RETRY')
+    assert.ok(p1.lastValidation.blockers.some(b => b.includes('A1')))
+    await c1.dispose()
+
+    // ERROR stopReason must NOT run validateAssertionResults (no fake A1 blocker).
+    writeFileSync(join(hmrStateDirA, 'sessions', `${sanitizeFileKey('session-res-1')}.json`), JSON.stringify(makeScrutinySnapshot()), 'utf8')
+    const c2 = makeReloaded(hmrStateDirA, hmrScrutinyId)
+    const p2 = c2.getPlan(h.agent)
+    await Promise.resolve(); await Promise.resolve()
+    c2.onSubagentEnd({
+      id: hmrScrutinyId,
+      stopReason: 'error',
+      lastAssistantMessage: [{ type: 'text', text: 'transport crash' }],
+    })
+    assert.equal(p2.lastValidation.verdict, 'ERROR')
+    assert.equal(p2.lastValidation.blockers.some(b => b.includes('A1')), false)
+    await c2.dispose()
+
+    // 2. Sub-case B: HMR-surviving user_testing validator with integrationWorktree=null on activeJob:
+    //    - checkToolGuard resolves plan.integration.worktreePath via tracked session lookup (allowing safe bash, blocking git commit);
+    //    - onSubagentEnd runs inspectUserTestingMutations, catches tracked mutation, downgrades PASS -> RETRY, and restores file!
+    const hmrUtId = 'hmr-ut-1'
+    const hmrStateDirB = join(base, 'hmr-p19-b')
+    mkdirSync(join(hmrStateDirB, 'sessions'), { recursive: true })
+    const utSnapshot = {
+      version: 3,
+      sessionId: 'session-res-1',
+      id: 'hmr-p19b',
+      objective: 'HMR user_testing parity',
+      phase: 'validating',
+      approved: true,
+      paused: false,
+      integration: {
+        repoRoot: main,
+        baseHead: headSha,
+        branch: 'mission/hmr-p19b/integration',
+        worktreePath: main,
+        headSha,
+        integratedTasks: {},
+        conflicts: {},
+      },
+      milestones: [{ id: 'M1', title: 'M1', order: 0, status: 'active' }],
+      validationContract: [],
+      tasks: [{ id: 't1', subject: 'T1', description: 'D1', status: 'completed', mode: 'worktree', milestoneId: 'M1', blockedBy: [] }],
+      activeJobs: [{
+        childId: hmrUtId,
+        taskId: null,
+        role: 'validator',
+        validatorKind: 'user_testing',
+        integrationWorktree: null, // Forces fallback lookup via plans by sessionId!
+        milestoneId: 'M1',
+        targetHeadSha: headSha,
+        worktreeTop: null,
+        state: 'running',
+        startedAt: Date.now(),
+      }],
+    }
+    writeFileSync(join(hmrStateDirB, 'sessions', `${sanitizeFileKey('session-res-1')}.json`), JSON.stringify(utSnapshot), 'utf8')
+    const c3 = makeReloaded(hmrStateDirB, hmrUtId)
+    const p3 = c3.getPlan(h.agent)
+    await Promise.resolve(); await Promise.resolve()
+
+    const childAgent = { id: hmrUtId, session: { id: hmrUtId } }
+    // Fallback resolved plan.integration.worktreePath -> safe verification bash is ALLOWED, mutating bash is DENIED!
+    assert.equal(c3.checkToolGuard({ name: 'bash', agent: childAgent, arguments: { command: 'git status' } }), undefined)
+    assert.equal(
+      c3.checkToolGuard({ name: 'bash', agent: childAgent, arguments: { command: 'git commit -m bad' } })?.info?.code,
+      'MISSION_USER_TESTING_COMMAND_DENIED',
+    )
+
+    // Mutate a tracked file in the integration worktree before user_testing finishes -> must fail-closed & restore!
+    writeFileSync(join(main, 'README.md'), '# Tampered by user testing\n', 'utf8')
+    await c3.onSubagentEnd({
+      id: hmrUtId,
+      stopReason: 'completed',
+      structured: { verdict: 'PASS', summary: 'Looks fine', blockers: [], notes: [], assertion_results: [], knowledge_notes: [] },
+    })
+    assert.equal(p3.lastValidation.verdict, 'RETRY')
+    assert.ok(p3.lastValidation.blockers.some(b => /README\.md|tracked/i.test(b)))
+    assert.equal(readFileSync(join(main, 'README.md'), 'utf8'), '# Sample repo\n')
+    await c3.dispose()
+  } finally {
+    await h.dispose()
+    rmSync(base, { recursive: true, force: true })
+  }
+})

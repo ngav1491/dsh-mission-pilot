@@ -13,6 +13,7 @@ const { inspectUserTestingMutations, restoreUserTestingWorktree } = await import
 const {
   VALIDATOR_OUTPUT_SCHEMA,
   combineValidatorResults,
+  createValidatorRunner,
   extractValidatorOutcome,
   parseStructuredValidatorResult,
   resolveValidatorRoutes,
@@ -461,4 +462,192 @@ test('C2: VALIDATOR_OUTPUT_SCHEMA requires all 6 properties and extractValidator
     output: [{ type: 'text', text: 'All checks good\nMISSION_VERDICT: PASS' }],
   })
   assert.equal(textOutcome.verdict, 'PASS')
+})
+
+test('P0.2: ERROR validator outcome skips validateAssertionResults so blockers reflect real error instead of missing A1..A4', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'mission-err-assertions-'))
+  try {
+    const h = await setup({
+      stateDir,
+      config: { validatorMode: 'dual', scrutinyValidator: scrutinyRoute, userTestingValidator: userTestingRoute },
+    })
+    const plan = await startAndPlan(h, {
+      milestones: [{ id: 'M1', title: 'Core' }],
+      assertions: [
+        { id: 'A1', description: 'Check 1', milestone_id: 'M1', verifier: 'both', required: true },
+        { id: 'A2', description: 'Check 2', milestone_id: 'M1', verifier: 'both', required: true },
+        { id: 'A3', description: 'Check 3', milestone_id: 'M1', verifier: 'both', required: true },
+        { id: 'A4', description: 'Check 4', milestone_id: 'M1', verifier: 'both', required: true },
+      ],
+      tasks: [{ id: 't1', subject: 'Core', description: 'D', mode: 'readonly', milestone_id: 'M1', assertion_ids: ['A1', 'A2', 'A3', 'A4'] }],
+    })
+    await h.control.dispatchTasks(h.agent, {})
+    await settle(plan, jobs => h.pending.get(jobs[0].name).resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'done' }] }))
+
+    await h.control.runValidator(h.agent, { candidateReport: 'candidate' }, new AbortController().signal)
+    await settle(plan, jobs => {
+      h.pending.get(jobs[0].name).resolve({
+        stopReason: 'error',
+        output: [{ type: 'text', text: 'Upstream transport reset during scrutiny' }],
+      })
+    })
+    assert.equal(plan.lastValidation.verdict, 'ERROR')
+    assert.equal(plan.attemptsRun, 1)
+    assert.equal(plan.roundsUsed, 0)
+    assert.deepEqual(plan.lastValidation.assertionResults, [])
+    const blockerText = plan.lastValidation.blockers.join(' | ')
+    assert.match(blockerText, /Upstream transport reset during scrutiny/)
+    assert.doesNotMatch(blockerText, /Thiếu kết quả cho assertion|A1|A2|A3|A4/)
+    assert.doesNotMatch(plan.lastValidation.summary, /ASSERTION EVIDENCE FAIL-CLOSED/)
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true })
+  }
+})
+
+test('P0.2: mission_validate status text distinguishes attemptAtStart vs roundsUsed across errored and retried attempts', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'mission-attempt-wording-'))
+  try {
+    const h = await setup({
+      stateDir,
+      config: { validatorMode: 'single' },
+    })
+    const plan = await startAndPlan(h, {
+      tasks: [{ id: 't1', subject: 'Only', description: 'D', mode: 'readonly' }],
+    })
+    await h.control.dispatchTasks(h.agent, {})
+    await settle(plan, jobs => h.pending.get(jobs[0].name).resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'done' }] }))
+
+    // Attempt 1 (ERROR) -> attempt 1/3, 0/3 verdict rounds
+    const v1 = await h.control.runValidator(h.agent, { candidateReport: 'r1' }, new AbortController().signal)
+    assert.equal(v1.validation_attempt, 1)
+    assert.equal(v1.rounds_used, 0)
+    assert.equal(v1.validation_round, 1)
+    assert.match(v1.message, /lượt 1\/3/)
+    assert.match(v1.message, /0\/3/)
+    await settle(plan, jobs => h.pending.get(jobs[0].name).resolve({ stopReason: 'error', output: [{ type: 'text', text: 'err 1' }] }))
+
+    // Attempt 2 (RETRY) -> attempt 2/3, 0/3 verdict rounds (must NOT repeat "(vòng 1/3)")
+    const v2 = await h.control.runValidator(h.agent, { candidateReport: 'r2' }, new AbortController().signal)
+    assert.equal(v2.validation_attempt, 2)
+    assert.equal(v2.rounds_used, 0)
+    assert.equal(v2.validation_round, 1)
+    assert.match(v2.message, /lượt 2\/3/)
+    assert.match(v2.message, /0\/3/)
+    assert.doesNotMatch(v2.message, /\(vòng 1\/3\)/)
+    await settle(plan, jobs => h.pending.get(jobs[0].name).resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'needs fix\nMISSION_VERDICT: RETRY' }] }))
+
+    // Attempt 3 -> attempt 3/3, 1/3 verdict rounds
+    const v3 = await h.control.runValidator(h.agent, { candidateReport: 'r3' }, new AbortController().signal)
+    assert.equal(v3.validation_attempt, 3)
+    assert.equal(v3.rounds_used, 1)
+    assert.equal(v3.validation_round, 2)
+    assert.match(v3.message, /lượt 3\/3/)
+    assert.match(v3.message, /1\/3/)
+    await settle(plan, jobs => h.pending.get(jobs[0].name).resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'ok\nMISSION_VERDICT: PASS' }] }))
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true })
+  }
+})
+
+test('P0.2: createValidatorRunner invokes optional onBudgetExhausted when final attempt fails and on subsequent capped calls', async () => {
+  const exhaustedCalls = []
+  const pending = new Map()
+  const agent = {
+    id: 'budget-session',
+    session: { id: 'budget-session', requestHeader: () => ({ config: leadRoute }) },
+    model: { current: () => leadRoute },
+  }
+  const plan = {
+    id: 'm-budget',
+    objective: 'Budget test',
+    approved: true,
+    phase: 'executing',
+    paused: false,
+    completing: false,
+    validatingStarting: false,
+    generation: 1,
+    validationCycle: 1,
+    validatedCycle: -1,
+    roundsUsed: 0,
+    attemptsRun: 0,
+    maxValidationRounds: 2,
+    planHash: 'hash-1',
+    jobs: new Set(),
+    dispatchingTasks: new Set(),
+    milestones: [{ id: 'M1', title: 'Core', description: '', order: 0, status: 'active' }],
+    milestoneValidations: {},
+    validationContract: [],
+    validationHistory: [],
+    tasks: [{ id: 't1', subject: 'T1', description: 'D', mode: 'readonly', status: 'completed', milestoneId: 'M1', blockedBy: [], assertionIds: [] }],
+  }
+  const services = {
+    llm: { resolveCallConfig: async route => ({ ...route }), listModels: async () => [] },
+    agentTeams: { isEnabled: () => true, setEnabled: async () => {} },
+  }
+  const ctx = { get: name => services[name], logger: { warn: () => {} } }
+
+  const runner = createValidatorRunner({
+    ctx,
+    config: { lead: leadRoute, worker: workerRoute, validator: validatorRoute, validatorMode: 'single' },
+    now: () => 1_000,
+    store: { writeReportSnapshot: () => ({ path: null, sha256: null }), reportsDir: null },
+    rootIsLive: a => a === agent,
+    cwdOf: () => process.cwd(),
+    withPlanLock: async (_sid, fn) => fn(),
+    getPlan: () => plan,
+    safeConfigSnapshot: () => ({ autoEnableTeams: true, validatorMode: 'single' }),
+    usable: () => true,
+    isCurrentPlan: () => true,
+    persist: async () => ({ ok: true }),
+    artifactsFor: () => null,
+    syncMissionArtifacts: () => {},
+    ensureTeamsEnabled: async () => {},
+    requireGuardForReadonly: () => {},
+    trackReadonlyChild: () => {},
+    untrackReadonlyChild: () => {},
+    armJobDeadline: () => {},
+    finish: (_a, p, job) => { job.finished = true; p.jobs.delete(job) },
+    stopJob: async () => ({ outcome: 'stopped' }),
+    enqueueLeadWake: () => {},
+    dispatch: async (_ctx, _inv, spec) => {
+      let resolveResult
+      const result = new Promise(resolve => { resolveResult = resolve })
+      pending.set(spec.name, resolveResult)
+      return { name: spec.name, childId: `c-${pending.size}`, result, dispose: async () => {} }
+    },
+    defaultMaxValidationRounds: 2,
+    isClosed: () => false,
+    onBudgetExhausted: (p, reason, a) => {
+      exhaustedCalls.push({ plan: p, reason, agent: a })
+    },
+  })
+
+  // Attempt 1/2 fails with ERROR -> budget not exhausted yet.
+  await runner.runValidator(agent, { candidateReport: 'attempt 1' }, new AbortController().signal)
+  await settle(plan, jobs => pending.get(jobs[0].name)({ stopReason: 'error', output: [{ type: 'text', text: 'err 1' }] }))
+  assert.equal(exhaustedCalls.length, 0)
+
+  // Attempt 2/2 fails with ERROR -> hits budget exhaustion on settlement -> callback invoked.
+  await runner.runValidator(agent, { candidateReport: 'attempt 2' }, new AbortController().signal)
+  await settle(plan, jobs => pending.get(jobs[0].name)({ stopReason: 'error', output: [{ type: 'text', text: 'err 2' }] }))
+  assert.equal(exhaustedCalls.length, 1)
+  assert.equal(exhaustedCalls[0].plan, plan)
+  assert.equal(exhaustedCalls[0].agent, agent)
+  assert.match(exhaustedCalls[0].reason, /2\/2/)
+
+  // Attempt 3/2 rejected up-front -> callback invoked again before throwing.
+  await assert.rejects(
+    runner.runValidator(agent, { candidateReport: 'attempt 3' }, new AbortController().signal),
+    /ngân sách kiểm định/,
+  )
+  assert.equal(exhaustedCalls.length, 2)
+  assert.equal(exhaustedCalls[1].plan, plan)
+  assert.match(exhaustedCalls[1].reason, /2\/2/)
+
+  // If budget is extended to 3 and attempt 3/3 PASSES, onBudgetExhausted must NOT fire.
+  plan.maxValidationRounds = 3
+  await runner.runValidator(agent, { candidateReport: 'attempt 3 pass' }, new AbortController().signal)
+  await settle(plan, jobs => pending.get(jobs[0].name)({ stopReason: 'completed', output: [{ type: 'text', text: 'all good\nMISSION_VERDICT: PASS' }] }))
+  assert.equal(plan.lastValidation.verdict, 'PASS')
+  assert.equal(exhaustedCalls.length, 2)
 })

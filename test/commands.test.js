@@ -393,3 +393,44 @@ test('commands edge paths: rescue when idle, models/preflight error, attachments
   await h2.control.dispose()
   await control.dispose()
 })
+
+test('P1.5: /mission rescue invokes job.onTimeout() for rescued validators even after deleting jobs from plan.jobs', async () => {
+  const { control, invoke, agent } = harness()
+  await control.handler(invoke('plan Kiểm tra rescue validator'))
+  const plan = control.getPlan(agent)
+  plan.approved = true
+  plan.phase = 'validating'
+  plan.validatingStarting = true
+
+  let timeoutCalled = 0
+  const validatorJob = {
+    runId: 'val-rescue-1',
+    name: 'mv-audit-stuck',
+    role: 'validator',
+    mode: 'readonly',
+    taskId: null,
+    childId: 'child-val-stuck',
+    worktreeTop: null,
+    leaseKey: null,
+    lockAcquired: false,
+    state: 'running',
+    timer: null,
+    ctrl: new AbortController(),
+    finished: false,
+    terminalSettled: false,
+    onTimeout: () => { timeoutCalled++ },
+  }
+  plan.jobs.add(validatorJob)
+
+  const res = await control.handler(invoke('rescue'))
+  assert.equal(res.kind, 'success')
+  assert.match(res.text, /mv-audit-stuck/)
+  assert.equal(timeoutCalled, 1)
+  assert.equal(plan.jobs.size, 0)
+  assert.equal(plan.validatingStarting, false)
+  assert.equal(plan.phase, 'executing')
+  assert.equal(validatorJob.finished, true)
+  assert.equal(validatorJob.terminalSettled, true)
+
+  await control.dispose()
+})

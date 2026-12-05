@@ -6,7 +6,7 @@ import {
   syncMilestoneStatuses,
 } from './contract.js'
 import { MAX_VALIDATION_HISTORY } from './state.js'
-import { createMissionMessage, isPlainObject } from './util.js'
+import { clipText, createMissionMessage, isPlainObject } from './util.js'
 
 export const MISSION_PROJECTION_KEY = 'mission'
 export const MISSION_RECORD_TYPE = 'plugin:mission-pilot/state'
@@ -70,7 +70,7 @@ function projectTask(task, nowMs) {
   return {
     id: task.id,
     subject: task.subject,
-    description: task.description ?? '',
+    description: task.status === 'completed' ? clipText(task.description ?? '', 240) : (task.description ?? ''),
     status: task.status,
     mode: task.mode,
     milestoneId: task.milestoneId ?? DEFAULT_MILESTONE_ID,
@@ -250,6 +250,10 @@ export function createGoalSync({ ctx, now, persist, rootIsLive, getPlan, stopJob
         })
       }
       goals.resume(agent, { id: current.id, revision: current.revision })
+      if (plan && plan.blockedReason !== null) {
+        plan.blockedReason = null
+        persist(agent, plan)
+      }
     })
   }
 
@@ -269,6 +273,9 @@ export function createGoalSync({ ctx, now, persist, rootIsLive, getPlan, stopJob
         }
         goals.resume(agent, { id: current.id, revision: current.revision })
       }
+      if (plan && plan.blockedReason !== null) {
+        plan.blockedReason = null
+      }
     })
   }
 
@@ -285,9 +292,26 @@ export function createGoalSync({ ctx, now, persist, rootIsLive, getPlan, stopJob
       const current = ownedGoal(goals, agent, plan)
       if (!current || current.phase === 'complete') return
       if (current.phase === 'active' && typeof goals.block === 'function') {
-        goals.block(agent, { id: current.id, revision: current.revision }, { code, message })
-      } else if (current.activation === 'armed' && typeof goals.disarm === 'function') {
+        try {
+          goals.block(agent, { id: current.id, revision: current.revision }, { code, message })
+          if (plan) {
+            plan.blockedReason = { code, message }
+            persist(agent, plan)
+          }
+          return
+        } catch (error) {
+          if (typeof goals.disarm === 'function') {
+            try { goals.disarm(agent) } catch { /* ignore */ }
+          }
+          throw error
+        }
+      }
+      if (current.activation === 'armed' && typeof goals.disarm === 'function') {
         goals.disarm(agent)
+      }
+      if (plan && code && !plan.blockedReason) {
+        plan.blockedReason = { code, message }
+        persist(agent, plan)
       }
     })
   }
@@ -297,6 +321,9 @@ export function createGoalSync({ ctx, now, persist, rootIsLive, getPlan, stopJob
       const current = ownedGoal(goals, agent, plan)
       if (!current || current.phase === 'complete' || typeof goals.complete !== 'function') return
       goals.complete(agent, { id: current.id, revision: current.revision })
+      if (plan && plan.blockedReason !== null) {
+        plan.blockedReason = null
+      }
     })
   }
 

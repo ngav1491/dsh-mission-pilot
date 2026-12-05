@@ -2,7 +2,8 @@
 // lineage preparation, deadlines, and result settlement.
 import { isAbsolute } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { makeSubagentName } from './dispatch.js'
+import { MAX_DISPATCH_PROMPT_CHARS, makeSubagentName } from './dispatch.js'
+import { writeWorkerReport } from './artifacts.js'
 import { cleanupMissionWorktrees, summarizeWorktreeState } from './worktree.js'
 import { INTEGRATION_TASK_STATUS, checkTaskScopeDiff } from './integration.js'
 import { DEFAULT_MILESTONE_ID, isMilestoneDispatchable } from './contract.js'
@@ -11,6 +12,7 @@ import { validateLiveConfig } from './models.js'
 import { buildWorkerPrompt } from './plan-review.js'
 import { ensureLegacyMilestones } from './projection.js'
 import {
+  clipText,
   ignore,
   isPlainObject,
   isRouteSelectionFailure,
@@ -20,6 +22,46 @@ import {
   tierRoute,
   token,
 } from './util.js'
+
+const WORKER_EFFICIENCY_GUIDANCE = [
+  'HIỆU QUẢ THỰC THI & BÁO CÁO:',
+  '- KHÔNG dùng vòng lặp `sleep` hoặc gọi lặp lại `job_output` để polling chờ tiến trình nền; tránh đốt lượt chờ vô ích.',
+  '- Xuất báo cáo cuối cùng ngắn gọn, có cấu trúc rõ ràng (kết luận, bằng chứng/đường dẫn tệp, kết quả kiểm tra, rủi ro còn lại).',
+].join('\n')
+
+function formatWorkerPrompt(plan, task, wtInfo, retryNotes) {
+  const base = buildWorkerPrompt(plan, task, wtInfo, retryNotes)
+  const suffix = `\n\n${WORKER_EFFICIENCY_GUIDANCE}`
+  if (base.length + suffix.length <= MAX_DISPATCH_PROMPT_CHARS) {
+    return `${base}${suffix}`
+  }
+  const budget = Math.max(0, MAX_DISPATCH_PROMPT_CHARS - suffix.length)
+  return `${clipText(base, budget)}${suffix}`
+}
+
+function classifyPostActivationRouteFailure({ res = null, sum = null, errReason = null, hasPool = false } = {}) {
+  if (errReason !== undefined && errReason !== null) {
+    if (!isRouteSelectionFailure(errReason)) return null
+    return errReason instanceof Error ? errReason : new Error(String(errReason))
+  }
+  if (!sum || sum.reason !== 'error') return null
+  const diagnostic = typeof res?.diagnostic === 'string' ? res.diagnostic.trim() : ''
+  const resErrObj = res?.error && typeof res.error === 'object' ? res.error : null
+  const resErrText = typeof res?.error === 'string' ? res.error.trim() : ''
+  const text = String(sum.fullText ?? sum.text ?? '').trim()
+  if (resErrObj && isRouteSelectionFailure(resErrObj)) {
+    return resErrObj instanceof Error
+      ? resErrObj
+      : new Error(String(resErrObj.message ?? diagnostic ?? text ?? 'model route error'))
+  }
+  if (resErrText && isRouteSelectionFailure(resErrText)) return new Error(resErrText)
+  if (diagnostic && isRouteSelectionFailure(diagnostic)) return new Error(diagnostic)
+  if (text && isRouteSelectionFailure(text)) return new Error(text)
+  if (hasPool && !text && !diagnostic && !resErrObj && !resErrText) {
+    return new Error('Worker dừng với stopReason="error" và không có output (lỗi model/route hoặc selection policy)')
+  }
+  return null
+}
 
 export function createWorkerRunner(svc) {
   const {
@@ -44,6 +86,7 @@ export function createWorkerRunner(svc) {
     finish,
     enqueueLeadWake,
     prepareWorktreeLineage,
+    artifactsFor,
     syncMissionArtifacts,
     readyTasksOf,
     dispatch,
@@ -222,6 +265,63 @@ export function createWorkerRunner(svc) {
       inFlightCounts.set(key, (inFlightCounts.get(key) ?? 0) + 1)
       cumulativeCounts.set(key, (cumulativeCounts.get(key) ?? 0) + 1)
     }
+    const hasPool = Boolean(live.workerPoolConfigured || (live.workerPool?.length ?? 0) > 1)
+    const pickFailoverTier = (excludeJob, triedKeys) => {
+      const currentInFlight = new Map()
+      for (const runningJob of plan.jobs) {
+        if (runningJob === excludeJob || runningJob.role !== 'worker') continue
+        const key = routeKey(runningJob.route)
+        if (!key) continue
+        currentInFlight.set(key, (currentInFlight.get(key) ?? 0) + 1)
+      }
+      const currentCumulative = new Map()
+      for (const knownTask of plan.tasks ?? []) {
+        const key = routeKey(knownTask.route)
+        if (!key) continue
+        currentCumulative.set(key, (currentCumulative.get(key) ?? 0) + 1)
+      }
+      const tiers = (live.workerPool ?? []).map(tier => {
+        const key = routeKey(tier)
+        return {
+          ...tier,
+          degraded: Boolean(plan.poolDegraded?.[key] || triedKeys?.has(key)),
+        }
+      })
+      return pickNextPoolTier({
+        tiers,
+        totalSlots: effectiveSlots,
+        mode: poolMode,
+        inFlightCounts: currentInFlight,
+        cumulativeCounts: currentCumulative,
+      })
+    }
+    const persistWorkerReport = (targetTask, fullText) => {
+      if (typeof fullText !== 'string' || !fullText.trim()) return null
+      const artifacts = typeof artifactsFor === 'function' ? artifactsFor(sessionId) : null
+      let reportPath = null
+      if (typeof artifacts?.writeWorkerReport === 'function') {
+        reportPath = artifacts.writeWorkerReport({
+          taskId: targetTask.id,
+          attempt: targetTask.attempts ?? 1,
+          content: fullText,
+        })
+        if (reportPath && !plan.artifactsDir && artifacts.dir) {
+          plan.artifactsDir = artifacts.dir
+        }
+      } else {
+        const artifactsDir = artifacts?.dir ?? (typeof plan.artifactsDir === 'string' && plan.artifactsDir.trim() ? plan.artifactsDir : null)
+        if (artifactsDir) {
+          reportPath = writeWorkerReport(artifactsDir, {
+            taskId: targetTask.id,
+            attempt: targetTask.attempts ?? 1,
+            content: fullText,
+            logger: ctx?.logger,
+          })
+        }
+      }
+      if (reportPath) targetTask.lastReportPath = reportPath
+      return reportPath
+    }
 
     for (const task of toStart) {
       let wtInfo = null
@@ -326,7 +426,12 @@ export function createWorkerRunner(svc) {
         consumeSlot(assignedTier)
 
         const workerName = makeSubagentName('worker', task.id)
-        const prompt = buildWorkerPrompt(plan, task, wtInfo, retryNotes)
+        const prompt = formatWorkerPrompt(plan, task, wtInfo, retryNotes)
+        const failoverState = {
+          triedKeys: new Set(),
+          retries: 0,
+          maxRetries: Math.max(0, (live.workerPool?.length ?? 1) - 1),
+        }
         // Reserve the child id before dispatch so a guard hit during startup can
         // still be matched to this job (C4).
         const reservedChildId = randomUUID()
@@ -367,11 +472,10 @@ export function createWorkerRunner(svc) {
 
           let candidate = assignedTier
           let lastRouteError = null
-          const tried = new Set()
           while (candidate) {
             const key = routeKey(candidate)
-            if (tried.has(key)) break
-            tried.add(key)
+            if (failoverState.triedKeys.has(key)) break
+            failoverState.triedKeys.add(key)
             startSignal.throwIfAborted()
             try {
               const activation = await dispatch(ctx, { agent }, {
@@ -394,7 +498,7 @@ export function createWorkerRunner(svc) {
               }
               return activation
             } catch (error) {
-              // Only route/model/provider rejections are failover-eligible; user
+              // Only route/model/provider/policy rejections are failover-eligible; user
               // aborts, worktree problems, gate closures and duplicate names are
               // real failures that must surface unchanged.
               if (startSignal.aborted || !isRouteSelectionFailure(error)) throw error
@@ -451,93 +555,328 @@ export function createWorkerRunner(svc) {
 
         await syncTeamTaskOnStart(agent, task, activation.childId, startSignal)
 
-        job.settled = activation.result.then(
-          async res => {
-            if (job.finished || job.terminalSettled) return
-            let sum = { reason: 'error', text: '' }
-            let okRun = false
-            try {
-              sum = summarize(res)
-              okRun = sum.reason === 'completed'
+        const attemptPostActivationFailover = async (failedJob, routeError, failSum) => {
+          const failedKey = routeKey(failedJob.route)
+          if (failedKey) failoverState.triedKeys.add(failedKey)
+          if (failedJob.route) {
+            markPoolTierDegraded(ctx, plan, failedJob.route, routeError, now())
+          }
+          if (
+            isClosed()
+            || !usable(agent, plan)
+            || plan.generation !== startGen
+            || plan.completing
+            || plan.validatingStarting
+            || plan.phase === 'validating'
+            || failedJob.stopping
+            || failedJob.timedOut
+            || failedJob.ctrl.signal.aborted
+            || failoverState.retries >= failoverState.maxRetries
+          ) {
+            return false
+          }
+          const nextTier = pickFailoverTier(failedJob, failoverState.triedKeys)
+          if (!nextTier) return false
+
+          failedJob.terminalSettled = true
+          if (failedJob.timer) {
+            clearTimeout(failedJob.timer)
+            failedJob.timer = null
+          }
+          failoverState.retries++
+
+          const nextWorkerName = makeSubagentName('worker', task.id)
+          const nextChildId = randomUUID()
+          const transferLock = Boolean(failedJob.lockAcquired && failedJob.worktreeTop)
+          const retryRunId = transferLock ? failedJob.runId : `wk-${token()}`
+          if (transferLock) failedJob.lockAcquired = false
+
+          const retryJob = {
+            runId: retryRunId,
+            name: nextWorkerName,
+            role: 'worker',
+            mode: task.mode,
+            taskId: task.id,
+            route: tierRoute(nextTier),
+            cwd: targetCwd,
+            worktreeTop: wtInfo?.worktreeTop ?? null,
+            leaseKey,
+            lockAcquired: transferLock,
+            state: 'running',
+            childId: nextChildId,
+            sessionId,
+            startedAt: now(),
+            deadlineMs: live.workerTimeoutMs,
+            timer: null,
+            ctrl: new AbortController(),
+            start: null,
+            activation: null,
+            stopping: null,
+            settled: null,
+            finished: false,
+          }
+
+          plan.jobs.add(retryJob)
+          if (leaseKey) leases.set(leaseKey, retryJob)
+          finish(agent, plan, failedJob, failSum, { terminalState: 'settled' })
+
+          ctx.logger?.warn?.(
+            `Mission: Worker @${failedJob.name} (${task.id}) lỗi route/policy trên ${poolTierModel(failedJob.route)} sau kích hoạt; tự động chuyển sang ${poolTierModel(nextTier)} (@${nextWorkerName}).`,
+          )
+
+          const retryStartSignal = retryJob.ctrl.signal
+          trackReadonlyChild(retryJob)
+          retryJob.start = Promise.resolve().then(async () => {
+            retryStartSignal.throwIfAborted()
+            if (isClosed() || !usable(agent, plan, retryStartSignal) || plan.generation !== startGen) {
+              throw new Error('Cổng Mission đã đóng trước khi thử lại Worker trên bậc Pool kế tiếp.')
+            }
+
+            let candidate = nextTier
+            let lastRouteError = routeError
+            while (candidate) {
+              const key = routeKey(candidate)
+              if (failoverState.triedKeys.has(key)) break
+              failoverState.triedKeys.add(key)
+              retryStartSignal.throwIfAborted()
+              try {
+                const retryAct = await dispatch(ctx, { agent }, {
+                  role: 'worker',
+                  mode: task.mode,
+                  route: tierRoute(candidate),
+                  prompt,
+                  name: nextWorkerName,
+                  label: `Mission · ${task.id}`,
+                  cwd: targetCwd,
+                  worktreeTop: wtInfo?.worktreeTop,
+                  delivery: 'caller',
+                  childId: nextChildId,
+                  autoEnableTeams: live.autoEnableTeams,
+                  signal: retryStartSignal,
+                })
+                retryJob.route = {
+                  ...tierRoute(candidate),
+                  ...(candidate.priority === undefined ? {} : { priority: candidate.priority }),
+                }
+                return retryAct
+              } catch (error) {
+                if (retryStartSignal.aborted || !isRouteSelectionFailure(error)) throw error
+                lastRouteError = error
+                markPoolTierDegraded(ctx, plan, candidate, error, now())
+                candidate = pickFailoverTier(retryJob, failoverState.triedKeys)
+              }
+            }
+
+            const detail = lastRouteError?.message ? String(lastRouteError.message) : 'không rõ lỗi route'
+            throw new Error(
+              `Không thể khởi chạy lại Worker trên bất kỳ model nào còn khả dụng trong Worker Pool. Lỗi route cuối: ${detail}`,
+            )
+          }).catch(error => {
+            untrackReadonlyChild(retryJob.runId)
+            throw error
+          })
+
+          try {
+            const retryActivation = await retryJob.start
+            if (!retryActivation || typeof retryActivation.dispose !== 'function' || typeof retryActivation.result?.then !== 'function') {
+              throw new Error('Dịch vụ subagent trả về activation không hợp lệ khi failover.')
+            }
+            retryJob.activation = retryActivation
+            retryJob.childId = retryActivation.childId ?? nextChildId
+            retryJob.name = retryActivation.name || nextWorkerName
+            untrackReadonlyChild(retryJob.runId)
+            trackReadonlyChild(retryJob)
+
+            if (isClosed() || !usable(agent, plan, retryStartSignal) || retryJob.stopping || plan.generation !== startGen) {
+              const stopRes = typeof svc.stopJob === 'function'
+                ? await svc.stopJob(retryJob, 'gate-closed', live.disposeGraceMs)
+                : { outcome: 'stopped' }
+              finish(agent, plan, retryJob, { reason: 'aborted', text: 'Mission đóng trong lúc failover Worker.' }, {
+                terminalState: stopRes?.outcome === 'stopping-unconfirmed' ? 'stopping-unconfirmed' : 'stopped',
+              })
+              return true
+            }
+
+            task.status = 'in_progress'
+            task.workerName = retryJob.name
+            task.route = retryJob.route ? { ...retryJob.route } : null
+            task.attempts = (task.attempts ?? 0) + 1
+            task.startedAt = now()
+            task.finishedAt = null
+            armJobDeadline(agent, plan, retryJob, live.workerTimeoutMs, live.disposeGraceMs)
+            persist(agent, plan)
+
+            await syncTeamTaskOnStart(agent, task, retryActivation.childId, retryStartSignal)
+            attachSettlement(retryJob, retryActivation)
+            return true
+          } catch (retryError) {
+            if (retryJob.activation && !retryJob.stopping) {
+              await Promise.resolve(retryJob.activation.dispose()).catch(ignore)
+            }
+            const retryMsg = retryError?.message || String(retryError)
+            if (retryJob.stopping || isClosed() || !usable(agent, plan) || plan.generation !== startGen) {
+              if (!retryJob.finished) {
+                finish(agent, plan, retryJob, { reason: 'aborted', text: retryMsg }, { terminalState: 'stopped' })
+              }
+              return true
+            }
+            if (!retryJob.finished) {
+              task.status = 'failed'
               task.finishedAt = now()
-              // Only adopt host-reported usage; never synthesize token numbers.
-              const reportedUsage = res?.usage ?? res?.tokenUsage ?? res?.result?.usage ?? null
-              if (isPlainObject(reportedUsage)) task.usage = { ...reportedUsage }
-              if (task.mode === 'worktree' && wtInfo?.worktreeTop) {
-                task.gitSummary = await summarizeWorktreeState(wtInfo.worktreeTop, wtInfo.baseHead).catch(() => null)
-                // P0-7: surface scope violations immediately (also re-checked at integration).
-                if (okRun && task.gitSummary?.head && Array.isArray(task.writeScopes) && task.writeScopes.length > 0) {
-                  const scopeCheck = await checkTaskScopeDiff(
-                    wtInfo.worktreeTop,
-                    task.gitSummary.baseHead ?? wtInfo.baseHead,
-                    task.gitSummary.head,
-                    task.writeScopes,
-                  ).catch(() => null)
-                  if (scopeCheck?.enforced && !scopeCheck.ok) {
-                    task.integrationStatus = INTEGRATION_TASK_STATUS.outOfScope
-                    task.scopeViolation = { violatingPaths: scopeCheck.violatingPaths, checkedAt: now() }
+              task.lastSummary = retryMsg
+              await syncTeamTaskOnFinish(agent, task, false).catch(ignore)
+              syncMissionArtifacts(agent, plan, 'plan')
+              const didFinish = finish(agent, plan, retryJob, { reason: 'error', text: retryMsg }, { terminalState: 'stopped' })
+              if (didFinish) {
+                enqueueLeadWake(agent, plan, {
+                  role: 'worker',
+                  name: retryJob.name,
+                  taskId: task.id,
+                  mode: task.mode,
+                  stopReason: 'error',
+                  summary: retryMsg,
+                  model: poolTierModel(retryJob.route),
+                }, { immediate: plan.jobs.size === 0 })
+              }
+            }
+            return true
+          }
+        }
+
+        const attachSettlement = (activeJob, activeActivation) => {
+          activeJob.settled = activeActivation.result.then(
+            async res => {
+              if (activeJob.finished || activeJob.terminalSettled) return
+              let sum = { reason: 'error', text: '', fullText: '' }
+              let okRun = false
+              let reportPath = null
+              let handoffRetried = false
+              try {
+                sum = summarize(res)
+                if (sum.reason === 'error') {
+                  const routeError = classifyPostActivationRouteFailure({ res, sum, hasPool })
+                  if (routeError) {
+                    const failText = sum.text || routeError.message
+                    const retried = await attemptPostActivationFailover(
+                      activeJob,
+                      routeError,
+                      { reason: 'error', text: failText, fullText: sum.fullText },
+                    )
+                    if (retried) {
+                      handoffRetried = true
+                      return
+                    }
+                    if (!sum.text && routeError.message) {
+                      sum = { ...sum, text: routeError.message }
+                    }
+                  }
+                }
+                okRun = sum.reason === 'completed'
+                task.finishedAt = now()
+                // Only adopt host-reported usage; never synthesize token numbers.
+                const reportedUsage = res?.usage ?? res?.tokenUsage ?? res?.result?.usage ?? null
+                if (isPlainObject(reportedUsage)) task.usage = { ...reportedUsage }
+                if (task.mode === 'worktree' && wtInfo?.worktreeTop) {
+                  task.gitSummary = await summarizeWorktreeState(wtInfo.worktreeTop, wtInfo.baseHead).catch(() => null)
+                  // P0-7: surface scope violations immediately (also re-checked at integration).
+                  if (okRun && task.gitSummary?.head && Array.isArray(task.writeScopes) && task.writeScopes.length > 0) {
+                    const scopeCheck = await checkTaskScopeDiff(
+                      wtInfo.worktreeTop,
+                      task.gitSummary.baseHead ?? wtInfo.baseHead,
+                      task.gitSummary.head,
+                      task.writeScopes,
+                    ).catch(() => null)
+                    if (scopeCheck?.enforced && !scopeCheck.ok) {
+                      task.integrationStatus = INTEGRATION_TASK_STATUS.outOfScope
+                      task.scopeViolation = { violatingPaths: scopeCheck.violatingPaths, checkedAt: now() }
+                    }
+                  }
+                }
+                if (activeJob.finished || activeJob.terminalSettled) return
+                task.status = okRun ? 'completed' : 'failed'
+                task.lastSummary = sum.text
+                reportPath = persistWorkerReport(task, sum.fullText)
+                await syncTeamTaskOnFinish(agent, task, okRun)
+                syncMissionArtifacts(agent, plan, 'plan')
+              } catch (handlerErr) {
+                ctx.logger?.warn?.(`Mission: lỗi xử lý kết quả Worker @${activeJob.name}: ${handlerErr?.message || String(handlerErr)}`)
+                task.status = 'failed'
+                task.finishedAt = now()
+                sum = { reason: 'error', text: handlerErr?.message || String(handlerErr), fullText: '' }
+              } finally {
+                if (!handoffRetried) {
+                  const didFinish = finish(agent, plan, activeJob, sum, { terminalState: 'settled' })
+                  if (didFinish) {
+                    enqueueLeadWake(agent, plan, {
+                      role: 'worker',
+                      name: activeJob.name,
+                      taskId: task.id,
+                      mode: task.mode,
+                      ...(reportPath ? { reportPath } : {}),
+                      stopReason: sum.reason,
+                      summary: sum.text,
+                      model: poolTierModel(activeJob.route),
+                      branch: task.gitSummary?.branch ?? task.branch ?? null,
+                      commits: task.gitSummary?.commits?.length ?? 0,
+                      dirtyCount: task.gitSummary?.dirtyFiles?.length ?? 0,
+                      integrationStatus: task.integrationStatus ?? null,
+                      conflictFiles: Array.isArray(task.conflictFiles) ? task.conflictFiles : [],
+                      violatingPaths: task.scopeViolation?.violatingPaths ?? [],
+                    }, { immediate: plan.jobs.size === 0 })
                   }
                 }
               }
-              if (job.finished || job.terminalSettled) return
-              task.status = okRun ? 'completed' : 'failed'
-              task.lastSummary = sum.text
-              await syncTeamTaskOnFinish(agent, task, okRun)
-              syncMissionArtifacts(agent, plan, 'plan')
-            } catch (handlerErr) {
-              ctx.logger?.warn?.(`Mission: lỗi xử lý kết quả Worker @${job.name}: ${handlerErr?.message || String(handlerErr)}`)
-              task.status = 'failed'
-              task.finishedAt = now()
-              sum = { reason: 'error', text: handlerErr?.message || String(handlerErr) }
-            } finally {
-              const didFinish = finish(agent, plan, job, sum, { terminalState: 'settled' })
-              if (didFinish) {
-                enqueueLeadWake(agent, plan, {
-                  role: 'worker',
-                  name: job.name,
-                  taskId: task.id,
-                  stopReason: sum.reason,
-                  summary: sum.text,
-                  model: poolTierModel(job.route),
-                  branch: task.gitSummary?.branch ?? task.branch ?? null,
-                  commits: task.gitSummary?.commits?.length ?? 0,
-                  dirtyCount: task.gitSummary?.dirtyFiles?.length ?? 0,
-                  integrationStatus: task.integrationStatus ?? null,
-                  conflictFiles: Array.isArray(task.conflictFiles) ? task.conflictFiles : [],
-                  violatingPaths: task.scopeViolation?.violatingPaths ?? [],
-                }, { immediate: plan.jobs.size === 0 })
+            },
+            async errReason => {
+              if (activeJob.finished || activeJob.terminalSettled) return
+              const msg = errReason?.message ? String(errReason.message) : ''
+              let handoffRetried = false
+              try {
+                const routeError = classifyPostActivationRouteFailure({ errReason, hasPool })
+                if (routeError) {
+                  const failText = msg || routeError.message
+                  const retried = await attemptPostActivationFailover(
+                    activeJob,
+                    routeError,
+                    { reason: 'error', text: failText, fullText: '' },
+                  )
+                  if (retried) {
+                    handoffRetried = true
+                    return
+                  }
+                }
+                if (!activeJob.finished && !activeJob.terminalSettled) {
+                  task.status = 'failed'
+                  task.finishedAt = now()
+                  if (msg) task.lastSummary = msg
+                  await syncTeamTaskOnFinish(agent, task, false)
+                  syncMissionArtifacts(agent, plan, 'plan')
+                }
+              } catch (handlerErr) {
+                ctx.logger?.warn?.(`Mission: lỗi xử lý thất bại Worker @${activeJob.name}: ${handlerErr?.message || String(handlerErr)}`)
+              } finally {
+                if (!handoffRetried) {
+                  const didFinish = finish(agent, plan, activeJob, { reason: 'error', text: msg }, { terminalState: 'settled' })
+                  if (didFinish) {
+                    enqueueLeadWake(agent, plan, {
+                      role: 'worker',
+                      name: activeJob.name,
+                      taskId: task.id,
+                      mode: task.mode,
+                      stopReason: 'error',
+                      summary: msg,
+                      model: poolTierModel(activeJob.route),
+                    }, { immediate: plan.jobs.size === 0 })
+                  }
+                }
               }
-            }
-          },
-          async errReason => {
-            if (job.finished || job.terminalSettled) return
-            const msg = errReason?.message ? String(errReason.message) : ''
-            try {
-              if (!job.finished) {
-                task.status = 'failed'
-                task.finishedAt = now()
-                if (msg) task.lastSummary = msg
-                await syncTeamTaskOnFinish(agent, task, false)
-              }
-            } catch (handlerErr) {
-              ctx.logger?.warn?.(`Mission: lỗi xử lý thất bại Worker @${job.name}: ${handlerErr?.message || String(handlerErr)}`)
-            } finally {
-              const didFinish = finish(agent, plan, job, { reason: 'error', text: msg }, { terminalState: 'settled' })
-              if (didFinish) {
-                enqueueLeadWake(agent, plan, {
-                  role: 'worker',
-                  name: job.name,
-                  taskId: task.id,
-                  stopReason: 'error',
-                  summary: msg,
-                  model: poolTierModel(job.route),
-                }, { immediate: plan.jobs.size === 0 })
-              }
-            }
-          },
-        ).catch(unhandled => {
-          ctx.logger?.warn?.(`Mission: ngoại lệ cuối trên Worker @${job.name}: ${unhandled?.message || String(unhandled)}`)
-        })
+            },
+          ).catch(unhandled => {
+            ctx.logger?.warn?.(`Mission: ngoại lệ cuối trên Worker @${activeJob.name}: ${unhandled?.message || String(unhandled)}`)
+          })
+        }
+
+        attachSettlement(job, activation)
 
         started.push({
           task_id: task.id,
@@ -578,7 +917,7 @@ export function createWorkerRunner(svc) {
       `Đã khởi chạy ${started.length} Worker song song (${started.map(s => `${s.task_id} → @${s.worker_name}`).join(', ')}).`,
       ...(failed.length ? [`Không khởi chạy được ${failed.length} task: ${failed.map(f => `${f.task_id} (${f.error})`).join('; ')}.`] : []),
       ...(deferred.length ? [`Các task chờ slot trống tiếp theo: ${deferred.join(', ')}.`] : []),
-      'Khi các Worker hoàn thành, kết quả sẽ tự động được gộp và gửi về đánh thức phiên Lead. Hãy kết thúc lượt hiện tại để chờ báo cáo từ các Worker.',
+      'Khi các Worker hoàn thành, kết quả sẽ tự động được gộp và gửi về đánh thức phiên Lead. Hãy kết thúc lượt hiện tại để chờ báo cáo từ các Worker — KHÔNG chạy `sleep` hay vòng lặp polling chờ Worker.',
     ]
     return {
       started,

@@ -22,18 +22,34 @@ export function stripBom(s) {
   return String(s ?? '').replace(/\ufeff/gu, '')
 }
 
-const ROUTE_FAILURE_RE = /route|model|provider|effort|adapter|resolveCallConfig|NO_ADAPTER|UNSUPPORTED_REASONING_EFFORT|không nhất quán|không khả dụng/iu
-const NON_ROUTE_FAILURE_RE = /worktree|thư mục|\bgit\b|DUPLICATE_AGENT_NAME|abort|hủy|tạm dừng|đã đóng|chỉ cấp việc từ phiên gốc|không còn hoạt động|Agent Teams|autoEnableTeams/iu
+const ROUTE_FAILURE_RE = /route|model|provider|effort|adapter|resolveCallConfig|NO_ADAPTER|UNSUPPORTED_REASONING_EFFORT|không nhất quán|không khả dụng|model-selection-policy|selection policy|model[^\n]{0,120}not allowed|not allowed for this session|disallowed[^\n]{0,80}model|policy[^\n]{0,80}(?:reject|den(?:y|ied)|disallow)|chính sách phiên|model[^\n]{0,80}không được phép|không được phép[^\n]{0,80}model/iu
+const NON_ROUTE_FAILURE_RE = /worktree|thư mục|\bgit\b|DUPLICATE_AGENT_NAME|MISSION_READONLY_DENIED|MISSION_PLANNING_READONLY|MISSION_GOAL_MANAGED|MISSION_LEAD_TOOL_DENIED|abort|hủy|tạm dừng|đã đóng|chỉ cấp việc từ phiên gốc|không còn hoạt động|Agent Teams|autoEnableTeams/iu
+
+const ROUTE_FAILURE_CODES = new Set([
+  'NO_ADAPTER',
+  'UNSUPPORTED_REASONING_EFFORT',
+  'INVALID_MODEL',
+  'MODEL_NOT_FOUND',
+  'MODEL_UNAVAILABLE',
+  'MODEL_NOT_ALLOWED',
+  'MODEL_SELECTION_POLICY_DENIED',
+  'MODEL_POLICY_DENIED',
+])
 
 /**
- * Distinguish a route/model/provider rejection (safe to fail over to another
- * pool tier) from worktree, abort, gate, duplicate-name, or policy failures
- * (must surface or be handled by the caller unchanged).
+ * Distinguish a route/model/provider/model-selection-policy rejection (safe to
+ * fail over to another pool tier) from worktree, abort, gate, duplicate-name,
+ * or tool-guard failures (must surface or be handled by the caller unchanged).
  */
 export function isRouteSelectionFailure(error) {
   if (!error) return false
+  if (typeof error === 'string') {
+    const trimmed = error.trim()
+    if (!trimmed || NON_ROUTE_FAILURE_RE.test(trimmed)) return false
+    return ROUTE_FAILURE_RE.test(trimmed)
+  }
   if (error.code === 'ABORT_ERR' || error.name === 'AbortError') return false
-  if (['NO_ADAPTER', 'UNSUPPORTED_REASONING_EFFORT', 'INVALID_MODEL', 'MODEL_NOT_FOUND', 'MODEL_UNAVAILABLE'].includes(error.code)) {
+  if (ROUTE_FAILURE_CODES.has(error.code)) {
     return true
   }
   const message = String(error.message ?? '')
