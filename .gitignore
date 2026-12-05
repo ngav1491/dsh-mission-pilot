@@ -1,0 +1,13 @@
+node_modules/
+pnpm-lock.yaml.bak
+
+# Generated media/diagram renders (reproducible from out/mission-flow/spec.json)
+out/
+
+# AGY staffer job state (tooling scratch, not project source)
+.agy-staff/
+
+# Local runtime noise
+*.log
+.DS_Store
+coverage/
