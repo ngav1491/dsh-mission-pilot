@@ -990,7 +990,15 @@ test('Validator timeout, HMR validator survival + stopJob interrupt, worker/vali
   const h = await setupHarness({
     repoDir: main,
     stateDir,
-    configOverrides: { maxWorkers: 1, workerTimeoutMs: 60_000, validatorTimeoutMs: 60_000, disposeGraceMs: 5_000 },
+    configOverrides: {
+      maxWorkers: 1,
+      workerTimeoutMs: 60_000,
+      validatorTimeoutMs: 60_000,
+      disposeGraceMs: 5_000,
+      // This scenario exercises the mission-wide escalation mechanics; the
+      // default scope is now per-milestone.
+      validationBudgetScope: 'mission',
+    },
     customDispatch: async (_ctx, _inv, spec) => {
       h.dispatchedSpecs.push(spec)
       if (spec.role === 'worker' && rejectNextWorker) {

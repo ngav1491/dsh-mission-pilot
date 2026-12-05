@@ -46,12 +46,21 @@ export function buildPlanReviewMarkdown({ title, objective, summary, tasks, mile
         `- **Dự kiến chạy đợt đầu:** ${firstWave} / trần tối đa ${live.maxWorkers} worker`,
       ]),
     `- **Validator:** \`${formatRoute(live.validator, displayNames)}\` *(kiểm định độc lập)*`,
+    `- **Ngân sách kiểm định:** \`${live.validationBudgetScope === 'mission' ? 'toàn Mission' : 'theo từng milestone'}\` — tối đa ${live.maxValidationRounds} lượt cho mỗi đơn vị ngân sách (mỗi vòng dual vẫn chỉ tính 1 lượt)`,
     `- **Chế độ kiểm định:** \`${live.validatorMode ?? 'dual'}\``
       + (live.validatorMode === 'single'
         ? ' *(chỉ Scrutiny)*'
         : ` — Scrutiny: \`${formatRoute(live.scrutinyValidator ?? live.validator, displayNames)}\`; User Testing: \`${formatRoute(live.userTestingValidator ?? live.validator, displayNames)}\``),
     ...(live.validatorSameAsWorker
       ? ['- ⚠️ Validator đang dùng cùng model với một bậc Worker Pool; nên đổi để giảm thiên lệch tự đánh giá.']
+      : []),
+    ...(Array.isArray(live.policyWarnings) && live.policyWarnings.length > 0
+      ? [
+        `- ${live.enforceSessionModelPolicy ? '⛔' : 'ℹ️'} Allowlist của phiên: ${Array.isArray(live.sessionPolicy) && live.sessionPolicy.length > 0
+          ? live.sessionPolicy.map(route => `\`${route.provider}/${route.model}\``).join(', ')
+          : '(không có)'} — chế độ: ${live.enforceSessionModelPolicy ? 'bắt buộc (enforceSessionModelPolicy)' : 'chỉ cảnh báo'}`,
+        ...live.policyWarnings.map(w => `  - ${w.advisory ? 'ℹ️' : '⛔'} ${w.role} → \`${w.route}\`: ${w.error}`),
+      ]
       : []),
     '',
     '### Tóm tắt khảo sát & chiến lược',

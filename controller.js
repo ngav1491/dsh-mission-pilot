@@ -33,9 +33,13 @@ import {
   DEFAULT_MILESTONE_ID,
   appendFixTasks,
   assertionSummary,
+  currentValidationBudgetTarget,
+  ensureValidationBudget,
   evaluateFinalAcceptance,
+  setValidationBudgetCeiling,
   isMilestoneDispatchable,
   isMilestoneRecordUnlocked,
+  isValidationBudgetExhausted,
   milestoneProgress,
   recordCumulativeValidation,
   recordMilestoneValidation,
@@ -43,6 +47,7 @@ import {
   sortedMilestones,
   syncMilestoneStatuses,
   validateAssertionResults,
+  validationBudgetState,
 } from './contract.js'
 import { createValidatorRunner, extractValidatorOutcome, isPassingValidatorVerdict } from './validation.js'
 import { createMissionArtifacts } from './artifacts.js'
@@ -119,9 +124,26 @@ export function createController(
 ) {
   let closed = false
   let lastGcAt = -Infinity
+  // The explicit option (used by tests/embedders) wins; otherwise the Host
+  // configuration's `maxValidationRounds` becomes the per-bucket default.
+  const configuredMaxRounds = (() => {
+    try {
+      const value = inspectConfigLocal(config)?.maxValidationRounds
+      return Number.isInteger(value) && value >= 1 ? value : undefined
+    } catch {
+      return undefined
+    }
+  })()
   const defaultMaxValidationRounds = Number.isInteger(maxValidationRounds) && maxValidationRounds >= 1
     ? maxValidationRounds
-    : DEFAULT_MAX_VALIDATION_ROUNDS
+    : (configuredMaxRounds ?? DEFAULT_MAX_VALIDATION_ROUNDS)
+  const defaultValidationBudgetScope = (() => {
+    try {
+      return inspectConfigLocal(config)?.validationBudgetScope === 'mission' ? 'mission' : 'milestone'
+    } catch {
+      return 'milestone'
+    }
+  })()
   const resolvedWakeBatchMs = Number.isSafeInteger(wakeBatchMs) && wakeBatchMs >= 0
     ? wakeBatchMs
     : DEFAULT_WAKE_BATCH_MS
@@ -205,6 +227,9 @@ export function createController(
         validatorMode: 'dual',
         scrutinyValidator: {},
         userTestingValidator: {},
+        maxValidationRounds: defaultMaxValidationRounds,
+        validationBudgetScope: defaultValidationBudgetScope,
+        enforceSessionModelPolicy: false,
       }
     }
   }
@@ -717,7 +742,7 @@ export function createController(
             finish(agent, plan, job, { reason: sum.reason, text: summaryText }, { terminalState: 'settled' })
             const maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
             if (!isPassingVerdict(verdict)
-              && ((plan.attemptsRun ?? 0) >= maxRounds || (plan.roundsUsed ?? 0) >= maxRounds)
+              && isValidationBudgetExhausted(plan, { defaultMax: maxRounds })
               && plan.jobs.size === 0) {
               onBudgetExhausted(
                 agent,
@@ -1189,7 +1214,7 @@ export function createController(
         }
         if (job.role === 'validator' && plan.jobs.size === 0) {
           const maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
-          if ((plan.attemptsRun ?? 0) >= maxRounds || (plan.roundsUsed ?? 0) >= maxRounds) {
+          if (isValidationBudgetExhausted(plan, { defaultMax: maxRounds })) {
             onBudgetExhausted(agent, plan, timeoutMsg)
           }
         }
@@ -1876,7 +1901,7 @@ export function createController(
         && isPassingValidatorVerdict(plan.lastValidation?.verdict)
         && !plan.lastValidationDiagnostic
       const budgetExhaustedAtStart = !passedAtStart
-        && (attemptsRunAtStart >= maxRoundsAtStart || roundsUsedAtStart >= maxRoundsAtStart)
+        && isValidationBudgetExhausted(plan, { defaultMax: maxRoundsAtStart })
       const incomplete = (plan.tasks ?? []).filter(t => t.status !== 'completed')
       if (incomplete.length > 0 && !budgetExhaustedAtStart) {
         throw new Error(`Còn ${incomplete.length} task chưa hoàn tất (${incomplete.map(t => t.id).join(', ')}).`)
@@ -1896,7 +1921,7 @@ export function createController(
       const roundsUsedNow = plan.roundsUsed ?? plan.validationAttempts ?? 0
       const attemptsRunNow = plan.attemptsRun ?? roundsUsedNow
       const maxRoundsNow = plan.maxValidationRounds ?? defaultMaxValidationRounds
-      const budgetExhausted = attemptsRunNow >= maxRoundsNow || roundsUsedNow >= maxRoundsNow
+      const budgetExhausted = isValidationBudgetExhausted(plan, { defaultMax: maxRoundsNow })
       if (milestones.length > 0 && missingMilestones.length > 0 && !budgetExhausted) {
         throw new Error(
           `Chưa thể đóng Mission: ${missingMilestones.length} milestone chưa được cả hai validator xác nhận `
@@ -1952,7 +1977,12 @@ export function createController(
         const roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? 0
         const attemptsRun = plan.attemptsRun ?? roundsUsed
         const maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
-        if (roundsUsed < maxRounds && attemptsRun < maxRounds) {
+        const budgetTarget = currentValidationBudgetTarget(plan)
+        const budgetView = validationBudgetState(plan, budgetTarget.key, { defaultMax: maxRounds })
+        const budgetLabel = budgetView.scope === 'milestone'
+          ? `${budgetTarget.cumulative ? 'vòng nghiệm thu cuối' : `milestone ${budgetTarget.milestoneId}`}`
+          : 'toàn Mission'
+        if (!isValidationBudgetExhausted(plan, { defaultMax: maxRounds })) {
           const currentVerdict = plan.lastValidation?.verdict ?? 'CHƯA KIỂM ĐỊNH'
           const diagnosticNote = plan.lastValidationDiagnostic
             ? ' Lần kiểm định gần nhất dùng allow_unmerged (chẩn đoán trên nhánh chưa gộp) nên KHÔNG thể dùng để đóng Mission; hãy tích hợp sạch vào HEAD rồi chạy mission_validate lại.'
@@ -1970,11 +2000,11 @@ export function createController(
               agent,
               plan,
               'validation-limit-reached',
-              `Mission đã dùng hết ngân sách ${attemptsRun}/${maxRounds} lượt kiểm định và không có thẻ tương tác WebUI; cần /mission clear thủ công.`,
+              `Mission đã dùng hết ngân sách ${budgetLabel} ${Math.max(attemptsRun, roundsUsed)}/${maxRounds} lượt kiểm định và không có thẻ tương tác WebUI; cần /mission clear thủ công.`,
             )
           }
           throw new Error(
-            `Đã dùng hết ngân sách ${attemptsRun}/${maxRounds} lượt kiểm định (trạng thái gần nhất: ${plan.lastValidation?.verdict ?? 'RETRY'}) `
+            `Đã dùng hết ngân sách ${budgetLabel} ${Math.max(attemptsRun, roundsUsed)}/${maxRounds} lượt kiểm định (trạng thái gần nhất: ${plan.lastValidation?.verdict ?? 'RETRY'}) `
             + 'nhưng không có thẻ tương tác WebUI (userQuestions) để xin quyết định người dùng. Dùng /mission clear nếu muốn đóng thủ công.',
           )
         }
@@ -1986,7 +2016,7 @@ export function createController(
             agent,
             plan,
             'validation-limit-reached',
-            `Mission đã dùng hết ngân sách ${attemptsRun}/${maxRounds} lượt kiểm định; đang chờ người dùng quyết định trên thẻ escalation.`,
+            `Mission đã dùng hết ngân sách ${budgetLabel} ${Math.max(attemptsRun, roundsUsed)}/${maxRounds} lượt kiểm định; đang chờ người dùng quyết định trên thẻ escalation.`,
           )
         }
 
@@ -2141,6 +2171,10 @@ export function createController(
 
         if (isExtend) {
           plan.maxValidationRounds = maxRounds + 1
+          const target = currentValidationBudgetTarget(plan)
+          // Absolute ceiling (not a relative +1 on top of the plan bump) so the
+          // grant cannot compound into two extra rounds.
+          setValidationBudgetCeiling(plan, target.key, maxRounds + 1, { defaultMax: maxRounds })
           persist(agent, plan)
           syncGoalResume(agent, plan)
           const customNote = String(item?.custom ?? '').trim()
@@ -2286,6 +2320,7 @@ export function createController(
     now,
     store,
     defaultMaxValidationRounds,
+    defaultValidationBudgetScope,
     plans,
     sessionGenerations,
     planningInFlight,

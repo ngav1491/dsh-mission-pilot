@@ -17,7 +17,7 @@ import { basename, dirname, join } from 'node:path'
 import { setTimeout as delayMs } from 'node:timers/promises'
 import { importHostModule } from './schema.js'
 
-export const SCHEMA_VERSION = 3
+export const SCHEMA_VERSION = 4
 export const DEFAULT_MAX_VALIDATION_ROUNDS = 3
 export const MAX_HISTORY_ENTRIES = 40
 export const MAX_VALIDATION_HISTORY = 30
@@ -444,6 +444,45 @@ function normalizeValidationContractState(raw) {
   )
 }
 
+export const VALIDATION_BUDGET_SCOPES = Object.freeze(['milestone', 'mission'])
+const MAX_VALIDATION_BUDGET_BUCKETS = 64
+
+/**
+ * Normalize the durable per-bucket validation budget. `seed` supplies counters
+ * for legacy snapshots that predate the budget block, so a reload can never
+ * hand an in-flight Mission a fresh allowance.
+ */
+function normalizeValidationBudgetState(raw, { maxRounds, seedAttempts = 0, seedRounds = 0 } = {}) {
+  const fallbackMax = Number.isInteger(maxRounds) && maxRounds >= 1 ? maxRounds : DEFAULT_MAX_VALIDATION_ROUNDS
+  const source = isPlainObject(raw) ? raw : {}
+  const buckets = {}
+  if (isPlainObject(source.buckets)) {
+    for (const [key, entry] of Object.entries(source.buckets).slice(0, MAX_VALIDATION_BUDGET_BUCKETS)) {
+      if (!isPlainObject(entry) || typeof key !== 'string' || !key) continue
+      buckets[key] = {
+        attempts: Number.isInteger(entry.attempts) && entry.attempts >= 0 ? entry.attempts : 0,
+        rounds: Number.isInteger(entry.rounds) && entry.rounds >= 0 ? entry.rounds : 0,
+        ...(Number.isInteger(entry.max) && entry.max >= 1 ? { max: entry.max } : {}),
+      }
+    }
+  }
+  const empty = Object.keys(buckets).length === 0
+  if (empty && (seedAttempts > 0 || seedRounds > 0)) {
+    // Legacy snapshot: attribute the spent budget to the mission-wide bucket so
+    // the old one-budget-for-everything semantics stay intact until the plan is
+    // re-approved.
+    buckets.__mission__ = { attempts: seedAttempts, rounds: seedRounds }
+  }
+  return {
+    scope: VALIDATION_BUDGET_SCOPES.includes(source.scope)
+      ? source.scope
+      : (empty && (seedAttempts > 0 || seedRounds > 0) ? 'mission' : 'milestone'),
+    maxRounds: Number.isInteger(source.maxRounds) && source.maxRounds >= 1 ? source.maxRounds : fallbackMax,
+    buckets,
+    updatedAt: Number.isFinite(source.updatedAt) ? source.updatedAt : null,
+  }
+}
+
 function normalizeValidationHistoryEntry(raw) {
   if (!isPlainObject(raw)) return null
   return {
@@ -456,6 +495,7 @@ function normalizeValidationHistoryEntry(raw) {
     planHash: typeof raw.planHash === 'string' ? raw.planHash : null,
     stopReason: typeof raw.stopReason === 'string' ? raw.stopReason : null,
     summary: typeof raw.summary === 'string' ? raw.summary.slice(0, 2_000) : '',
+    ...(typeof raw.reportName === 'string' && raw.reportName ? { reportName: raw.reportName.slice(0, 200) } : {}),
     assertionResults: Array.isArray(raw.assertionResults)
       ? raw.assertionResults.map(normalizeAssertionResultEntry).filter(Boolean)
       : [],
@@ -687,8 +727,23 @@ function migrateV2ToV3(v2, now) {
   }
 }
 
+function migrateV3ToV4(v3, now) {
+  const attemptsRun = Number.isInteger(v3.attemptsRun) && v3.attemptsRun >= 0 ? v3.attemptsRun : 0
+  const roundsUsed = Number.isInteger(v3.roundsUsed) && v3.roundsUsed >= 0 ? v3.roundsUsed : attemptsRun
+  return {
+    ...v3,
+    version: 4,
+    validationBudget: normalizeValidationBudgetState(null, {
+      maxRounds: v3.maxValidationRounds,
+      seedAttempts: attemptsRun,
+      seedRounds: roundsUsed,
+    }),
+    validationBudgetSeededAt: Number.isFinite(v3.createdAt) ? v3.createdAt : now(),
+  }
+}
+
 /**
- * Pure migration chain `v1 -> v2 -> v3` with strict schema validation.
+ * Pure migration chain `v1 -> v2 -> v3 -> v4` with strict schema validation.
  * Never mutates `raw`. Throws with `error.code === 'UNSUPPORTED_VERSION'` for `version > SCHEMA_VERSION`
  * or `error.code === 'INVALID_SNAPSHOT'` for malformed snapshots.
  * @param {unknown} raw
@@ -717,6 +772,9 @@ export function migrateSnapshot(raw, { now = Date.now } = {}) {
   }
   if (current.version === 2) {
     current = migrateV2ToV3(current, now)
+  }
+  if (current.version === 3) {
+    current = migrateV3ToV4(current, now)
   }
 
   // Validate & normalize v3 shape strictly.
@@ -803,6 +861,11 @@ export function migrateSnapshot(raw, { now = Date.now } = {}) {
     roundsUsed,
     attemptsRun,
     maxValidationRounds,
+    validationBudget: normalizeValidationBudgetState(current.validationBudget, {
+      maxRounds: maxValidationRounds,
+      seedAttempts: attemptsRun,
+      seedRounds: roundsUsed,
+    }),
     validationInterrupted: Boolean(current.validationInterrupted),
     sealedWithWarning: Boolean(current.sealedWithWarning),
     lastValidation: isPlainObject(current.lastValidation) ? { ...current.lastValidation } : null,
@@ -903,6 +966,11 @@ export function serializePlan(plan, { now = Date.now } = {}) {
       Number.isInteger(plan.maxValidationRounds) && plan.maxValidationRounds >= 1
         ? plan.maxValidationRounds
         : DEFAULT_MAX_VALIDATION_ROUNDS,
+    validationBudget: normalizeValidationBudgetState(plan.validationBudget, {
+      maxRounds: plan.maxValidationRounds,
+      seedAttempts: attemptsRun,
+      seedRounds: roundsUsed,
+    }),
     validationInterrupted: Boolean(plan.validationInterrupted),
     sealedWithWarning: Boolean(plan.sealedWithWarning),
     lastValidation: isPlainObject(plan.lastValidation) ? { ...plan.lastValidation } : null,

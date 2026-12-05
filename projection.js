@@ -59,6 +59,15 @@ export function stripGoalPrefix(text) {
   return String(text ?? '').replace(/^\[Mission(?:\s+[^\]]+)?\]\s*/iu, '').trim()
 }
 
+/** Browser-safe basename for a report path (no host directories leak to the UI). */
+function reportBaseName(value) {
+  const raw = String(value ?? '').trim()
+  if (!raw) return null
+  const parts = raw.split(/[\\/]/u).filter(Boolean)
+  const last = parts.length > 0 ? parts[parts.length - 1] : null
+  return last && /^[A-Za-z0-9._-]{1,200}$/u.test(last) ? last : null
+}
+
 function taskDurationMs(task, fallbackNow) {
   const started = Number(task?.startedAt)
   if (!Number.isFinite(started)) return null
@@ -79,6 +88,9 @@ function projectTask(task, nowMs) {
     fixForAssertions: Array.isArray(task.fixForAssertions) ? [...task.fixForAssertions] : [],
     workerName: task.workerName ?? null,
     branch: task.branch ?? null,
+    // Report basename only: the WebUI resolves it through the read-only artifact
+    // route, so no absolute host path is ever projected.
+    reportName: reportBaseName(task.lastReportPath),
     integrationStatus: task.integrationStatus ?? null,
     integratedHead: task.integratedHead ?? null,
     conflictFiles: Array.isArray(task.conflictFiles) ? [...task.conflictFiles] : [],
@@ -140,6 +152,21 @@ export function buildMissionWireView(plan, {
         verdict: plan.lastValidation.verdict ?? null,
         stopReason: plan.lastValidation.stopReason ?? null,
         summary: plan.lastValidation.summary ?? null,
+        blockers: Array.isArray(plan.lastValidation.blockers)
+          ? plan.lastValidation.blockers.slice(0, 20).map(item => clipText(String(item ?? ''), 400))
+          : [],
+        notes: Array.isArray(plan.lastValidation.notes)
+          ? plan.lastValidation.notes.slice(0, 20).map(item => clipText(String(item ?? ''), 400))
+          : [],
+        assertionResults: Array.isArray(plan.lastValidation.assertionResults)
+          ? plan.lastValidation.assertionResults.slice(0, 64).map(item => ({
+            id: String(item?.id ?? ''),
+            status: String(item?.status ?? 'pending'),
+            evidence: clipText(String(item?.evidence ?? ''), 400),
+          }))
+          : [],
+        reportName: reportBaseName(plan.lastValidation.reportName)
+          ?? reportBaseName(plan.lastValidation.snapshotPath),
         round: plan.lastValidation.round ?? null,
         attempt: plan.lastValidation.attempt ?? null,
         cycle: plan.lastValidation.cycle ?? null,
@@ -172,7 +199,26 @@ export function buildMissionWireView(plan, {
         evidence: summary.get(assertion.id)?.evidence ?? '',
       }))
     })(),
-    validationHistory: (plan.validationHistory ?? []).slice(-MAX_VALIDATION_HISTORY),
+    validationHistory: (plan.validationHistory ?? []).slice(-MAX_VALIDATION_HISTORY).map(entry => ({
+      kind: entry?.kind ?? null,
+      verdict: entry?.verdict ?? null,
+      milestoneId: entry?.milestoneId ?? null,
+      round: entry?.round ?? null,
+      attempt: entry?.attempt ?? null,
+      headSha: entry?.headSha ?? null,
+      stopReason: entry?.stopReason ?? null,
+      summary: clipText(String(entry?.summary ?? ''), 400),
+      reportName: reportBaseName(entry?.reportName),
+      durationMs: Number.isFinite(Number(entry?.durationMs)) ? Number(entry.durationMs) : null,
+      route: entry?.route ?? null,
+      at: entry?.at ?? null,
+    })),
+    validationBudget: {
+      scope: plan.validationBudget?.scope === 'mission' ? 'mission' : 'milestone',
+      maxRounds: Number.isInteger(plan.maxValidationRounds) ? plan.maxValidationRounds : maxValidationRounds,
+      used: Number.isInteger(plan.attemptsRun) ? plan.attemptsRun : 0,
+      rounds: Number.isInteger(plan.roundsUsed) ? plan.roundsUsed : 0,
+    },
     scrutinyValidation: plan.scrutinyValidation ?? null,
     userTestingValidation: plan.userTestingValidation ?? null,
     artifactsDir: plan.artifactsDir ?? null,

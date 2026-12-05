@@ -232,6 +232,8 @@ export function renderTasksJson(plan) {
       roundsUsed: plan?.roundsUsed ?? 0,
       attemptsRun: plan?.attemptsRun ?? 0,
       maxValidationRounds: plan?.maxValidationRounds ?? 3,
+      budgetScope: plan?.validationBudget?.scope === 'mission' ? 'mission' : 'milestone',
+      budget: isPlainObject(plan?.validationBudget?.buckets) ? plan.validationBudget.buckets : {},
       lastVerdict: plan?.lastValidation?.verdict ?? null,
       milestoneValidations: isPlainObject(plan?.milestoneValidations) ? plan.milestoneValidations : {},
     },
@@ -393,6 +395,66 @@ export function createMissionArtifacts({ stateDir, sessionId, now = Date.now, lo
     /** Persist full worker output to `reports/worker-<sanitized-taskId>-a<attempt>.md`. */
     writeWorkerReport({ taskId, attempt = 1, content } = {}) {
       return writeWorkerReport(dir, { taskId, attempt, content, logger })
+    },
+    /**
+     * Write the combined Validator verdict for one round as a readable Markdown
+     * report (`reports/validator-r<round>-a<attempt>.md`), so the WebUI can open
+     * the full verdict instead of only the bounded summary.
+     */
+    writeValidationReport({
+      round = 0,
+      attempt = 0,
+      milestoneId = null,
+      verdict = null,
+      summary = '',
+      blockers = [],
+      notes = [],
+      assertionResults = [],
+      kinds = [],
+      headSha = null,
+      planHash = null,
+      route = null,
+      candidateReportName = null,
+      at = now(),
+    } = {}) {
+      try {
+        if (!ensureDirs()) return null
+        const safeRound = Number.isSafeInteger(round) && round >= 0 ? round : 0
+        const safeAttempt = Number.isSafeInteger(attempt) && attempt >= 0 ? attempt : 0
+        const name = `validator-r${safeRound}-a${safeAttempt}.md`
+        const lines = [
+          `# Validator verdict — round ${safeRound}, attempt ${safeAttempt}`,
+          '',
+          `- **Milestone:** ${milestoneId ? `\`${milestoneId}\`` : '(cumulative final validation)'}`,
+          `- **Verdict:** \`${String(verdict ?? 'UNKNOWN')}\``,
+          `- **Validators:** ${Array.isArray(kinds) && kinds.length > 0 ? kinds.join(' + ') : '—'}`,
+          `- **Route:** ${route ?? '—'}`,
+          `- **Head:** ${headSha ? `\`${String(headSha).slice(0, 40)}\`` : '—'}`,
+          `- **Plan hash:** ${planHash ? `\`${planHash}\`` : '—'}`,
+          `- **At:** ${formatTime(at)}`,
+        ]
+        if (candidateReportName) lines.push(`- **Candidate report:** \`reports/${candidateReportName}\``)
+        lines.push('', '## Summary', '', String(summary ?? '').trim() || '_(empty)_')
+        if (Array.isArray(blockers) && blockers.length > 0) {
+          lines.push('', '## Blockers', '')
+          for (const blocker of blockers) lines.push(`- ${String(blocker).replace(/\r?\n/gu, ' ')}`)
+        }
+        if (Array.isArray(notes) && notes.length > 0) {
+          lines.push('', '## Notes', '')
+          for (const note of notes) lines.push(`- ${String(note).replace(/\r?\n/gu, ' ')}`)
+        }
+        if (Array.isArray(assertionResults) && assertionResults.length > 0) {
+          lines.push('', '## Assertion evidence', '', '| ID | Status | Evidence |', '|---|---|---|')
+          for (const item of assertionResults) {
+            lines.push(`| \`${cell(item?.id ?? '?')}\` | ${cell(item?.status ?? '')} | ${cell(item?.evidence ?? '')} |`)
+          }
+        }
+        atomicWriteSync(join(reportsDir, name), `${lines.join('\n').trim()}\n`)
+        return name
+      } catch (error) {
+        warn('không ghi được biên bản Validator', error)
+        return null
+      }
     },
     /** Mirror an immutable report snapshot into the mission reports/ directory. */
     mirrorReport({ kind = 'candidate', runId = null, sourcePath = null, content = null } = {}) {

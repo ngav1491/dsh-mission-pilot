@@ -51,7 +51,8 @@ export function resolveArtifactPath(stateDir, body) {
   if (typeof kind === 'string' && Object.hasOwn(ARTIFACT_KINDS, kind) && name === undefined) {
     relative = ARTIFACT_KINDS[kind]
   } else if (kind === 'report' && typeof name === 'string'
-    && /^(?:candidate|validator)-[A-Za-z0-9_-]{1,64}\.md$/.test(name)) {
+    && /^(?:candidate|validator|worker)-[A-Za-z0-9._-]{1,160}\.md$/.test(name)
+    && !name.includes('..')) {
     relative = join(ARTIFACT_FILES.reports, name)
   } else {
     return null
@@ -100,6 +101,29 @@ function parseMissionProjectionView(value) {
   if (!Number.isInteger(value.keptWorktreesCount)) throw new Error('mission projection keptWorktreesCount must be an integer')
   if (typeof value.updatedAt !== 'number' || !Number.isFinite(value.updatedAt)) {
     throw new Error('mission projection updatedAt must be a finite number')
+  }
+  if (value.validationBudget !== undefined) {
+    const budget = value.validationBudget
+    if (budget === null || typeof budget !== 'object' || Array.isArray(budget)) {
+      throw new Error('mission projection validationBudget must be an object')
+    }
+    if (budget.scope !== 'milestone' && budget.scope !== 'mission') {
+      throw new Error('mission projection validationBudget.scope must be "milestone" or "mission"')
+    }
+    if (!Number.isInteger(budget.maxRounds)) {
+      throw new Error('mission projection validationBudget.maxRounds must be an integer')
+    }
+  }
+  if (value.lastValidation !== undefined && value.lastValidation !== null) {
+    const last = value.lastValidation
+    if (typeof last !== 'object' || Array.isArray(last)) {
+      throw new Error('mission projection lastValidation must be an object or null')
+    }
+    for (const key of ['blockers', 'notes', 'assertionResults']) {
+      if (last[key] !== undefined && !Array.isArray(last[key])) {
+        throw new Error(`mission projection lastValidation.${key} must be an array`)
+      }
+    }
   }
   return value
 }

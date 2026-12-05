@@ -17,6 +17,7 @@ import {
   resolveMissionHistoryEntry,
 } from './history.js'
 import { jobCountsOf } from './projection.js'
+import { MISSION_BUDGET_KEY, milestoneProgress, validationBudgetState } from './contract.js'
 import {
   clipText,
   createMissionMessage,
@@ -158,8 +159,23 @@ export function createCommands(svc) {
         + poolDistributionLabel(pool, cfg.maxWorkers, mode),
       )
     }
+    const budgetScope = live?.validationBudgetScope ?? cfg.validationBudgetScope
+    const budgetMax = live?.maxValidationRounds ?? cfg.maxValidationRounds
+    const policyList = Array.isArray(live?.sessionPolicy) ? live.sessionPolicy : []
+    if (live) {
+      lines.push(
+        `Session model allowlist: ${policyList.length > 0
+          ? policyList.map(route => `${route.provider}/${route.model}`).join(', ')
+          : '(không có — chỉ route của phiên Lead được chọn tường minh)'}`
+        + ` | enforceSessionModelPolicy: ${live.enforceSessionModelPolicy ? 'bật' : 'tắt (chỉ cảnh báo)'}`,
+      )
+      for (const warning of live.policyWarnings ?? []) {
+        lines.push(`  ${warning.advisory ? 'ℹ️' : '⚠️'} ${warning.role} → ${warning.route}: ${warning.error}`)
+      }
+    }
     lines.push(
       `maxWorkers: ${cfg.maxWorkers} (Lead tự chọn 1–${cfg.maxWorkers} worker song song theo độ phức tạp)`,
+      `Ngân sách kiểm định: ${budgetScope === 'mission' ? 'toàn Mission' : 'theo từng milestone'} · tối đa ${budgetMax} lượt/đơn vị (ERROR/timeout vẫn tính lượt)`,
       `autoEnableTeams: ${cfg.autoEnableTeams} | workerTimeoutMs: ${cfg.workerTimeoutMs} | validatorTimeoutMs: ${cfg.validatorTimeoutMs} | disposeGraceMs: ${cfg.disposeGraceMs} | stateTtlDays: ${cfg.stateTtlDays}`,
       live
         ? 'Preflight: SẴN SÀNG (cả 3 vai trò đều hợp lệ trên DSH runtime).'
@@ -222,6 +238,7 @@ export function createCommands(svc) {
       ...(plan.lastValidation || roundsUsed > 0 || attemptsRun > 0
         ? [`Kiểm định (${roundsUsed}/${maxRounds} vòng · ${attemptsRun} lượt chạy)${plan.lastValidation ? ` — gần nhất (@${plan.lastValidation.validatorName}): ${plan.lastValidation.verdict}` : ''}`]
         : []),
+      ...(validationBudgetLines(plan, maxRounds)),
       ...(plan.integration
         ? [
           `Integration: ${plan.integration.branch ?? '(chưa có branch)'} @ ${String(plan.integration.headSha ?? '').slice(0, 12) || '—'}`
@@ -237,6 +254,23 @@ export function createCommands(svc) {
       ...plan.history.slice(-4).map(h =>
         `Kết quả @${h.name}: ${h.reason}${h.text ? '\n' + h.text.slice(0, 600) : ''}`),
     ].join('\n')
+  }
+
+  /** Per-milestone budget usage lines for `/mission` and `/mission status`. */
+  function validationBudgetLines(plan, fallbackMax) {
+    const scope = plan?.validationBudget?.scope === 'mission' ? 'mission' : 'milestone'
+    if (scope === 'mission') {
+      const view = validationBudgetState(plan, MISSION_BUDGET_KEY, { defaultMax: fallbackMax })
+      return [`Ngân sách kiểm định: toàn Mission ${Math.max(view.attempts, view.rounds)}/${view.max} lượt`]
+    }
+    const lines = []
+    for (const milestone of milestoneProgress(plan)) {
+      const used = Math.max(Number(milestone.attempts ?? 0), Number(milestone.rounds ?? 0))
+      const max = Number(milestone.maxAttempts ?? fallbackMax)
+      if (used === 0 && milestone.status === 'pending') continue
+      lines.push(`  • Ngân sách ${milestone.id}: ${used}/${max}${milestone.budgetExhausted ? ' — ĐÃ HẾT (cần escalation)' : ''}`)
+    }
+    return lines.length > 0 ? ['Ngân sách kiểm định theo milestone:', ...lines] : []
   }
 
   function renderHistoricalMission(entry, plan) {
@@ -421,6 +455,12 @@ export function createCommands(svc) {
           roundsUsed: 0,
           attemptsRun: 0,
           maxValidationRounds: defaultMaxValidationRounds,
+          validationBudget: {
+            scope: svc.defaultValidationBudgetScope === 'mission' ? 'mission' : 'milestone',
+            maxRounds: defaultMaxValidationRounds,
+            buckets: {},
+            updatedAt: now(),
+          },
           validationInterrupted: false,
           sealedWithWarning: false,
           lastValidation: null,

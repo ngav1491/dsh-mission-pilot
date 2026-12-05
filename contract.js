@@ -436,6 +436,193 @@ export function isMilestoneDispatchable(plan, milestoneId) {
   return isMilestoneUnlocked(plan, milestoneId)
 }
 
+// ---------------------------------------------------------------------------
+// Validation budget (shared by reservation, escalation and projection)
+// ---------------------------------------------------------------------------
+
+export const VALIDATION_BUDGET_SCOPES = Object.freeze(['milestone', 'mission'])
+/** Budget bucket used by the cumulative final validation (all milestones unlocked). */
+export const FINAL_BUDGET_KEY = '__final__'
+/** Budget bucket used when the scope is mission-wide. */
+export const MISSION_BUDGET_KEY = '__mission__'
+
+function positiveInt(value, fallback) {
+  return Number.isInteger(value) && value >= 1 ? value : fallback
+}
+
+/**
+ * Normalize the durable budget block on a plan. Safe to call on legacy plans:
+ * missing state is seeded from the global counters so an in-flight Mission never
+ * gains a fresh budget after a reload.
+ */
+export function ensureValidationBudget(plan, {
+  scope = 'milestone',
+  maxRounds = 3,
+  now = Date.now,
+} = {}) {
+  const normalizedScope = VALIDATION_BUDGET_SCOPES.includes(scope) ? scope : 'milestone'
+  const normalizedMax = positiveInt(maxRounds, 3)
+  const existing = isPlainObject(plan?.validationBudget) ? plan.validationBudget : {}
+  const buckets = isPlainObject(existing.buckets) ? { ...existing.buckets } : {}
+  const clean = {}
+  for (const [key, entry] of Object.entries(buckets)) {
+    if (!isPlainObject(entry)) continue
+    clean[key] = {
+      attempts: Number.isInteger(entry.attempts) && entry.attempts >= 0 ? entry.attempts : 0,
+      rounds: Number.isInteger(entry.rounds) && entry.rounds >= 0 ? entry.rounds : 0,
+      ...(Number.isInteger(entry.max) && entry.max >= 1 ? { max: entry.max } : {}),
+    }
+  }
+  const budget = {
+    scope: VALIDATION_BUDGET_SCOPES.includes(existing.scope) ? existing.scope : normalizedScope,
+    maxRounds: positiveInt(existing.maxRounds, normalizedMax),
+    buckets: clean,
+    updatedAt: Number.isFinite(existing.updatedAt) ? existing.updatedAt : now(),
+  }
+  if (plan && typeof plan === 'object') plan.validationBudget = budget
+  return budget
+}
+
+/** Bucket key for one validation target under the given scope. */
+export function validationBudgetKey({ scope = 'milestone', milestoneId = null, cumulative = false } = {}) {
+  if (scope !== 'milestone') return MISSION_BUDGET_KEY
+  if (cumulative || !milestoneId) return FINAL_BUDGET_KEY
+  return String(milestoneId)
+}
+
+/**
+ * Read-only budget view for one bucket. `max` is resolved from the bucket (an
+ * escalation can raise a single bucket), then the plan, then the caller default.
+ */
+export function validationBudgetState(plan, key, { defaultMax = 3 } = {}) {
+  const budget = isPlainObject(plan?.validationBudget) ? plan.validationBudget : {}
+  const buckets = isPlainObject(budget.buckets) ? budget.buckets : {}
+  const bucket = isPlainObject(buckets[key]) ? buckets[key] : null
+  // Legacy plans (pre-v4 snapshots or hand-built fixtures) carry only the global
+  // counters. Until a scoped bucket exists, those counters ARE the budget, so an
+  // upgrade can never hand a stuck Mission a fresh allowance.
+  const legacy = !bucket && Object.keys(buckets).length === 0
+  const legacyAttempts = Number.isInteger(plan?.attemptsRun) && plan.attemptsRun >= 0 ? plan.attemptsRun : 0
+  const legacyRounds = Number.isInteger(plan?.roundsUsed) && plan.roundsUsed >= 0 ? plan.roundsUsed : 0
+  const attempts = Number.isInteger(bucket?.attempts) && bucket.attempts >= 0
+    ? bucket.attempts
+    : (legacy ? legacyAttempts : 0)
+  const rounds = Number.isInteger(bucket?.rounds) && bucket.rounds >= 0
+    ? bucket.rounds
+    : (legacy ? legacyRounds : 0)
+  // Precedence: a bucket-level grant (escalation "+1 round") wins, then the
+  // plan-level ceiling (the long-standing `maxValidationRounds` knob), then the
+  // budget block and finally the caller default.
+  const max = positiveInt(
+    bucket?.max,
+    positiveInt(plan?.maxValidationRounds, positiveInt(budget.maxRounds, defaultMax)),
+  )
+  return {
+    scope: VALIDATION_BUDGET_SCOPES.includes(budget.scope) ? budget.scope : 'milestone',
+    key,
+    attempts,
+    rounds,
+    max,
+    remaining: Math.max(0, max - Math.max(attempts, rounds)),
+    exhausted: attempts >= max || rounds >= max,
+  }
+}
+
+/**
+ * Reserve exactly one validation attempt in the bucket. Reservation is
+ * write-ahead (persisted before spawning) so a crash never refunds a round.
+ * @returns {{ok: boolean, max: number, attempts: number, rounds: number}}
+ */
+export function reserveValidationAttempt(plan, key, { defaultMax = 3 } = {}) {
+  const budget = ensureValidationBudget(plan, { maxRounds: defaultMax })
+  const state = validationBudgetState(plan, key, { defaultMax })
+  if (state.exhausted) return { ok: false, max: state.max, attempts: state.attempts, rounds: state.rounds }
+  const bucket = budget.buckets[key] ?? { attempts: 0, rounds: 0 }
+  bucket.attempts = state.attempts + 1
+  bucket.rounds = state.rounds
+  budget.buckets[key] = bucket
+  budget.updatedAt = Date.now()
+  return { ok: true, max: state.max, attempts: bucket.attempts, rounds: bucket.rounds }
+}
+
+/** Count one completed verdict round (ERROR/timeout consumes an attempt only). */
+export function recordValidationBudgetRound(plan, key, { defaultMax = 3 } = {}) {
+  const budget = ensureValidationBudget(plan, { maxRounds: defaultMax })
+  const state = validationBudgetState(plan, key, { defaultMax })
+  const bucket = budget.buckets[key] ?? { attempts: state.attempts, rounds: state.rounds }
+  bucket.attempts = state.attempts
+  bucket.max = state.max
+  bucket.rounds = state.rounds + 1
+  budget.buckets[key] = bucket
+  budget.updatedAt = Date.now()
+  return { max: bucket.max, attempts: bucket.attempts, rounds: bucket.rounds }
+}
+
+/** Grant exactly one extra round to a bucket (or to every bucket for `all`). */
+export function extendValidationBudget(plan, key, { defaultMax = 3, all = false } = {}) {
+  const budget = ensureValidationBudget(plan, { maxRounds: defaultMax })
+  if (all) {
+    budget.maxRounds = positiveInt(budget.maxRounds, defaultMax) + 1
+    for (const bucket of Object.values(budget.buckets)) {
+      if (isPlainObject(bucket)) bucket.max = positiveInt(bucket.max, budget.maxRounds - 1) + 1
+    }
+  } else {
+    const state = validationBudgetState(plan, key, { defaultMax })
+    const bucket = budget.buckets[key] ?? { attempts: state.attempts, rounds: state.rounds }
+    bucket.attempts = state.attempts
+    bucket.rounds = state.rounds
+    bucket.max = state.max + 1
+    budget.buckets[key] = bucket
+  }
+  budget.updatedAt = Date.now()
+  return validationBudgetState(plan, key, { defaultMax: budget.maxRounds })
+}
+
+/**
+ * Pin one bucket's ceiling to an absolute value (used by the escalation card,
+ * which grants exactly one extra round to the bucket that ran out).
+ */
+export function setValidationBudgetCeiling(plan, key, ceiling, { defaultMax = 3 } = {}) {
+  const budget = ensureValidationBudget(plan, { maxRounds: defaultMax })
+  const state = validationBudgetState(plan, key, { defaultMax })
+  const max = positiveInt(ceiling, state.max)
+  budget.maxRounds = Math.max(positiveInt(budget.maxRounds, defaultMax), max)
+  const bucket = budget.buckets[key] ?? { attempts: state.attempts, rounds: state.rounds }
+  bucket.attempts = state.attempts
+  bucket.rounds = state.rounds
+  bucket.max = max
+  budget.buckets[key] = bucket
+  budget.updatedAt = Date.now()
+  return validationBudgetState(plan, key, { defaultMax: max })
+}
+
+/**
+ * Budget bucket the Mission is currently blocked on: the first milestone that
+ * still needs a validation receipt, or the cumulative final bucket once every
+ * milestone is unlocked.
+ */
+export function currentValidationBudgetTarget(plan) {
+  for (const milestone of sortedMilestones(plan)) {
+    if (!isMilestoneRecordUnlocked(milestoneValidationRecord(plan, milestone.id))) {
+      return { key: milestone.id, milestoneId: milestone.id, cumulative: false }
+    }
+  }
+  return { key: FINAL_BUDGET_KEY, milestoneId: null, cumulative: true }
+}
+
+/** True when the currently blocking bucket has spent its budget. */
+export function isValidationBudgetExhausted(plan, { defaultMax = 3 } = {}) {
+  const budget = ensureValidationBudget(plan, { maxRounds: defaultMax })
+  if (budget.scope === 'mission') {
+    const state = validationBudgetState(plan, MISSION_BUDGET_KEY, { defaultMax })
+    const globalAttempts = Number.isInteger(plan?.attemptsRun) ? plan.attemptsRun : 0
+    const globalRounds = Number.isInteger(plan?.roundsUsed) ? plan.roundsUsed : 0
+    return state.exhausted || globalAttempts >= state.max || globalRounds >= state.max
+  }
+  const target = currentValidationBudgetTarget(plan)
+  return validationBudgetState(plan, target.key, { defaultMax }).exhausted
+}
+
 export function milestoneProgress(plan) {
   const tasks = Array.isArray(plan?.tasks) ? plan.tasks : []
   return sortedMilestones(plan).map(milestone => {
@@ -443,6 +630,9 @@ export function milestoneProgress(plan) {
     const completed = group.filter(task => task.status === 'completed').length
     const record = milestoneValidationRecord(plan, milestone.id)
     const unlocked = isMilestoneRecordUnlocked(record)
+    const budgetState = validationBudgetState(plan, milestone.id, {
+      defaultMax: positiveInt(plan?.maxValidationRounds, 3),
+    })
     return {
       id: milestone.id,
       title: milestone.title,
@@ -463,6 +653,10 @@ export function milestoneProgress(plan) {
       scrutiny: record?.scrutiny ?? null,
       userTesting: record?.userTesting ?? null,
       assertionResults: Array.isArray(record?.assertionResults) ? record.assertionResults : [],
+      attempts: budgetState.attempts,
+      rounds: budgetState.rounds,
+      maxAttempts: budgetState.max,
+      budgetExhausted: budgetState.exhausted,
     }
   })
 }

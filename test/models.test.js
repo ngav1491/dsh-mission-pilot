@@ -5,6 +5,9 @@ import {
   Config,
   DEFAULT_AUTO_ENABLE_TEAMS,
   DEFAULT_DISPOSE_GRACE_MS,
+  DEFAULT_ENFORCE_SESSION_MODEL_POLICY,
+  DEFAULT_MAX_VALIDATION_ROUNDS,
+  DEFAULT_VALIDATION_BUDGET_SCOPE,
   DEFAULT_REVIEW_TIMEOUT_MS,
   DEFAULT_STATE_TTL_DAYS,
   DEFAULT_VALIDATOR_TIMEOUT_MS,
@@ -37,6 +40,9 @@ const DEFAULT_EXTRAS = {
   autoEnableTeams: DEFAULT_AUTO_ENABLE_TEAMS,
   stateTtlDays: DEFAULT_STATE_TTL_DAYS,
   validatorMode: 'dual',
+  maxValidationRounds: DEFAULT_MAX_VALIDATION_ROUNDS,
+  validationBudgetScope: 'milestone',
+  enforceSessionModelPolicy: false,
 }
 
 function context(policy = [worker, validator], resolve = async route => route, target = agent) {
@@ -70,7 +76,7 @@ test('actual DSH schema exposes editable volatile fields with safe defaults and 
     assert.deepEqual(Object.keys(Config.dict[key].dict), ['provider', 'model', 'reasoningEffort'])
     assert.deepEqual(value[key].get(), {})
   }
-  for (const key of ['maxWorkers', 'workerTimeoutMs', 'validatorTimeoutMs', 'reviewTimeoutMs', 'disposeGraceMs', 'autoEnableTeams', 'stateTtlDays', 'workerPool', 'workerPoolMode', 'validatorMode', 'scrutinyValidator', 'userTestingValidator']) {
+  for (const key of ['maxWorkers', 'workerTimeoutMs', 'validatorTimeoutMs', 'reviewTimeoutMs', 'disposeGraceMs', 'autoEnableTeams', 'stateTtlDays', 'workerPool', 'workerPoolMode', 'validatorMode', 'scrutinyValidator', 'userTestingValidator', 'maxValidationRounds', 'validationBudgetScope', 'enforceSessionModelPolicy']) {
     assert.equal(Config.dict[key].meta.volatile, true)
   }
   assert.deepEqual(value.workerPool.get(), [])
@@ -82,6 +88,9 @@ test('actual DSH schema exposes editable volatile fields with safe defaults and 
   assert.equal(DEFAULT_DISPOSE_GRACE_MS, 15_000)
   assert.equal(DEFAULT_AUTO_ENABLE_TEAMS, true)
   assert.equal(DEFAULT_STATE_TTL_DAYS, 14)
+  assert.equal(DEFAULT_MAX_VALIDATION_ROUNDS, 3)
+  assert.equal(DEFAULT_VALIDATION_BUDGET_SCOPE, 'milestone')
+  assert.equal(DEFAULT_ENFORCE_SESSION_MODEL_POLICY, false)
   assert.match(Config.dict.maxWorkers.meta.description, /1.*maxWorkers/)
 
   assert.deepEqual(inspectConfig(value), { lead: {}, worker: {}, validator: {}, scrutinyValidator: {}, userTestingValidator: {}, maxWorkers: 2, ...DEFAULT_EXTRAS })
@@ -324,41 +333,74 @@ test('readSessionModelPolicy safely reads session allowlists and no-ops when abs
   assert.deepEqual(readSessionModelPolicy({ get: () => undefined }, directSessionAgent), [worker])
 })
 
-test('validateLiveConfig filters workerPool tiers disallowed by subagent/model-selection-policy before dispatch', async () => {
+test('validateLiveConfig keeps out-of-policy Worker Pool tiers advisory by default and blocks them only when enforced', async () => {
   const warnings = []
   const allowedA = { provider: 'p', model: 'a' }
   const disallowedB = { provider: 'clinepass', model: 'google/gemini-4-hydrogen' }
   const allowedC = { provider: 'r', model: 'c', reasoningEffort: 'high' }
   const ctx = context([allowedA, { provider: 'r', model: 'c' }])
   ctx.logger = { warn: msg => warnings.push(msg) }
+  const pool = [
+    { ...allowedA, weight: 3 },
+    { ...disallowedB, weight: 2 },
+    { ...allowedC, weight: 2 },
+  ]
 
-  const live = await validateLiveConfig(ctx, {
-    workerPool: [
-      { ...allowedA, weight: 3 },
-      { ...disallowedB, weight: 2 },
-      { ...allowedC, weight: 2 },
-    ],
+  // Default (advisory): DSH does not enforce the allowlist for Host-selected
+  // child routes, so a stale policy must not silently disable real tiers.
+  const advisory = await validateLiveConfig(ctx, { workerPool: pool, workerPoolMode: 'weighted' }, agent)
+  assert.equal(advisory.enforceSessionModelPolicy, false)
+  assert.equal(advisory.workerPoolConfigured, true)
+  assert.deepEqual(advisory.workerPool.map(t => [t.priority, t.provider, t.model]), [
+    [1, 'p', 'a'],
+    [2, 'clinepass', 'google/gemini-4-hydrogen'],
+    [3, 'r', 'c'],
+  ])
+  assert.deepEqual(advisory.workerPoolWarnings, [])
+  const advisoryWarning = advisory.policyWarnings.find(w => w.role === 'workerPool#2')
+  assert.ok(advisoryWarning)
+  assert.equal(advisoryWarning.advisory, true)
+  assert.match(advisoryWarning.error, /model-selection-policy/)
+  assert.match(advisoryWarning.error, /allowedModels/)
+  assert.match(advisory.policyRemediation, /allowedModels/)
+  assert.deepEqual(advisory.sessionPolicy, [allowedA, { provider: 'r', model: 'c' }])
+
+  // Opt-in enforcement filters the denied tier before dispatch.
+  const lookupsBeforeEnforced = ctx.lookups.length
+  const enforced = await validateLiveConfig(ctx, {
+    workerPool: pool,
     workerPoolMode: 'weighted',
+    enforceSessionModelPolicy: true,
   }, agent)
-
-  assert.equal(live.workerPoolConfigured, true)
-  assert.deepEqual(live.workerPool.map(t => [t.priority, t.provider, t.model]), [
+  assert.equal(enforced.enforceSessionModelPolicy, true)
+  assert.deepEqual(enforced.workerPool.map(t => [t.priority, t.provider, t.model]), [
     [1, 'p', 'a'],
     [3, 'r', 'c'],
   ])
-  assert.equal(live.workerPoolWarnings.length, 1)
-  assert.equal(live.workerPoolWarnings[0].priority, 2)
-  assert.equal(live.workerPoolWarnings[0].route, 'clinepass/google/gemini-4-hydrogen')
-  assert.match(live.workerPoolWarnings[0].error, /subagent\/model-selection-policy|not allowed/i)
-  assert.ok(live.policyWarnings.some(w => w.role === 'workerPool#2' && w.route === 'clinepass/google/gemini-4-hydrogen'))
+  assert.equal(enforced.workerPoolWarnings.length, 1)
+  assert.equal(enforced.workerPoolWarnings[0].priority, 2)
+  assert.equal(enforced.workerPoolWarnings[0].route, 'clinepass/google/gemini-4-hydrogen')
+  assert.match(enforced.workerPoolWarnings[0].error, /model-selection-policy|not allowed/i)
+  // Denied tier never reached the adapter preflight while enforcing.
+  assert.equal(
+    ctx.lookups.slice(lookupsBeforeEnforced).some(r => r.model === 'google/gemini-4-hydrogen'),
+    false,
+  )
   assert.ok(warnings.some(msg => msg.includes('clinepass/google/gemini-4-hydrogen')))
-  // Disallowed tier was filtered before calling llm.resolveCallConfig.
-  assert.equal(ctx.lookups.some(r => r.model === 'google/gemini-4-hydrogen'), false)
 
-  // Rejects when every enabled pool tier is disallowed by session policy.
+  // Enforced mode refuses a pool whose every tier is disallowed, with remediation.
   await assert.rejects(
-    validateLiveConfig(ctx, { workerPool: [{ ...disallowedB, weight: 1 }] }, agent),
-    /Không có model Worker nào trong Worker Pool khả dụng.*subagent\/model-selection-policy/s,
+    validateLiveConfig(ctx, {
+      workerPool: [{ ...disallowedB, weight: 1 }],
+      enforceSessionModelPolicy: true,
+    }, agent),
+    /Không có model Worker nào trong Worker Pool khả dụng.*allowedModels/s,
+  )
+
+  // Enforced mode also refuses role routes outside the allowlist.
+  await assert.rejects(
+    validateLiveConfig(ctx, { ...config, enforceSessionModelPolicy: true }, agent),
+    /enforceSessionModelPolicy đang bật.*allowedModels/s,
   )
 
   // Gracefully no-ops when sessionProjections service is absent.
@@ -371,6 +413,7 @@ test('validateLiveConfig filters workerPool tiers disallowed by subagent/model-s
   assert.equal(openLive.workerPool.length, 1)
   assert.deepEqual(openLive.workerPoolWarnings, [])
   assert.deepEqual(openLive.policyWarnings, [])
+  assert.equal(openLive.sessionPolicy, null)
 })
 
 test('dispatch preflight propagates adapter failures or inconsistent replies', async () => {

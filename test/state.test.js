@@ -413,7 +413,7 @@ test('loadDetailed returns missing on ENOENT', () => {
   }
 })
 
-test('migrateSnapshot migrates v1 -> v2 -> v3 and real on-disk v2 legacy sessions seamlessly', async () => {
+test('migrateSnapshot migrates v1 -> v2 -> v3 -> v4 and real on-disk v2 legacy sessions seamlessly', async () => {
   const stateDir = makeTempDir()
   try {
     const fixedNow = 1_796_300_000_000
@@ -481,7 +481,7 @@ test('migrateSnapshot migrates v1 -> v2 -> v3 and real on-disk v2 legacy session
     const loaded = store.loadDetailed(sessionId)
     assert.equal(loaded.status, 'ok')
     assert.equal(loaded.migratedFrom, 2)
-    assert.equal(loaded.plan.version, 3)
+    assert.equal(loaded.plan.version, 4)
     assert.equal(loaded.plan.goalId, null)
     assert.equal(loaded.plan.validationAttempts, 2)
     assert.equal(loaded.plan.roundsUsed, 2)
@@ -491,6 +491,9 @@ test('migrateSnapshot migrates v1 -> v2 -> v3 and real on-disk v2 legacy session
     assert.equal(loaded.plan.finalSummary, null)
     assert.deepEqual(loaded.plan.activeJobs, [])
     assert.deepEqual(loaded.plan.keptWorktrees, [])
+    // Legacy missions keep their one-budget-for-everything semantics after v4.
+    assert.equal(loaded.plan.validationBudget.scope, 'mission')
+    assert.deepEqual(loaded.plan.validationBudget.buckets.__mission__, { attempts: 2, rounds: 2 })
 
     const hydrated = hydratePlan(loaded.plan, { now: () => fixedNow })
     assert.ok(hydrated)

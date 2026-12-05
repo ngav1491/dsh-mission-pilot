@@ -21,6 +21,9 @@ const CONFIG_FIELDS = [
   'validatorMode',
   'scrutinyValidator',
   'userTestingValidator',
+  'maxValidationRounds',
+  'validationBudgetScope',
+  'enforceSessionModelPolicy',
 ]
 
 export const DEFAULT_WORKERS = 2
@@ -32,6 +35,12 @@ export const DEFAULT_AUTO_ENABLE_TEAMS = true
 export const DEFAULT_STATE_TTL_DAYS = 14
 export const DEFAULT_VALIDATOR_MODE = 'dual'
 export const VALIDATOR_MODES = Object.freeze(['dual', 'single'])
+export const DEFAULT_MAX_VALIDATION_ROUNDS = 3
+export const MIN_VALIDATION_ROUNDS = 1
+export const MAX_VALIDATION_ROUNDS = 12
+export const DEFAULT_VALIDATION_BUDGET_SCOPE = 'milestone'
+export const VALIDATION_BUDGET_SCOPES = Object.freeze(['milestone', 'mission'])
+export const DEFAULT_ENFORCE_SESSION_MODEL_POLICY = false
 
 const MIN_TIMEOUT_MS = 60_000
 const MAX_TIMEOUT_MS = 7_200_000
@@ -103,6 +112,17 @@ export const Config = z.object({
     .description('Tự động bật Agent Teams trên phiên Lead khi bắt đầu hoặc cấp phát Worker/Validator (mặc định true).').volatile(),
   stateTtlDays: z.natural().min(0).max(MAX_STATE_TTL_DAYS).default(DEFAULT_STATE_TTL_DAYS)
     .description('Số ngày lưu giữ tệp trạng thái Mission đã hoàn thành trước khi tự động dọn dẹp (0–365 ngày, mặc định 14; đặt 0 để tắt).').volatile(),
+  maxValidationRounds: z.natural().min(MIN_VALIDATION_ROUNDS).max(MAX_VALIDATION_ROUNDS)
+    .default(DEFAULT_MAX_VALIDATION_ROUNDS)
+    .description('Ngân sách số vòng kiểm định cho mỗi đơn vị ngân sách (1–12, mặc định 3). Mỗi vòng dual vẫn chỉ tính một lượt dù chạy hai validator.')
+    .volatile(),
+  validationBudgetScope: z.union([z.const('milestone'), z.const('mission')])
+    .default(DEFAULT_VALIDATION_BUDGET_SCOPE)
+    .description('Phạm vi ngân sách kiểm định: "milestone" = mỗi milestone có ngân sách riêng (mặc định); "mission" = một ngân sách chung cho toàn Mission như trước.')
+    .volatile(),
+  enforceSessionModelPolicy: z.boolean().default(DEFAULT_ENFORCE_SESSION_MODEL_POLICY)
+    .description('Khi bật, route nằm ngoài subagent/model-selection-policy của phiên bị coi là không khả dụng. Mặc định tắt vì DSH không áp chính sách này cho route do Host chỉ định (startActivation).')
+    .volatile(),
 })
 
 function object(value, label) {
@@ -220,6 +240,15 @@ function readValidatorMode(raw) {
   return value
 }
 
+function readValidationBudgetScope(raw) {
+  const value = unwrap(raw)
+  if (value === undefined || value === null || value === '') return DEFAULT_VALIDATION_BUDGET_SCOPE
+  if (typeof value !== 'string' || !VALIDATION_BUDGET_SCOPES.includes(value)) {
+    throw new Error(`validationBudgetScope must be one of: ${VALIDATION_BUDGET_SCOPES.join(', ')}`)
+  }
+  return value
+}
+
 /** Snapshot the live form, including unfinished routes, for read-only display. */
 export function inspectConfig(config = {}) {
   fields(config, CONFIG_FIELDS, 'Mission configuration')
@@ -248,6 +277,19 @@ export function inspectConfig(config = {}) {
   )
   const autoEnableTeams = readBoolean(unwrap(config.autoEnableTeams), DEFAULT_AUTO_ENABLE_TEAMS, 'autoEnableTeams')
   const stateTtlDays = readIntegerRange(unwrap(config.stateTtlDays), DEFAULT_STATE_TTL_DAYS, 0, MAX_STATE_TTL_DAYS, 'stateTtlDays')
+  const maxValidationRounds = readIntegerRange(
+    unwrap(config.maxValidationRounds),
+    DEFAULT_MAX_VALIDATION_ROUNDS,
+    MIN_VALIDATION_ROUNDS,
+    MAX_VALIDATION_ROUNDS,
+    'maxValidationRounds',
+  )
+  const validationBudgetScope = readValidationBudgetScope(unwrap(config.validationBudgetScope))
+  const enforceSessionModelPolicy = readBoolean(
+    unwrap(config.enforceSessionModelPolicy),
+    DEFAULT_ENFORCE_SESSION_MODEL_POLICY,
+    'enforceSessionModelPolicy',
+  )
   return {
     ...result,
     workerPool,
@@ -260,6 +302,9 @@ export function inspectConfig(config = {}) {
     autoEnableTeams,
     stateTtlDays,
     validatorMode,
+    maxValidationRounds,
+    validationBudgetScope,
+    enforceSessionModelPolicy,
   }
 }
 
@@ -281,6 +326,9 @@ export function normalizeConfig(config = {}) {
     disposeGraceMs,
     autoEnableTeams,
     stateTtlDays,
+    maxValidationRounds,
+    validationBudgetScope,
+    enforceSessionModelPolicy,
   } = inspectConfig(config)
   return {
     lead: Object.keys(lead).length ? readRoute(lead, 'lead') : undefined,
@@ -298,6 +346,9 @@ export function normalizeConfig(config = {}) {
     disposeGraceMs,
     autoEnableTeams,
     stateTtlDays,
+    maxValidationRounds,
+    validationBudgetScope,
+    enforceSessionModelPolicy,
   }
 }
 
@@ -342,6 +393,54 @@ export function currentSessionRoute(agent) {
 }
 
 const SESSION_MODEL_POLICY_KEY = 'subagentModelSelectionPolicy'
+
+/**
+ * Read the profile-level `subagentModelSelection` preference that decides which
+ * child routes a *new* top-level session is authorized to use. Returns `null`
+ * when the Host does not expose the service.
+ */
+export function readSubagentModelSelectionSetting(ctx) {
+  let service
+  try {
+    service = ctx?.get?.('subagentModelSelection')
+  } catch {
+    return null
+  }
+  if (!service) return null
+  let current
+  try {
+    current = typeof service.current === 'function' ? service.current() : null
+  } catch {
+    return null
+  }
+  if (!current || typeof current !== 'object') return null
+  const allowed = Array.isArray(current.allowedModels)
+    ? current.allowedModels
+      .filter(entry => entry && typeof entry.provider === 'string' && typeof entry.model === 'string')
+      .map(entry => ({ provider: entry.provider, model: entry.model }))
+    : []
+  return { enabled: current.enabled === true, allowedModels: allowed }
+}
+
+/** True when `route` (provider/model only) is inside a session allowlist. */
+export function policyAllowsRoute(policy, route) {
+  if (!Array.isArray(policy) || policy.length === 0) return false
+  return policy.some(entry => sameRoute(entry, route))
+}
+
+/**
+ * Actionable remediation for a route rejected by the session's
+ * `subagent/model-selection-policy`: naming the exact Host setting avoids the
+ * "Model ... không khả dụng" dead end with no way to fix it.
+ */
+export function policyRemediationHint({ allowed = [] } = {}) {
+  const list = Array.isArray(allowed) && allowed.length > 0
+    ? allowed.map(route => `${route.provider}/${route.model}`).join(', ')
+    : '(phiên chưa ghi nhận allowlist — chỉ route của phiên Lead được phép chọn tường minh)'
+  return 'Cách xử lý: mở Host subagent settings (@deepseek-ai/dsh-tool-subagent/model-selection-settings) '
+    + 'và thêm route vào `allowedModels` (hoặc tắt `enforceSessionModelPolicy` trong Settings → Plugins → Mission Pilot '
+    + 'để Mission dùng route do Host chỉ định). Allowlist hiện tại: ' + list + '.'
+}
 
 /**
  * Safely read the active session's `subagent/model-selection-policy` allowlist.
@@ -451,9 +550,18 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     disposeGraceMs,
     autoEnableTeams,
     stateTtlDays,
+    maxValidationRounds,
+    validationBudgetScope,
+    enforceSessionModelPolicy,
   } = normalizeConfig(config)
   const sessionRoute = currentSessionRoute(agent)
   const sessionPolicy = readSessionModelPolicy(ctx, agent)
+  // DSH only enforces `subagent/model-selection-policy` for the model-facing
+  // `subagent` tool; Mission starts children through `subagents.startActivation`
+  // with explicit Host-selected routes. Treating a (possibly stale) allowlist as
+  // authoritative here silently disables perfectly valid Worker Pool tiers, so it
+  // is advisory by default and only hard-fails when the user opts in.
+  const enforcePolicy = enforceSessionModelPolicy === true
   const checkPolicy = route => {
     if (!sessionPolicy) return null
     try {
@@ -461,7 +569,8 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
       return null
     } catch (error) {
       const denied = new Error(
-        `Model ${route.provider}/${route.model} bị chặn bởi subagent/model-selection-policy của phiên: ${error?.message || String(error)}`,
+        `Model ${route.provider}/${route.model} nằm ngoài subagent/model-selection-policy của phiên: ${error?.message || String(error)}. `
+        + policyRemediationHint({ allowed: sessionPolicy }),
         { cause: error },
       )
       denied.code = 'MODEL_SELECTION_POLICY_DENIED'
@@ -528,13 +637,23 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
         ...(tier.reasoningEffort === undefined ? {} : { reasoningEffort: tier.reasoningEffort }),
       }
       const policyError = checkPolicy(route)
-      if (policyError) throw policyError
+      if (policyError && enforcePolicy) throw policyError
+      if (policyError) {
+        policyWarnings.push({
+          role: `workerPool#${priority}`,
+          priority,
+          route: routeKey(route) || formatRoute(route),
+          error: policyError.message,
+          advisory: true,
+        })
+      }
       const resolved = await resolveRoute(ctx, route, signal)
       return {
         ...resolved,
         weight: tier.weight,
         priority,
         source: 'pool',
+        ...(policyError ? { policyAdvisory: policyError.message } : {}),
       }
     }))
     signal?.throwIfAborted()
@@ -570,9 +689,13 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
       const details = workerPoolWarnings
         .map(warning => `#${warning.priority} ${warning.route}: ${warning.error}`)
         .join('; ')
+      const policyOnly = workerPoolWarnings.length > 0
+        && workerPoolWarnings.every(warning => /model-selection-policy/iu.test(warning.error))
       throw new Error(
         `Không có model Worker nào trong Worker Pool khả dụng: ${details}. `
-        + 'Hãy chạy /mission models hoặc sửa Worker Pool trong Settings → Plugins → Mission Pilot.',
+        + (policyOnly
+          ? policyRemediationHint({ allowed: sessionPolicy ?? [] })
+          : 'Hãy chạy /mission models hoặc sửa Worker Pool trong Settings → Plugins → Mission Pilot.'),
       )
     }
 
@@ -587,12 +710,16 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
   }
 
   if (sessionPolicy) {
+    // Only explicitly configured routes represent a child model *selection*; an
+    // inherited route is the parent's own route and needs no authorization in DSH
+    // either (no explicit selection is performed for it).
     const roleChecks = [
-      ...(!poolConfigured ? [{ role: 'worker', route: worker }] : []),
-      { role: 'validator', route: validator },
+      ...(!poolConfigured && configuredWorker ? [{ role: 'worker', route: worker }] : []),
+      ...(configuredValidator ? [{ role: 'validator', route: validator }] : []),
       ...(configuredScrutiny ? [{ role: 'scrutinyValidator', route: scrutinyValidator }] : []),
       ...(configuredUserTesting ? [{ role: 'userTestingValidator', route: userTestingValidator }] : []),
     ]
+    const deniedRoles = []
     for (const entry of roleChecks) {
       const policyError = checkPolicy(entry.route)
       if (!policyError) continue
@@ -601,9 +728,17 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
         role: entry.role,
         route: routeLabel,
         error: policyError.message,
+        advisory: !enforcePolicy,
       })
+      deniedRoles.push(`${entry.role} (${routeLabel})`)
       ctx?.logger?.warn?.(
-        `Mission: vai trò ${entry.role} (${routeLabel}) không nằm trong subagent/model-selection-policy của phiên: ${policyError.message}`,
+        `Mission: vai trò ${entry.role} (${routeLabel}) nằm ngoài subagent/model-selection-policy của phiên: ${policyError.message}`,
+      )
+    }
+    if (enforcePolicy && deniedRoles.length > 0) {
+      throw new Error(
+        `enforceSessionModelPolicy đang bật nhưng ${deniedRoles.length} vai trò không nằm trong allowlist của phiên: `
+        + `${deniedRoles.join(', ')}. ${policyRemediationHint({ allowed: sessionPolicy })}`,
       )
     }
   }
@@ -648,6 +783,11 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     disposeGraceMs,
     autoEnableTeams,
     stateTtlDays,
+    maxValidationRounds,
+    validationBudgetScope,
+    enforceSessionModelPolicy: enforcePolicy,
+    sessionPolicy: sessionPolicy ?? null,
+    policyRemediation: sessionPolicy ? policyRemediationHint({ allowed: sessionPolicy }) : null,
     sessionRoute,
     leadNeedsSwitch,
     inherited: {

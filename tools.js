@@ -52,7 +52,8 @@ Quy trình điều phối bắt buộc trên WebUI:
    - Khi Validator trả kết quả về:
      * Nếu verdict là PASS hoặc PASS_WITH_NOTES: áp dụng nhanh các lưu ý nhỏ (nếu có) vào câu trả lời cuối, gọi \`mission_complete\` để đóng (seal) Mission, rồi trình bày báo cáo tổng hợp cuối cùng rõ ràng cho người dùng.
      * Nếu verdict là RETRY và chưa chạm trần số vòng kiểm định: chỉ sửa/chạy lại đúng các phần có lỗi nghiêm trọng (blocker) rồi gọi \`mission_validate\` lại.
-     * Nếu đã dùng hết ngân sách kiểm định (attemptsRun >= maxValidationRounds, mọi verdict ERROR/timeout đều tính) mà vẫn chưa PASS: TUYỆT ĐỐI KHÔNG tự ý bỏ cổng đóng và kết thúc lượt — hãy gọi \`mission_complete\` để hệ thống bật thẻ tương tác xin người dùng chọn "Chấp nhận & Đóng Mission (kèm cảnh báo)" hoặc "Chạy thêm 1 vòng kiểm định".
+     * Ngân sách kiểm định tách theo từng đơn vị (mặc định: mỗi milestone một ngân sách riêng, cấu hình validationBudgetScope = "mission" để dùng ngân sách chung như trước). Ngân sách của milestone đã validated không bị milestone sau dùng chung.
+     * Nếu ngân sách của đơn vị đang kiểm định đã dùng hết (mọi verdict ERROR/timeout đều tính lượt) mà vẫn chưa PASS: TUYỆT ĐỐI KHÔNG tự ý bỏ cổng đóng và kết thúc lượt — hãy gọi \`mission_complete\` để hệ thống bật thẻ tương tác xin người dùng chọn "Chấp nhận & Đóng Mission (kèm cảnh báo)" hoặc "Chạy thêm 1 vòng kiểm định".
 
 4. ĐỒNG BỘ THANH GOAL, SHARED TASKS & BẢO VỆ RUNTIME:
    - Thanh Goal và bảng Shared Tasks được Mission Pilot tự động đồng bộ từ \`plan.tasks\` và đóng khi gọi \`mission_complete\`: TUYỆT ĐỐI KHÔNG gọi \`create_goal\`, \`update_goal\`, \`team_task_create\` hoặc \`team_task_update\` thủ công trong khi Mission đang mở.
@@ -524,6 +525,9 @@ export function registerMissionTools(toolCtx, control) {
           validation_attempt: { type: 'integer' },
           rounds_used: { type: 'integer' },
           max_validation_rounds: { type: 'integer', required: true },
+          budget_scope: { type: 'string' },
+          budget_used: { type: 'integer' },
+          budget_max: { type: 'integer' },
           milestone_id: { type: 'string' },
           validator_kinds: { type: 'array', items: { type: 'string' } },
           message: { type: 'string', required: true },

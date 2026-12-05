@@ -14,16 +14,21 @@ import {
   DEFAULT_MILESTONE_ID,
   assertionsFor,
   defaultValidationMilestoneId,
+  ensureValidationBudget,
   evaluateFinalAcceptance,
   isMilestoneRecordUnlocked,
   isMilestoneValidOnHead,
   milestoneOf,
   recordCumulativeValidation,
   recordMilestoneValidation,
+  recordValidationBudgetRound,
   requiredAssertionsFor,
+  reserveValidationAttempt,
   sortedMilestones,
   syncMilestoneStatuses,
   validateAssertionResults,
+  validationBudgetKey,
+  validationBudgetState,
 } from './contract.js'
 import { inspectGitRepo, inspectUnmergedWorktrees } from './worktree.js'
 import { inspectMissionIntegration, inspectUserTestingMutations, restoreUserTestingWorktree } from './integration.js'
@@ -250,6 +255,7 @@ export function makeValidationHistoryEntry({
   durationMs = null,
   route = null,
   stopReason = 'completed',
+  reportName = null,
 } = {}) {
   return {
     kind,
@@ -264,6 +270,7 @@ export function makeValidationHistoryEntry({
     durationMs,
     route,
     summary: String(summary ?? '').slice(0, 2_000),
+    ...(typeof reportName === 'string' && reportName ? { reportName } : {}),
     assertionResults: Array.isArray(assertionResults) ? assertionResults.slice(0, 256) : [],
     at,
   }
@@ -531,6 +538,8 @@ export function createValidatorRunner(svc) {
     let live = null
     let kindPlan = null
     let attemptAtStart = null
+    let budgetKey = null
+    let budgetState = null
     let validationTarget = null
     let validatorCwd = null
     let integrationWorktree = null
@@ -565,14 +574,6 @@ export function createValidatorRunner(svc) {
       }
       roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? 0
       maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
-      const attemptsRun = plan.attemptsRun ?? roundsUsed
-      if (attemptsRun >= maxRounds || roundsUsed >= maxRounds) {
-        const reason =
-          `Đã dùng hết ngân sách kiểm định ${Math.max(attemptsRun, roundsUsed)}/${maxRounds} lượt (roundsUsed=${roundsUsed}, attemptsRun=${attemptsRun}). `
-          + 'Mọi verdict ERROR/timeout đều tính vào trần này. Hãy gọi mission_complete ngay để hiển thị thẻ quyết định cho người dùng chọn "Chấp nhận & Đóng Mission (kèm cảnh báo)" hoặc "Chạy thêm 1 vòng kiểm định".'
-        notifyBudgetExhausted(plan, reason, agent)
-        throw new Error(reason)
-      }
 
       const milestones = sortedMilestones(plan)
       if (milestones.length === 0) throw new Error('Mission chưa có milestone nào; hãy lập kế hoạch lại.')
@@ -606,6 +607,26 @@ export function createValidatorRunner(svc) {
         if (incomplete.length > 0) {
           throw new Error(`Chưa thể kiểm định milestone ${targetMilestoneId}: còn ${incomplete.length} task chưa hoàn tất (${incomplete.map(t => `${t.id}:${t.status}`).join(', ')}).`)
         }
+      }
+      // Budget gate runs against the concrete target so a per-milestone allowance
+      // never borrows rounds from a milestone that already validated.
+      ensureValidationBudget(plan, { maxRounds, now })
+      budgetKey = validationBudgetKey({
+        scope: plan.validationBudget?.scope,
+        milestoneId: targetMilestoneId,
+        cumulative: requestedCumulative || !targetMilestoneId,
+      })
+      budgetState = validationBudgetState(plan, budgetKey, { defaultMax: maxRounds })
+      if (budgetState.exhausted) {
+        const scopeLabel = budgetState.scope === 'milestone'
+          ? `milestone ${targetMilestoneId ?? '(final validation)'}`
+          : 'toàn Mission'
+        const reason =
+          `Đã dùng hết ngân sách kiểm định cho ${scopeLabel}: ${Math.max(budgetState.attempts, budgetState.rounds)}/${budgetState.max} lượt `
+          + `(roundsUsed=${budgetState.rounds}, attemptsRun=${budgetState.attempts}). `
+          + 'Mọi verdict ERROR/timeout đều tính vào trần này. Hãy gọi mission_complete ngay để hiển thị thẻ quyết định cho người dùng chọn "Chấp nhận & Đóng Mission (kèm cảnh báo)" hoặc "Chạy thêm 1 vòng kiểm định".'
+        notifyBudgetExhausted(plan, reason, agent)
+        throw new Error(reason)
       }
       plan.validatingStarting = true
       startGen = plan.generation
@@ -790,24 +811,28 @@ export function createValidatorRunner(svc) {
       }
 
       // P0-5: reserve exactly ONE attempt per `mission_validate` round. Both
-      // Scrutiny and User Testing run inside that attempt, so maxValidationRounds
-      // still means N full dual rounds before escalation.
+      // Scrutiny and User Testing run inside that attempt, so the budget still
+      // means N full dual rounds before escalation. Reservation is per budget
+      // bucket (milestone or mission, depending on `validationBudgetScope`).
       await withPlanLock(sessionId, async () => {
         if (isClosed() || !rootIsLive(agent) || !isCurrentPlan(agent, plan) || plan.generation !== startGen
           || plan.phase === 'completed' || plan.paused) {
           throw new Error('Mission đã đóng hoặc tạm dừng trước khi đặt trước lượt kiểm định.')
         }
-        const currentRounds = plan.roundsUsed ?? plan.validationAttempts ?? 0
-        const currentAttempts = plan.attemptsRun ?? currentRounds
-        if (currentAttempts >= maxRounds || currentRounds >= maxRounds) {
+        const reserved = reserveValidationAttempt(plan, budgetKey, { defaultMax: maxRounds })
+        if (!reserved.ok) {
+          budgetState = validationBudgetState(plan, budgetKey, { defaultMax: maxRounds })
           const reason =
-            `Đã dùng hết ngân sách kiểm định ${Math.max(currentAttempts, currentRounds)}/${maxRounds} lượt (roundsUsed=${currentRounds}, attemptsRun=${currentAttempts}); không thể khởi chạy thêm Validator. `
+            `Đã dùng hết ngân sách kiểm định ${budgetState.scope === 'milestone' ? `của ${budgetKey === '__final__' ? 'vòng nghiệm thu cuối' : budgetKey}` : 'toàn Mission'} `
+            + `${Math.max(reserved.attempts, reserved.rounds)}/${reserved.max} lượt; không thể khởi chạy thêm Validator. `
             + 'Hãy gọi mission_complete để mở thẻ quyết định của người dùng.'
           notifyBudgetExhausted(plan, reason, agent)
           throw new Error(reason)
         }
-        plan.attemptsRun = currentAttempts + 1
+        const currentRounds = plan.roundsUsed ?? plan.validationAttempts ?? 0
+        plan.attemptsRun = Math.max(plan.attemptsRun ?? currentRounds, currentRounds) + 1
         attemptAtStart = plan.attemptsRun
+        budgetState = validationBudgetState(plan, budgetKey, { defaultMax: maxRounds })
         plan.lastValidationDiagnostic = Boolean(allowUnmerged)
         await persist(agent, plan)
       })
@@ -1001,6 +1026,9 @@ export function createValidatorRunner(svc) {
           if (combined.verdict !== 'ERROR') {
             plan.roundsUsed = (plan.roundsUsed ?? 0) + 1
             plan.validationAttempts = plan.roundsUsed
+            if (budgetKey) {
+              budgetState = recordValidationBudgetRound(plan, budgetKey, { defaultMax: maxRounds })
+            }
           }
           const record = targetMilestoneId ? plan.milestoneValidations?.[targetMilestoneId] : null
           const milestoneValidated = targetMilestoneId
@@ -1024,6 +1052,30 @@ export function createValidatorRunner(svc) {
             : sideSummaries.join('\n\n').slice(0, 2_000)
           const blockers = Object.values(roundState.results).flatMap(result => result.blockers ?? [])
           const notes = Object.values(roundState.results).flatMap(result => result.notes ?? [])
+          const combinedKinds = Object.keys(roundState.results).filter(kind => !roundState.results[kind]?.skipped)
+          const assertionResultsForReport = mergeSideAssertions()
+          let reportName = null
+          try {
+            reportName = artifactsFor(sessionId)?.writeValidationReport({
+              round: plan.roundsUsed,
+              attempt: attemptAtStart ?? 0,
+              milestoneId: targetMilestoneId,
+              verdict: combined.verdict,
+              summary: combinedSummary,
+              blockers,
+              notes,
+              assertionResults: assertionResultsForReport,
+              kinds: combinedKinds,
+              headSha: validationTarget.headSha ?? null,
+              planHash: plan.planHash ?? null,
+              route: combinedKinds
+                .map(kind => roundState.results[kind]?.route)
+                .filter(Boolean)
+                .join(' + ') || null,
+              candidateReportName: snapshotPath ? null : null,
+              at: now(),
+            }) ?? null
+          } catch { /* best-effort report */ }
           plan.lastValidation = {
             validatorName: Object.values(roundState.results).map(result => result.name).filter(Boolean).join(' + ')
               || 'validator',
@@ -1034,7 +1086,8 @@ export function createValidatorRunner(svc) {
             summary: combinedSummary,
             blockers: [...new Set(blockers)].slice(0, 40),
             notes: [...new Set(notes)].slice(0, 40),
-            assertionResults: mergeSideAssertions(),
+            assertionResults: assertionResultsForReport,
+            ...(reportName ? { reportName } : {}),
             cycle: cycleAtStart,
             round: plan.roundsUsed,
             attempt: attemptAtStart,
@@ -1063,13 +1116,16 @@ export function createValidatorRunner(svc) {
             milestoneId: targetMilestoneId,
             validatorKinds: Object.keys(roundState.results),
           }, { immediate: true })
-          const postAttempts = plan.attemptsRun ?? plan.roundsUsed ?? 0
-          const postRounds = plan.roundsUsed ?? 0
-          if (!allPassed && (postAttempts >= maxRounds || postRounds >= maxRounds)) {
+          const postBudget = budgetKey
+            ? validationBudgetState(plan, budgetKey, { defaultMax: maxRounds })
+            : null
+          if (!allPassed && postBudget?.exhausted) {
+            const scopeLabel = postBudget.scope === 'milestone'
+              ? `của ${postBudget.key === '__final__' ? 'vòng nghiệm thu cuối' : postBudget.key}`
+              : 'toàn Mission'
             const exhaustedReason =
-              `Đã dùng hết ngân sách kiểm định ${Math.max(postAttempts, postRounds)}/${maxRounds} lượt `
-              + `(verdict=${combined.verdict}, roundsUsed=${postRounds}, attemptsRun=${postAttempts}); `
-              + 'cần gọi mission_complete để mở thẻ quyết định của người dùng.'
+              `Đã dùng hết ngân sách kiểm định ${scopeLabel} ${Math.max(postBudget.attempts, postBudget.rounds)}/${postBudget.max} lượt `
+              + `(verdict=${combined.verdict}); cần gọi mission_complete để mở thẻ quyết định của người dùng.`
             notifyBudgetExhausted(plan, exhaustedReason, agent)
           }
         } catch (error) {
@@ -1363,8 +1419,14 @@ export function createValidatorRunner(svc) {
         rounds_used: roundsUsed,
         max_validation_rounds: maxRounds,
         ...(targetMilestoneId ? { milestone_id: targetMilestoneId } : {}),
+        ...(budgetState ? {
+          budget_scope: budgetState.scope,
+          budget_used: Math.max(budgetState.attempts, budgetState.rounds),
+          budget_max: budgetState.max,
+        } : {}),
         validator_kinds: kindPlan.kinds,
-        message: `Đã khởi chạy ${kindPlan.kinds.map(kind => kind === 'user_testing' ? 'User Testing' : 'Scrutiny').join(' + ')} Validator (lượt ${attemptAtStart}/${maxRounds}, đã có ${roundsUsed}/${maxRounds} vòng verdict) cho ${targetLabel}`
+        message: `Đã khởi chạy ${kindPlan.kinds.map(kind => kind === 'user_testing' ? 'User Testing' : 'Scrutiny').join(' + ')} Validator `
+          + `(lượt ${attemptAtStart}/${maxRounds}, đã có ${roundsUsed}/${maxRounds} vòng verdict) cho ${targetLabel}`
           + `${snapshotPath ? ` (bản chụp snapshot bất biến: ${snapshotPath})` : ''}`
           + ` trên ${validationTarget.source === 'integration' ? `integration worktree ${validatorCwd}` : 'workspace của Lead'}. `
           + 'Hãy kết thúc lượt hiện tại và KHÔNG chỉnh sửa tệp báo cáo trong lúc chờ; biên bản kiểm định sẽ tự động gửi về đánh thức phiên Lead khi hoàn tất.',
