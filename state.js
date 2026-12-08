@@ -21,6 +21,9 @@ export const SCHEMA_VERSION = 4
 export const DEFAULT_MAX_VALIDATION_ROUNDS = 3
 export const MAX_HISTORY_ENTRIES = 40
 export const MAX_VALIDATION_HISTORY = 30
+export const MAX_RECENT_JOBS = 12
+export const MAX_TASK_RUN_HISTORY = 8
+export const MAX_PLAN_VERSIONS = 32
 export const MAX_SNAPSHOT_BYTES = 512 * 1024
 
 export const VALID_PHASES = Object.freeze(['planning', 'executing', 'validating', 'completed'])
@@ -269,12 +272,25 @@ function cloneShallowObject(obj) {
 function normalizeActiveJob(job, now) {
   if (!isPlainObject(job)) return null
   return {
+    runId: typeof job.runId === 'string' && job.runId ? job.runId : null,
     childId: typeof job.childId === 'string' && job.childId ? job.childId : null,
+    name: typeof job.name === 'string' && job.name ? job.name : null,
     taskId: typeof job.taskId === 'string' && job.taskId ? job.taskId : null,
     role: typeof job.role === 'string' && job.role ? job.role : 'worker',
+    mode: typeof job.mode === 'string' && job.mode ? job.mode : null,
     worktreeTop: typeof job.worktreeTop === 'string' && job.worktreeTop ? job.worktreeTop : null,
+    branch: typeof job.branch === 'string' && job.branch ? job.branch : null,
+    route: isPlainObject(job.route) && typeof job.route.provider === 'string' && typeof job.route.model === 'string'
+      ? {
+        provider: job.route.provider,
+        model: job.route.model,
+        ...(typeof job.route.reasoningEffort === 'string' && job.route.reasoningEffort ? { reasoningEffort: job.route.reasoningEffort } : {}),
+        ...(Number.isInteger(job.route.priority) && job.route.priority >= 1 ? { priority: job.route.priority } : {}),
+      }
+      : null,
     state: typeof job.state === 'string' && job.state ? job.state : 'running',
     startedAt: typeof job.startedAt === 'number' && Number.isFinite(job.startedAt) ? job.startedAt : now(),
+    deadlineMs: Number.isFinite(job.deadlineMs) && job.deadlineMs >= 0 ? job.deadlineMs : 0,
     validatorKind: typeof job.validatorKind === 'string' && job.validatorKind ? job.validatorKind : null,
     integrationWorktree: typeof job.integrationWorktree === 'string' && job.integrationWorktree ? job.integrationWorktree : null,
     milestoneId: typeof job.milestoneId === 'string' && job.milestoneId ? job.milestoneId : null,
@@ -283,6 +299,90 @@ function normalizeActiveJob(job, now) {
     // settlement books the round where the attempt was reserved.
     budgetKey: typeof job.budgetKey === 'string' && job.budgetKey ? job.budgetKey : null,
     cumulativeRound: job.cumulativeRound === true,
+  }
+}
+
+function normalizeCompactRoute(raw) {
+  if (!isPlainObject(raw)) return null
+  const provider = typeof raw.provider === 'string' ? raw.provider.trim() : ''
+  const model = typeof raw.model === 'string' ? raw.model.trim() : ''
+  if (!provider || !model) return null
+  return {
+    provider,
+    model,
+    ...(typeof raw.reasoningEffort === 'string' && raw.reasoningEffort.trim() ? { reasoningEffort: raw.reasoningEffort.trim() } : {}),
+    ...(Number.isInteger(raw.priority) && raw.priority >= 1 ? { priority: raw.priority } : {}),
+    ...(Number.isInteger(raw.weight) && raw.weight >= 0 ? { weight: raw.weight } : {}),
+  }
+}
+
+function normalizeBlockedReason(raw) {
+  if (!isPlainObject(raw)) return null
+  const code = typeof raw.code === 'string' && raw.code.trim() ? raw.code.trim().slice(0, 80) : null
+  const message = typeof raw.message === 'string' ? raw.message.slice(0, 1_000) : ''
+  if (!code && !message) return null
+  return { code: code ?? 'blocked', message }
+}
+
+function normalizePlanVersionEntry(raw) {
+  if (!isPlainObject(raw)) return null
+  const version = Number.isInteger(raw.version) && raw.version >= 1 ? raw.version : null
+  if (!version) return null
+  return {
+    version,
+    planHash: typeof raw.planHash === 'string' ? raw.planHash : null,
+    approvedAt: typeof raw.approvedAt === 'string' ? raw.approvedAt : null,
+    artifactName: typeof raw.artifactName === 'string' && /^plan-v\d{1,4}\.md$/.test(raw.artifactName)
+      ? raw.artifactName
+      : `plan-v${version}.md`,
+  }
+}
+
+function normalizeApprovedRoutingSnapshot(raw) {
+  if (!isPlainObject(raw)) return null
+  const lead = normalizeCompactRoute(raw.lead)
+  const validator = normalizeCompactRoute(raw.validator)
+  const workerPool = Array.isArray(raw.workerPool)
+    ? raw.workerPool.map(normalizeCompactRoute).filter(Boolean).slice(0, 16)
+    : []
+  const maxValidationRounds = Number.isInteger(raw.maxValidationRounds) && raw.maxValidationRounds >= 1
+    ? raw.maxValidationRounds
+    : null
+  if (!lead && !validator && workerPool.length === 0) return null
+  return { lead, workerPool, validator, maxValidationRounds }
+}
+
+function normalizeRecentJobEntry(raw) {
+  if (!isPlainObject(raw)) return null
+  return {
+    runId: typeof raw.runId === 'string' ? raw.runId : null,
+    childId: typeof raw.childId === 'string' ? raw.childId : null,
+    name: typeof raw.name === 'string' ? raw.name : null,
+    role: typeof raw.role === 'string' ? raw.role : 'worker',
+    mode: typeof raw.mode === 'string' ? raw.mode : null,
+    validatorKind: typeof raw.validatorKind === 'string' ? raw.validatorKind : null,
+    taskId: typeof raw.taskId === 'string' ? raw.taskId : null,
+    milestoneId: typeof raw.milestoneId === 'string' ? raw.milestoneId : null,
+    state: typeof raw.state === 'string' ? raw.state : 'settled',
+    route: normalizeCompactRoute(raw.route),
+    startedAt: typeof raw.startedAt === 'number' && Number.isFinite(raw.startedAt) ? raw.startedAt : null,
+    finishedAt: typeof raw.finishedAt === 'number' && Number.isFinite(raw.finishedAt) ? raw.finishedAt : null,
+    reportName: typeof raw.reportName === 'string' && raw.reportName ? raw.reportName.slice(0, 200) : null,
+    error: typeof raw.error === 'string' && raw.error ? raw.error.slice(0, 400) : null,
+  }
+}
+
+function normalizeTaskRunHistoryEntry(raw) {
+  if (!isPlainObject(raw)) return null
+  return {
+    attempt: Number.isInteger(raw.attempt) && raw.attempt >= 1 ? raw.attempt : 1,
+    workerName: typeof raw.workerName === 'string' ? raw.workerName : null,
+    childId: typeof raw.childId === 'string' ? raw.childId : null,
+    route: normalizeCompactRoute(raw.route),
+    status: typeof raw.status === 'string' ? raw.status : 'failed',
+    startedAt: typeof raw.startedAt === 'number' && Number.isFinite(raw.startedAt) ? raw.startedAt : null,
+    finishedAt: typeof raw.finishedAt === 'number' && Number.isFinite(raw.finishedAt) ? raw.finishedAt : null,
+    reportName: typeof raw.reportName === 'string' && raw.reportName ? raw.reportName.slice(0, 200) : null,
   }
 }
 
@@ -483,6 +583,9 @@ function normalizeValidationBudgetState(raw, { maxRounds, seedAttempts = 0, seed
       : (empty && (seedAttempts > 0 || seedRounds > 0) ? 'mission' : 'milestone'),
     maxRounds: Number.isInteger(source.maxRounds) && source.maxRounds >= 1 ? source.maxRounds : fallbackMax,
     buckets,
+    // ADR-0001: preserve refused bucket across persist/reload so escalation
+    // never wedges between mission_validate and mission_complete.
+    blockedBucket: typeof source.blockedBucket === 'string' && source.blockedBucket ? source.blockedBucket : null,
     updatedAt: Number.isFinite(source.updatedAt) ? source.updatedAt : null,
   }
 }
@@ -491,6 +594,17 @@ function normalizeValidationHistoryEntry(raw) {
   if (!isPlainObject(raw)) return null
   return {
     kind: typeof raw.kind === 'string' ? raw.kind : null,
+    validatorKind: typeof raw.validatorKind === 'string' ? raw.validatorKind : (typeof raw.kind === 'string' ? raw.kind : null),
+    validatorName: typeof raw.validatorName === 'string' && raw.validatorName ? raw.validatorName : null,
+    childId: typeof raw.childId === 'string' && raw.childId ? raw.childId : null,
+    ...(isPlainObject(raw.childIds)
+      ? {
+        childIds: {
+          scrutiny: typeof raw.childIds.scrutiny === 'string' ? raw.childIds.scrutiny : null,
+          userTesting: typeof raw.childIds.userTesting === 'string' ? raw.childIds.userTesting : null,
+        },
+      }
+      : {}),
     verdict: typeof raw.verdict === 'string' ? raw.verdict : null,
     milestoneId: typeof raw.milestoneId === 'string' ? raw.milestoneId : null,
     round: Number.isInteger(raw.round) ? raw.round : null,
@@ -498,6 +612,9 @@ function normalizeValidationHistoryEntry(raw) {
     headSha: typeof raw.headSha === 'string' ? raw.headSha : null,
     planHash: typeof raw.planHash === 'string' ? raw.planHash : null,
     stopReason: typeof raw.stopReason === 'string' ? raw.stopReason : null,
+    startedAt: typeof raw.startedAt === 'number' && Number.isFinite(raw.startedAt) ? raw.startedAt : null,
+    durationMs: typeof raw.durationMs === 'number' && Number.isFinite(raw.durationMs) ? raw.durationMs : null,
+    route: typeof raw.route === 'string' ? raw.route : normalizeCompactRoute(raw.route),
     summary: typeof raw.summary === 'string' ? raw.summary.slice(0, 2_000) : '',
     ...(typeof raw.reportName === 'string' && raw.reportName ? { reportName: raw.reportName.slice(0, 200) } : {}),
     assertionResults: Array.isArray(raw.assertionResults)
@@ -510,6 +627,7 @@ function normalizeValidationHistoryEntry(raw) {
 function normalizeValidatorSideState(raw) {
   if (!isPlainObject(raw)) return null
   return {
+    ...(typeof raw.kind === 'string' ? { kind: raw.kind } : {}),
     verdict: typeof raw.verdict === 'string' ? raw.verdict : null,
     milestoneId: typeof raw.milestoneId === 'string' ? raw.milestoneId : null,
     summary: typeof raw.summary === 'string' ? raw.summary.slice(0, 2_000) : '',
@@ -517,6 +635,13 @@ function normalizeValidatorSideState(raw) {
     attempt: Number.isInteger(raw.attempt) ? raw.attempt : null,
     headSha: typeof raw.headSha === 'string' ? raw.headSha : null,
     planHash: typeof raw.planHash === 'string' ? raw.planHash : null,
+    ...(typeof raw.childId === 'string' && raw.childId ? { childId: raw.childId } : {}),
+    ...(typeof raw.validatorName === 'string' && raw.validatorName ? { validatorName: raw.validatorName } : {}),
+    ...(typeof raw.startedAt === 'number' && Number.isFinite(raw.startedAt) ? { startedAt: raw.startedAt } : {}),
+    ...(typeof raw.durationMs === 'number' && Number.isFinite(raw.durationMs) ? { durationMs: raw.durationMs } : {}),
+    ...(typeof raw.route === 'string' && raw.route ? { route: raw.route } : {}),
+    ...(typeof raw.skipped === 'boolean' ? { skipped: raw.skipped } : {}),
+    ...(typeof raw.error === 'string' && raw.error ? { error: raw.error.slice(0, 2_000) } : {}),
     assertionResults: Array.isArray(raw.assertionResults)
       ? raw.assertionResults.map(normalizeAssertionResultEntry).filter(Boolean)
       : [],
@@ -613,6 +738,13 @@ export function validateSnapshotTasks(rawTasks) {
       assertionIds: normalizeOptionalStringArray(task.assertionIds),
       origin: task.origin === 'fix' ? 'fix' : 'plan',
       fixForAssertions: normalizeOptionalStringArray(task.fixForAssertions),
+      supersedesTaskIds: normalizeOptionalStringArray(task.supersedesTaskIds),
+      supersededBy: typeof task.supersededBy === 'string' && task.supersededBy.trim() ? task.supersededBy.trim() : null,
+      childId: typeof task.childId === 'string' && task.childId ? task.childId : null,
+      lastError: typeof task.lastError === 'string' && task.lastError ? task.lastError.slice(0, 1_000) : null,
+      runHistory: Array.isArray(task.runHistory)
+        ? task.runHistory.map(normalizeTaskRunHistoryEntry).filter(Boolean).slice(-MAX_TASK_RUN_HISTORY)
+        : [],
       route: normalizeTaskRoute(task.route),
     }
     byId.set(id, entry)
@@ -842,10 +974,16 @@ export function migrateSnapshot(raw, { now = Date.now } = {}) {
     goalId: typeof current.goalId === 'string' && current.goalId ? current.goalId : null,
     phase: current.phase,
     paused: Boolean(current.paused),
+    blockedReason: normalizeBlockedReason(current.blockedReason),
     approved: Boolean(current.approved),
     planHash: typeof current.planHash === 'string' && /^[a-f0-9]{64}$/u.test(current.planHash) ? current.planHash : null,
     approvedAt: typeof current.approvedAt === 'string' && !Number.isNaN(Date.parse(current.approvedAt)) ? current.approvedAt : null,
     planVersion: Number.isInteger(current.planVersion) && current.planVersion >= 0 ? current.planVersion : 0,
+    planVersions: Array.isArray(current.planVersions)
+      ? current.planVersions.map(normalizePlanVersionEntry).filter(Boolean).slice(-MAX_PLAN_VERSIONS)
+      : [],
+    approvedRoutingSnapshot: normalizeApprovedRoutingSnapshot(current.approvedRoutingSnapshot),
+    validationMode: current.validationMode === 'single' ? 'single' : 'dual',
     pendingReapproval: Boolean(current.pendingReapproval),
     lastValidationDiagnostic: Boolean(current.lastValidationDiagnostic),
     integration: normalizeIntegrationState(current.integration),
@@ -882,6 +1020,9 @@ export function migrateSnapshot(raw, { now = Date.now } = {}) {
     tasks,
     worktrees,
     activeJobs,
+    recentJobs: Array.isArray(current.recentJobs)
+      ? current.recentJobs.map(normalizeRecentJobEntry).filter(Boolean).slice(-MAX_RECENT_JOBS)
+      : [],
     keptWorktrees,
     history,
     revision: Number.isInteger(current.revision) && current.revision >= 0 ? current.revision : 0,
@@ -918,14 +1059,20 @@ export function serializePlan(plan, { now = Date.now } = {}) {
   if (plan.jobs instanceof Set && plan.jobs.size > 0) {
     activeJobs = [...plan.jobs]
       .map(job => normalizeActiveJob({
+        runId: job?.runId ?? null,
         childId: job?.childId ?? job?.activation?.childId ?? null,
+        name: job?.name ?? null,
         taskId: job?.taskId ?? null,
         role: job?.role ?? 'worker',
+        mode: job?.mode ?? null,
         worktreeTop: job?.worktreeTop ?? job?.leaseKey ?? null,
+        branch: job?.branch ?? null,
+        route: job?.route ?? null,
         state: job?.state ?? 'running',
         startedAt: job?.startedAt ?? timestamp,
+        deadlineMs: job?.deadlineMs ?? 0,
         validatorKind: job?.validatorKind ?? null,
-        integrationWorktree: job?.integrationWorktree ?? job?.leaseKey ?? null,
+        integrationWorktree: job?.integrationWorktree ?? null,
         milestoneId: job?.milestoneId ?? null,
         targetHeadSha: job?.targetHeadSha ?? null,
         budgetKey: job?.budgetKey ?? null,
@@ -946,10 +1093,16 @@ export function serializePlan(plan, { now = Date.now } = {}) {
     goalId: plan.goalId ?? null,
     phase: plan.phase,
     paused: Boolean(plan.paused),
+    blockedReason: normalizeBlockedReason(plan.blockedReason),
     approved: Boolean(plan.approved),
     planHash: typeof plan.planHash === 'string' ? plan.planHash : null,
     approvedAt: typeof plan.approvedAt === 'string' ? plan.approvedAt : null,
     planVersion: Number.isInteger(plan.planVersion) && plan.planVersion >= 0 ? plan.planVersion : 0,
+    planVersions: Array.isArray(plan.planVersions)
+      ? plan.planVersions.map(normalizePlanVersionEntry).filter(Boolean).slice(-MAX_PLAN_VERSIONS)
+      : [],
+    approvedRoutingSnapshot: normalizeApprovedRoutingSnapshot(plan.approvedRoutingSnapshot),
+    validationMode: plan.validationMode === 'single' ? 'single' : 'dual',
     pendingReapproval: Boolean(plan.pendingReapproval),
     lastValidationDiagnostic: Boolean(plan.lastValidationDiagnostic),
     integration: normalizeIntegrationState(plan.integration),
@@ -999,6 +1152,9 @@ export function serializePlan(plan, { now = Date.now } = {}) {
       )
       : {},
     activeJobs,
+    recentJobs: Array.isArray(plan.recentJobs)
+      ? plan.recentJobs.map(normalizeRecentJobEntry).filter(Boolean).slice(-MAX_RECENT_JOBS)
+      : [],
     keptWorktrees: Array.isArray(plan.keptWorktrees)
       ? plan.keptWorktrees.map(k => normalizeKeptWorktreeEntry(k, () => timestamp)).filter(Boolean)
       : [],
@@ -1061,10 +1217,21 @@ export function hydratePlan(snapshot, { now = Date.now } = {}) {
     goalId: migrated.goalId,
     phase,
     paused: migrated.paused,
+    blockedReason: migrated.blockedReason ? { ...migrated.blockedReason } : null,
     approved: migrated.approved,
     planHash: migrated.planHash,
     approvedAt: migrated.approvedAt,
     planVersion: migrated.planVersion,
+    planVersions: migrated.planVersions.map(v => ({ ...v })),
+    approvedRoutingSnapshot: migrated.approvedRoutingSnapshot
+      ? {
+        ...migrated.approvedRoutingSnapshot,
+        lead: migrated.approvedRoutingSnapshot.lead ? { ...migrated.approvedRoutingSnapshot.lead } : null,
+        validator: migrated.approvedRoutingSnapshot.validator ? { ...migrated.approvedRoutingSnapshot.validator } : null,
+        workerPool: migrated.approvedRoutingSnapshot.workerPool.map(t => ({ ...t })),
+      }
+      : null,
+    validationMode: migrated.validationMode,
     pendingReapproval: migrated.pendingReapproval,
     lastValidationDiagnostic: migrated.lastValidationDiagnostic,
     integration: migrated.integration ? normalizeIntegrationState(migrated.integration) : null,
@@ -1125,6 +1292,7 @@ export function hydratePlan(snapshot, { now = Date.now } = {}) {
     ),
     jobs: new Set(),
     activeJobs: migrated.activeJobs.map(j => ({ ...j })),
+    recentJobs: migrated.recentJobs.map(j => ({ ...j })),
     keptWorktrees: migrated.keptWorktrees.map(k => ({ ...k })),
     history: migrated.history.map(h => (isPlainObject(h) ? { ...h } : h)),
     revision: migrated.revision,

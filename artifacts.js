@@ -8,20 +8,23 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { dirname, join, resolve, sep } from 'node:path'
 import { sanitizeFileKey } from './state.js'
 import { sortedMilestones, milestoneProgress, assertionSummary } from './contract.js'
 
 export const MISSION_DIR_NAME = 'mission'
 export const MAX_KNOWLEDGE_BYTES = 64 * 1024
+export const MAX_ARTIFACT_BYTES = 256 * 1024
 export const ARTIFACT_FILES = Object.freeze({
   plan: 'plan.md',
   contract: 'validation-contract.md',
@@ -29,6 +32,76 @@ export const ARTIFACT_FILES = Object.freeze({
   knowledge: 'knowledge.md',
   reports: 'reports',
 })
+
+const FIXED_ARTIFACT_KINDS = Object.freeze({
+  plan: ARTIFACT_FILES.plan,
+  contract: ARTIFACT_FILES.contract,
+  tasks: ARTIFACT_FILES.tasks,
+  knowledge: ARTIFACT_FILES.knowledge,
+})
+
+const PLAN_VERSION_NAME_RE = /^plan-v\d{1,4}\.md$/
+const REPORT_NAME_RE = /^(?:candidate|validator|worker)-[A-Za-z0-9._-]{1,160}\.md$/
+
+/**
+ * Resolve an allowlisted artifact address inside one session's mission directory.
+ * Accepts `name === undefined || name === null` for single-file kinds (`plan`,
+ * `contract`, `tasks`, `knowledge`), strict `plan-v<N>.md` for `plan_version`,
+ * and strict `(candidate|validator|worker)-*.md` for `report`.
+ */
+export function resolveArtifactPath(stateDir, body) {
+  if (typeof stateDir !== 'string' || !stateDir || !isPlainObject(body)) return null
+  const { sessionId, kind, name } = body
+  if (typeof sessionId !== 'string' || !sessionId) return null
+  const base = resolve(missionArtifactDir(stateDir, sessionId) ?? '')
+  if (!base || base === resolve('')) return null
+  let rel
+  if (typeof kind === 'string' && Object.hasOwn(FIXED_ARTIFACT_KINDS, kind) && (name === undefined || name === null)) {
+    rel = FIXED_ARTIFACT_KINDS[kind]
+  } else if (kind === 'plan_version' && typeof name === 'string' && PLAN_VERSION_NAME_RE.test(name)) {
+    rel = name
+  } else if (kind === 'report' && typeof name === 'string' && REPORT_NAME_RE.test(name) && !name.includes('..')) {
+    rel = join(ARTIFACT_FILES.reports, name)
+  } else {
+    return null
+  }
+  const full = resolve(base, rel)
+  if (!full.startsWith(base + sep)) return null
+  return { full, label: rel }
+}
+
+/**
+ * Read an allowlisted Mission artifact with symlink refusal, realpath
+ * containment, and `MAX_ARTIFACT_BYTES` cap.
+ */
+export function readArtifact(stateDir, body) {
+  const located = resolveArtifactPath(stateDir, body)
+  if (!located) return { ok: false, error: 'invalid artifact address' }
+  try {
+    const link = lstatSync(located.full)
+    if (link.isSymbolicLink()) return { ok: false, error: 'artifact unavailable' }
+    const realFile = realpathSync(located.full)
+    const missionDir = missionArtifactDir(stateDir, body?.sessionId)
+    const realBase = realpathSync(missionDir ?? resolve(located.full, '..'))
+    if (realFile !== realBase && !realFile.startsWith(realBase + sep)) {
+      return { ok: false, error: 'artifact unavailable' }
+    }
+    const stat = statSync(realFile)
+    if (!stat.isFile() || stat.size > MAX_ARTIFACT_BYTES) return { ok: false, error: 'artifact unavailable or too large' }
+    const text = readFileSync(realFile, 'utf8')
+    return {
+      ok: true,
+      value: {
+        name: located.label,
+        text,
+        updatedAt: stat.mtimeMs,
+        revision: createHash('sha256').update(text).digest('hex').slice(0, 16),
+      },
+    }
+  } catch {
+    return { ok: false, error: 'artifact unavailable' }
+  }
+}
 
 const DIR_MODE = 0o700
 const FILE_MODE = 0o600
@@ -101,6 +174,98 @@ function atomicWriteSync(filePath, content) {
     try { rmSync(temp, { force: true }) } catch { /* best-effort temp cleanup */ }
     throw error
   }
+}
+
+function formatCompactRoute(route) {
+  if (!route || typeof route !== 'object') return '—'
+  if (typeof route === 'string') return route
+  if (!route.provider || !route.model) return '—'
+  const effort = route.reasoningEffort ? ` (${route.reasoningEffort})` : ''
+  return `${route.provider}/${route.model}${effort}`
+}
+
+/**
+ * Render an immutable approved plan snapshot (`plan-v<N>.md`), including
+ * Objective, Survey/Strategy, Approved Routing Snapshot, Milestones,
+ * Validation Contract assertions, and full Task details.
+ */
+export function renderPlanVersionMarkdown(plan, { version = null, routingSnapshot = null } = {}) {
+  const ver = Number.isInteger(version) && version >= 1 ? version : (plan?.planVersion || 1)
+  const title = String(plan?.title || plan?.objective || 'Mission')
+  const routing = routingSnapshot ?? plan?.approvedRoutingSnapshot ?? null
+  const lines = [
+    `# Kế hoạch Mission (v${ver}): ${title}`,
+    '',
+    `- **Mission ID:** \`${plan?.id ?? '—'}\``,
+    `- **Plan version:** v${ver}`,
+    `- **Approved:** ${plan?.approved ? 'yes' : 'no'}`,
+    `- **Approved at:** ${formatTime(plan?.approvedAt)}`,
+    `- **Plan hash:** ${plan?.planHash ? `\`${plan.planHash}\`` : '—'}`,
+    `- **Validation mode:** \`${plan?.validationMode ?? 'dual'}\``,
+    '',
+    '## Objective',
+    '',
+    String(plan?.objective ?? ''),
+    '',
+  ]
+  if (plan?.summary) {
+    lines.push('## Survey & strategy', '', String(plan.summary), '')
+  }
+  if (routing && typeof routing === 'object') {
+    lines.push('## Approved routing snapshot', '')
+    if (routing.lead) lines.push(`- **Lead:** \`${formatCompactRoute(routing.lead)}\``)
+    if (Array.isArray(routing.workerPool) && routing.workerPool.length > 0) {
+      lines.push('- **Worker Pool:**')
+      for (const tier of routing.workerPool) {
+        const prio = tier.priority != null ? `#${tier.priority} ` : ''
+        const weight = tier.weight != null ? ` (weight ${tier.weight})` : ''
+        lines.push(`  - ${prio}\`${formatCompactRoute(tier)}\`${weight}`)
+      }
+    }
+    if (routing.validator) lines.push(`- **Validator:** \`${formatCompactRoute(routing.validator)}\``)
+    if (Number.isInteger(routing.maxValidationRounds)) {
+      lines.push(`- **Max validation rounds:** ${routing.maxValidationRounds}`)
+    }
+    lines.push('')
+  }
+  const milestones = sortedMilestones(plan)
+  const tasks = Array.isArray(plan?.tasks) ? plan.tasks : []
+  if (milestones.length > 0) {
+    lines.push('## Milestones', '', '| ID | Title | Order | Description |', '|---|---|---|---|')
+    for (const milestone of milestones) {
+      lines.push(`| \`${cell(milestone.id)}\` | ${cell(milestone.title)} | ${milestone.order ?? 0} | ${cell(milestone.description ?? '')} |`)
+    }
+    lines.push('')
+  }
+  const assertions = Array.isArray(plan?.validationContract) ? plan.validationContract : []
+  if (assertions.length > 0) {
+    lines.push('## Validation contract', '', '| ID | Milestone | Verifier | Required | Description | Verify hint |', '|---|---|---|---|---|---|')
+    for (const assertion of assertions) {
+      lines.push(
+        `| \`${cell(assertion.id)}\` | \`${cell(assertion.milestoneId)}\` | ${cell(assertion.verifier ?? 'both')} | `
+        + `${assertion.required !== false ? 'yes' : 'no'} | ${cell(assertion.description)} | ${cell(assertion.verifyHint ?? '')} |`,
+      )
+    }
+    lines.push('')
+  }
+  lines.push('## Tasks', '', '| ID | Milestone | Subject | Mode | Origin | Depends on | Write scopes | Assertions |', '|---|---|---|---|---|---|---|---|')
+  for (const task of tasks) {
+    const deps = Array.isArray(task.blockedBy) && task.blockedBy.length ? task.blockedBy.map(dep => `\`${cell(dep)}\``).join(', ') : '—'
+    const scopes = Array.isArray(task.writeScopes) && task.writeScopes.length ? task.writeScopes.map(scope => `\`${cell(scope)}\``).join(', ') : '—'
+    const aIds = Array.isArray(task.assertionIds) && task.assertionIds.length ? task.assertionIds.map(id => `\`${cell(id)}\``).join(', ') : '—'
+    lines.push(`| \`${cell(task.id)}\` | \`${cell(task.milestoneId ?? 'M1')}\` | ${cell(task.subject)} | ${cell(task.mode)} | ${cell(task.origin ?? 'plan')} | ${deps} | ${scopes} | ${aIds} |`)
+  }
+  lines.push('', '## Task details')
+  for (const task of tasks) {
+    lines.push('', `### \`${cell(task.id)}\` — ${cell(task.subject)}`, '', String(task.description ?? ''))
+    if (Array.isArray(task.fixForAssertions) && task.fixForAssertions.length > 0) {
+      lines.push('', `_Fix task for assertions: ${task.fixForAssertions.map(id => `\`${cell(id)}\``).join(', ')}_`)
+    }
+    if (Array.isArray(task.supersedesTaskIds) && task.supersedesTaskIds.length > 0) {
+      lines.push('', `_Supersedes tasks: ${task.supersedesTaskIds.map(id => `\`${cell(id)}\``).join(', ')}_`)
+    }
+  }
+  return `${lines.join('\n').trim()}\n`
 }
 
 export function renderPlanMarkdown(plan) {
@@ -359,6 +524,39 @@ export function createMissionArtifacts({ stateDir, sessionId, now = Date.now, lo
       } catch (error) {
         warn('không đồng bộ plan/tasks', error)
         return false
+      }
+    },
+    /**
+     * Write an immutable versioned plan snapshot `plan-v<N>.md` (`wx`, never
+     * clobbering an existing distinct locked version).
+     */
+    writePlanVersionSnapshot(plan, { version = null, routingSnapshot = null } = {}) {
+      try {
+        if (!ensureDirs()) return null
+        const ver = Number.isInteger(version) && version >= 1 ? version : (Number.isInteger(plan?.planVersion) && plan.planVersion >= 1 ? plan.planVersion : 1)
+        const artifactName = `plan-v${ver}.md`
+        const target = join(dir, artifactName)
+        const content = renderPlanVersionMarkdown(plan, { version: ver, routingSnapshot })
+        try {
+          writeFileSync(target, content, { encoding: 'utf8', mode: FILE_MODE, flag: 'wx' })
+        } catch (error) {
+          if (error?.code !== 'EEXIST') throw error
+          // Only rewrite if existing file has the exact same planHash marker;
+          // otherwise preserve the immutable historical snapshot untouched.
+          const existing = readFileSync(target, 'utf8')
+          if (plan?.planHash && existing.includes(`\`${plan.planHash}\``)) {
+            atomicWriteSync(target, content)
+          }
+        }
+        return {
+          version: ver,
+          planHash: plan?.planHash ?? null,
+          approvedAt: plan?.approvedAt ?? null,
+          artifactName,
+        }
+      } catch (error) {
+        warn('không ghi được bản chụp kế hoạch bất biến', error)
+        return null
       }
     },
     syncValidation(plan) {

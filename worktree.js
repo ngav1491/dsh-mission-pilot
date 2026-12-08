@@ -4,7 +4,7 @@
 // Write tasks (`mode: 'worktree'`) automatically get an isolated linked Git worktree.
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { lstat, mkdir, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readFile, realpath, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -296,15 +296,30 @@ export const DISPOSABLE_IGNORED_DIRS = Object.freeze(new Set([
   'venv',
   'target',
   '.gradle',
+  '.pnpm-store',
+  '.npm',
+  '.yarn',
+  '.vitest',
+  '.jest-cache',
 ]))
 
 export const DISPOSABLE_IGNORED_FILES = Object.freeze(new Set([
   '.DS_Store',
+  'Thumbs.db',
+  'pnpm-lock.yaml',
+  'package-lock.json',
+  'yarn.lock',
+  'bun.lock',
+  'bun.lockb',
+  '.eslintcache',
+  '.stylelintcache',
+  '.prettiercache',
 ]))
 
 export const DISPOSABLE_IGNORED_EXTENSIONS = Object.freeze(new Set([
   '.pyc',
   '.pyo',
+  '.tsbuildinfo',
 ]))
 
 /** True when an ignored path is a known disposable build/dependency artifact. */
@@ -688,7 +703,7 @@ export async function validateWorktree(rootCwd, candidate) {
  * @param {string} rootCwd Lead working directory
  * @param {{ worktreeRoot: string, sessionId?: string, missionId: string, taskId: string }} options
  */
-export async function ensureTaskWorktree(rootCwd, { worktreeRoot, sessionId = '', missionId, taskId, baseRef = null } = {}) {
+export async function ensureTaskWorktree(rootCwd, { worktreeRoot, sessionId = '', missionId, taskId, baseRef = null, reset = false } = {}) {
   await checkGitVersion()
 
   const repo = await inspectGitRepo(rootCwd)
@@ -780,6 +795,11 @@ export async function ensureTaskWorktree(rootCwd, { worktreeRoot, sessionId = ''
         throw new Error(
           `Thư mục con "${repo.subPath}" không tồn tại trong HEAD của worktree "${existing}" (có thể là thư mục chưa được commit vào Git). Hãy commit thư mục này hoặc mở Lead tại gốc repository "${repo.topLevel}".`,
         )
+      }
+      if (reset) {
+        await git(existing, 'reset', '--hard', startPoint)
+        await git(existing, 'clean', '-fd')
+        return { worktreeTop: existing, cwd, branch, baseHead: startPoint, reused: true, reset: true }
       }
       // Derive the task's real fork point so commits already integrated before a
       // retry are not re-attributed to this task's scope check.
@@ -1014,7 +1034,9 @@ export async function inspectUnmergedWorktrees(rootCwd, worktrees = {}) {
     }
     const unknownIgnored = state.unknownIgnored ?? state.ignoredFiles ?? []
     if (unknownIgnored.length > 0) {
-      reasons.push(`còn ${unknownIgnored.length} tệp bị .gitignore không xác định (cần giữ lại)`)
+      const sample = unknownIgnored.slice(0, 10).join(', ')
+      const more = unknownIgnored.length > 10 ? ` (+${unknownIgnored.length - 10})` : ''
+      reasons.push(`còn ${unknownIgnored.length} tệp bị .gitignore không xác định (${sample}${more}; cần giữ lại)`)
     }
 
     if (reasons.length > 0) {
@@ -1219,11 +1241,13 @@ export async function cleanupMissionWorktrees(rootCwd, worktrees = {}, options =
     }
     const unknownIgnored = state.unknownIgnored ?? state.ignoredFiles ?? []
     if (unknownIgnored.length > 0) {
+      const sample = unknownIgnored.slice(0, 10).join(', ')
+      const more = unknownIgnored.length > 10 ? ` (+${unknownIgnored.length - 10})` : ''
       kept.push({
         taskId,
         cwd: wtPath,
         branch: state.branch,
-        reason: `còn ${unknownIgnored.length} tệp bị .gitignore không xác định (giữ lại để tránh mất dữ liệu cục bộ)`,
+        reason: `còn ${unknownIgnored.length} tệp bị .gitignore không xác định (${sample}${more}; giữ lại để tránh mất dữ liệu cục bộ)`,
       })
       continue
     }
@@ -1246,6 +1270,10 @@ export async function cleanupMissionWorktrees(rootCwd, worktrees = {}, options =
         await gitRaw(repo.topLevel, ['branch', '-d', state.branch]).catch(ignoreError)
       }
       removed.push(wtPath)
+      const parentDir = dirname(wtReal)
+      if (rootReal && isPathInside(rootReal, parentDir, { allowEqual: false })) {
+        await rmdir(parentDir).catch(ignoreError)
+      }
     } catch {
       kept.push({ taskId, cwd: wtPath, branch: state.branch, reason: 'git worktree remove từ chối xóa' })
     }

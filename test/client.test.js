@@ -103,13 +103,16 @@ function createReactHarness() {
 
   function renderNode(node, path) {
     if (node === null || node === undefined || typeof node !== 'object') return node
-    if (typeof node.type === 'function') {
+    const renderFn = typeof node.type === 'function'
+      ? node.type
+      : (node.type && typeof node.type === 'object' && typeof node.type.type === 'function' ? node.type.type : null)
+    if (renderFn) {
       activePaths.add(path)
       const prevPath = currentPath
       const prevIdx = hookIndex
       currentPath = path
       hookIndex = 0
-      const out = node.type({ ...node.props, children: node.children })
+      const out = renderFn({ ...node.props, children: node.children })
       currentPath = prevPath
       hookIndex = prevIdx
       return renderNode(out, `${path}>0`)
@@ -2052,6 +2055,7 @@ test('taskStatusStyle, taskSecondaryText, task filters, and live elapsed ticker 
   assert.equal(taskSecondaryText({ origin: 'plan', lastSummary: 'ignored' }, tEn), null)
 
   assert.equal(resolveTaskDurationMs({ status: 'in_progress', startedAt: 4_000, finishedAt: null, durationMs: 1_000 }, 10_000), 6_000)
+  assert.equal(resolveTaskDurationMs({ status: 'pending', startedAt: 4_000, finishedAt: null, durationMs: 1_000 }, 10_000), 1_000)
   assert.equal(resolveTaskDurationMs({ status: 'completed', startedAt: 4_000, finishedAt: 9_000, durationMs: 5_000 }, 25_000), 5_000)
 
   const face = createObservable({
@@ -2080,7 +2084,7 @@ test('taskStatusStyle, taskSecondaryText, task filters, and live elapsed ticker 
   findAll(dock.tree, n => n.props?.['data-mission-dock-toggle'] !== undefined)[0].props.onClick()
   dock.rerender()
 
-  assert.equal(intervals.filter(i => !i.cleared).length, 2, 'Board and Dock each register a 1s live ticker while workers run')
+  assert.equal(intervals.filter(i => !i.cleared).length, 1, 'Board and Dock share a single ref-counted 1s leaf ticker while workers run')
   assert.ok(textOf(board.tree).includes('5s'))
   assert.ok(textOf(board.tree).includes('waiting: t2 · origin: fix (A2)'))
   assert.ok(textOf(dock.tree).includes('5s'))
@@ -2094,17 +2098,22 @@ test('taskStatusStyle, taskSecondaryText, task filters, and live elapsed ticker 
   assert.ok(textOf(board.tree).includes('3s'))
   assert.ok(textOf(dock.tree).includes('12s'))
 
-  // Task filters: Running / Problems / All only filter the task list, keeping 2/3 tasks header count intact.
-  const filterBtn = label => findAll(board.tree, n => n.type === 'button' && textOf(n) === label)[0]
-  assert.equal(filterBtn('All').props.style.color, S.dockBtnAccent.color)
-  filterBtn('Running').props.onClick()
+  // Task filters: Running / Pending / Done / Problems / All include live counts and keep 2/3 tasks header count intact.
+  const filterBtn = key => findAll(board.tree, n => n.type === 'button' && n.props?.['data-mission-task-filter'] === key)[0]
+  assert.equal(textOf(filterBtn('all')), 'All (3)')
+  assert.equal(textOf(filterBtn('running')), 'Running (1)')
+  assert.equal(textOf(filterBtn('pending')), 'Pending (0)')
+  assert.equal(textOf(filterBtn('done')), 'Done (2)')
+  assert.equal(textOf(filterBtn('problems')), 'Problems (1)')
+  assert.equal(filterBtn('all').props.style.color, S.dockBtnAccent.color)
+  filterBtn('running').props.onClick()
   board.rerender()
-  assert.equal(filterBtn('Running').props['aria-pressed'], true)
+  assert.equal(filterBtn('running').props['aria-pressed'], true)
   assert.ok(textOf(board.tree).includes('Running worker'))
   assert.equal(textOf(board.tree).includes('Conflicted fix'), false)
   assert.ok(textOf(board.tree).includes('2/3 tasks'))
 
-  filterBtn('Problems').props.onClick()
+  filterBtn('problems').props.onClick()
   board.rerender()
   assert.ok(textOf(board.tree).includes('Conflicted fix'))
   assert.equal(textOf(board.tree).includes('Running worker'), false)
@@ -2770,4 +2779,673 @@ test('disclosure toggles only reference mounted panels and expose stable hooks',
     assert.equal(typeof dict['error.enforceSessionModelPolicy'], 'string')
   }
   board.unmount()
+})
+
+test('Layout contract: MissionBoardTab & MissionArtifactTab own flex scrollports, MissionDock prevents clipping, MissionForm fixes marginTop prop, and HMR updates styles', async () => {
+  const { React, mount } = createReactHarness()
+  const existingStyle = { attrs: { 'data-mission-pilot-styles': '1' }, textContent: '/* old */', remove() {} }
+  const mockDocument = {
+    head: {
+      querySelector: () => existingStyle,
+      appendChild() { throw new Error('should update existing style on HMR') },
+    },
+    createElement() { throw new Error('should not create duplicate style') },
+  }
+  const { mod } = loadClient(React, { document: mockDocument })
+  const { S, FOCUS_CSS, MissionBoardTab, MissionArtifactTab, MissionForm } = mod.__internals
+
+  // Two-layer scrollport contract for DSH .P3OORG_tabBody (height:100%; overflow:hidden).
+  assert.equal(S.boardShell.display, 'flex')
+  assert.equal(S.boardShell.flexDirection, 'column')
+  assert.equal(S.boardShell.height, '100%')
+  assert.equal(S.boardShell.minHeight, 0)
+  assert.equal(S.boardShell.minWidth, 0)
+  assert.equal(S.boardShell.boxSizing, 'border-box')
+  assert.equal(S.boardShell.overflow, 'hidden')
+  assert.equal(S.boardHeader.flex, '0 0 auto')
+  assert.equal(S.boardScroll.flex, '1 1 auto')
+  assert.equal(S.boardScroll.minHeight, 0)
+  assert.equal(S.boardScroll.overflowY, 'auto')
+  assert.equal(S.boardScroll.overscrollBehavior, 'contain')
+
+  // MissionDock flex-shrink & details scrollport guards.
+  assert.equal(S.dockHeader.flexShrink, 0)
+  assert.equal(S.dockMeta.flexShrink, 0)
+  assert.equal(S.dockError.flexShrink, 0)
+  assert.equal(S.dockDetails.flex, '0 1 auto')
+  assert.equal(S.dockDetails.minHeight, 0)
+  assert.equal(S.dockDetails.overflowY, 'auto')
+
+  // HMR style refresh updates existing <style> element textContent.
+  const ctx = createMockCtx({ form: createMockForm({}, 1), catalogFn: async () => ({ ok: true, value: { groups: SAMPLE_GROUPS, failures: [] } }) })
+  ctx.slots = { inject: (_n, cb) => { cb(); return () => {} }, register: () => () => {} }
+  const dispose = mod.apply(ctx)
+  assert.equal(existingStyle.textContent, FOCUS_CSS)
+  assert.ok(FOCUS_CSS.includes('.mp-drawer'))
+  dispose()
+
+  // MissionBoardTab (empty & active) and MissionArtifactTab mount boardShell + boardScroll.
+  const emptyBoard = mount(MissionBoardTab, { ctx, sessionId: 's-lay', missionFace: createObservable(null) })
+  assert.equal(emptyBoard.tree.props['data-mission-board'], 'empty')
+  assert.equal(emptyBoard.tree.props.style.height, '100%')
+  assert.equal(findAll(emptyBoard.tree, n => n.props?.['data-mission-board-scroll'] !== undefined)[0].props.style.overflowY, 'auto')
+  emptyBoard.unmount()
+
+  const activeBoard = mount(MissionBoardTab, {
+    ctx,
+    sessionId: 's-lay',
+    missionFace: createObservable({
+      id: 'm-lay', title: 'Scrollable', phase: 'executing', paused: false, approved: true,
+      maxWorkers: 2, runningWorkers: 0, runningValidators: 0, stoppingUnconfirmed: 0,
+      roundsUsed: 0, attemptsRun: 0, maxValidationRounds: 3, tasks: [],
+    }),
+  })
+  assert.equal(activeBoard.tree.props['data-mission-board'], 'active')
+  assert.equal(activeBoard.tree.props.style.overflow, 'hidden')
+  assert.equal(findAll(activeBoard.tree, n => n.props?.['data-mission-board-scroll'] !== undefined)[0].props.style.overflowY, 'auto')
+  activeBoard.unmount()
+
+  const artTab = mount(MissionArtifactTab, {
+    ctx,
+    sessionId: 's-lay',
+    useTabInfo: () => ({ tab: { navigation: { address: 'dsh-resource://mission-pilot/s-lay/plan' }, actions: {} } }),
+    useResource: () => ({ status: 'live', value: { text: '# Plan' } }),
+  })
+  assert.equal(artTab.tree.props['data-mission-artifact'], 'plan')
+  assert.equal(artTab.tree.props.style.height, '100%')
+  assert.equal(findAll(artTab.tree, n => n.props?.['data-mission-artifact-scroll'] !== undefined)[0].props.style.overflowY, 'auto')
+  artTab.unmount()
+
+  // MissionForm line 513 fix: no stray top-level `marginTop` DOM prop on <p>.
+  const formView = mount(MissionForm, { ctx })
+  await flush()
+  formView.rerender()
+  const badPropNodes = findAll(formView.tree, n => n.props && Object.prototype.hasOwnProperty.call(n.props, 'marginTop'))
+  assert.equal(badPropNodes.length, 0, 'marginTop must be inside style, never a top-level DOM prop')
+  formView.unmount()
+})
+
+test('Artifact route omits name:null, unwraps string errors, supports plan_version, wires bindCommands({ refresh }), and renders MarkdownText + Copy', async () => {
+  const { React, mount } = createReactHarness()
+  const fetchLog = []
+  let fetchCount = 0
+  const copied = []
+  let mdRenderedProps = null
+
+  // Simulate DSH production React.memo()-wrapped MarkdownText (typeof === 'object').
+  const MockPrimitives = {
+    MarkdownText: {
+      $$typeof: Symbol.for('react.memo'),
+      type(props) {
+        mdRenderedProps = props
+        return React.createElement('div', { 'data-mock-markdown': 'true' }, props.text)
+      },
+    },
+  }
+
+  let registration
+  const windowObj = { __ModuleLoader__: { load(entry) { registration = entry } } }
+  vm.runInNewContext(clientSource, {
+    window: windowObj,
+    require: id => {
+      if (id === 'react') return React
+      if (id === '@deepseek-ai/dsh-client-ui-primitives') return MockPrimitives
+      throw new Error(`unexpected module ${id}`)
+    },
+    console,
+    navigator: { clipboard: { writeText: async text => { copied.push(text) } } },
+    fetch: async (url, init) => {
+      fetchCount += 1
+      const parsedBody = JSON.parse(init.body)
+      fetchLog.push({ url, body: parsedBody })
+      if (parsedBody.kind === 'knowledge') {
+        return { ok: true, status: 200, json: async () => ({ ok: false, error: 'artifact unavailable' }) }
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          value: { text: `# Plan v${fetchCount}`, updatedAt: 1_700_000_000_000 + fetchCount * 1000 },
+        }),
+      }
+    },
+    AbortController,
+  })
+  const mod = registration.factory(id => {
+    if (id === 'react') return React
+    if (id === '@deepseek-ai/dsh-client-ui-primitives') return MockPrimitives
+    throw new Error(`unexpected factory module ${id}`)
+  })
+  const {
+    buildArtifactFetchBody,
+    extractApiError,
+    missionArtifactAddress,
+    parseMissionArtifactAddress,
+    MissionArtifactTab,
+    MissionArtifactTabTitle,
+  } = mod.__internals
+
+  // 1. buildArtifactFetchBody omits name when null/undefined, keeps it for report & plan_version.
+  assert.deepEqual(plain(buildArtifactFetchBody({ sessionId: 's1', kind: 'plan', name: null })), { sessionId: 's1', kind: 'plan' })
+  assert.deepEqual(plain(buildArtifactFetchBody({ sessionId: 's1', kind: 'plan_version', name: 'plan-v2.md' })), { sessionId: 's1', kind: 'plan_version', name: 'plan-v2.md' })
+  assert.equal(extractApiError({ ok: false, error: 'invalid artifact address' }, 200), 'invalid artifact address')
+  assert.equal(extractApiError({ ok: false, error: { message: 'nested msg' } }, 500), 'nested msg')
+
+  // 2. plan_version address round-trip & strict validation.
+  const pvAddr = missionArtifactAddress('s1', 'plan_version', 'plan-v2.md')
+  assert.equal(pvAddr, 'dsh-resource://mission-pilot/s1/plan_version/plan-v2.md')
+  assert.deepEqual(plain(parseMissionArtifactAddress(pvAddr)), { sessionId: 's1', kind: 'plan_version', name: 'plan-v2.md' })
+  assert.equal(parseMissionArtifactAddress('dsh-resource://mission-pilot/s1/plan_version/bad.md'), null)
+  assert.equal(parseMissionArtifactAddress('dsh-resource://mission-pilot/s1/plan_version/../plan-v1.md'), null)
+
+  // 3. Registered resources.open omits name:null and unwraps string error.
+  let resourceProvider = null
+  const ctx = createMockCtx({ localeActive: 'en' })
+  ctx.slots = { inject: (_n, cb) => { cb(); return () => {} }, register: () => () => {} }
+  ctx.resources = { register: p => { resourceProvider = p; return () => {} } }
+  const dispose = mod.apply(ctx)
+  assert.ok(resourceProvider)
+
+  const planFrames = []
+  for await (const frame of resourceProvider.open('dsh-resource://mission-pilot/s1/plan', {})) planFrames.push(frame)
+  assert.equal(planFrames[0].ok, true)
+  assert.equal(Object.hasOwn(fetchLog[0].body, 'name'), false, 'non-report fetch payload must NOT contain name:null')
+
+  const errFrames = []
+  for await (const frame of resourceProvider.open('dsh-resource://mission-pilot/s1/knowledge', {})) errFrames.push(frame)
+  assert.equal(errFrames[0].ok, false)
+  assert.equal(errFrames[0].error.message, 'artifact unavailable', 'string result.error must be surfaced instead of HTTP 200')
+
+  // 4. MissionArtifactTabTitle supports plan_version.
+  const pvTitle = mount(MissionArtifactTabTitle, {
+    ctx,
+    useTabInfo: () => ({ tab: { navigation: { address: pvAddr } } }),
+  })
+  assert.equal(textOf(pvTitle.tree), 'Mission plan · plan-v2.md')
+  pvTitle.unmount()
+
+  // 5. MissionArtifactTab renders MarkdownText with localized labels, toggles Raw/Rendered, copies, and wires real Refresh + bindCommands({ refresh }).
+  let boundCommands = null
+  let bindReleased = false
+  const artView = mount(MissionArtifactTab, {
+    ctx,
+    sessionId: 's1',
+    useTabInfo: () => ({
+      tab: {
+        navigation: { address: 'dsh-resource://mission-pilot/s1/plan' },
+        actions: {
+          bindCommands: cmds => {
+            boundCommands = cmds
+            return () => { bindReleased = true }
+          },
+        },
+      },
+    }),
+    useResource: () => ({ status: 'live', value: { text: '# Initial Plan', updatedAt: 1_700_000_000_000 } }),
+  })
+  assert.ok(findAll(artView.tree, n => n.props?.['data-mock-markdown'] === 'true').length === 1)
+  assert.ok(mdRenderedProps?.labels?.code?.copyLabel === 'Copy')
+  assert.ok(typeof boundCommands?.refresh === 'function', 'must bind refresh command for host shortcut')
+
+  // Switch to Raw mode -> renders <pre>.
+  findAll(artView.tree, n => n.type === 'button' && textOf(n) === 'Raw')[0].props.onClick()
+  artView.rerender()
+  assert.equal(findAll(artView.tree, n => n.type === 'pre').length, 1)
+
+  // Copy button copies text.
+  await findAll(artView.tree, n => n.type === 'button' && n.props?.['data-mission-artifact-copy'] !== undefined)[0].props.onClick()
+  assert.equal(copied.at(-1), '# Initial Plan')
+
+  // Refresh button is enabled (even without actions.reload) and re-fetches content.
+  const refreshBtn = findAll(artView.tree, n => n.type === 'button' && textOf(n) === 'Refresh')[0]
+  assert.equal(refreshBtn.props.disabled, false)
+  await refreshBtn.props.onClick()
+  await flush()
+  artView.rerender()
+  assert.ok(textOf(artView.tree).includes('# Plan v3'))
+
+  // Triggering host bound refresh command also re-fetches.
+  boundCommands.refresh()
+  await flush()
+  artView.rerender()
+  assert.ok(textOf(artView.tree).includes('# Plan v4'))
+
+  artView.unmount()
+  assert.equal(bindReleased, true)
+  dispose()
+})
+
+test('Finalized Plan Review view: Board/Plan segmented tabs, Dock Plan button, version selector, routing snapshot, and Inspect on Board jump', async () => {
+  const { React, mount } = createReactHarness()
+  const fetchCalls = []
+  const { mod } = loadClient(React, {
+    fetch: async (url, init) => {
+      const body = JSON.parse(init.body)
+      fetchCalls.push({ url, body })
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, value: { text: `# Snapshot ${body.name || body.kind}\n\nLocked content.` } }),
+      }
+    },
+    AbortController,
+  })
+  const { MissionBoardTab, MissionDock } = mod.__internals
+
+  const face = createObservable({
+    id: 'm-plan',
+    title: 'Auth Overhaul',
+    objective: 'Modernize token verification',
+    summary: 'Surveyed middleware; splitting into M1 core and M2 tests.',
+    phase: 'executing',
+    paused: false,
+    approved: true,
+    planVersion: 2,
+    planHash: 'deadbeef12345678',
+    approvedAt: '2026-12-08T10:00:00.000Z',
+    validationMode: 'dual',
+    planVersions: [
+      { version: 1, planHash: '1111aaaa2222bbbb', approvedAt: '2026-12-08T09:00:00.000Z', artifactName: 'plan-v1.md' },
+      { version: 2, planHash: 'deadbeef12345678', approvedAt: '2026-12-08T10:00:00.000Z', artifactName: 'plan-v2.md' },
+    ],
+    approvedRoutingSnapshot: {
+      lead: { provider: 'deepseek', model: 'deepseek-reasoner' },
+      workerPool: [{ provider: 'codex', model: 'gpt-6', priority: 1 }],
+      validator: { provider: 'anthropic', model: 'claude-4' },
+      maxValidationRounds: 3,
+    },
+    maxWorkers: 2,
+    runningWorkers: 0,
+    runningValidators: 0,
+    stoppingUnconfirmed: 0,
+    roundsUsed: 0,
+    attemptsRun: 0,
+    maxValidationRounds: 3,
+    milestones: [
+      { id: 'M1', title: 'Core', description: 'Token parser & verifier', status: 'active', completed: 0, total: 1 },
+    ],
+    validationContract: [
+      { id: 'A1', milestoneId: 'M1', verifier: 'scrutiny', required: true, description: 'Rejects expired JWT', verifyHint: 'Run auth.test.js', status: 'pending' },
+    ],
+    tasks: [
+      {
+        id: 't1', subject: 'Implement verifier', description: 'Validate exp and iss claims cleanly.',
+        status: 'in_progress', mode: 'worktree', milestoneId: 'M1',
+        writeScopes: ['src/auth/verify.js'], blockedBy: [], assertionIds: ['A1'],
+      },
+    ],
+  })
+
+  const ctx = createMockCtx({ localeActive: 'en' })
+  // 1. Clicking Plan on MissionDock sets board view intent and opens Mission Board on Plan view.
+  const dock = mount(MissionDock, { ctx, sessionId: 's-plan', missionFace: face })
+  const dockPlanBtn = findAll(dock.tree, n => n.type === 'button' && n.props?.['data-mission-dock-plan'] !== undefined)[0]
+  assert.ok(dockPlanBtn, 'approved mission dock must render Plan button')
+  dockPlanBtn.props.onClick()
+  assert.equal(ctx.openedTabs.at(-1).kind, 'missionBoard')
+  dock.unmount()
+
+  // MissionDock openPlan surfaces async { ok: false } errors cleanly.
+  const errDock = mount(MissionDock, {
+    ctx,
+    sessionId: 's-plan-err',
+    missionFace: face,
+    onOpenPlan: async () => ({ ok: false, message: 'plan pane unavailable' }),
+  })
+  findAll(errDock.tree, n => n.type === 'button' && n.props?.['data-mission-dock-plan'] !== undefined)[0].props.onClick()
+  await flush()
+  errDock.rerender()
+  assert.ok(textOf(findAll(errDock.tree, n => n.props?.['data-mission-dock-error'] !== undefined)[0]).includes('plan pane unavailable'))
+  errDock.unmount()
+
+  // 2. Mounting MissionBoardTab consumes the Plan view intent once (won't snap later missions/remounts).
+  const openedArtifacts = []
+  const board = mount(MissionBoardTab, {
+    ctx,
+    sessionId: 's-plan',
+    missionFace: face,
+    onOpenArtifact: (kind, name) => { openedArtifacts.push({ kind, name }); return true },
+  })
+  assert.ok(findAll(board.tree, n => n.props?.['data-mission-plan-view'] === 'structured').length === 1)
+  const planText = textOf(board.tree)
+  assert.ok(planText.includes('Approved · Locked'))
+  assert.ok(planText.includes('Hash deadbeef'))
+  assert.ok(planText.includes('Surveyed middleware'))
+  assert.ok(planText.includes('Token parser & verifier'))
+  assert.ok(planText.includes('src/auth/verify.js'))
+  assert.ok(planText.includes('Validate exp and iss claims cleanly.'))
+  assert.ok(planText.includes('Run auth.test.js'))
+  assert.ok(planText.includes('deepseek/deepseek-reasoner'))
+
+  // 2b. Switching to Markdown on latest v2 prefers immutable plan_version (plan-v2.md), and Open in split pane uses plan_version too.
+  findAll(board.tree, n => n.type === 'button' && textOf(n) === 'Markdown')[0].props.onClick()
+  board.rerender()
+  await flush()
+  board.rerender()
+  assert.deepEqual(plain(fetchCalls.at(-1).body), { sessionId: 's-plan', kind: 'plan_version', name: 'plan-v2.md' })
+  assert.ok(textOf(board.tree).includes('# Snapshot plan-v2.md'))
+  findAll(board.tree, n => n.type === 'button' && n.props?.['data-mission-open-plan-split'] !== undefined)[0].props.onClick()
+  assert.deepEqual(plain(openedArtifacts.at(-1)), { kind: 'plan_version', name: 'plan-v2.md' })
+  findAll(board.tree, n => n.type === 'button' && textOf(n) === 'Structured')[0].props.onClick()
+  board.rerender()
+
+  // 3. Selecting v1 in version dropdown fetches immutable plan-v1.md via plan_version artifact kind.
+  const versionSelect = findAll(board.tree, n => n.type === 'select' && n.props?.['data-mission-plan-version-select'] !== undefined)[0]
+  assert.ok(versionSelect)
+  versionSelect.props.onChange({ target: { value: '1' } })
+  board.rerender()
+  await flush()
+  board.rerender()
+  assert.deepEqual(plain(fetchCalls.at(-1).body), { sessionId: 's-plan', kind: 'plan_version', name: 'plan-v1.md' })
+  assert.ok(textOf(board.tree).includes('# Snapshot plan-v1.md'))
+
+  // Switch back to v2 and click Inspect on Board -> switches to board view & opens t1 Task Detail Drawer.
+  findAll(board.tree, n => n.type === 'select' && n.props?.['data-mission-plan-version-select'] !== undefined)[0].props.onChange({ target: { value: '2' } })
+  board.rerender()
+  findAll(board.tree, n => n.type === 'button' && n.props?.['data-mission-plan-inspect-task'] === 't1')[0].props.onClick()
+  board.rerender()
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-task-drawer'] === 't1').length, 1)
+
+  // Starting a new mission or remounting after intent was consumed stays on Board view (does NOT snap back to Plan).
+  face.set({ ...face.getSnapshot(), id: 'm-plan-next' })
+  board.rerender()
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-plan-view'] !== undefined).length, 0)
+  board.unmount()
+  const remounted = mount(MissionBoardTab, { ctx, sessionId: 's-plan', missionFace: face })
+  assert.equal(findAll(remounted.tree, n => n.props?.['data-mission-plan-view'] !== undefined).length, 0)
+  remounted.unmount()
+})
+
+test('Active Agents strip polls live-activity only while active, merges tool telemetry, reads real child tokens, and opens subagentchat URI', async () => {
+  const { React, mount } = createReactHarness()
+  const livePolls = []
+  const intervals = []
+  const refreshedChildren = []
+  let fakeNow = 100_000
+  const fakeDate = Object.assign(function FakeDate(...args) { return new Date(...args) }, { now: () => fakeNow })
+  const { mod } = loadClient(React, {
+    Date: fakeDate,
+    fetch: async (url, init) => {
+      livePolls.push({ url, body: JSON.parse(init.body) })
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          sessionId: 's-live',
+          timestamp: fakeNow,
+          activeJobs: [{
+            runId: 'run-1',
+            childId: 'child-uuid-1',
+            name: 'mw-t1',
+            role: 'worker',
+            taskId: 't1',
+            milestoneId: 'M1',
+            state: 'running',
+            startedAt: fakeNow - 12_000,
+            currentTool: { name: 'read', target: 'src/index.js', startedAt: fakeNow - 500 },
+            toolCallsCount: 7,
+            toolErrorsCount: 1,
+            guardDenialsCount: 1,
+            recentTools: [{ name: 'grep', target: 'verify', ok: true, durationMs: 120 }],
+          }],
+          recentGuardDenials: [{ agent: 'mw-t1', role: 'worker', tool: 'bash', code: 'MISSION_READONLY_DENIED', at: fakeNow }],
+        }),
+      }
+    },
+    setInterval(fn, ms) {
+      const entry = { fn, ms, cleared: false }
+      intervals.push(entry)
+      return entry
+    },
+    clearInterval(entry) {
+      if (entry) entry.cleared = true
+    },
+    AbortController,
+  })
+  const { MissionBoardTab, subagentChatAddress } = mod.__internals
+
+  assert.equal(
+    subagentChatAddress('sess/1', 'child-1', 'one-shot'),
+    'dsh-resource://subagentchat/session/child-1?parent=sess%2F1&mode=one-shot',
+  )
+
+  const sessionsList = createObservable({
+    byId: { 'child-uuid-1': { running: true } },
+    projectionsBySession: {
+      'child-uuid-1': { values: { tokenUsage: { uncachedInputTokens: 12_000, outputTokens: 2_500, cacheReadTokens: 0, cacheWriteTokens: 0 } } },
+    },
+  })
+  const face = createObservable({
+    id: 'm-agents',
+    title: 'Active agents test',
+    phase: 'executing',
+    paused: false,
+    approved: true,
+    maxWorkers: 2,
+    runningWorkers: 1,
+    runningValidators: 0,
+    stoppingUnconfirmed: 0,
+    roundsUsed: 0,
+    attemptsRun: 0,
+    maxValidationRounds: 3,
+    activeJobs: [{
+      runId: 'run-1', childId: 'child-uuid-1', name: 'mw-t1', role: 'worker', mode: 'worktree',
+      taskId: 't1', milestoneId: 'M1', state: 'running',
+      route: { provider: 'codex', model: 'gpt-6' }, startedAt: Date.now() - 12_000,
+    }],
+    recentJobs: [{
+      runId: 'run-0', childId: 'child-uuid-0', name: 'mw-t0', role: 'worker',
+      taskId: 't0', milestoneId: 'M1', state: 'completed', reportName: 'worker-t0-a1.md',
+    }],
+    tasks: [
+      { id: 't1', subject: 'Build parser', status: 'in_progress', mode: 'worktree', workerName: 'mw-t1', childId: 'child-uuid-1' },
+    ],
+  })
+
+  const openedResources = []
+  const ctx = createMockCtx({ localeActive: 'en' })
+  ctx.sidebarRight.openResource = (address, opts) => { openedResources.push({ address, opts }) }
+  ctx.sessions.list = sessionsList
+  ctx.sessions.refreshProjections = id => { refreshedChildren.push(id) }
+
+  const board = mount(MissionBoardTab, { ctx, sessionId: 's-live', missionFace: face, sessions: ctx.sessions })
+  await flush()
+  board.rerender()
+
+  assert.equal(livePolls.length, 1)
+  assert.equal(livePolls[0].url, '/api/mission-pilot/live-activity')
+  assert.deepEqual(plain(livePolls[0].body), { sessionId: 's-live' })
+  assert.equal(refreshedChildren.filter(id => id === 'child-uuid-1').length, 1)
+
+  // Advancing clock +4.5s and triggering live-activity poll refreshes child projections again (not stale!).
+  fakeNow += 4_500
+  const pollInterval = intervals.find(i => i.ms === 2000 && !i.cleared)
+  assert.ok(pollInterval)
+  pollInterval.fn()
+  await flush()
+  board.rerender()
+  assert.equal(refreshedChildren.filter(id => id === 'child-uuid-1').length, 2, 'active child token projections must refresh after throttle window')
+
+  const text = textOf(board.tree)
+  assert.ok(text.includes('Active agents (1)'))
+  assert.ok(text.includes('@mw-t1'))
+  assert.ok(text.includes('Tool: read · src/index.js'))
+  assert.ok(text.includes('7 calls · 1 err'))
+  assert.ok(text.includes('1 guard denied'))
+  assert.ok(text.includes('14.5K tok'))
+  assert.ok(text.includes('MISSION_READONLY_DENIED'))
+
+  // Clicking Inspect Live Chat opens subagentchat resource URI in split pane.
+  const chatBtn = findAll(board.tree, n => n.type === 'button' && n.props?.['data-mission-agent-chat'] === 'child-uuid-1')[0]
+  assert.ok(chatBtn)
+  chatBtn.props.onClick()
+  assert.equal(openedResources.length, 1)
+  assert.equal(openedResources[0].address, 'dsh-resource://subagentchat/session/child-uuid-1?parent=s-live&mode=one-shot')
+  assert.equal(openedResources[0].opts.kind, 'subagentchat')
+  assert.equal(openedResources[0].opts.preferNewPane, true)
+
+  // Toggle Show recent reveals recentJobs.
+  findAll(board.tree, n => n.type === 'button' && n.props?.['data-mission-agents-recent-toggle'] !== undefined)[0].props.onClick()
+  board.rerender()
+  assert.ok(textOf(board.tree).includes('@mw-t0'))
+
+  // Stopping all workers cancels live-activity polling interval.
+  face.set({ ...face.getSnapshot(), runningWorkers: 0, runningValidators: 0, activeJobs: [] })
+  board.rerender()
+  assert.equal(intervals.filter(i => !i.cleared).length, 0)
+  board.unmount()
+})
+
+test('Task Detail Drawer, search/milestone filtering, completed controls, banners, history expand, error surfacing, and 100% EN/VI i18n parity', () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { MissionBoardTab, MissionDock, DICT_EN, DICT_VI, formatCompactTokens } = mod.__internals
+
+  // 100% EN/VI key parity check.
+  assert.deepEqual(Object.keys(DICT_EN).sort(), Object.keys(DICT_VI).sort())
+  assert.equal(formatCompactTokens(850), '850 tok')
+  assert.equal(formatCompactTokens(14_500), '14.5K tok')
+  assert.equal(formatCompactTokens(2_340_000), '2.3M tok')
+  assert.equal(formatCompactTokens(null), null)
+
+  const historyItems = Array.from({ length: 10 }, (_, i) => ({
+    kind: 'scrutiny',
+    verdict: 'PASS',
+    milestoneId: 'M1',
+    round: i + 1,
+    attempt: i + 1,
+    headSha: 'abcdef12',
+    route: i === 9 ? { provider: 'anthropic', model: 'claude-4', reasoningEffort: 'high' } : 'codex/gpt-6',
+  }))
+  const face = createObservable({
+    id: 'm-full',
+    title: 'Interactive Mission',
+    objective: 'Ship interactive board',
+    phase: 'completed',
+    paused: false,
+    approved: true,
+    planVersion: 1,
+    blockedReason: { code: 'BUDGET', message: 'Budget paused' },
+    pendingReapproval: true,
+    finalSummary: 'All milestones verified and sealed.',
+    maxWorkers: 2,
+    runningWorkers: 0,
+    runningValidators: 0,
+    stoppingUnconfirmed: 0,
+    roundsUsed: 1,
+    attemptsRun: 1,
+    maxValidationRounds: 3,
+    milestones: [
+      { id: 'M1', title: 'Alpha', status: 'validated', completed: 1, total: 1 },
+      { id: 'M2', title: 'Beta', status: 'validated', completed: 1, total: 1 },
+    ],
+    validationContract: [
+      { id: 'A1', milestoneId: 'M1', verifier: 'scrutiny', required: true, description: 'Schema valid', verifyHint: 'Check schema.test.js', status: 'pass', evidence: '265 tests pass' },
+    ],
+    validationHistory: historyItems,
+    tasks: [
+      {
+        id: 't1', subject: 'Core parser', description: 'Parse wire format completely.',
+        status: 'completed', mode: 'worktree', milestoneId: 'M1', workerName: 'mw-1', childId: 'c-1',
+        writeScopes: ['src/parser.js'], blockedBy: [], assertionIds: ['A1'],
+        integrationStatus: 'conflict', conflictFiles: ['src/conflict.js'],
+        changedFiles: ['hidden-changed.js'], lastError: 'Merge conflict', lastSummary: 'Implemented parser',
+        attempts: 2, reportName: 'worker-t1-a2.md', usage: { totalTokens: 42_300 },
+        runHistory: [{ attempt: 1, workerName: 'mw-1', childId: 'c-0', status: 'failed', reportName: 'worker-t1-a1.md' }],
+      },
+      {
+        id: 't2', subject: 'Downstream consumer', description: 'Consume parser output.',
+        status: 'completed', mode: 'readonly', milestoneId: 'M2', blockedBy: ['t1'],
+      },
+    ],
+  })
+
+  const ctx = createMockCtx({ localeActive: 'en' })
+  // Completed board hides Pause & Rescue, renders finalSummary + blocked/reapproval banners.
+  const board = mount(MissionBoardTab, {
+    ctx,
+    sessionId: 's-full',
+    missionFace: face,
+    onOpenArtifact: () => false,
+    onOpenSubagent: () => false,
+  })
+  assert.equal(findAll(board.tree, n => n.type === 'button' && textOf(n) === 'Pause').length, 0, 'completed board must hide Pause')
+  assert.equal(findAll(board.tree, n => n.type === 'button' && textOf(n) === 'Rescue').length, 0, 'completed board must hide Rescue')
+  assert.ok(textOf(board.tree).includes('All milestones verified and sealed.'))
+  assert.ok(textOf(board.tree).includes('Mission blocked: Budget paused (BUDGET)'))
+  assert.ok(textOf(board.tree).includes('plan re-approval is required'))
+  assert.ok(textOf(board.tree).includes('42.3K tok'))
+  // Grouped by milestone by default when >1 milestones.
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-milestone-group'] === 'M1').length, 1)
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-milestone-group'] === 'M2').length, 1)
+
+  // Clicking task card t1 opens Task Detail Drawer with diagnostics, reverse blocks (t2), assertions, runHistory, and NEVER leaks changedFiles.
+  const cardT1 = findAll(board.tree, n => n.props?.['data-mission-task-card'] === 't1')[0]
+  assert.ok(cardT1)
+  cardT1.props.onClick()
+  board.rerender()
+  const drawer = findAll(board.tree, n => n.props?.['data-mission-task-drawer'] === 't1')[0]
+  assert.ok(drawer)
+  const drawerText = textOf(drawer)
+  assert.ok(drawerText.includes('Parse wire format completely.'))
+  assert.ok(drawerText.includes('src/parser.js'))
+  assert.ok(drawerText.includes('src/conflict.js'))
+  assert.ok(drawerText.includes('Merge conflict'))
+  assert.ok(drawerText.includes('Implemented parser'))
+  assert.ok(drawerText.includes('Check schema.test.js'))
+  assert.ok(drawerText.includes('265 tests pass'))
+  assert.ok(drawerText.includes('Run history (1)'))
+  assert.equal(drawerText.includes('hidden-changed.js'), false, 'changedFiles must not leak')
+
+  // Clicking reverse-blocks chip jumps drawer to t2.
+  findAll(drawer, n => n.type === 'button' && n.props?.['data-mission-drawer-jump-task'] === 't2')[0].props.onClick()
+  board.rerender()
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-task-drawer'] === 't2').length, 1)
+
+  // Failed openSubagent surfaces actionError visibly.
+  findAll(board.tree, n => n.type === 'button' && n.props?.['data-mission-drawer-close'] !== undefined)[0].props.onClick()
+  board.rerender()
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-task-drawer'] !== undefined).length, 0)
+
+  // Failed openArtifact surfaces actionError visibly.
+  let stopped = false
+  findAll(board.tree, n => n.type === 'button' && n.props?.title === 'worker-t1-a2.md')[0].props.onClick({ stopPropagation() { stopped = true } })
+  board.rerender()
+  assert.equal(stopped, true)
+  assert.ok(textOf(findAll(board.tree, n => n.props?.['data-mission-board-error'] !== undefined)[0]).includes('Unable to open artifact'))
+
+  // Search filters task cards.
+  findAll(board.tree, n => n.props?.['data-mission-task-search'] !== undefined)[0].props.onChange({ target: { value: 'Downstream' } })
+  board.rerender()
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-task-card'] === 't2').length, 1)
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-task-card'] === 't1').length, 0)
+
+  // Validation history > 8 shows expand toggle and formats object routes cleanly (never [object Object]).
+  findAll(board.tree, n => n.type === 'button' && n.props?.['data-mission-board-toggle'] === 'validationHistory')[0].props.onClick()
+  board.rerender()
+  const histText = textOf(board.tree)
+  assert.ok(histText.includes('anthropic/claude-4@high'))
+  assert.equal(histText.includes('[object Object]'), false)
+  const expandHist = findAll(board.tree, n => n.type === 'button' && n.props?.['data-mission-history-expand'] !== undefined)[0]
+  assert.ok(expandHist)
+  assert.ok(textOf(expandHist).includes('Show all (10)'))
+  expandHist.props.onClick()
+  board.rerender()
+  assert.ok(textOf(board.tree).includes('round 1 · attempt 1'))
+
+  // Switching mission.id resets stale actionError and search filters cleanly.
+  face.set({ ...face.getSnapshot(), id: 'm-next' })
+  board.rerender()
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-board-error'] !== undefined).length, 0)
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-task-card'] === 't1').length, 1)
+  board.unmount()
+
+  // Active MissionDock also renders blockedReason and pendingReapproval banners.
+  face.set({ ...face.getSnapshot(), phase: 'executing' })
+  const dock = mount(MissionDock, { ctx, sessionId: 's-full', missionFace: face })
+  assert.ok(findAll(dock.tree, n => n.props?.['data-mission-dock-blocked'] !== undefined).length === 1)
+  assert.ok(findAll(dock.tree, n => n.props?.['data-mission-dock-reapproval'] !== undefined).length === 1)
+  dock.unmount()
 })

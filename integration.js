@@ -10,8 +10,8 @@
 //    worktree exactly at its previous HEAD and the Worker branch intact.
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { lstat, mkdir } from 'node:fs/promises'
-import { isAbsolute, join } from 'node:path'
+import { lstat, mkdir, readlink, realpath, rmdir, symlink, unlink } from 'node:fs/promises'
+import { dirname, isAbsolute, join } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import {
@@ -37,6 +37,8 @@ export const INTEGRATION_TASK_STATUS = Object.freeze({
   integrated: 'integrated',
   conflict: 'conflict',
   outOfScope: 'out_of_scope',
+  superseded: 'superseded',
+  noChanges: 'no_changes',
 })
 
 function isValidGitSha(value) {
@@ -312,14 +314,9 @@ async function collectTaskDiffPaths(cwd, baseSha, headSha) {
   const paths = new Set()
   if (!isValidGitSha(baseSha) || !isValidGitSha(headSha)) return paths
 
-  const log = await runGit(cwd, ['log', '--format=%H', `${baseSha.trim()}..${headSha.trim()}`], { allowFailure: true })
-  const commits = log.ok ? log.stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean) : []
-  for (const commit of commits) {
-    const res = await runGit(cwd, ['diff-tree', '--no-commit-id', '--name-status', '-r', '-M', '-C', '-z', commit], { allowFailure: true })
-    if (!res.ok) continue
-    for (const entry of parseNameStatusRecords(res.stdout)) paths.add(entry.path)
-  }
-
+  // Enforce write_scopes against the net range diff (what actually merges into
+  // the integration branch), so a retry that cleanly reverts an out-of-scope
+  // edit does not require destructive history rewrites.
   const range = await runGit(cwd, ['diff', '--name-status', '-M', '-C', '-z', `${baseSha.trim()}..${headSha.trim()}`], { allowFailure: true })
   if (range.ok) {
     for (const entry of parseNameStatusRecords(range.stdout)) paths.add(entry.path)
@@ -450,6 +447,57 @@ export async function ensureIntegrationWorktree(rootCwd, { worktreeRoot, session
   }
 }
 
+/**
+ * Safely link `<integrationWorktree>/node_modules -> <repoRoot>/node_modules`
+ * ONLY when `node_modules` exists in `repoRoot`, is gitignored (never tracked),
+ * and is absent from the read-only integration worktree. Never call this for
+ * writable task worktrees (a Worker running `pnpm install` through a symlink
+ * would mutate the Lead checkout).
+ */
+export async function ensureIntegrationNodeModules(repoRoot, integrationWorktree) {
+  if (!repoRoot || !integrationWorktree) return { linked: false, reason: 'missing-path' }
+  const source = join(repoRoot, 'node_modules')
+  const target = join(integrationWorktree, 'node_modules')
+  if (!existsSync(source)) return { linked: false, reason: 'no-source' }
+  try {
+    await lstat(target)
+    return { linked: false, reason: 'already-present' }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') return { linked: false, reason: 'stat-error' }
+  }
+  const ignored = await runGit(repoRoot, ['check-ignore', '-q', 'node_modules'], { allowFailure: true })
+  if (!ignored.ok) return { linked: false, reason: 'not-gitignored' }
+  try {
+    const realSource = await realpath(source)
+    await symlink(realSource, target, 'dir')
+    return { linked: true, target, source: realSource }
+  } catch {
+    return { linked: false, reason: 'symlink-failed' }
+  }
+}
+
+/**
+ * Remove a host-created `<integrationWorktree>/node_modules` symlink before
+ * checking cleanliness or removing the worktree. Never touches real directories.
+ */
+export async function removeIntegrationNodeModules(repoRoot, integrationWorktree) {
+  if (!integrationWorktree) return false
+  const target = join(integrationWorktree, 'node_modules')
+  try {
+    const info = await lstat(target)
+    if (!info.isSymbolicLink()) return false
+    if (repoRoot) {
+      const linkDest = await readlink(target)
+      const expected = await realpath(join(repoRoot, 'node_modules')).catch(() => join(repoRoot, 'node_modules'))
+      if (linkDest !== expected && linkDest !== join(repoRoot, 'node_modules')) return false
+    }
+    await unlink(target)
+    return true
+  } catch {
+    return false
+  }
+}
+
 /** Release any integration worktree lockfile (safe when none exists). */
 export async function releaseIntegrationLock(integration, { worktreeRoot, runId } = {}) {
   if (!integration?.worktreePath) return false
@@ -563,6 +611,23 @@ export async function inspectMissionIntegration({ repoRoot, integration, entries
   const blocked = []
   const tasks = {}
   for (const entry of entries) {
+    if (entry?.integrationStatus === INTEGRATION_TASK_STATUS.superseded) {
+      tasks[entry.taskId] = {
+        taskId: entry.taskId,
+        branch: entry.branch ?? null,
+        headSha: entry.headSha ?? null,
+        worktreePath: entry.worktreePath ?? null,
+        mergedIntoLead: false,
+        integrated: true,
+        superseded: true,
+        dirtyCount: 0,
+        unknownIgnoredCount: 0,
+        disposableIgnoredCount: 0,
+        ok: true,
+        reason: '',
+      }
+      continue
+    }
     const worktreePath = entry?.worktreePath ?? null
     let state = null
     if (worktreePath && existsSync(worktreePath)) {
@@ -571,7 +636,8 @@ export async function inspectMissionIntegration({ repoRoot, integration, entries
     let headSha = isValidGitSha(entry?.headSha) ? entry.headSha.trim() : null
     if (!headSha && entry?.branch) headSha = await resolveGitRev(repoRoot, `refs/heads/${entry.branch}`)
     const dirtyCount = state?.dirtyFiles?.length ?? 0
-    const unknownIgnoredCount = state?.unknownIgnored?.length ?? 0
+    const unknownIgnored = state?.unknownIgnored ?? []
+    const unknownIgnoredCount = unknownIgnored.length
     const disposableIgnoredCount = state?.disposableIgnored?.length ?? 0
     const mergedIntoLead = headSha ? await isAncestor(repoRoot, headSha, leadHead) : false
     const integrated = headSha && integrationHead ? await isAncestor(repoRoot, headSha, integrationHead) : false
@@ -580,7 +646,11 @@ export async function inspectMissionIntegration({ repoRoot, integration, entries
       reasons.push(headSha ? 'còn commit chưa được tích hợp vào integration branch hoặc HEAD của Lead' : 'không xác định được HEAD hợp lệ của worktree')
     }
     if (dirtyCount > 0) reasons.push(`còn ${dirtyCount} tệp chưa commit`)
-    if (unknownIgnoredCount > 0) reasons.push(`còn ${unknownIgnoredCount} tệp bị .gitignore không xác định`)
+    if (unknownIgnoredCount > 0) {
+      const sample = unknownIgnored.slice(0, 10).join(', ')
+      const more = unknownIgnoredCount > 10 ? ` (+${unknownIgnoredCount - 10})` : ''
+      reasons.push(`còn ${unknownIgnoredCount} tệp bị .gitignore không xác định (${sample}${more})`)
+    }
     const record = {
       taskId: entry.taskId,
       branch: entry.branch ?? null,
@@ -626,6 +696,7 @@ export async function retireIntegrationWorktree({ repoRoot, integration, worktre
 
   let removed = false
   if (existsSync(worktreePath)) {
+    await removeIntegrationNodeModules(repoRoot, worktreePath).catch(ignoreError)
     const status = await runGit(worktreePath, ['status', '--porcelain'], { allowFailure: true })
     const clean = status.ok && !status.stdout.trim()
     if (clean) {
@@ -636,6 +707,13 @@ export async function retireIntegrationWorktree({ repoRoot, integration, worktre
     removed = true
   }
   await runGit(repoRoot, ['worktree', 'prune'], { allowFailure: true })
+  if (removed && worktreeRoot) {
+    const parentDir = dirname(worktreePath)
+    const rootReal = await realpath(worktreeRoot).catch(() => worktreeRoot)
+    if (isPathInside(rootReal, parentDir, { allowEqual: false })) {
+      await rmdir(parentDir).catch(ignoreError)
+    }
+  }
 
   return {
     removed,

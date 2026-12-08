@@ -107,8 +107,9 @@ export function buildWorkerPrompt(plan, task, wtInfo, retryNotes) {
   const modeGuidance = task.mode === 'readonly'
     ? [
       'CHẾ ĐỘ CHỈ ĐỌC (READ-ONLY WORKER):',
-      '- Chỉ đọc mã nguồn, tài liệu, cấu hình hoặc chạy lệnh kiểm tra không làm thay đổi tệp của dự án.',
-      '- TUYỆT ĐỐI KHÔNG tạo, sửa hoặc xóa tệp dự án (hệ thống chặn tự động các công cụ sửa tệp).',
+      '- Chỉ đọc mã nguồn, tài liệu, cấu hình bằng các công cụ đọc được phép (`read`, `glob`, `grep`, `mission_git_inspect`, `working_directory` không đối số).',
+      '- TUYỆT ĐỐI KHÔNG tạo, sửa hoặc xóa tệp dự án và KHÔNG gọi `bash`/shell (hệ thống chặn tự động các công cụ sửa tệp và shell).',
+      '- Lưu ý `grep` chỉ nhận `{ pattern, path?, include? }` (dùng `(?i)` để không phân biệt hoa/thường; `include` là một glob dương duy nhất).',
       '- Mọi nhận định phải kèm dẫn chứng cụ thể (đường dẫn tệp, dòng mã, kết quả kiểm tra thực tế).',
     ].join('\n')
     : [
@@ -187,7 +188,7 @@ export function buildValidatorPrompt(
       `- Nhánh tích hợp: \`${integration.branch}\``,
       `- HEAD tích hợp đã bind với lần kiểm định này: \`${integration.headSha}\``,
       `- Worktree: \`${integration.worktreePath}\``,
-      '- Workspace hiện tại của bạn là integration worktree đã gộp (host-side) toàn bộ task worktree hoàn tất. Hãy đối chiếu git log/diff trên chính worktree này; checkout của Lead không bị thay đổi.',
+      '- Workspace hiện tại của bạn là integration worktree đã gộp (host-side) toàn bộ task worktree hoàn tất. Hãy đối chiếu git log/diff trên chính worktree này (Scrutiny dùng công cụ `mission_git_inspect`, KHÔNG gọi `bash`); checkout của Lead không bị thay đổi.',
     ].join('\n')
     : ''
 
@@ -514,12 +515,44 @@ export function createPlanReview(svc) {
         plan.approved = true
         plan.phase = 'executing'
         plan.validationCycle++
+        const pickRoute = r => (r?.provider && r?.model
+          ? {
+            provider: r.provider,
+            model: r.model,
+            ...(r.reasoningEffort === undefined ? {} : { reasoningEffort: r.reasoningEffort }),
+          }
+          : null)
+        plan.approvedRoutingSnapshot = {
+          lead: pickRoute(live.lead),
+          workerPool: (live.workerPool ?? []).map(tier => ({
+            ...pickRoute(tier),
+            weight: tier.weight ?? 1,
+            priority: tier.priority ?? null,
+          })),
+          validator: pickRoute(live.validator),
+          maxValidationRounds: plan.maxValidationRounds ?? live.maxValidationRounds ?? 3,
+        }
+        if (!Array.isArray(plan.planVersions)) plan.planVersions = []
+        const versionEntry = {
+          version: plan.planVersion,
+          planHash: plan.planHash,
+          approvedAt: plan.approvedAt,
+          artifactName: `plan-v${plan.planVersion}.md`,
+        }
         const artifacts = artifactsFor(sessionId)
         if (artifacts) {
           artifacts.ensure()
           plan.artifactsDir = artifacts.dir
           artifacts.syncPlan(plan)
+          artifacts.writePlanVersionSnapshot?.(plan, {
+            version: plan.planVersion,
+            routingSnapshot: plan.approvedRoutingSnapshot,
+          })
         }
+        plan.planVersions = [
+          ...plan.planVersions.filter(entry => entry?.version !== versionEntry.version),
+          versionEntry,
+        ].slice(-32)
         persist(agent, plan)
       })
 

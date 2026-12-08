@@ -6,7 +6,7 @@
 // outcomes into one round verdict, and the two-kind validation run chain
 // (attempt reservation → Scrutiny → User Testing handoff → settlement).
 import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync } from 'node:fs'
-import { isAbsolute } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { makeSubagentName, MAX_DISPATCH_PROMPT_CHARS } from './dispatch.js'
 import { MAX_REPORT_FILE_BYTES, assertReportPathContained } from './guard.js'
@@ -33,7 +33,12 @@ import {
   validationBudgetState,
 } from './contract.js'
 import { inspectGitRepo, inspectUnmergedWorktrees } from './worktree.js'
-import { inspectMissionIntegration, inspectUserTestingMutations, restoreUserTestingWorktree } from './integration.js'
+import {
+  ensureIntegrationNodeModules,
+  inspectMissionIntegration,
+  inspectUserTestingMutations,
+  restoreUserTestingWorktree,
+} from './integration.js'
 import { formatRoute, validateLiveConfig } from './models.js'
 import { buildValidatorPrompt } from './plan-review.js'
 import { ensureLegacyMilestones } from './projection.js'
@@ -244,6 +249,10 @@ export function assertionFailureList(plan, assertionIds = null) {
 /** Bounded validation history entry (last 30 kept by state/index). */
 export function makeValidationHistoryEntry({
   kind,
+  validatorKind = null,
+  validatorName = null,
+  childId = null,
+  childIds = undefined,
   verdict,
   milestoneId = null,
   round = null,
@@ -261,6 +270,10 @@ export function makeValidationHistoryEntry({
 } = {}) {
   return {
     kind,
+    validatorKind: validatorKind ?? kind ?? null,
+    ...(typeof validatorName === 'string' && validatorName ? { validatorName } : {}),
+    ...(typeof childId === 'string' && childId ? { childId } : {}),
+    ...(childIds && typeof childIds === 'object' ? { childIds } : {}),
     verdict,
     milestoneId,
     round,
@@ -498,9 +511,14 @@ export function createValidatorRunner(svc) {
     artifactsFor,
     syncMissionArtifacts,
     ensureTeamsEnabled,
+    syncGoalDisarm,
+    purgeQueuedMissionWakes,
+    recordRecentJob,
     requireGuardForReadonly,
     trackReadonlyChild,
     untrackReadonlyChild,
+    trackMissionChild,
+    untrackMissionChild,
     armJobDeadline,
     finish,
     enqueueLeadWake,
@@ -650,9 +668,11 @@ export function createValidatorRunner(svc) {
       let safeReportPath = ''
       if (rawReportPath) {
         const rootCwd = cwdOf(agent)
+        const sessionArtifacts = artifactsFor(sessionId)
         safeReportPath = assertReportPathContained(rawReportPath, {
           rootCwd,
           reportsDir: store.reportsDir,
+          reportsDirs: [store.reportsDir, sessionArtifacts?.reportsDir].filter(Boolean),
           maxBytes: MAX_REPORT_FILE_BYTES,
         })
         fileContent = readReportFileSingleFd(safeReportPath)
@@ -700,6 +720,7 @@ export function createValidatorRunner(svc) {
           headSha: t.gitSummary?.head ?? null,
           baseHead: plan.worktrees?.[t.id]?.baseHead ?? t.gitSummary?.baseHead ?? null,
           worktreePath: plan.worktrees?.[t.id]?.worktreeTop ?? t.worktree ?? null,
+          integrationStatus: t.integrationStatus ?? null,
         }))
         if (plan.integration?.worktreePath) {
           const integrationCheck = await inspectMissionIntegration({
@@ -909,7 +930,7 @@ export function createValidatorRunner(svc) {
             '',
             'SCRUTINY VALIDATOR (read-only code/diff audit):',
             '- You are the code-quality and contract-coverage reviewer. Inspect diffs, scope compliance, regressions, tests and the approved validation contract.',
-            '- You may read the mission artifacts directory and the integrated worktree. Shell and file mutations are blocked.',
+            '- You may read the mission artifacts directory and the integrated worktree using `read`, `glob`, `grep` (only `{ pattern, path?, include? }`), and `mission_git_inspect` (for `git status`/`log`/`diff`/`show`/`changed_files`). Shell (`bash`) and file mutations are blocked.',
             '- Report optional durable `knowledge_notes` (architectural notes, pitfalls, conventions, verification tips) for knowledge.md.',
           ].join('\n')
           : [
@@ -964,6 +985,8 @@ export function createValidatorRunner(svc) {
           at: now(),
           startedAt: jobForKind?.startedAt ?? null,
           durationMs,
+          childId: jobForKind?.childId ?? null,
+          validatorName: jobForKind?.name ?? outcome.name ?? null,
           route: jobForKind?.route ? formatRoute(jobForKind.route) : null,
           headSha: validationTarget.headSha ?? null,
           planHash: plan.planHash ?? null,
@@ -1007,6 +1030,9 @@ export function createValidatorRunner(svc) {
         }
         appendValidationHistory(plan, makeValidationHistoryEntry({
           kind,
+          validatorKind: kind,
+          validatorName: jobForKind?.name ?? outcome.name ?? null,
+          childId: jobForKind?.childId ?? null,
           verdict: outcome.verdict ?? null,
           milestoneId: targetMilestoneId,
           round: nextRound,
@@ -1090,10 +1116,16 @@ export function createValidatorRunner(svc) {
               at: now(),
             }) ?? null
           } catch { /* best-effort report */ }
+          const childIds = {
+            scrutiny: roundState.jobs?.scrutiny?.childId ?? null,
+            userTesting: roundState.jobs?.user_testing?.childId ?? null,
+          }
           plan.lastValidation = {
             validatorName: Object.values(roundState.results).map(result => result.name).filter(Boolean).join(' + ')
               || 'validator',
             validatorKind: roundState.mode === 'single' ? 'single' : roundState.requested,
+            childId: roundState.jobs?.user_testing?.childId ?? roundState.jobs?.scrutiny?.childId ?? null,
+            childIds,
             milestoneId: targetMilestoneId,
             stopReason: combined.verdict === 'ERROR' ? 'error' : 'completed',
             verdict: combined.verdict,
@@ -1111,15 +1143,16 @@ export function createValidatorRunner(svc) {
             validatedPlanHash: plan.planHash ?? null,
             at: now(),
           }
-          if (reportName && Array.isArray(plan.validationHistory)) {
+          if (Array.isArray(plan.validationHistory)) {
             // The per-kind history entries are appended in settleKind, before the
-            // combined report exists; attach it now so each round can open its
-            // verdict report from the WebUI.
+            // combined report exists; attach reportName + childIds now so each
+            // round can open its verdict report and live sessions from the WebUI.
             for (let index = plan.validationHistory.length - 1; index >= 0; index--) {
               const entry = plan.validationHistory[index]
-              if (!entry || entry.reportName) break
-              if (entry.round !== plan.roundsUsed || entry.attempt !== attemptAtStart) break
-              entry.reportName = reportName
+              if (!entry) break
+              if (entry.attempt !== attemptAtStart) break
+              if (reportName && !entry.reportName) entry.reportName = reportName
+              entry.childIds = { ...childIds }
             }
           }
           if (plan.phase === 'validating') plan.phase = 'executing'
@@ -1129,6 +1162,9 @@ export function createValidatorRunner(svc) {
           if (snapshotPath) {
             try { artifactsFor(sessionId)?.mirrorReport({ kind: 'validator', runId, sourcePath: snapshotPath }) } catch { /* best-effort */ }
           }
+          const validatorReportPath = reportName && artifactsFor(sessionId)?.reportsDir
+            ? join(artifactsFor(sessionId).reportsDir, reportName)
+            : null
           enqueueLeadWake(agent, plan, {
             role: 'validator',
             name: plan.lastValidation.validatorName,
@@ -1140,6 +1176,8 @@ export function createValidatorRunner(svc) {
             notes: plan.lastValidation.notes,
             milestoneId: targetMilestoneId,
             validatorKinds: Object.keys(roundState.results),
+            ...(reportName ? { reportName } : {}),
+            ...(validatorReportPath ? { reportPath: validatorReportPath } : {}),
           }, { immediate: true })
           const postBudget = budgetKey
             ? validationBudgetState(plan, budgetKey, { defaultMax: maxRounds })
@@ -1167,6 +1205,12 @@ export function createValidatorRunner(svc) {
         recordKind(kind, outcome)
         const job = roundState.jobs[kind]
         if (job && !job.finished) {
+          recordRecentJob?.(plan, job, {
+            state: outcome.verdict === 'ERROR' ? 'failed' : 'settled',
+            finishedAt: now(),
+            reportName: null,
+            error: outcome.verdict === 'ERROR' ? (outcome.summaryText || outcome.stopReason || 'error') : null,
+          })
           finish(agent, plan, job, { reason: outcome.stopReason ?? 'completed', text: outcome.summaryText ?? '' }, {
             terminalState: 'settled',
           })
@@ -1212,6 +1256,17 @@ export function createValidatorRunner(svc) {
         return finishRound()
       }
 
+      const trackChild = targetJob => {
+        if (typeof trackMissionChild === 'function') trackMissionChild(targetJob, plan)
+        else trackReadonlyChild(targetJob)
+      }
+      const untrackChild = targetRunId => {
+        if (typeof untrackMissionChild === 'function') untrackMissionChild(targetRunId)
+        else untrackReadonlyChild(targetRunId)
+      }
+
+      purgeQueuedMissionWakes?.(agent, plan)
+
       const startKind = async kind => {
         if (!usable(agent, plan, signal) || plan.generation !== startGen) {
           throw new Error('Mission đã đóng hoặc tạm dừng trước khi khởi chạy Validator.')
@@ -1219,6 +1274,11 @@ export function createValidatorRunner(svc) {
         const route = kind === 'user_testing' ? kindPlan.routes.user_testing : kindPlan.routes.scrutiny
         const kindCwd = validatorCwd
         const userTestingIsolated = kind === 'user_testing' && validationTarget.source === 'integration'
+        if (userTestingIsolated && integrationWorktree) {
+          // Host-side read-only node_modules symlink strictly for integrationWorktree
+          // so User Testing can run vitest/tsc without mutating checkout.
+          await ensureIntegrationNodeModules(rootCwd, integrationWorktree).catch(() => {})
+        }
         const prompt = buildKindPrompt(kind)
         const name = makeSubagentName('validator', kind === 'user_testing' ? 'user-testing' : 'audit')
         // Reserve the child id BEFORE dispatch: DSH wakes a local subagent loop
@@ -1263,11 +1323,12 @@ export function createValidatorRunner(svc) {
         roundState.jobs[kind] = job
         plan.jobs.add(job)
         plan.phase = 'validating'
+        syncGoalDisarm?.(agent, plan)
         persist(agent, plan)
 
         const startSignal = AbortSignal.any([signal, job.ctrl.signal].filter(Boolean))
         // Guard must be live before the child loop can run any tool.
-        trackReadonlyChild(job)
+        trackChild(job)
         job.start = Promise.resolve().then(() => {
           startSignal.throwIfAborted()
           if (!usable(agent, plan, startSignal) || plan.generation !== startGen) {
@@ -1288,7 +1349,7 @@ export function createValidatorRunner(svc) {
             signal: startSignal,
           })
         }).catch(error => {
-          untrackReadonlyChild(job.runId)
+          untrackChild(job.runId)
           throw error
         })
 
@@ -1300,8 +1361,8 @@ export function createValidatorRunner(svc) {
         job.childId = activation.childId ?? reservedChildId
         job.name = activation.name || name
         // Refresh the guard entry with the provider-assigned child id, if any.
-        untrackReadonlyChild(job.runId)
-        trackReadonlyChild(job)
+        untrackChild(job.runId)
+        trackChild(job)
 
         if (!usable(agent, plan, startSignal) || job.stopping || plan.generation !== startGen) {
           const stopRes = await svc.stopJob(job, 'gate-closed', live.disposeGraceMs)
@@ -1439,6 +1500,13 @@ export function createValidatorRunner(svc) {
           ? `milestone ${targetMilestoneId} (kiểm định tích lũy ${milestonesAtRun.map(m => m.id).join(', ')})`
           : `kiểm định tích lũy toàn bộ Mission (${milestonesAtRun.map(m => m.id).join(', ')})`)
         : `milestone ${targetMilestoneId}`
+      const budgetAttemptsNow = budgetState ? budgetState.attempts : attemptAtStart
+      const budgetRoundsNow = budgetState ? budgetState.rounds : roundsUsed
+      const budgetUsedNow = Math.max(budgetAttemptsNow, budgetRoundsNow)
+      const budgetMaxNow = budgetState ? budgetState.max : maxRounds
+      const budgetSummaryText = budgetState?.scope === 'milestone'
+        ? `ngân sách ${targetLabel}: lượt ${budgetAttemptsNow}/${budgetMaxNow}, đã có ${budgetRoundsNow}/${budgetMaxNow} vòng verdict · tổng toàn Mission: ${attemptAtStart} lượt/${roundsUsed} vòng`
+        : `lượt ${attemptAtStart}/${maxRounds}, đã có ${roundsUsed}/${maxRounds} vòng verdict cho ${targetLabel}`
       return {
         validator_name: firstJob?.name ?? 'validator',
         model: kindPlan.kinds.map(kind => formatRoute(kindPlan.routes[kind])).join(' + '),
@@ -1451,12 +1519,12 @@ export function createValidatorRunner(svc) {
         ...(targetMilestoneId ? { milestone_id: targetMilestoneId } : {}),
         ...(budgetState ? {
           budget_scope: budgetState.scope,
-          budget_used: Math.max(budgetState.attempts, budgetState.rounds),
-          budget_max: budgetState.max,
+          budget_used: budgetUsedNow,
+          budget_max: budgetMaxNow,
         } : {}),
         validator_kinds: kindPlan.kinds,
         message: `Đã khởi chạy ${kindPlan.kinds.map(kind => kind === 'user_testing' ? 'User Testing' : 'Scrutiny').join(' + ')} Validator `
-          + `(lượt ${attemptAtStart}/${maxRounds}, đã có ${roundsUsed}/${maxRounds} vòng verdict) cho ${targetLabel}`
+          + `(${budgetSummaryText})`
           + `${snapshotPath ? ` (bản chụp snapshot bất biến: ${snapshotPath})` : ''}`
           + ` trên ${validationTarget.source === 'integration' ? `integration worktree ${validatorCwd}` : 'workspace của Lead'}. `
           + 'Hãy kết thúc lượt hiện tại và KHÔNG chỉnh sửa tệp báo cáo trong lúc chờ; biên bản kiểm định sẽ tự động gửi về đánh thức phiên Lead khi hoàn tất.',

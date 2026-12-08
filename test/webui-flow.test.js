@@ -279,7 +279,16 @@ test('End-to-end WebUI Mission flow: PlanReviewPanel contract, dynamic limit, re
     stepToolSet.dispose()
     assert.deepEqual(
       assembly.tools.map(t => t.name).sort(),
-      ['mission_add_fix_tasks', 'mission_complete', 'mission_dispatch', 'mission_integrate', 'mission_propose_plan', 'mission_validate'],
+      [
+        'mission_add_fix_tasks',
+        'mission_complete',
+        'mission_dispatch',
+        'mission_git_inspect',
+        'mission_inspect_artifact',
+        'mission_integrate',
+        'mission_propose_plan',
+        'mission_validate',
+      ],
     )
     const policySection = assembly.sections.find(s => s.name === 'mission:policy')
     assert.ok(policySection && policySection.text.includes('mission_propose_plan'))
@@ -989,10 +998,10 @@ test('P1.7 + P1.8 + P2.11: flushLeadWake gates mission_integrate by mode, surfac
     assert.match(roWakeText, /ro-1/)
     assert.equal(roWakeText.includes('mission_integrate'), false, 'readonly worker wake must not suggest mission_integrate')
 
-    // Projection clips long description for already-completed tasks (P2.11).
+    // Projection preserves completed task descriptions up to 4000 chars (0.4.1 Board detail drawer).
     const view = h.control.getMissionView(h.agent)
     const ro1View = view.tasks.find(t => t.id === 'ro-1')
-    assert.ok(ro1View.description.length <= 241)
+    assert.ok(ro1View.description.length > 241 && ro1View.description.length <= 4001)
 
     // 2. Validate M1 -> M1 becomes validated -> <mission-state> collapses clean M1 completed tasks into 1 concise line!
     await h.callTool('mission_validate', { candidate_report: 'M1 complete', milestone_id: 'M1' })

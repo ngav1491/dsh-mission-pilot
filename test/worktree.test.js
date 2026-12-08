@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import {
   acquireWorktreeLock,
   buildGitEnv,
@@ -343,6 +343,9 @@ test('ensureTaskWorktree and cleanup reject symlink escapes', async () => {
     const exactCandidate = probe.worktreeTop
     const cleanRes = await cleanupMissionWorktrees(main, { 't-sym': probe }, { worktreeRoot: wtRoot })
     assert.equal(cleanRes.removed.length, 1)
+    // Empty mission parent directory is pruned after removing its last worktree.
+    assert.equal(existsSync(dirname(exactCandidate)), false)
+    mkdirSync(dirname(exactCandidate), { recursive: true })
 
     symlinkSync(outside, exactCandidate)
     await assert.rejects(
@@ -848,6 +851,7 @@ test('validateWorktree, ensureTaskWorktree, summarizeWorktreeState, and cleanup 
     const samplePath = sample.worktreeTop
     const sampleBranch = sample.branch
     await cleanupMissionWorktrees(main, { 't-file': sample }, wtRoot)
+    mkdirSync(dirname(samplePath), { recursive: true })
     writeFileSync(samplePath, 'not a dir')
     await assert.rejects(
       ensureTaskWorktree(main, { worktreeRoot: wtRoot, missionId: 'm-edge', taskId: 't-file' }),

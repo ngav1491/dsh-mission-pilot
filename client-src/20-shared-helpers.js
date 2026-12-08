@@ -473,12 +473,20 @@
       const [state, setState] = React.useState({ ...empty, status: 'loading' })
       const reqIdRef = React.useRef(0)
       const mountedRef = React.useRef(true)
+      const abortRef = React.useRef(null)
       React.useEffect(() => {
         mountedRef.current = true
-        return () => { mountedRef.current = false }
+        return () => {
+          mountedRef.current = false
+          try { abortRef.current?.abort?.() } catch { /* ignore */ }
+          abortRef.current = null
+        }
       }, [])
       const load = React.useCallback(async () => {
         const reqId = ++reqIdRef.current
+        try { abortRef.current?.abort?.() } catch { /* ignore */ }
+        const controller = typeof AbortController === 'function' ? new AbortController() : null
+        abortRef.current = controller
         const rawKey = readService(ctx, 'uiSession')?.adapter?.current?.getSnapshot?.()?.key
         const activeSessionId = typeof rawKey === 'string' && rawKey ? rawKey : null
         try {
@@ -488,6 +496,7 @@
           }
           const response = await fetch(ROUTE_POLICY_ROUTE, {
             method: 'POST',
+            ...(controller ? { signal: controller.signal } : {}),
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(activeSessionId ? { sessionId: activeSessionId } : {}),
           })

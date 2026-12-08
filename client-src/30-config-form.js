@@ -510,7 +510,7 @@
             draft.validationBudgetScope === 'mission'
               ? t('budget.scope.summaryMission', { max: String(parseStrictInt(draft.maxValidationRounds) || DEFAULTS.maxValidationRounds) })
               : t('budget.scope.summary', { max: String(parseStrictInt(draft.maxValidationRounds) || DEFAULTS.maxValidationRounds) })),
-          h('p', { style: S.title, marginTop: '6px' }, t('policy.title')),
+          h('p', { style: { ...S.title, marginTop: '6px' } }, t('policy.title')),
           h(PolicyBanner, { policy, t }),
           h(CheckboxField, {
             id: 'mp-enforce-model-policy',

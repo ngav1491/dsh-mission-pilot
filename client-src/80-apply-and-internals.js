@@ -46,6 +46,13 @@
               }
               return { ok: true }
             },
+            onOpenPlan: () => {
+              requestMissionBoardView(sessionId, 'plan')
+              if (!openMissionBoard(ctx, sessionId)) {
+                return executeMissionCommand(ctx, sessionId, '/mission board')
+              }
+              return { ok: true }
+            },
           }),
         }, props => h(MissionDock, { ...props, ctx })))
 
@@ -82,22 +89,12 @@
                   yield { ok: false, error: { message: translateFor(ctx, 'artifact.errorInvalid') } }
                   return
                 }
-                try {
-                  const response = await fetch(ARTIFACT_ROUTE, {
-                    method: 'POST',
-                    signal,
-                    headers: { 'content-type': 'application/json' },
-                    body: JSON.stringify(parsed),
-                  })
-                  const result = await response.json()
-                  if (!response.ok || !result?.ok) {
-                    yield { ok: false, error: { message: result?.error?.message || String(response.status) } }
-                    return
-                  }
-                  yield { ok: true, value: { ...result.value, address, kind: parsed.kind, sessionId: parsed.sessionId } }
-                } catch (error) {
-                  yield { ok: false, error: { message: error?.message || String(error) } }
+                const res = await fetchMissionArtifact(parsed, { signal })
+                if (!res.ok) {
+                  yield { ok: false, error: { message: res.error?.message || '' } }
+                  return
                 }
+                yield { ok: true, value: { ...res.value, address, kind: parsed.kind, sessionId: parsed.sessionId } }
               },
             })
           } catch {
@@ -151,6 +148,7 @@
             sessions: sessionsOf(),
             onRunCommand: line => executeMissionCommand(ctx, sessionId, line),
             onOpenArtifact: (kind, name, tabInfo) => openMissionArtifact(ctx, sessionId, kind, name, tabInfo),
+            onOpenSubagent: (childId, tabInfo, mode) => openSubagentChat(ctx, sessionId, childId, tabInfo, mode),
           }),
         }, props => h(MissionBoardTab, { ...props, ctx })))
 
@@ -173,6 +171,13 @@
             missionFace: missionFaceOf(sessionId),
             sessions: sessionsOf(),
             onOpenBoard: () => {
+              if (!openMissionBoard(ctx, sessionId)) {
+                return executeMissionCommand(ctx, sessionId, '/mission board')
+              }
+              return { ok: true }
+            },
+            onOpenPlan: () => {
+              requestMissionBoardView(sessionId, 'plan')
               if (!openMissionBoard(ctx, sessionId)) {
                 return executeMissionCommand(ctx, sessionId, '/mission board')
               }
@@ -214,13 +219,32 @@
         ARTIFACT_TAB_ID,
         ARTIFACT_TAB_KIND,
         ARTIFACT_PROTOCOL,
+        LIVE_ACTIVITY_ROUTE,
         missionArtifactAddress,
         parseMissionArtifactAddress,
+        buildArtifactFetchBody,
+        extractApiError,
+        fetchMissionArtifact,
         openMissionArtifact,
+        subagentChatAddress,
+        openSubagentChat,
         formatArtifactText,
         formatArtifactTabTitleText,
         MissionArtifactTab,
         MissionArtifactTabTitle,
+        FinalizedPlanView,
+        ActiveAgentsStrip,
+        TaskDetailDrawer,
+        useLiveActivity,
+        useChildSessionUsage,
+        mergeActiveJobs,
+        ElapsedTime,
+        formatCompactTokens,
+        sumTokenUsage,
+        blockedReasonText,
+        requestMissionBoardView,
+        consumeMissionBoardView,
+        isReactComponent,
         taskStatusStyle,
         isProblemTask,
         filterMissionTasks,

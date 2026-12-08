@@ -1,4 +1,4 @@
-    function MissionDock({ ctx, sessionId, useProjection, missionFace, sessions, onRunCommand, onOpenBoard, t: propT }) {
+    function MissionDock({ ctx, sessionId, useProjection, missionFace, sessions, onRunCommand, onOpenBoard, onOpenPlan, t: propT }) {
       const t = useMissionT(ctx, propT)
       const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
       const [pending, setPending] = React.useState(false)
@@ -7,7 +7,12 @@
       const [dismissedMissionId, setDismissedMissionId] = React.useState(null)
       const rescue = useRescueConfirm(mission)
       const detailsPanelId = usePanelId('mp-dock-details', sessionId)
-      useLiveTick(isMissionRunning(mission))
+      const missionId = mission?.id ?? null
+
+      React.useEffect(() => {
+        setActionError(null)
+        setExpanded(false)
+      }, [missionId, sessionId])
 
       if (!mission) return null
 
@@ -45,7 +50,32 @@
         }
       }
 
+      const openPlan = () => {
+        rescue.clear()
+        if (typeof onOpenPlan === 'function') {
+          try {
+            const maybe = onOpenPlan()
+            if (maybe && typeof maybe.then === 'function') {
+              void maybe.then(res => {
+                if (res && res.ok === false) setActionError(res.message || 'Command failed')
+              }).catch(error => {
+                setActionError(error?.message || String(error))
+              })
+            } else if (maybe && maybe.ok === false) {
+              setActionError(maybe.message || 'Command failed')
+            }
+          } catch (error) {
+            setActionError(error?.message || String(error))
+          }
+          return
+        }
+        requestMissionBoardView(sessionId, 'plan')
+        openBoard()
+      }
+
       const titleText = mission.title || mission.objective || mission.id
+      const hasApprovedPlan = Boolean(mission.approved || Number(mission.planVersion ?? 0) > 0)
+      const blockedText = blockedReasonText(mission)
 
       if (mission.phase === 'completed') {
         const hasCompletedSummary = Boolean(mission.integration?.branch || mission.finalSummary)
@@ -66,6 +96,16 @@
                   mission.lastValidation.verdict)
                 : null),
             h('div', { style: S.dockActions },
+              hasApprovedPlan
+                ? h('button', {
+                  type: 'button',
+                  className: 'mp-control',
+                  style: S.dockBtn,
+                  disabled: pending,
+                  'data-mission-dock-plan': '',
+                  onClick: openPlan,
+                }, t('dock.plan'))
+                : null,
               h('button', {
                 type: 'button',
                 className: 'mp-control',
@@ -88,7 +128,6 @@
       const runningWorkers = Number(mission.runningWorkers ?? 0)
       const maxWorkers = Number(mission.maxWorkers ?? DEFAULTS.maxWorkers)
       const runningValidators = Number(mission.runningValidators ?? 0)
-      const nowMs = Date.now()
       const val = validationMeta(mission, t)
       const keptCount = Number(mission.keptWorktreesCount ?? 0)
       const objectiveText = mission.objective && mission.objective !== titleText ? mission.objective : ''
@@ -103,6 +142,8 @@
         || objectiveText
         || mission.lastValidation?.summary
         || mission.stoppingUnconfirmed
+        || blockedText
+        || mission.pendingReapproval
         || keptCount > 0
         || previewTasks.length > 0,
       )
@@ -142,6 +183,16 @@
               'aria-pressed': rescue.armed,
               onClick: () => { rescue.trigger(() => { void run('/mission rescue') }) },
             }, rescue.armed ? t('dock.rescueConfirm') : t('dock.rescue')),
+            hasApprovedPlan
+              ? h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: S.dockBtn,
+                disabled: pending,
+                'data-mission-dock-plan': '',
+                onClick: openPlan,
+              }, t('dock.plan'))
+              : null,
             h('button', {
               type: 'button',
               className: 'mp-control',
@@ -179,9 +230,15 @@
               title: val.tooltip,
             }, val.attemptsLabel)
             : null,
+          mission.pendingReapproval
+            ? h('span', { style: { ...S.pill, ...S.pillWarn, ...S.dockPill }, 'data-mission-dock-reapproval': '' }, t('dock.pendingReapproval'))
+            : null,
           keptCount > 0
             ? h('span', { style: { ...S.pill, ...S.pillWarn, ...S.dockPill } }, t('board.keptWorktrees', { count: keptCount }))
             : null),
+        blockedText
+          ? h('p', { style: { ...S.warnNotice, padding: '4px 8px', fontSize: '11px', flexShrink: 0 }, role: 'alert', 'data-mission-dock-blocked': '' }, t('dock.blocked', { reason: blockedText }))
+          : null,
         actionError ? h('p', { style: S.dockError, role: 'alert', 'data-mission-dock-error': '' }, actionError) : null,
         detailsOpen
           ? h('div', { id: detailsPanelId, style: S.dockDetails, 'data-mission-dock-details': '' },
@@ -199,15 +256,12 @@
               : null,
             previewTasks.length > 0
               ? h('ul', { style: S.dockTaskList },
-                ...previewTasks.map(task => {
-                  const duration = formatWireDuration(resolveTaskDurationMs(task, nowMs))
-                  return h('li', { key: task.id, style: S.dockTaskItem },
-                    h('span', { style: S.dockTaskSubject, title: `${task.id} — ${task.subject || ''}` },
-                      `${task.id} — ${task.subject || ''}`),
-                    h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', flexShrink: 0 } },
-                      duration ? h('span', { style: { ...S.pill, ...S.dockPill } }, duration) : null,
-                      h('span', { style: { ...taskStatusStyle(task.status), ...S.dockPill } }, String(task.status || 'pending'))))
-                }))
+                ...previewTasks.map(task => h('li', { key: task.id, style: S.dockTaskItem },
+                  h('span', { style: S.dockTaskSubject, title: `${task.id} — ${task.subject || ''}` },
+                    `${task.id} — ${task.subject || ''}`),
+                  h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', flexShrink: 0 } },
+                    h(ElapsedTime, { task, active: isMissionRunning(mission), style: { ...S.pill, ...S.dockPill } }),
+                    h('span', { style: { ...taskStatusStyle(task.status), ...S.dockPill } }, String(task.status || 'pending'))))))
               : null)
           : null)
     }
@@ -233,6 +287,9 @@
 
     function formatArtifactTabTitleText(parsed, t) {
       if (!parsed) return t('artifact.tabTitle')
+      if (parsed.kind === 'plan_version' && parsed.name) {
+        return t('artifact.tabTitlePlanVersion', { name: parsed.name })
+      }
       if (parsed.name) return t('artifact.tabTitleReport', { kind: parsed.kind, name: parsed.name })
       return t('artifact.tabTitleKind', { kind: parsed.kind })
     }

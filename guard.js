@@ -15,6 +15,8 @@ export const READONLY_ALLOWED_TOOLS = Object.freeze(new Set([
   'read_image',
   'glob',
   'grep',
+  // Mission safe read-only Git inspection (execFile, zero shell).
+  'mission_git_inspect',
   // Network / knowledge, read-only.
   'web_search',
   'web_fetch',
@@ -110,7 +112,16 @@ const PLANNING_EXPLICIT_DENY = new Set([
   'mission_dispatch',
   'mission_integrate',
   'mission_validate',
+  'mission_add_fix_tasks',
   'mission_complete',
+])
+
+const PLANNING_SAFE_TOOLS = new Set([
+  ...READONLY_ALLOWED_TOOLS,
+  'mission_propose_plan',
+  'mission_git_inspect',
+  'mission_inspect_artifact',
+  'ask_user_question',
 ])
 
 const PLANNING_MUTATING_RE = /(?:^|_)(?:write|edit|create|delete|remove|update|apply|patch|move|rename|mkdir|install|uninstall|exec|execute|shell|kill|send|interrupt|spawn|dispatch|complete)(?:_|$)/iu
@@ -161,36 +172,53 @@ export function assertNoSymlinkWithin(root, target) {
 
 /**
  * Validate path arguments of an allowlisted read-only tool against the child's
- * allowed roots. Symlinks are rejected, so a link inside the workspace cannot
- * be used to read a file outside it.
+ * allowed roots (and optional read-only dependency roots such as `node_modules`).
+ * Symlinks whose canonical target stays strictly inside an allowed root are
+ * permitted; any symlink escaping outside allowed roots is rejected.
  * @returns {string|undefined} denial reason
  */
-export function checkReadonlyPathArgs(toolName, args, allowedRoots) {
-  const keys = READONLY_PATH_ARGS[toolName]
+export function checkReadonlyPathArgs(toolName, args, allowedRoots, { readonlyDepRoots = [] } = {}) {
+  const keys = toolName === 'working_directory' ? ['cd'] : READONLY_PATH_ARGS[toolName]
   if (!keys || !args || typeof args !== 'object') return undefined
-  const roots = (Array.isArray(allowedRoots) ? allowedRoots : [])
-    .filter(root => typeof root === 'string' && root)
-    .map(root => resolve(root))
+  const roots = uniqueResolvedRoots(Array.isArray(allowedRoots) ? allowedRoots : [])
+  const depRoots = uniqueResolvedRoots(Array.isArray(readonlyDepRoots) ? readonlyDepRoots : [])
+  const allRoots = [...new Set([...roots, ...depRoots])]
   if (roots.length === 0) return `Mission từ chối "${toolName}": không xác định được thư mục được phép của tác vụ chỉ đọc.`
   for (const key of keys) {
     const value = args[key]
     if (typeof value !== 'string' || !value.trim()) continue
     const target = isAbsolute(value) ? resolve(value) : resolve(roots[0], value)
-    if (!roots.some(root => isPathInside(target, root))) {
+    const inWorkspaceRoot = roots.some(root => isPathInside(target, root))
+    const inDepRoot = !inWorkspaceRoot && depRoots.some(root => isPathInside(target, root))
+    if (!inWorkspaceRoot && !inDepRoot) {
       return `Mission từ chối "${toolName}": đường dẫn "${value}" nằm ngoài workspace được phép của tác vụ chỉ đọc.`
     }
-    const root = roots.find(candidate => isPathInside(target, candidate))
+    if (inDepRoot && hasSensitiveComponent(target)) {
+      return `Mission từ chối "${toolName}": đường dẫn "${value}" trỏ tới tệp nhạy cảm trong thư mục phụ thuộc.`
+    }
     try {
-      assertNoSymlinkWithin(root, target)
-      let real
+      let real = null
       try {
         real = realpathSync(target)
       } catch (error) {
-        if (error?.code === 'ENOENT') continue
-        throw error
+        if (error?.code === 'ENOENT') {
+          real = resolveRealpathWithMissingTail(target)
+        } else {
+          throw error
+        }
       }
-      if (!roots.some(candidate => isPathInside(real, candidate))) {
-        return `Mission từ chối "${toolName}": đường dẫn "${value}" trỏ ra ngoài workspace được phép qua symlink.`
+      if (real) {
+        const realInWorkspace = roots.some(candidate => isPathInside(real, candidate))
+        const realInDep = !realInWorkspace && depRoots.some(candidate => isPathInside(real, candidate))
+        if (!realInWorkspace && !realInDep) {
+          return `Mission từ chối "${toolName}": đường dẫn "${value}" trỏ ra ngoài workspace được phép qua symlink.`
+        }
+        if (realInDep && hasSensitiveComponent(real)) {
+          return `Mission từ chối "${toolName}": đường dẫn "${value}" trỏ tới tệp nhạy cảm qua symlink.`
+        }
+        if (allRoots.length === 0) {
+          return `Mission từ chối "${toolName}": không xác định được thư mục được phép của tác vụ chỉ đọc.`
+        }
       }
     } catch (error) {
       return `Mission từ chối "${toolName}": ${error?.message || String(error)}`
@@ -202,18 +230,31 @@ export function checkReadonlyPathArgs(toolName, args, allowedRoots) {
 /**
  * Policy for read-only Workers and read-only Validators: strict allowlist,
  * default-deny for unknown/MCP/delegation/shell/mutation tools.
+ * Read-only `working_directory()` (no `cd`, or `cd` inside `allowedRoots`) is permitted.
  * @returns {{reason: string, info: {name: string, code: string}}|undefined}
  */
-export function checkReadonlyTool(toolName, args, { allowedRoots = [] } = {}) {
+export function checkReadonlyTool(toolName, args, { allowedRoots = [], readonlyDepRoots = [] } = {}) {
+  if (toolName === 'working_directory') {
+    const cd = args && typeof args === 'object' ? args.cd : undefined
+    if (cd === undefined || cd === null || cd === '') return undefined
+    const pathReason = checkReadonlyPathArgs('working_directory', args, allowedRoots)
+    if (pathReason) {
+      return denial(pathReason, 'MissionReadonlyPathGuardError', 'MISSION_READONLY_PATH_DENIED')
+    }
+    return undefined
+  }
   if (READONLY_DENIED_TOOLS.has(toolName) || !READONLY_ALLOWED_TOOLS.has(toolName)) {
+    const hint = toolName === 'bash' || toolName === 'bash_persistent' || toolName === 'pwsh' || toolName === 'shell'
+      ? 'Hãy dùng `read`, `glob`, `grep` (chỉ nhận `{ pattern, path?, include? }`), `mission_git_inspect` (status/log/diff/show/branch) hoặc `working_directory` (không đối số) thay vì shell.'
+      : 'Các công cụ được phép: `read`, `read_image`, `glob`, `grep`, `mission_git_inspect`, `working_directory` (đọc cwd), `structured_output`, `web_search`, `web_fetch`.'
     return denial(
       `Mission từ chối: tác vụ chỉ đọc không được phép sử dụng công cụ "${toolName}". `
-      + 'Chỉ các công cụ đọc/khảo sát đã được allowlist mới được chạy.',
+      + `Chỉ các công cụ đọc/khảo sát đã được allowlist mới được chạy. ${hint}`,
       'MissionReadonlyGuardError',
       'MISSION_READONLY_DENIED',
     )
   }
-  const pathReason = checkReadonlyPathArgs(toolName, args, allowedRoots)
+  const pathReason = checkReadonlyPathArgs(toolName, args, allowedRoots, { readonlyDepRoots })
   if (pathReason) {
     return denial(pathReason, 'MissionReadonlyPathGuardError', 'MISSION_READONLY_PATH_DENIED')
   }
@@ -254,23 +295,392 @@ function shellCommandOf(args) {
   return null
 }
 
+const UT_DENIED_COMMANDS = new Set([
+  'sudo', 'su', 'chmod', 'chown', 'chgrp', 'mount', 'umount',
+  'cp', 'mv', 'mkdir', 'rmdir', 'touch', 'truncate', 'dd', 'ln', 'tee',
+])
+
+const UT_DENIED_GIT_SUBCMDS = new Set([
+  'push', 'commit', 'reset', 'checkout', 'switch', 'clean', 'merge', 'rebase',
+  'cherry-pick', 'revert', 'stash', 'add', 'tag', 'remote', 'worktree',
+  'update-ref', 'config', 'filter-branch',
+])
+
+const UT_DENIED_PKG_SUBCMDS = new Set([
+  'install', 'i', 'add', 'remove', 'uninstall', 'rm', 'up', 'update', 'upgrade', 'link', 'unlink', 'ci',
+])
+
+const UT_WRAPPER_COMMANDS = new Set(['env', 'command', 'time', 'nice', 'nohup', 'timeout', 'stdbuf'])
+
+function unquoteShellWord(word) {
+  let out = ''
+  let quote = null
+  for (let i = 0; i < word.length; i++) {
+    const ch = word[i]
+    if (quote === "'") {
+      if (ch === "'") quote = null
+      else out += ch
+    } else if (quote === '"') {
+      if (ch === '\\' && i + 1 < word.length) {
+        out += word[++i]
+      } else if (ch === '"') {
+        quote = null
+      } else {
+        out += ch
+      }
+    } else if (ch === "'" || ch === '"') {
+      quote = ch
+    } else if (ch === '\\' && i + 1 < word.length) {
+      out += word[++i]
+    } else {
+      out += ch
+    }
+  }
+  return out
+}
+
+function cmdBasename(word) {
+  const clean = unquoteShellWord(word)
+  const slash = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'))
+  return (slash >= 0 ? clean.slice(slash + 1) : clean).toLowerCase()
+}
+
+function extractSubshells(command) {
+  const nested = []
+  let quote = null
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]
+    if (quote === "'") {
+      if (ch === "'") quote = null
+      continue
+    }
+    if (ch === '\\') {
+      i++
+      continue
+    }
+    if (ch === '"') {
+      quote = quote === '"' ? null : '"'
+      continue
+    }
+    if (ch === "'" && !quote) {
+      quote = "'"
+      continue
+    }
+    if (ch === '$' && command[i + 1] === '(' && command[i + 2] !== '(') {
+      let depth = 1
+      let j = i + 2
+      let innerQ = null
+      while (j < command.length && depth > 0) {
+        const c = command[j]
+        if (innerQ === "'") {
+          if (c === "'") innerQ = null
+        } else if (c === '\\') {
+          j++
+        } else if (c === '"') {
+          innerQ = innerQ === '"' ? null : '"'
+        } else if (c === "'" && !innerQ) {
+          innerQ = "'"
+        } else if (!innerQ) {
+          if (c === '(') depth++
+          else if (c === ')') depth--
+        }
+        j++
+      }
+      if (depth === 0) {
+        nested.push(command.slice(i + 2, j - 1))
+        i = j - 1
+      }
+      continue
+    }
+    if (ch === '`') {
+      let j = i + 1
+      while (j < command.length && command[j] !== '`') {
+        if (command[j] === '\\') j++
+        j++
+      }
+      if (j < command.length) {
+        nested.push(command.slice(i + 1, j))
+        i = j
+      }
+    }
+  }
+  return nested
+}
+
+/**
+ * Quote- and heredoc-aware shell command inspector for User Testing Validator.
+ * Ignores `>` comparisons, `->` annotations, and command-like words inside
+ * quoted strings (`node -e "..."`) or heredoc bodies (`python3 - <<'EOF'`),
+ * while catching shell-level file redirections and mutating commands.
+ * @returns {string|null} denial detail when denied, or `null` when allowed
+ */
+export function inspectUserTestingShellCommand(command, depth = 0) {
+  if (typeof command !== 'string' || !command.trim()) return 'lệnh rỗng'
+  if (depth > 4) return null
+
+  const clauses = []
+  let current = []
+  const pendingHeredocs = []
+  let i = 0
+  const n = command.length
+
+  const pushClause = () => {
+    if (current.length > 0) {
+      clauses.push(current)
+      current = []
+    }
+  }
+
+  const skipHeredocBodies = () => {
+    while (pendingHeredocs.length > 0 && i < n) {
+      const { delim, stripTabs } = pendingHeredocs.shift()
+      while (i < n) {
+        const lineEnd = command.indexOf('\n', i)
+        const end = lineEnd === -1 ? n : lineEnd
+        const line = command.slice(i, end).replace(/\r$/, '')
+        i = lineEnd === -1 ? n : lineEnd + 1
+        const compared = stripTabs ? line.replace(/^\t+/, '') : line
+        if (compared === delim) break
+      }
+    }
+  }
+
+  const readWord = () => {
+    let start = i
+    let quote = null
+    while (i < n) {
+      const ch = command[i]
+      if (quote === "'") {
+        if (ch === "'") quote = null
+        i++
+      } else if (quote === '"') {
+        if (ch === '\\' && i + 1 < n) i += 2
+        else {
+          if (ch === '"') quote = null
+          i++
+        }
+      } else {
+        if (ch === "'" || ch === '"') {
+          quote = ch
+          i++
+        } else if (ch === '\\' && i + 1 < n) {
+          i += 2
+        } else if (/[\s;|&<>()]/.test(ch)) {
+          break
+        } else {
+          i++
+        }
+      }
+    }
+    return command.slice(start, i)
+  }
+
+  while (i < n) {
+    const ch = command[i]
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      i++
+      continue
+    }
+    if (ch === '\n') {
+      pushClause()
+      i++
+      if (pendingHeredocs.length > 0) skipHeredocBodies()
+      continue
+    }
+    if (ch === '#' && (i === 0 || /[\s;|&(]/.test(command[i - 1]))) {
+      const nl = command.indexOf('\n', i)
+      i = nl === -1 ? n : nl
+      continue
+    }
+    if (ch === ';' || ch === '(' || ch === ')') {
+      pushClause()
+      i++
+      continue
+    }
+    if (ch === '|' || ch === '&') {
+      if (ch === '&' && command[i + 1] === '>') {
+        // `&> target` or `&>> target`
+        i += command[i + 2] === '>' ? 3 : 2
+        while (i < n && (command[i] === ' ' || command[i] === '\t')) i++
+        const target = unquoteShellWord(readWord())
+        if (target !== '/dev/null') return `chuyển hướng ghi tệp (&> ${target || '?'})`
+        continue
+      }
+      pushClause()
+      if (command[i + 1] === ch) i += 2
+      else i++
+      continue
+    }
+    if (ch === '<') {
+      if (command[i + 1] === '<') {
+        if (command[i + 2] === '<') {
+          // Here-string `<<< word` (read-only)
+          i += 3
+          while (i < n && (command[i] === ' ' || command[i] === '\t')) i++
+          readWord()
+          continue
+        }
+        // Heredoc `<<[-]?DELIM`
+        i += 2
+        let stripTabs = false
+        if (command[i] === '-') {
+          stripTabs = true
+          i++
+        }
+        while (i < n && (command[i] === ' ' || command[i] === '\t')) i++
+        const rawDelim = readWord()
+        const delim = unquoteShellWord(rawDelim)
+        if (delim) pendingHeredocs.push({ delim, stripTabs })
+        continue
+      }
+      i++
+      continue
+    }
+    if (ch === '>') {
+      // Output redirection (`>`, `>>`, `>|`, `>&2`, `>/dev/null`)
+      if (command[i + 1] === '>') i += 2
+      else if (command[i + 1] === '|') i += 2
+      else if (command[i + 1] === '&') {
+        i += 2
+        while (i < n && (command[i] === ' ' || command[i] === '\t')) i++
+        const target = unquoteShellWord(readWord())
+        if (!/^(?:\d+|-|\/dev\/null)$/.test(target)) {
+          return `chuyển hướng ghi tệp (>&${target || '?'})`
+        }
+        continue
+      } else {
+        i++
+      }
+      while (i < n && (command[i] === ' ' || command[i] === '\t')) i++
+      const target = unquoteShellWord(readWord())
+      if (target !== '/dev/null') return `chuyển hướng ghi tệp (> ${target || '?'})`
+      continue
+    }
+
+    // Check fd-prefixed output redirection like `2>/dev/null`, `1>file.txt`, `2>&1`
+    const fdRedir = /^(\d+)>(>|&|\|)?/.exec(command.slice(i))
+    if (fdRedir) {
+      i += fdRedir[0].length
+      while (i < n && (command[i] === ' ' || command[i] === '\t')) i++
+      const target = unquoteShellWord(readWord())
+      if (fdRedir[2] === '&') {
+        if (!/^(?:\d+|-|\/dev\/null)$/.test(target)) return `chuyển hướng ghi tệp (${fdRedir[0]}${target})`
+      } else if (target !== '/dev/null') {
+        return `chuyển hướng ghi tệp (${fdRedir[0]} ${target || '?'})`
+      }
+      continue
+    }
+
+    const word = readWord()
+    if (word) current.push(word)
+  }
+  pushClause()
+
+  for (const tokens of clauses) {
+    let idx = 0
+    // Skip leading VAR=val assignments and transparent wrappers.
+    while (idx < tokens.length) {
+      const w = unquoteShellWord(tokens[idx])
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) {
+        idx++
+        continue
+      }
+      const base = cmdBasename(tokens[idx])
+      if (UT_WRAPPER_COMMANDS.has(base)) {
+        idx++
+        while (idx < tokens.length && unquoteShellWord(tokens[idx]).startsWith('-')) {
+          const flag = unquoteShellWord(tokens[idx])
+          idx++
+          if ((base === 'timeout' || base === 'nice' || base === 'stdbuf') && /^-(?:k|s|n|i|o|e)$/.test(flag)) idx++
+        }
+        if (base === 'timeout' && idx < tokens.length && /^\d/.test(unquoteShellWord(tokens[idx]))) idx++
+        continue
+      }
+      break
+    }
+    if (idx >= tokens.length) continue
+    const cmd = cmdBasename(tokens[idx])
+    const args = tokens.slice(idx + 1).map(unquoteShellWord)
+
+    if (UT_DENIED_COMMANDS.has(cmd)) {
+      return `lệnh "${cmd}" có thể sửa đổi hệ thống tệp`
+    }
+    if (cmd === 'rm') {
+      const hasRecursiveOrForce = args.some(a => /^-[a-zA-Z]*[rR]/.test(a) || a === '--recursive')
+      if (hasRecursiveOrForce) return 'lệnh "rm -r" bị cấm'
+    }
+    if (cmd === 'git') {
+      let g = 0
+      while (g < args.length) {
+        const a = args[g]
+        if (a === '-C' || a === '-c' || a === '--git-dir' || a === '--work-tree' || a === '--namespace') {
+          g += 2
+          continue
+        }
+        if (a.startsWith('-')) {
+          g++
+          continue
+        }
+        break
+      }
+      const sub = (args[g] ?? '').toLowerCase()
+      if (UT_DENIED_GIT_SUBCMDS.has(sub)) {
+        return `lệnh "git ${sub}" thay đổi kho Git`
+      }
+      if (sub === 'branch' && args.slice(g + 1).some(a => /^-[a-zA-Z]*[dDmMcCf]/.test(a) || /^--(?:delete|move|copy|force)$/.test(a))) {
+        return 'lệnh "git branch" sửa/xóa nhánh'
+      }
+    }
+    if (cmd === 'sed' && args.some(a => a === '--in-place' || a.startsWith('--in-place=') || /^-[a-zA-Z]*i/.test(a))) {
+      return 'lệnh "sed -i" sửa tệp tại chỗ'
+    }
+    if (cmd === 'perl' && args.some(a => /^-[a-zA-Z]*i/.test(a))) {
+      return 'lệnh "perl -i" sửa tệp tại chỗ'
+    }
+    if ((cmd === 'npm' || cmd === 'yarn' || cmd === 'pnpm') && args.some((a, k) => !a.startsWith('-') && k <= 2 && UT_DENIED_PKG_SUBCMDS.has(a.toLowerCase()))) {
+      return `lệnh "${cmd}" cài đặt/gỡ gói`
+    }
+    if ((cmd === 'pip' || cmd === 'pip3') && args.some(a => a.toLowerCase() === 'install' || a.toLowerCase() === 'uninstall')) {
+      return `lệnh "${cmd}" cài đặt/gỡ gói`
+    }
+    if ((cmd === 'curl' || cmd === 'wget') && args.some(a => a === '-o' || a === '-O' || a === '--output' || a === '--output-document' || a === '--remote-name' || a.startsWith('-o') || a.startsWith('--output='))) {
+      return `lệnh "${cmd}" ghi tệp ra đĩa`
+    }
+  }
+
+  for (const sub of extractSubshells(command)) {
+    const subHit = inspectUserTestingShellCommand(sub, depth + 1)
+    if (subHit) return subHit
+  }
+  return null
+}
+
 /**
  * Policy for the User Testing Validator (P1-2):
  *  - file-editing/writing, delegation, Goal and unknown tools are blocked;
  *  - read-only inspection is allowed with the same containment as Scrutiny;
  *  - `bash`/`pwsh` are allowed only inside an isolated integration worktree and
- *    only when the command does not mutate the checkout or cross the boundary.
+ *    only when the command does not mutate the checkout or touch protected runtime zones.
  * When no integration worktree exists the strict read-only profile applies.
  * @returns {{reason: string, info: {name: string, code: string}}|undefined}
  */
-export function checkUserTestingTool(toolName, args, { allowedRoots = [], integrationWorktree = null } = {}) {
+export function checkUserTestingTool(toolName, args, {
+  allowedRoots = [],
+  readonlyDepRoots = [],
+  integrationWorktree = null,
+  dshHome = undefined,
+  storageDir = undefined,
+} = {}) {
   if (!integrationWorktree) {
-    return checkReadonlyTool(toolName, args, { allowedRoots })
+    return checkReadonlyTool(toolName, args, { allowedRoots, readonlyDepRoots })
+  }
+  if (toolName === 'working_directory') {
+    return checkReadonlyTool(toolName, args, { allowedRoots, readonlyDepRoots })
   }
   if (READONLY_DENIED_TOOLS.has(toolName) && !USER_TESTING_SHELL_TOOLS.has(toolName)) {
     return denial(
       `Mission từ chối: User Testing Validator không được sử dụng công cụ thay đổi hệ thống "${toolName}". `
-      + 'Chỉ đọc, khảo sát và lệnh kiểm chứng trong integration worktree mới được phép.',
+      + 'Chỉ đọc, khảo sát (`read`, `glob`, `grep`, `mission_git_inspect`) và lệnh kiểm chứng không sửa checkout trong integration worktree mới được phép.',
       'MissionUserTestingGuardError',
       'MISSION_USER_TESTING_DENIED',
     )
@@ -279,7 +689,7 @@ export function checkUserTestingTool(toolName, args, { allowedRoots = [], integr
     return undefined
   }
   if (READONLY_ALLOWED_TOOLS.has(toolName)) {
-    const pathReason = checkReadonlyPathArgs(toolName, args, allowedRoots)
+    const pathReason = checkReadonlyPathArgs(toolName, args, allowedRoots, { readonlyDepRoots })
     if (pathReason) {
       return denial(pathReason, 'MissionUserTestingPathGuardError', 'MISSION_USER_TESTING_PATH_DENIED')
     }
@@ -294,9 +704,36 @@ export function checkUserTestingTool(toolName, args, { allowedRoots = [], integr
         'MISSION_USER_TESTING_SHELL_UNVERIFIABLE',
       )
     }
-    if (USER_TESTING_DENIED_COMMAND_RE.test(command)) {
+    // Enforce cwd containment inside integrationWorktree if explicitly provided.
+    if (args && typeof args === 'object') {
+      for (const cwdKey of ['cwd', 'workdir', 'working_directory']) {
+        const rawCwd = args[cwdKey]
+        if (typeof rawCwd === 'string' && rawCwd.trim()) {
+          const resolvedCwd = isAbsolute(rawCwd) ? resolve(rawCwd) : resolve(integrationWorktree, rawCwd)
+          if (!isPathInside(resolvedCwd, integrationWorktree)) {
+            return denial(
+              `Mission từ chối "${toolName}": thư mục chạy lệnh "${rawCwd}" nằm ngoài integration worktree "${integrationWorktree}".`,
+              'MissionUserTestingPathGuardError',
+              'MISSION_USER_TESTING_PATH_DENIED',
+            )
+          }
+        }
+      }
+    }
+    // Protect Mission Pilot runtime storage / installed bundles / dsh-web.service.
+    const runtimeCheck = checkRuntimeProtectedTool(toolName, args, {
+      dshHome,
+      storageDir,
+      cwd: integrationWorktree,
+      allowWorktreePath: integrationWorktree,
+    })
+    if (runtimeCheck && runtimeCheck.allowed === false) {
+      return denial(runtimeCheck.reason, 'MissionUserTestingGuardError', runtimeCheck.code || 'MISSION_RUNTIME_PROTECTED')
+    }
+    const shellViolation = inspectUserTestingShellCommand(command)
+    if (shellViolation) {
       return denial(
-        `Mission từ chối "${toolName}": lệnh "${command.slice(0, 160)}" có thể thay đổi mã nguồn, Git hoặc vượt phạm vi integration worktree. `
+        `Mission từ chối "${toolName}": lệnh "${command.slice(0, 160)}" bị chặn (${shellViolation}) vì có thể thay đổi mã nguồn, Git hoặc vượt phạm vi integration worktree. `
         + 'User Testing chỉ được chạy lệnh kiểm chứng không sửa checkout.',
         'MissionUserTestingShellGuardError',
         'MISSION_USER_TESTING_COMMAND_DENIED',
@@ -305,7 +742,8 @@ export function checkUserTestingTool(toolName, args, { allowedRoots = [], integr
     return undefined
   }
   return denial(
-    `Mission từ chối: User Testing Validator không được phép sử dụng công cụ "${toolName}".`,
+    `Mission từ chối: User Testing Validator không được phép sử dụng công cụ "${toolName}". `
+    + 'Các công cụ được phép: `read`, `glob`, `grep`, `mission_git_inspect`, `bash` (chỉ kiểm chứng không sửa checkout), `structured_output`.',
     'MissionUserTestingGuardError',
     'MISSION_USER_TESTING_DENIED',
   )
@@ -319,10 +757,13 @@ export function checkUserTestingTool(toolName, args, { allowedRoots = [], integr
  */
 export function checkPlanningTool(toolName, { approved = false, phase = 'planning' } = {}) {
   if (approved || phase !== 'planning') return undefined
+  if (PLANNING_SAFE_TOOLS.has(toolName)) return undefined
   if (PLANNING_EXPLICIT_DENY.has(toolName) || PLANNING_MUTATING_RE.test(toolName) || PLANNING_SHELL_RE.test(toolName)) {
+    const alternatives = (PLANNING_SHELL_RE.test(toolName) || toolName === 'execute' || toolName === 'run_command')
+      ? 'Thay vì dùng shell, hãy dùng các công cụ chỉ đọc: `glob`, `grep` (chỉ nhận `{ pattern, path?, include? }`, dùng `(?i)` để không phân biệt hoa/thường), `read`, `mission_git_inspect` (git status/log/diff/show/branch/worktree_list), và `mission_inspect_artifact`.'
+      : 'Hãy hoàn tất khảo sát chỉ đọc bằng `glob`, `grep`, `read`, `mission_git_inspect`, sau đó gọi `mission_propose_plan` và chờ người dùng duyệt kế hoạch.'
     return denial(
-      `Mission đang trong giai đoạn lập kế hoạch: công cụ "${toolName}" có thể thay đổi mã nguồn/hệ thống nên bị chặn. `
-      + 'Hãy hoàn tất khảo sát chỉ đọc, gọi mission_propose_plan và chờ người dùng duyệt kế hoạch.',
+      `Mission đang trong giai đoạn lập kế hoạch: công cụ "${toolName}" có thể thay đổi mã nguồn/hệ thống nên bị chặn. ${alternatives}`,
       'MissionPlanningGuardError',
       'MISSION_PLANNING_DENIED',
     )
@@ -352,6 +793,13 @@ export function checkGoalTool(toolName, { isMissionLead = false, plan = null } =
 export const MISSION_TEAM_TASK_TOOLS = Object.freeze(new Set([
   'team_task_create',
   'team_task_update',
+]))
+
+/** Raw subagent delegation tools blocked on active Mission Lead (use mission_dispatch / mission_validate). */
+export const MISSION_RAW_DELEGATION_TOOLS = Object.freeze(new Set([
+  'subagent',
+  'spawn_subagent',
+  'create_agent',
 ]))
 
 /** File-mutating tools checked against Mission runtime/plugin directories on Lead. */
@@ -449,7 +897,12 @@ function uniqueResolvedRoots(paths) {
   return [...seen]
 }
 
-function matchProtectedZone(candidate, { dshHomes, storageDirs }) {
+function matchProtectedZone(candidate, { dshHomes, storageDirs, allowedWorktreeRoots = [] }) {
+  // A Mission worker or User Testing validator legitimately operates inside its
+  // own assigned worktree even when `worktreeRoot` lives under `storages/mission-pilot/worktrees`.
+  for (const wt of allowedWorktreeRoots) {
+    if (isPathInside(candidate, wt)) return null
+  }
   for (const sDir of storageDirs) {
     if (isPathInside(candidate, sDir)) return 'Mission Pilot runtime storage'
   }
@@ -486,18 +939,18 @@ function matchProtectedZone(candidate, { dshHomes, storageDirs }) {
   return null
 }
 
-function checkProtectedCandidate(rawPath, { dshHome, dshHomes, storageDirs, baseDirs }) {
+function checkProtectedCandidate(rawPath, { dshHome, dshHomes, storageDirs, baseDirs, allowedWorktreeRoots = [] }) {
   const expanded = expandPathVars(rawPath, dshHome)
   if (!expanded || expanded.includes('\0')) return null
   const candidates = isAbsolute(expanded)
     ? [resolve(expanded)]
     : baseDirs.map(base => resolve(base, expanded))
   for (const candidate of candidates) {
-    const lexicalHit = matchProtectedZone(candidate, { dshHomes, storageDirs })
+    const lexicalHit = matchProtectedZone(candidate, { dshHomes, storageDirs, allowedWorktreeRoots })
     if (lexicalHit) return { zone: lexicalHit, target: candidate }
     const real = resolveRealpathWithMissingTail(candidate)
     if (real && real !== candidate) {
-      const realHit = matchProtectedZone(real, { dshHomes, storageDirs })
+      const realHit = matchProtectedZone(real, { dshHomes, storageDirs, allowedWorktreeRoots })
       if (realHit) return { zone: realHit, target: real }
     }
   }
@@ -604,29 +1057,15 @@ function mentionsProgrammaticProtectedRuntime(command, dshHome) {
 }
 
 /**
- * Policy for the Mission Lead session (P1.6):
- *  - Denies manual `team_task_create` / `team_task_update` so Shared Tasks
- *    cannot drift from `plan.tasks` (`MISSION_TEAM_TASK_DENIED`).
- *  - Denies file-mutating tools and shell commands targeting Mission Pilot's
- *    runtime storage (`<dshHome>/storages/mission-pilot`, `opts.storageDir`),
- *    installed DSH bundles/plugins under `dshHome`, or `dsh-web.service`
- *    (`MISSION_RUNTIME_PROTECTED`).
- *  - Allows normal repository edits outside `dshHome` (even when the workspace
- *    is named `dsh-mission-pilot`) and allows read-only tools.
+ * Shared runtime-protection guard (Lead, worktree Workers, User Testing Validators):
+ * blocks mutating file/shell operations targeting Mission Pilot runtime storage
+ * (outside `allowWorktreePath` when a child owns its own worktree), installed
+ * DSH Mission Pilot bundles/plugins, or `dsh-web.service`.
  *
  * @returns {{ allowed: true } | { allowed: false, code: string, reason: string }}
  */
-export function checkMissionLeadTool(toolName, input, opts = {}) {
+export function checkRuntimeProtectedTool(toolName, input, opts = {}) {
   if (typeof toolName !== 'string' || !toolName) return { allowed: true }
-
-  if (MISSION_TEAM_TASK_TOOLS.has(toolName)) {
-    return {
-      allowed: false,
-      code: 'MISSION_TEAM_TASK_DENIED',
-      reason: `Mission Pilot tự quản lý đồng bộ Shared Tasks từ plan.tasks; Lead không được gọi "${toolName}" thủ công. Hãy dùng mission_propose_plan, mission_dispatch hoặc mission_add_fix_tasks.`,
-    }
-  }
-
   const isMutating = LEAD_FILE_MUTATING_TOOLS.has(toolName)
   const isShell = LEAD_SHELL_TOOLS.has(toolName)
   if (!isMutating && !isShell) return { allowed: true }
@@ -641,6 +1080,11 @@ export function checkMissionLeadTool(toolName, input, opts = {}) {
       ? expandPathVars(opts.storageDir.trim(), dshHome)
       : null,
   ])
+  const allowedWorktreeRoots = uniqueResolvedRoots([
+    typeof opts?.allowWorktreePath === 'string' && opts.allowWorktreePath.trim()
+      ? expandPathVars(opts.allowWorktreePath.trim(), dshHome)
+      : null,
+  ])
   const baseCwd = typeof opts?.cwd === 'string' && opts.cwd.trim()
     ? resolve(expandPathVars(opts.cwd.trim(), dshHome))
     : process.cwd()
@@ -649,7 +1093,7 @@ export function checkMissionLeadTool(toolName, input, opts = {}) {
   if (isMutating) {
     const paths = collectMutatingPaths(toolName, input)
     for (const rawPath of paths) {
-      const hit = checkProtectedCandidate(rawPath, { dshHome, dshHomes, storageDirs, baseDirs })
+      const hit = checkProtectedCandidate(rawPath, { dshHome, dshHomes, storageDirs, baseDirs, allowedWorktreeRoots })
       if (hit) {
         return {
           allowed: false,
@@ -665,12 +1109,13 @@ export function checkMissionLeadTool(toolName, input, opts = {}) {
   if (input && typeof input === 'object') {
     for (const cwdKey of ['cwd', 'workdir', 'working_directory']) {
       if (typeof input[cwdKey] === 'string' && input[cwdKey].trim()) {
-        const hit = checkProtectedCandidate(input[cwdKey], { dshHome, dshHomes, storageDirs, baseDirs })
+        const hit = checkProtectedCandidate(input[cwdKey], { dshHome, dshHomes, storageDirs, baseDirs, allowedWorktreeRoots })
         if (hit) {
           return {
             allowed: false,
             code: 'MISSION_RUNTIME_PROTECTED',
-            reason: `Mission từ chối "${toolName}": thư mục chạy lệnh trỏ vào ${hit.zone} ("${hit.target}").`,
+            reason: `Mission từ chối "${toolName}": thư mục chạy lệnh trỏ vào ${hit.zone} ("${hit.target}"). `
+              + 'Để xem worktree hoặc báo cáo Mission, hãy dùng `mission_git_inspect` hoặc `mission_inspect_artifact` / `read`.',
           }
         }
         const expandedCwd = expandPathVars(input[cwdKey], dshHome)
@@ -694,45 +1139,99 @@ export function checkMissionLeadTool(toolName, input, opts = {}) {
 
   const cdDirs = extractShellCdDirs(command, dshHome, baseDirs)
   for (const dir of cdDirs) {
-    const hit = checkProtectedCandidate(dir, { dshHome, dshHomes, storageDirs, baseDirs })
+    const hit = checkProtectedCandidate(dir, { dshHome, dshHomes, storageDirs, baseDirs, allowedWorktreeRoots })
     if (hit) {
       return {
         allowed: false,
         code: 'MISSION_RUNTIME_PROTECTED',
-        reason: `Mission từ chối "${toolName}": lệnh shell truy cập ${hit.zone} ("${hit.target}").`,
+        reason: `Mission từ chối "${toolName}": lệnh shell truy cập ${hit.zone} ("${hit.target}"). `
+          + 'Để xem worktree hoặc báo cáo Mission, hãy dùng `mission_git_inspect` hoặc `mission_inspect_artifact` / `read`.',
       }
     }
   }
   const allBaseDirs = [...new Set([...baseDirs, ...cdDirs])]
 
   const checkBareNames = allBaseDirs.some(dir =>
-    dshHomes.some(h => isPathInside(dir, h) || isPathInside(h, dir))
-    || storageDirs.some(s => isPathInside(dir, s) || isPathInside(s, dir)))
+    !allowedWorktreeRoots.some(wt => isPathInside(dir, wt))
+    && (dshHomes.some(h => isPathInside(dir, h) || isPathInside(h, dir))
+      || storageDirs.some(s => isPathInside(dir, s) || isPathInside(s, dir))))
 
   for (const token of extractShellPathTokens(command)) {
     if (!/[\\/~$]/.test(token) && !checkBareNames) {
       continue
     }
-    const hit = checkProtectedCandidate(token, { dshHome, dshHomes, storageDirs, baseDirs: allBaseDirs })
+    const hit = checkProtectedCandidate(token, { dshHome, dshHomes, storageDirs, baseDirs: allBaseDirs, allowedWorktreeRoots })
     if (hit) {
       return {
         allowed: false,
         code: 'MISSION_RUNTIME_PROTECTED',
-        reason: `Mission từ chối "${toolName}": lệnh shell tác động vào ${hit.zone} ("${hit.target}").`,
+        reason: `Mission từ chối "${toolName}": lệnh shell tác động vào ${hit.zone} ("${hit.target}"). `
+          + 'Hãy dùng `read`, `mission_inspect_artifact` hoặc `mission_git_inspect` (chỉ đọc) thay vì `bash`.',
       }
     }
   }
 
-  const programmaticHit = mentionsProgrammaticProtectedRuntime(command, dshHome)
+  // Strip exact references to this child's own allowed worktree root(s) before
+  // checking programmatic DSH_HOME runtime access so legitimate commands inside
+  // the worktree (e.g. `<wt>/test/sessions.test.js`) are never false-positived
+  // while programmatic access to other worktrees/sessions/bundles stays blocked.
+  let programmaticCommand = command
+  if (allowedWorktreeRoots.length > 0) {
+    const sortedRoots = [...allowedWorktreeRoots].sort((a, b) => b.length - a.length)
+    for (const wtRoot of sortedRoots) {
+      const escapedRoot = wtRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const rootRe = new RegExp(`${escapedRoot}(?![\\/\\\\]\\.\\.(?:$|[\\/\\\\\\s"'` + '`' + `<>|;&(),]))(?=$|[\\s"'` + '`' + `<>|;&(),\\/\\\\])`, 'g')
+      programmaticCommand = programmaticCommand.replace(rootRe, '')
+    }
+  }
+  const programmaticHit = mentionsProgrammaticProtectedRuntime(programmaticCommand, dshHome)
   if (programmaticHit) {
     return {
       allowed: false,
       code: 'MISSION_RUNTIME_PROTECTED',
-      reason: `Mission từ chối "${toolName}": lệnh shell có dấu hiệu truy cập trực tiếp ${programmaticHit} dưới DSH_HOME.`,
+      reason: `Mission từ chối "${toolName}": lệnh shell có dấu hiệu truy cập trực tiếp ${programmaticHit} dưới DSH_HOME. `
+        + 'Hãy dùng `read` hoặc `mission_inspect_artifact` / `mission_git_inspect` thay vì `bash`.',
     }
   }
 
   return { allowed: true }
+}
+
+/**
+ * Policy for the Mission Lead session (P1.6):
+ *  - Denies manual `team_task_create` / `team_task_update` so Shared Tasks
+ *    cannot drift from `plan.tasks` (`MISSION_TEAM_TASK_DENIED`).
+ *  - Denies raw `subagent` / `spawn_subagent` / `create_agent` so Lead delegates
+ *    through `mission_dispatch` / `mission_validate` (`MISSION_DELEGATION_MANAGED`).
+ *  - Denies file-mutating tools and shell commands targeting Mission Pilot's
+ *    runtime storage (`<dshHome>/storages/mission-pilot`, `opts.storageDir`),
+ *    installed DSH bundles/plugins under `dshHome`, or `dsh-web.service`
+ *    (`MISSION_RUNTIME_PROTECTED`).
+ *  - Allows normal repository edits outside `dshHome` (even when the workspace
+ *    is named `dsh-mission-pilot`) and allows read-only tools.
+ *
+ * @returns {{ allowed: true } | { allowed: false, code: string, reason: string }}
+ */
+export function checkMissionLeadTool(toolName, input, opts = {}) {
+  if (typeof toolName !== 'string' || !toolName) return { allowed: true }
+
+  if (MISSION_TEAM_TASK_TOOLS.has(toolName)) {
+    return {
+      allowed: false,
+      code: 'MISSION_TEAM_TASK_DENIED',
+      reason: `Mission Pilot tự quản lý đồng bộ Shared Tasks từ plan.tasks; Lead không được gọi "${toolName}" thủ công. Hãy dùng mission_propose_plan, mission_dispatch hoặc mission_add_fix_tasks.`,
+    }
+  }
+
+  if (MISSION_RAW_DELEGATION_TOOLS.has(toolName)) {
+    return {
+      allowed: false,
+      code: 'MISSION_DELEGATION_MANAGED',
+      reason: `Mission Pilot quản lý điều phối subagent; Lead không được gọi "${toolName}" trực tiếp. Hãy dùng \`mission_dispatch\` (cho Worker) hoặc \`mission_validate\` (cho Validator).`,
+    }
+  }
+
+  return checkRuntimeProtectedTool(toolName, input, opts)
 }
 
 // ---------------------------------------------------------------------------
@@ -761,6 +1260,7 @@ function hasSensitiveComponent(path) {
 export function assertReportPathContained(rawPath, {
   rootCwd,
   reportsDir = null,
+  reportsDirs = [],
   maxBytes = MAX_REPORT_FILE_BYTES,
 } = {}) {
   if (typeof rawPath !== 'string' || !rawPath.trim()) {
@@ -782,16 +1282,15 @@ export function assertReportPathContained(rawPath, {
   }
 
   const roots = []
-  if (typeof rootCwd === 'string' && rootCwd) {
+  const addRoot = candidate => {
+    if (typeof candidate !== 'string' || !candidate.trim()) return
     try {
-      roots.push({ declared: resolve(rootCwd), real: realpathSync(rootCwd) })
+      roots.push({ declared: resolve(candidate), real: realpathSync(candidate) })
     } catch { /* unavailable root is simply not allowed */ }
   }
-  if (typeof reportsDir === 'string' && reportsDir) {
-    try {
-      roots.push({ declared: resolve(reportsDir), real: realpathSync(reportsDir) })
-    } catch { /* reports dir may not exist yet */ }
-  }
+  addRoot(rootCwd)
+  addRoot(reportsDir)
+  for (const extra of Array.isArray(reportsDirs) ? reportsDirs : []) addRoot(extra)
   if (roots.length === 0) {
     throw new Error('Không xác định được thư mục workspace của Lead để kiểm tra report_path.')
   }

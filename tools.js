@@ -13,12 +13,14 @@ export const MISSION_INTEGRATE = 'mission_integrate'
 export const MISSION_VALIDATE = 'mission_validate'
 export const MISSION_COMPLETE = 'mission_complete'
 export const MISSION_ADD_FIX_TASKS = 'mission_add_fix_tasks'
+export const MISSION_GIT_INSPECT = 'mission_git_inspect'
+export const MISSION_INSPECT_ARTIFACT = 'mission_inspect_artifact'
 
 export const MISSION_POLICY = `Chế độ DSH Mission đang hoạt động trên phiên Lead này.
 
 Quy trình điều phối bắt buộc trên WebUI:
 1. LẬP KẾ HOẠCH (phase = planning):
-   - Khảo sát nhanh phạm vi liên quan bằng các công cụ đọc (glob, grep, read). Không tự sửa file dự án trước khi kế hoạch được duyệt — trong phase planning, mọi công cụ ghi file/chạy shell/delegation đều bị guard chặn tự động.
+   - Khảo sát nhanh phạm vi liên quan bằng các công cụ đọc: \`glob\`, \`grep\` (CHỈ nhận \`{ pattern, path?, include? }\` — \`include\` là một glob dương duy nhất như \`*.{ts,tsx}\`, KHÔNG dùng phủ định \`!\` hay danh sách phẩy; dùng cờ inline \`(?i)\` trong \`pattern\` để không phân biệt hoa/thường), \`read\`, \`mission_git_inspect\` (xem git status/log/diff/show/branch/worktree_list không cần shell), và \`mission_inspect_artifact\`. Không tự sửa file dự án trước khi kế hoạch được duyệt — trong phase planning, mọi công cụ ghi file/chạy shell/delegation đều bị guard chặn tự động (KHÔNG thử lặp lại \`bash\`).
    - Chia mục tiêu thành 1–${MAX_MISSION_TASKS} task rõ ràng, độc lập (ưu tiên 1–8 task gọn, thực chất; tối đa ${MAX_MISSION_TASKS} task):
      * Dùng mode = "readonly" cho mọi task phân tích, đánh giá, rà soát, kiểm tra mà không sửa tệp dự án (có thể bỏ qua mode nếu không có write_scopes, hệ thống sẽ tự mặc định "readonly").
      * Dùng mode = "worktree" cho các task cần tạo/sửa tệp mã nguồn trong Git repository, kèm write_scopes tách biệt và blocked_by (nếu có phụ thuộc thứ tự).
@@ -303,6 +305,10 @@ export function registerMissionTools(toolCtx, control) {
         type: 'string',
         description: 'Ghi chú bổ sung cho Worker khi chạy lại task theo yêu cầu của Validator.',
       },
+      reset_worktree: {
+        type: 'boolean',
+        description: 'Tùy chọn (mặc định false): khi chạy lại task worktree bị lỗi/out_of_scope, đặt true để reset nhánh worktree về gốc sạch trước khi Worker chạy lại.',
+      },
     },
     output: {
       schema: {
@@ -366,6 +372,7 @@ export function registerMissionTools(toolCtx, control) {
         taskIds: args.task_ids,
         limit: args.limit,
         retryNotes: args.retry_notes,
+        resetWorktree: args.reset_worktree,
       }, exec.signal)
     },
   })
@@ -577,9 +584,13 @@ export function registerMissionTools(toolCtx, control) {
             description: { type: 'string', required: true, description: 'Mô tả lỗi cần sửa và tiêu chí kiểm chứng lại.' },
             assertion_ids: {
               type: 'array',
-              required: true,
               items: { type: 'string' },
-              description: 'Các assertion bị fail/blocked mà fix task này phải khắc phục.',
+              description: 'Các assertion bị fail/blocked mà fix task này phải khắc phục (có thể bỏ trống nếu Mission không khai báo validation contract hoặc dùng supersedes_task_ids).',
+            },
+            supersedes_task_ids: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Tùy chọn: danh sách ID các task lỗi/out_of_scope/conflict cùng milestone mà fix task này thay thế hoàn toàn sau khi tích hợp.',
             },
             milestone_id: { type: 'string', description: 'Milestone chứa fix task; mặc định suy ra từ assertion.' },
             mode: { type: 'string', enum: ['readonly', 'worktree'], description: 'readonly cho điều tra; worktree khi cần sửa mã.' },
@@ -677,6 +688,138 @@ export function registerMissionTools(toolCtx, control) {
     },
   })
 
+  const gitInspectTool = defineTool({
+    name: MISSION_GIT_INSPECT,
+    description: 'Kiểm tra Git chỉ đọc (không dùng shell) trên workspace của Lead, integration worktree hoặc worktree của một task cụ thể. Hỗ trợ status, log, diff, show, branch, worktree_list, changed_files.',
+    parameters: {
+      op: {
+        type: 'string',
+        required: true,
+        enum: ['status', 'log', 'diff', 'show', 'branch', 'worktree_list', 'changed_files'],
+        description: 'Thao tác Git chỉ đọc cần thực hiện.',
+      },
+      target: {
+        type: 'string',
+        description: 'Tùy chọn: "workspace" (mặc định), "integration", hoặc mã taskId của task worktree.',
+      },
+      ref: {
+        type: 'string',
+        description: 'Tùy chọn: commit SHA hoặc tên nhánh dùng cho log, show, diff hoặc changed_files.',
+      },
+      base_ref: {
+        type: 'string',
+        description: 'Tùy chọn: gốc so sánh (base commit/nhánh) cho diff, changed_files hoặc log.',
+      },
+      path: {
+        type: 'string',
+        description: 'Tùy chọn: đường dẫn tệp/thư mục tương đối trong repository (tự tách sau `--`).',
+      },
+      limit: {
+        type: 'integer',
+        description: 'Tùy chọn: số lượng commit/dòng tối đa (1–100).',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', required: true },
+          op: { type: 'string', required: true },
+          target: { type: 'string', required: true },
+          cwd: { type: 'string', required: true },
+          output: { type: 'string', required: true },
+          truncated: { type: 'boolean', required: true },
+        },
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: value.output || '(không có dữ liệu)',
+      }],
+    },
+    presentCall: args => ({
+      card: 'generic',
+      title: `Git inspect: ${args?.op ?? 'status'}${args?.target ? ` (${args.target})` : ''}`,
+      kind: 'read',
+    }),
+    presentResult: (_args, result) => ({
+      card: 'generic',
+      title: result?.isError ? 'Lỗi kiểm tra Git' : 'Kết quả kiểm tra Git',
+      content: Array.isArray(result?.content) ? result.content : [],
+    }),
+    async execute(args, exec) {
+      if (!exec.agent) throw new Error('mission_git_inspect yêu cầu phiên Agent hợp lệ.')
+      if (typeof control.gitInspect !== 'function') {
+        throw new Error('Controller chưa hỗ trợ mission_git_inspect.')
+      }
+      return control.gitInspect(exec.agent, args)
+    },
+  })
+
+  const inspectArtifactTool = defineTool({
+    name: MISSION_INSPECT_ARTIFACT,
+    description: 'Đọc chỉ đọc các tệp artifact và báo cáo của Mission (plan, plan_version, contract, tasks, knowledge, worker_report, validator_report) theo tên logic mà không cần dùng bash trên $DSH_HOME.',
+    parameters: {
+      kind: {
+        type: 'string',
+        required: true,
+        enum: ['plan', 'plan_version', 'contract', 'tasks', 'knowledge', 'worker_report', 'validator_report'],
+        description: 'Loại artifact cần đọc.',
+      },
+      name: {
+        type: 'string',
+        description: 'Tên tệp (bắt buộc cho plan_version/worker_report/validator_report, ví dụ "plan-v1.md", "worker-t1-a1.md", "validator-r1-a1.md").',
+      },
+      offset: {
+        type: 'integer',
+        description: 'Tùy chọn: dòng bắt đầu (1-indexed).',
+      },
+      limit: {
+        type: 'integer',
+        description: 'Tùy chọn: số dòng tối đa muốn đọc (mặc định 200, tối đa 1000).',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', required: true },
+          kind: { type: 'string', required: true },
+          name: { type: 'string', required: true },
+          text: { type: 'string', required: true },
+          total_lines: { type: 'integer', required: true },
+          truncated: { type: 'boolean', required: true },
+          updated_at: { type: 'number' },
+        },
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: value.text || '(trống)',
+      }],
+    },
+    presentCall: args => ({
+      card: 'generic',
+      title: `Đọc artifact Mission: ${args?.kind ?? 'plan'}${args?.name ? ` (${args.name})` : ''}`,
+      kind: 'read',
+    }),
+    presentResult: (_args, result) => ({
+      card: 'generic',
+      title: result?.isError ? 'Lỗi đọc artifact Mission' : 'Artifact Mission',
+      content: Array.isArray(result?.content) ? result.content : [],
+    }),
+    async execute(args, exec) {
+      if (!exec.agent) throw new Error('mission_inspect_artifact yêu cầu phiên Agent hợp lệ.')
+      if (typeof control.inspectArtifact !== 'function') {
+        throw new Error('Controller chưa hỗ trợ mission_inspect_artifact.')
+      }
+      return control.inspectArtifact(exec.agent, args)
+    },
+  })
+
+  const whenLeadOrReadonlyChild = ({ agent }) =>
+    control.isMissionLead(agent) || Boolean(control.isMissionReadonlyChild?.(agent))
+
   const disposers = [
     disposePolicy,
     disposeContext,
@@ -686,11 +829,20 @@ export function registerMissionTools(toolCtx, control) {
     toolCtx.tools.register(validateTool, { when: whenLead }),
     toolCtx.tools.register(fixTasksTool, { when: whenLead }),
     toolCtx.tools.register(completeTool, { when: whenLead }),
+    toolCtx.tools.register(gitInspectTool, { when: whenLeadOrReadonlyChild }),
+    toolCtx.tools.register(inspectArtifactTool, { when: whenLead }),
   ]
 
   if (typeof toolCtx.tools?.guard === 'function' && typeof control.checkToolGuard === 'function') {
     disposers.push(toolCtx.tools.guard(exec => control.checkToolGuard(exec)))
     control.markGuardInstalled?.()
+  }
+
+  if (typeof toolCtx.on === 'function' && typeof control.onToolResult === 'function') {
+    const disposeResult = toolCtx.on('tools/result', (exec, result) => {
+      control.onToolResult(exec, result)
+    })
+    if (typeof disposeResult === 'function') disposers.push(disposeResult)
   }
 
   return () => {

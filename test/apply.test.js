@@ -10,6 +10,8 @@ const {
   MISSION_VALIDATE,
   MISSION_ADD_FIX_TASKS,
   MISSION_COMPLETE,
+  MISSION_GIT_INSPECT,
+  MISSION_INSPECT_ARTIFACT,
   MAX_MISSION_TASKS,
 } = await import('../tools.js')
 
@@ -161,6 +163,8 @@ test('apply registers /mission, orchestration tools, guard, projection, policy o
     MISSION_VALIDATE,
     MISSION_ADD_FIX_TASKS,
     MISSION_COMPLETE,
+    MISSION_GIT_INSPECT,
+    MISSION_INSPECT_ARTIFACT,
   ])
   assert.equal(h.guards.length, 1)
 
@@ -200,7 +204,7 @@ test('Cordis ctx.inject defers optional settings and sessionProjections without 
   apply(h.ctx, config)
 
   assert.equal(h.commands.length, 1)
-  assert.equal(h.tools.length, 6)
+  assert.equal(h.tools.length, 8)
   assert.equal(h.configured.length, 0)
   assert.equal(h.projections.length, 0)
 
@@ -284,4 +288,16 @@ test('T-03: tools.js presentCall and presentResult render safely for all 6 Missi
   assert.match(comp.presentCall({ summary: 'done' }).title, /Seal/)
   assert.equal(comp.presentResult({ summary: 'done' }, { isError: false, content: [] }).card, 'generic')
   assert.match(comp.presentResult({ summary: 'done' }, { isError: true, content: [] }).title, /Lỗi/)
+
+  // mission_git_inspect
+  const gitInspect = byName.get(MISSION_GIT_INSPECT)
+  assert.match(gitInspect.presentCall({ op: 'status', target: 'integration' }).title, /status/)
+  assert.equal(gitInspect.presentResult({ op: 'status' }, { isError: false, content: [] }).card, 'generic')
+  assert.match(gitInspect.presentResult({ op: 'status' }, { isError: true, content: [] }).title, /Lỗi/)
+
+  // mission_inspect_artifact
+  const inspectArtifact = byName.get(MISSION_INSPECT_ARTIFACT)
+  assert.match(inspectArtifact.presentCall({ kind: 'plan_version', name: 'plan-v1.md' }).title, /plan_version/)
+  assert.equal(inspectArtifact.presentResult({ kind: 'plan' }, { isError: false, content: [] }).card, 'generic')
+  assert.match(inspectArtifact.presentResult({ kind: 'plan' }, { isError: true, content: [] }).title, /Lỗi/)
 })

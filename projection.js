@@ -5,7 +5,7 @@ import {
   milestoneProgress,
   syncMilestoneStatuses,
 } from './contract.js'
-import { MAX_VALIDATION_HISTORY } from './state.js'
+import { MAX_RECENT_JOBS, MAX_TASK_RUN_HISTORY, MAX_VALIDATION_HISTORY } from './state.js'
 import { currentValidationBudgetTarget, validationBudgetState } from './contract.js'
 import { clipText, createMissionMessage, isPlainObject } from './util.js'
 
@@ -76,36 +76,64 @@ function taskDurationMs(task, fallbackNow) {
   return Math.max(0, (Number.isFinite(finished) ? finished : fallbackNow) - started)
 }
 
+function projectRoute(route) {
+  if (!isPlainObject(route) || !route.provider || !route.model) return null
+  return {
+    provider: route.provider,
+    model: route.model,
+    ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }),
+    ...(route.priority === undefined ? {} : { priority: route.priority }),
+    ...(route.weight === undefined ? {} : { weight: route.weight }),
+  }
+}
+
 function projectTask(task, nowMs) {
   return {
     id: task.id,
     subject: task.subject,
-    description: task.status === 'completed' ? clipText(task.description ?? '', 240) : (task.description ?? ''),
+    description: clipText(task.description ?? '', 4_000),
     status: task.status,
     mode: task.mode,
     milestoneId: task.milestoneId ?? DEFAULT_MILESTONE_ID,
     blockedBy: Array.isArray(task.blockedBy) ? [...task.blockedBy] : [],
+    writeScopes: Array.isArray(task.writeScopes) ? [...task.writeScopes] : [],
     assertionIds: Array.isArray(task.assertionIds) ? [...task.assertionIds] : [],
     origin: task.origin ?? 'plan',
     fixForAssertions: Array.isArray(task.fixForAssertions) ? [...task.fixForAssertions] : [],
+    supersedesTaskIds: Array.isArray(task.supersedesTaskIds) ? [...task.supersedesTaskIds] : [],
+    supersededBy: task.supersededBy ?? null,
+    attempts: Number.isInteger(task.attempts) ? task.attempts : 0,
     workerName: task.workerName ?? null,
+    childId: task.childId ?? null,
+    teamTaskId: task.teamTaskId ?? null,
     branch: task.branch ?? null,
     // Report basename only: the WebUI resolves it through the read-only artifact
     // route, so no absolute host path is ever projected.
     reportName: reportBaseName(task.lastReportPath),
+    lastSummary: typeof task.lastSummary === 'string' && task.lastSummary.trim()
+      ? clipText(task.lastSummary, 600)
+      : null,
+    lastError: typeof task.lastError === 'string' && task.lastError.trim()
+      ? clipText(task.lastError, 400)
+      : null,
+    runHistory: Array.isArray(task.runHistory)
+      ? task.runHistory.slice(-MAX_TASK_RUN_HISTORY).map(entry => ({
+        attempt: Number.isInteger(entry?.attempt) ? entry.attempt : 1,
+        workerName: entry?.workerName ?? null,
+        childId: entry?.childId ?? null,
+        route: projectRoute(entry?.route),
+        status: entry?.status ?? 'failed',
+        startedAt: typeof entry?.startedAt === 'number' && Number.isFinite(entry.startedAt) ? entry.startedAt : null,
+        finishedAt: typeof entry?.finishedAt === 'number' && Number.isFinite(entry.finishedAt) ? entry.finishedAt : null,
+        reportName: reportBaseName(entry?.reportName),
+      }))
+      : [],
     integrationStatus: task.integrationStatus ?? null,
     integratedHead: task.integratedHead ?? null,
     conflictFiles: Array.isArray(task.conflictFiles) ? [...task.conflictFiles] : [],
     scopeViolation: task.scopeViolation ?? null,
     changedFiles: Array.isArray(task.changedFiles) ? [...task.changedFiles] : [],
-    route: task.route
-      ? {
-        provider: task.route.provider,
-        model: task.route.model,
-        ...(task.route.reasoningEffort === undefined ? {} : { reasoningEffort: task.route.reasoningEffort }),
-        ...(task.route.priority === undefined ? {} : { priority: task.route.priority }),
-      }
-      : null,
+    route: projectRoute(task.route),
     startedAt: Number.isFinite(Number(task.startedAt)) ? Number(task.startedAt) : null,
     // `Number(null) === 0`: never project a running task as "finished at epoch 0".
     finishedAt: typeof task.finishedAt === 'number' && Number.isFinite(task.finishedAt)
@@ -126,6 +154,49 @@ function projectTask(task, nowMs) {
   }
 }
 
+function projectActiveJobs(plan) {
+  const source = plan?.jobs instanceof Set && plan.jobs.size > 0
+    ? [...plan.jobs]
+    : (Array.isArray(plan?.activeJobs) ? plan.activeJobs : [])
+  return source.map(job => ({
+    runId: job?.runId ?? null,
+    childId: job?.childId ?? job?.activation?.childId ?? null,
+    name: job?.name ?? null,
+    role: job?.role ?? 'worker',
+    mode: job?.mode ?? null,
+    validatorKind: job?.validatorKind ?? null,
+    taskId: job?.taskId ?? null,
+    milestoneId: job?.milestoneId ?? null,
+    state: job?.state ?? 'running',
+    route: projectRoute(job?.route),
+    branch: job?.branch ?? null,
+    startedAt: typeof job?.startedAt === 'number' && Number.isFinite(job.startedAt) ? job.startedAt : null,
+    deadlineMs: Number.isFinite(job?.deadlineMs) && job.deadlineMs >= 0 ? job.deadlineMs : 0,
+    survivedHmr: Boolean(job?.survivedHmr),
+  }))
+}
+
+function projectRecentJobs(plan) {
+  return (Array.isArray(plan?.recentJobs) ? plan.recentJobs : [])
+    .slice(-MAX_RECENT_JOBS)
+    .map(job => ({
+      runId: job?.runId ?? null,
+      childId: job?.childId ?? null,
+      name: job?.name ?? null,
+      role: job?.role ?? 'worker',
+      mode: job?.mode ?? null,
+      validatorKind: job?.validatorKind ?? null,
+      taskId: job?.taskId ?? null,
+      milestoneId: job?.milestoneId ?? null,
+      state: job?.state ?? 'settled',
+      route: projectRoute(job?.route),
+      startedAt: typeof job?.startedAt === 'number' && Number.isFinite(job.startedAt) ? job.startedAt : null,
+      finishedAt: typeof job?.finishedAt === 'number' && Number.isFinite(job.finishedAt) ? job.finishedAt : null,
+      reportName: reportBaseName(job?.reportName),
+      error: typeof job?.error === 'string' && job.error ? clipText(job.error, 400) : null,
+    }))
+}
+
 export function buildMissionWireView(plan, {
   maxWorkers = 2,
   maxValidationRounds = 3,
@@ -139,13 +210,42 @@ export function buildMissionWireView(plan, {
     id: plan.id,
     title: plan.title ?? null,
     objective: plan.objective,
+    summary: typeof plan.summary === 'string' && plan.summary ? clipText(plan.summary, 8_000) : null,
     phase: plan.phase,
     paused: Boolean(plan.paused),
+    blockedReason: isPlainObject(plan.blockedReason)
+      ? { code: String(plan.blockedReason.code ?? 'blocked'), message: clipText(String(plan.blockedReason.message ?? ''), 400) }
+      : null,
     approved: Boolean(plan.approved),
+    planVersion: Number.isInteger(plan.planVersion) ? plan.planVersion : 0,
+    planHash: plan.planHash ?? null,
+    approvedAt: plan.approvedAt ?? null,
+    pendingReapproval: Boolean(plan.pendingReapproval),
+    validationMode: plan.validationMode === 'single' ? 'single' : 'dual',
+    planVersions: (Array.isArray(plan.planVersions) ? plan.planVersions : []).map(v => ({
+      version: v.version,
+      planHash: v.planHash ?? null,
+      approvedAt: v.approvedAt ?? null,
+      artifactName: v.artifactName ?? `plan-v${v.version}.md`,
+    })),
+    approvedRoutingSnapshot: isPlainObject(plan.approvedRoutingSnapshot)
+      ? {
+        lead: projectRoute(plan.approvedRoutingSnapshot.lead),
+        workerPool: Array.isArray(plan.approvedRoutingSnapshot.workerPool)
+          ? plan.approvedRoutingSnapshot.workerPool.map(projectRoute).filter(Boolean)
+          : [],
+        validator: projectRoute(plan.approvedRoutingSnapshot.validator),
+        maxValidationRounds: Number.isInteger(plan.approvedRoutingSnapshot.maxValidationRounds)
+          ? plan.approvedRoutingSnapshot.maxValidationRounds
+          : (plan.maxValidationRounds ?? maxValidationRounds),
+      }
+      : null,
     maxWorkers,
     runningWorkers,
     runningValidators,
     stoppingUnconfirmed,
+    activeJobs: projectActiveJobs(plan),
+    recentJobs: projectRecentJobs(plan),
     roundsUsed: plan.roundsUsed ?? 0,
     attemptsRun: plan.attemptsRun ?? 0,
     maxValidationRounds: plan.maxValidationRounds ?? maxValidationRounds,
@@ -153,6 +253,13 @@ export function buildMissionWireView(plan, {
       ? {
         validatorName: plan.lastValidation.validatorName ?? null,
         validatorKind: plan.lastValidation.validatorKind ?? null,
+        childId: plan.lastValidation.childId ?? null,
+        childIds: isPlainObject(plan.lastValidation.childIds)
+          ? {
+            scrutiny: plan.lastValidation.childIds.scrutiny ?? null,
+            userTesting: plan.lastValidation.childIds.userTesting ?? null,
+          }
+          : null,
         milestoneId: plan.lastValidation.milestoneId ?? null,
         verdict: plan.lastValidation.verdict ?? null,
         stopReason: plan.lastValidation.stopReason ?? null,
@@ -207,6 +314,15 @@ export function buildMissionWireView(plan, {
     })(),
     validationHistory: (plan.validationHistory ?? []).slice(-MAX_VALIDATION_HISTORY).map(entry => ({
       kind: entry?.kind ?? null,
+      validatorKind: entry?.validatorKind ?? entry?.kind ?? null,
+      validatorName: entry?.validatorName ?? null,
+      childId: entry?.childId ?? null,
+      childIds: isPlainObject(entry?.childIds)
+        ? {
+          scrutiny: entry.childIds.scrutiny ?? null,
+          userTesting: entry.childIds.userTesting ?? null,
+        }
+        : null,
       verdict: entry?.verdict ?? null,
       milestoneId: entry?.milestoneId ?? null,
       round: entry?.round ?? null,

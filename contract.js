@@ -49,6 +49,38 @@ function exactId(value, label, regex, max) {
 }
 
 /**
+ * Validate raw write_scopes at plan/fix-task time: reject absolute paths,
+ * path traversal (`..`), and glob patterns (`src/*.ts`, `src/**`, `?`, `[...]`)
+ * because post-task scope enforcement is prefix-based (standalone `*` / `.`
+ * remains allowed as repo-wide marker).
+ */
+export function validateRawWriteScopes(scopes, taskId) {
+  if (!Array.isArray(scopes)) return
+  for (const raw of scopes) {
+    if (typeof raw !== 'string') continue
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    if (trimmed === '*' || trimmed === '.' || trimmed === './') continue
+    if (trimmed.startsWith('/') || trimmed.startsWith('\\') || /^[a-zA-Z]:/u.test(trimmed)) {
+      throw new Error(
+        `Task "${taskId}" khai báo write_scopes "${trimmed}" là đường dẫn tuyệt đối; `
+        + 'chỉ chấp nhận đường dẫn tương đối tính từ gốc workspace (ví dụ "src/auth" hoặc "src/app.ts").',
+      )
+    }
+    if (/[*?[\]{}]/.test(trimmed)) {
+      throw new Error(
+        `Task "${taskId}" khai báo write_scopes "${trimmed}" chứa ký tự glob (*, ?, [, ]). `
+        + 'Hệ thống kiểm tra write_scopes theo tiền tố thư mục/tệp; hãy khai báo thư mục hoặc tệp cụ thể (ví dụ "src" hoặc "src/app.ts", hoặc "*" cho toàn repo).',
+      )
+    }
+    const normalized = trimmed.replaceAll('\\', '/').replace(/^(?:\.\/)+/u, '').replace(/\/+$/u, '')
+    if (!normalized || normalized.split('/').some(seg => !seg || seg === '.' || seg === '..')) {
+      throw new Error(`Task "${taskId}" khai báo write_scopes "${trimmed}" chứa đoạn đường dẫn không hợp lệ ("." hoặc "..").`)
+    }
+  }
+}
+
+/**
  * Normalize repo-relative write scopes. Repo-wide markers (`*`, `.`) are kept so
  * scope enforcement can treat them as whole-repository declarations.
  */
@@ -68,6 +100,7 @@ export function sanitizeWriteScopes(scopes) {
       continue
     }
     if (trimmed.startsWith('/') || trimmed.startsWith('\\') || /^[a-zA-Z]:/u.test(trimmed)) continue
+    if (/[*?[\]{}]/.test(trimmed)) continue
     const normalized = trimmed
       .replaceAll('\\', '/')
       .replace(/^(?:\.\/)+/u, '')
@@ -164,6 +197,7 @@ function normalizePlanTask(item, milestones, assertions) {
   }
   const subject = text(item?.subject, `Tiêu đề task "${id}"`, { max: 180, required: true })
   const description = text(item?.description, `Mô tả task "${id}"`, { max: 12_000, required: true })
+  validateRawWriteScopes(item?.write_scopes, id)
   const rawScopes = sanitizeWriteScopes(item?.write_scopes)
   const rawMode = item?.mode === undefined || item?.mode === null || item?.mode === ''
     ? (rawScopes.length > 0 ? 'worktree' : 'readonly')
@@ -671,6 +705,7 @@ export function milestoneProgress(plan) {
     return {
       id: milestone.id,
       title: milestone.title,
+      description: milestone.description ?? '',
       order: milestone.order,
       status: record?.status === 'validated'
         ? 'validated'
@@ -1063,37 +1098,65 @@ export function appendFixTasks(plan, rawTasks, { at = Date.now() } = {}) {
     if (result.status === 'fail' || result.status === 'blocked') failedAssertions.add(result.id)
   }
   const byId = new Map(existing.map(task => [task.id, task]))
+  const defaultMilestone = defaultValidationMilestoneId(plan)
+    ?? sortedMilestones(plan).find(m => m.status === 'active' || m.status === 'failed')?.id
+    ?? sortedMilestones(plan)[0]?.id
+    ?? DEFAULT_MILESTONE_ID
   const added = []
+  const supersededLinks = []
   for (const item of list) {
     const id = exactId(item?.id, 'Fix task ID', TASK_ID_RE, 48)
     if (byId.has(id)) throw new Error(`Fix task ID "${id}" đã tồn tại trong Mission.`)
     const assertionIds = Array.isArray(item?.assertion_ids)
       ? [...new Set(item.assertion_ids.map(value => String(value ?? '').trim()).filter(Boolean))]
       : []
-    if (assertionIds.length === 0) throw new Error(`Fix task "${id}" phải liên kết ít nhất một assertion_ids bị fail.`)
-    const resolvedAssertions = assertionIds.map(assertionId => {
-      const assertion = assertions.find(entry => entry.id === assertionId)
-      if (!assertion) throw new Error(`Fix task "${id}" tham chiếu assertion "${assertionId}" không tồn tại.`)
-      if (failedAssertions.size > 0 && !failedAssertions.has(assertionId)) {
-        throw new Error(`Fix task "${id}" chỉ được liên kết assertion đang fail/blocked; "${assertionId}" không nằm trong danh sách lỗi.`)
+    const supersedesTaskIds = Array.isArray(item?.supersedes_task_ids)
+      ? [...new Set(item.supersedes_task_ids.map(value => String(value ?? '').trim()).filter(Boolean))]
+      : []
+    let milestoneId
+    if (assertions.length > 0 && assertionIds.length === 0 && supersedesTaskIds.length === 0) {
+      throw new Error(`Fix task "${id}" phải liên kết ít nhất một assertion_ids bị fail (hoặc supersedes_task_ids).`)
+    }
+    if (assertionIds.length > 0) {
+      const resolvedAssertions = assertionIds.map(assertionId => {
+        const assertion = assertions.find(entry => entry.id === assertionId)
+        if (!assertion) throw new Error(`Fix task "${id}" tham chiếu assertion "${assertionId}" không tồn tại.`)
+        if (failedAssertions.size > 0 && !failedAssertions.has(assertionId)) {
+          throw new Error(`Fix task "${id}" chỉ được liên kết assertion đang fail/blocked; "${assertionId}" không nằm trong danh sách lỗi.`)
+        }
+        return assertion
+      })
+      const assertionMilestones = new Set(resolvedAssertions.map(assertion => assertion.milestoneId))
+      if (assertionMilestones.size > 1) {
+        throw new Error(`Fix task "${id}" gắn assertion thuộc nhiều milestone; hãy tách thành nhiều fix task.`)
       }
-      return assertion
-    })
-    const assertionMilestones = new Set(resolvedAssertions.map(assertion => assertion.milestoneId))
-    if (assertionMilestones.size > 1) {
-      throw new Error(`Fix task "${id}" gắn assertion thuộc nhiều milestone; hãy tách thành nhiều fix task.`)
+      milestoneId = item?.milestone_id === undefined || item?.milestone_id === null || item?.milestone_id === ''
+        ? [...assertionMilestones][0]
+        : String(item.milestone_id).trim()
+      if (!milestoneIds.has(milestoneId)) throw new Error(`Fix task "${id}" tham chiếu milestone "${milestoneId}" không tồn tại.`)
+      if ([...assertionMilestones][0] !== milestoneId) {
+        throw new Error(`Fix task "${id}" phải nằm trong milestone ${[...assertionMilestones][0]} của assertion bị lỗi.`)
+      }
+    } else {
+      const firstSuperseded = supersedesTaskIds.length > 0 ? byId.get(supersedesTaskIds[0]) : null
+      milestoneId = item?.milestone_id === undefined || item?.milestone_id === null || item?.milestone_id === ''
+        ? (firstSuperseded?.milestoneId ?? defaultMilestone)
+        : String(item.milestone_id).trim()
+      if (!milestoneIds.has(milestoneId)) throw new Error(`Fix task "${id}" tham chiếu milestone "${milestoneId}" không tồn tại.`)
     }
-    const milestoneId = item?.milestone_id === undefined || item?.milestone_id === null || item?.milestone_id === ''
-      ? [...assertionMilestones][0]
-      : String(item.milestone_id).trim()
-    if (!milestoneIds.has(milestoneId)) throw new Error(`Fix task "${id}" tham chiếu milestone "${milestoneId}" không tồn tại.`)
-    if ([...assertionMilestones][0] !== milestoneId) {
-      throw new Error(`Fix task "${id}" phải nằm trong milestone ${[...assertionMilestones][0]} của assertion bị lỗi.`)
+    for (const targetId of supersedesTaskIds) {
+      const target = byId.get(targetId)
+      if (!target) throw new Error(`Fix task "${id}" khai báo supersedes_task_ids "${targetId}" không tồn tại trong Mission.`)
+      if ((target.milestoneId ?? DEFAULT_MILESTONE_ID) !== milestoneId) {
+        throw new Error(`Fix task "${id}" (milestone ${milestoneId}) không thể supersede task "${targetId}" thuộc milestone ${target.milestoneId ?? DEFAULT_MILESTONE_ID}.`)
+      }
+      supersededLinks.push({ target, fixTaskId: id })
     }
-    const task = normalizePlanTask({ ...item, milestone_id: milestoneId }, milestones, assertions)
+    const task = normalizePlanTask({ ...item, milestone_id: milestoneId, assertion_ids: assertionIds }, milestones, assertions)
     task.assertionIds = assertionIds
     task.origin = 'fix'
     task.fixForAssertions = assertionIds
+    task.supersedesTaskIds = supersedesTaskIds
     added.push(task)
     byId.set(id, task)
   }
@@ -1107,6 +1170,9 @@ export function appendFixTasks(plan, rawTasks, { at = Date.now() } = {}) {
   for (const group of milestoneGroups.values()) {
     const conflicts = findOverlaps(group)
     if (conflicts.length > 0) throw new Error(describeOverlaps(conflicts))
+  }
+  for (const { target, fixTaskId } of supersededLinks) {
+    target.supersededBy = fixTaskId
   }
   plan.tasks = [...existing, ...added]
   for (const milestoneId of new Set(added.map(task => task.milestoneId))) {
@@ -1123,13 +1189,18 @@ export function appendFixTasks(plan, rawTasks, { at = Date.now() } = {}) {
   plan.planVersion = (Number.isInteger(plan.planVersion) ? plan.planVersion : 0) + 1
   plan.updatedAt = at
   if (!Array.isArray(plan.history)) plan.history = []
+  const fixSummary = `Thêm ${added.length} fix task (${added.map(task => task.id).join(', ')})`
+    + (added.some(task => task.fixForAssertions.length > 0) ? ' cho assertion bị lỗi.' : '.')
   plan.history.push({
+    name: 'lead',
     role: 'lead',
     kind: 'fix_tasks_added',
+    reason: 'fix_tasks_added',
     taskIds: added.map(task => task.id),
     assertionIds: [...new Set(added.flatMap(task => task.fixForAssertions))],
     at,
-    summary: `Thêm ${added.length} fix task cho assertion bị lỗi.`,
+    summary: fixSummary,
+    text: fixSummary,
   })
   return added
 }

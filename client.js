@@ -3,6 +3,12 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
+    let uiPrimitives = null
+    try {
+      uiPrimitives = require('@deepseek-ai/dsh-client-ui-primitives')
+    } catch {
+      uiPrimitives = null
+    }
 
     const ENTRY = 'local-dsh-mission-pilot'
     const ROW_KEY = '@local/dsh-mission-pilot#local-dsh-mission-pilot'
@@ -13,7 +19,11 @@ window.__ModuleLoader__.load({
     const ARTIFACT_TAB_KIND = 'missionArtifact'
     const ARTIFACT_PROTOCOL = 'mission-pilot'
     const ARTIFACT_ROUTE = '/api/mission-pilot/artifact'
-    const ARTIFACT_KINDS = ['plan', 'contract', 'tasks', 'knowledge', 'report']
+    const LIVE_ACTIVITY_ROUTE = '/api/mission-pilot/live-activity'
+    const ARTIFACT_KINDS = ['plan', 'plan_version', 'contract', 'tasks', 'knowledge', 'report']
+    const PLAN_VERSION_NAME_RE = /^plan-v\d{1,4}\.md$/
+    const SUBAGENT_CHAT_PREFIX = 'dsh-resource://subagentchat/session/'
+    const SUBAGENT_CHAT_MODES = Object.freeze(['one-shot', 'continuable', 'unknown'])
     const STYLE_ATTR = 'data-mission-pilot-styles'
 
     const ROLES = ['lead', 'worker', 'validator']
@@ -209,6 +219,9 @@ window.__ModuleLoader__.load({
       'dock.rescue': 'Rescue',
       'dock.rescueConfirm': 'Confirm rescue',
       'dock.board': 'Board',
+      'dock.plan': 'Plan',
+      'dock.blocked': 'Blocked: {reason}',
+      'dock.pendingReapproval': 'Plan re-approval required',
       'dock.dismiss': 'Dismiss completed Mission summary',
       'dock.expand': 'Show mission details',
       'dock.collapse': 'Hide mission details',
@@ -224,12 +237,27 @@ window.__ModuleLoader__.load({
       'board.quickWorktrees': 'Worktrees',
       'board.quickHistory': 'History',
       'board.objective': 'Objective',
-      'board.metrics': 'Progress',
+      'board.viewBoard': 'Board',
+      'board.viewPlan': 'Plan',
+      'board.viewPlanVersion': 'Plan v{version}',
+      'board.openPlanSplit': 'Open plan in split pane',
+      'board.finalSummaryHeading': 'Final summary',
+      'board.blockedBanner': 'Mission blocked: {reason}',
+      'board.pendingReapprovalBanner': 'Mission objective changed — plan re-approval is required before continuing.',
+      'board.artifactOpenFailed': 'Unable to open artifact pane in this session.',
+      'board.subagentOpenFailed': 'Unable to open subagent chat in this session.',
       'board.tasksHeading': 'Tasks ({count})',
       'board.noTasks': 'Plan not yet approved — no tasks created.',
       'board.filterAll': 'All',
       'board.filterRunning': 'Running',
+      'board.filterPending': 'Pending',
+      'board.filterDone': 'Done',
       'board.filterProblems': 'Problems',
+      'board.filterMilestoneAll': 'All milestones',
+      'board.groupByMilestone': 'Group by milestone',
+      'board.searchPlaceholder': 'Search tasks, workers, models…',
+      'board.clearFilters': 'Clear filters',
+      'board.milestoneFiltered': 'Filtered by {id}',
       'board.noFilteredTasks': 'No tasks match this filter.',
       'board.taskWaiting': 'waiting: {ids}',
       'board.taskOriginFix': 'origin: fix',
@@ -239,6 +267,7 @@ window.__ModuleLoader__.load({
       'board.noValidation': 'No validation run yet.',
       'board.validationBlockers': 'Blockers',
       'board.validationNotes': 'Notes',
+      'board.validationAssertionResults': 'Assertion results',
       'board.openVerdictReport': 'Open verdict report',
       'board.milestonesHeading': 'Milestones ({count})',
       'board.noMilestones': 'No milestones recorded yet.',
@@ -262,25 +291,132 @@ window.__ModuleLoader__.load({
       'artifact.tabTitle': 'Mission artifact',
       'artifact.tabTitleKind': 'Mission artifact · {kind}',
       'artifact.tabTitleReport': 'Mission artifact · {kind} · {name}',
+      'artifact.tabTitlePlanVersion': 'Mission plan · {name}',
       'artifact.refresh': 'Refresh',
+      'artifact.refreshing': 'Refreshing…',
       'artifact.refreshUnavailable': 'Live reload is unavailable in this pane; reopen the artifact to refresh.',
+      'artifact.viewRendered': 'Rendered',
+      'artifact.viewRaw': 'Raw',
+      'artifact.copy': 'Copy',
+      'artifact.copied': 'Copied',
+      'artifact.copyFailed': 'Copy failed',
       'artifact.updatedAt': 'Updated {time}',
       'artifact.loading': 'Loading artifact…',
       'artifact.failed': 'Unable to load artifact: {message}',
       'artifact.unavailable': 'Artifact is unavailable for this session.',
       'artifact.empty': 'Artifact is empty.',
       'artifact.errorInvalid': 'Invalid mission artifact address',
+      'markdown.copy': 'Copy',
+      'markdown.copied': 'Copied',
+      'markdown.codeTitle': 'Code',
+      'markdown.wrap': 'Wrap lines',
+      'markdown.unwrap': 'Unwrap lines',
+      'markdown.footnotes': 'Footnotes',
+      'planView.locked': 'Approved · Locked',
+      'planView.reapprovalRequired': 'Re-approval required',
+      'planView.draft': 'Unapproved',
+      'planView.version': 'Version',
+      'planView.versionOption': 'v{version}',
+      'planView.versionLatest': 'v{version} (current)',
+      'planView.planHash': 'Hash {hash}',
+      'planView.approvedAt': 'Approved {time}',
+      'planView.validationMode': 'Validation: {mode}',
+      'planView.viewStructured': 'Structured',
+      'planView.viewMarkdown': 'Markdown',
+      'planView.copyMarkdown': 'Copy Markdown',
+      'planView.copyHash': 'Copy plan hash',
+      'planView.copied': 'Copied',
+      'planView.objectiveHeading': 'Objective',
+      'planView.strategyHeading': 'Survey & strategy',
+      'planView.noStrategy': 'No survey summary recorded.',
+      'planView.routingHeading': 'Approved routing snapshot',
+      'planView.routingLead': 'Lead',
+      'planView.routingWorker': 'Worker',
+      'planView.routingWorkerPool': 'Worker Pool',
+      'planView.routingValidator': 'Validator',
+      'planView.routingBudget': 'Validation budget: {max} rounds',
+      'planView.milestonesHeading': 'Milestones ({count})',
+      'planView.tasksHeading': 'Tasks & acceptance criteria ({count})',
+      'planView.assertionsHeading': 'Validation contract ({count})',
+      'planView.noPlanYet': 'No approved plan is available for this Mission yet.',
+      'planView.loadingVersion': 'Loading plan snapshot…',
+      'planView.versionLoadError': 'Unable to load plan snapshot: {message}',
+      'planView.inspectOnBoard': 'Inspect on Board',
+      'planView.writeScopes': 'Write scopes',
+      'planView.dependsOn': 'Depends on',
+      'planView.assertions': 'Assertions',
+      'planView.verifyHint': 'Verify hint',
+      'agents.heading': 'Active agents ({count})',
+      'agents.headingIdle': 'Agents ({count} recent)',
+      'agents.runningCount': '{count} running',
+      'agents.showRecent': 'Show recent ({count})',
+      'agents.hideRecent': 'Hide recent',
+      'agents.recentHeading': 'Recent agents',
+      'agents.empty': 'No Workers or Validators are currently running.',
+      'agents.role.worker': 'Worker',
+      'agents.role.validator': 'Validator',
+      'agents.role.scrutiny': 'Scrutiny',
+      'agents.role.userTesting': 'User Testing',
+      'agents.state.running': 'running',
+      'agents.state.stopping': 'stopping',
+      'agents.state.completed': 'completed',
+      'agents.state.failed': 'failed',
+      'agents.state.timeout': 'timeout',
+      'agents.state.stopped': 'stopped',
+      'agents.inspectChat': 'Inspect Live Chat',
+      'agents.openReport': 'Report',
+      'agents.currentTool': 'Tool: {name}',
+      'agents.idle': 'Waiting / thinking…',
+      'agents.toolStats': '{calls} calls · {errors} err',
+      'agents.guardDenials': '{count} guard denied',
+      'agents.recentTools': 'Recent tools',
+      'agents.recentGuardDenials': 'Recent guard denials ({count})',
+      'agents.survivedHmr': 'resumed',
+      'agents.rescueStuck': 'Rescue',
+      'agents.targetTask': 'Task {id}',
+      'agents.targetMilestone': 'Milestone {id}',
+      'drawer.back': 'Back',
+      'drawer.close': 'Close task details',
+      'drawer.aria': 'Task details: {id}',
+      'drawer.assignedWorker': 'Assigned Worker',
+      'drawer.unassigned': 'Unassigned',
+      'drawer.attempt': 'attempt #{count}',
+      'drawer.descriptionHeading': 'Description & acceptance criteria',
+      'drawer.noDescription': 'No description recorded.',
+      'drawer.dependenciesHeading': 'Dependencies',
+      'drawer.blockedBy': 'Blocked by',
+      'drawer.blocks': 'Blocks',
+      'drawer.writeScopesHeading': 'Write scopes',
+      'drawer.diagnosticsHeading': 'Status & diagnostics',
+      'drawer.conflictFiles': 'Conflict files',
+      'drawer.scopeViolations': 'Out-of-scope paths',
+      'drawer.lastError': 'Last error',
+      'drawer.lastSummary': 'Last summary',
+      'drawer.gitBranch': 'Branch',
+      'drawer.gitCommit': 'Commit',
+      'drawer.commitsCount': '{count} commit(s)',
+      'drawer.dirtyFilesCount': '{count} dirty',
+      'drawer.assertionsHeading': 'Linked assertions ({count})',
+      'drawer.noAssertions': 'No linked assertions.',
+      'drawer.runHistoryHeading': 'Run history ({count})',
+      'drawer.reportsHeading': 'Reports',
+      'drawer.inspectWorkerChat': 'Inspect Live Chat',
+      'drawer.openWorkerReport': 'Worker report',
+      'drawer.openValidatorReport': 'Validator report',
       'board.noAssertions': 'No contract assertions declared (Validator confirms task criteria).',
       'board.assertionRequired': 'required',
       'board.assertionEvidence': 'Evidence',
+      'board.assertionVerifyHint': 'Verify hint',
       'board.validationHistoryHeading': 'Validation history ({count})',
+      'board.validationHistoryShowing': 'Showing latest {shown} of {total}',
+      'board.validationHistoryShowAll': 'Show all ({total})',
+      'board.validationHistoryShowLess': 'Show fewer',
       'board.noValidationHistory': 'No validation rounds recorded yet.',
       'board.validationMeta': 'round {round} · attempt {attempt}',
       'board.integrated': 'integrated',
       'board.conflictFiles': 'conflict ({count} files)',
       'board.outOfScopeFiles': 'out_of_scope ({count} files)',
       'board.commit': 'commit {sha}',
-      'board.duration': '{duration}',
       'board.milestoneTitle': '{id} — {title}',
       'board.milestonePending': 'pending',
       'board.milestoneActive': 'active',
@@ -492,6 +628,9 @@ window.__ModuleLoader__.load({
       'dock.rescue': 'Cứu hộ',
       'dock.rescueConfirm': 'Xác nhận cứu hộ',
       'dock.board': 'Bảng',
+      'dock.plan': 'Kế hoạch',
+      'dock.blocked': 'Đang bị chặn: {reason}',
+      'dock.pendingReapproval': 'Cần duyệt lại kế hoạch',
       'dock.dismiss': 'Đóng tóm tắt Mission đã hoàn tất',
       'dock.expand': 'Hiện chi tiết Mission',
       'dock.collapse': 'Ẩn chi tiết Mission',
@@ -507,12 +646,27 @@ window.__ModuleLoader__.load({
       'board.quickWorktrees': 'Worktree',
       'board.quickHistory': 'Lịch sử',
       'board.objective': 'Mục tiêu',
-      'board.metrics': 'Tiến độ',
+      'board.viewBoard': 'Bảng',
+      'board.viewPlan': 'Kế hoạch',
+      'board.viewPlanVersion': 'Kế hoạch v{version}',
+      'board.openPlanSplit': 'Mở kế hoạch ở khung riêng',
+      'board.finalSummaryHeading': 'Tổng kết Mission',
+      'board.blockedBanner': 'Mission đang bị chặn: {reason}',
+      'board.pendingReapprovalBanner': 'Mục tiêu Mission đã thay đổi — cần duyệt lại kế hoạch trước khi tiếp tục.',
+      'board.artifactOpenFailed': 'Không mở được khung artifact trên phiên này.',
+      'board.subagentOpenFailed': 'Không mở được khung chat subagent trên phiên này.',
       'board.tasksHeading': 'Danh sách Task ({count})',
       'board.noTasks': 'Chưa duyệt kế hoạch — chưa tạo task nào.',
       'board.filterAll': 'Tất cả',
       'board.filterRunning': 'Đang chạy',
+      'board.filterPending': 'Đang chờ',
+      'board.filterDone': 'Hoàn tất',
       'board.filterProblems': 'Có vấn đề',
+      'board.filterMilestoneAll': 'Mọi milestone',
+      'board.groupByMilestone': 'Nhóm theo milestone',
+      'board.searchPlaceholder': 'Tìm task, worker, model…',
+      'board.clearFilters': 'Xóa bộ lọc',
+      'board.milestoneFiltered': 'Đang lọc theo {id}',
       'board.noFilteredTasks': 'Không có task nào khớp bộ lọc này.',
       'board.taskWaiting': 'chờ: {ids}',
       'board.taskOriginFix': 'nguồn: fix',
@@ -522,6 +676,7 @@ window.__ModuleLoader__.load({
       'board.noValidation': 'Chưa chạy vòng kiểm định nào.',
       'board.validationBlockers': 'Điểm chặn',
       'board.validationNotes': 'Ghi chú',
+      'board.validationAssertionResults': 'Kết quả assertion',
       'board.openVerdictReport': 'Mở báo cáo kiểm định',
       'board.milestonesHeading': 'Milestones ({count})',
       'board.noMilestones': 'Chưa ghi nhận milestone nào.',
@@ -545,25 +700,132 @@ window.__ModuleLoader__.load({
       'artifact.tabTitle': 'Artifact Mission',
       'artifact.tabTitleKind': 'Artifact Mission · {kind}',
       'artifact.tabTitleReport': 'Artifact Mission · {kind} · {name}',
+      'artifact.tabTitlePlanVersion': 'Kế hoạch Mission · {name}',
       'artifact.refresh': 'Làm mới',
+      'artifact.refreshing': 'Đang làm mới…',
       'artifact.refreshUnavailable': 'Khung này chưa hỗ trợ tải lại trực tiếp; hãy mở lại artifact để làm mới.',
+      'artifact.viewRendered': 'Định dạng',
+      'artifact.viewRaw': 'Mã gốc',
+      'artifact.copy': 'Sao chép',
+      'artifact.copied': 'Đã chép',
+      'artifact.copyFailed': 'Chép thất bại',
       'artifact.updatedAt': 'Cập nhật lúc {time}',
       'artifact.loading': 'Đang tải artifact…',
       'artifact.failed': 'Không tải được artifact: {message}',
       'artifact.unavailable': 'Artifact không khả dụng cho phiên này.',
       'artifact.empty': 'Artifact đang trống.',
       'artifact.errorInvalid': 'Địa chỉ artifact không hợp lệ',
+      'markdown.copy': 'Sao chép',
+      'markdown.copied': 'Đã chép',
+      'markdown.codeTitle': 'Mã',
+      'markdown.wrap': 'Ngắt dòng',
+      'markdown.unwrap': 'Không ngắt dòng',
+      'markdown.footnotes': 'Chú thích',
+      'planView.locked': 'Đã duyệt · Đã khóa',
+      'planView.reapprovalRequired': 'Cần duyệt lại',
+      'planView.draft': 'Chưa duyệt',
+      'planView.version': 'Phiên bản',
+      'planView.versionOption': 'v{version}',
+      'planView.versionLatest': 'v{version} (hiện tại)',
+      'planView.planHash': 'Hash {hash}',
+      'planView.approvedAt': 'Duyệt lúc {time}',
+      'planView.validationMode': 'Kiểm định: {mode}',
+      'planView.viewStructured': 'Cấu trúc',
+      'planView.viewMarkdown': 'Markdown',
+      'planView.copyMarkdown': 'Sao chép Markdown',
+      'planView.copyHash': 'Sao chép hash kế hoạch',
+      'planView.copied': 'Đã chép',
+      'planView.objectiveHeading': 'Mục tiêu',
+      'planView.strategyHeading': 'Khảo sát & chiến lược',
+      'planView.noStrategy': 'Chưa có tóm tắt khảo sát.',
+      'planView.routingHeading': 'Cấu hình route đã duyệt',
+      'planView.routingLead': 'Lead',
+      'planView.routingWorker': 'Worker',
+      'planView.routingWorkerPool': 'Worker Pool',
+      'planView.routingValidator': 'Validator',
+      'planView.routingBudget': 'Ngân sách kiểm định: {max} vòng',
+      'planView.milestonesHeading': 'Milestones ({count})',
+      'planView.tasksHeading': 'Task & tiêu chí nghiệm thu ({count})',
+      'planView.assertionsHeading': 'Validation contract ({count})',
+      'planView.noPlanYet': 'Mission này chưa có kế hoạch đã duyệt.',
+      'planView.loadingVersion': 'Đang tải bản chụp kế hoạch…',
+      'planView.versionLoadError': 'Không tải được bản chụp kế hoạch: {message}',
+      'planView.inspectOnBoard': 'Xem trên Bảng',
+      'planView.writeScopes': 'Phạm vi sửa tệp',
+      'planView.dependsOn': 'Phụ thuộc',
+      'planView.assertions': 'Assertion',
+      'planView.verifyHint': 'Gợi ý kiểm chứng',
+      'agents.heading': 'Agent đang chạy ({count})',
+      'agents.headingIdle': 'Agent ({count} gần đây)',
+      'agents.runningCount': '{count} đang chạy',
+      'agents.showRecent': 'Hiện gần đây ({count})',
+      'agents.hideRecent': 'Ẩn gần đây',
+      'agents.recentHeading': 'Agent gần đây',
+      'agents.empty': 'Hiện không có Worker hoặc Validator nào đang chạy.',
+      'agents.role.worker': 'Worker',
+      'agents.role.validator': 'Validator',
+      'agents.role.scrutiny': 'Scrutiny',
+      'agents.role.userTesting': 'User Testing',
+      'agents.state.running': 'đang chạy',
+      'agents.state.stopping': 'đang dừng',
+      'agents.state.completed': 'hoàn tất',
+      'agents.state.failed': 'lỗi',
+      'agents.state.timeout': 'quá hạn',
+      'agents.state.stopped': 'đã dừng',
+      'agents.inspectChat': 'Xem Chat trực tiếp',
+      'agents.openReport': 'Báo cáo',
+      'agents.currentTool': 'Công cụ: {name}',
+      'agents.idle': 'Đang chờ / suy luận…',
+      'agents.toolStats': '{calls} lượt · {errors} lỗi',
+      'agents.guardDenials': '{count} bị chặn guard',
+      'agents.recentTools': 'Công cụ gần đây',
+      'agents.recentGuardDenials': 'Chặn guard gần đây ({count})',
+      'agents.survivedHmr': 'phục hồi',
+      'agents.rescueStuck': 'Cứu hộ',
+      'agents.targetTask': 'Task {id}',
+      'agents.targetMilestone': 'Milestone {id}',
+      'drawer.back': 'Quay lại',
+      'drawer.close': 'Đóng chi tiết task',
+      'drawer.aria': 'Chi tiết task: {id}',
+      'drawer.assignedWorker': 'Worker phụ trách',
+      'drawer.unassigned': 'Chưa phân công',
+      'drawer.attempt': 'lượt #{count}',
+      'drawer.descriptionHeading': 'Mô tả & tiêu chí nghiệm thu',
+      'drawer.noDescription': 'Chưa có mô tả.',
+      'drawer.dependenciesHeading': 'Phụ thuộc',
+      'drawer.blockedBy': 'Bị chặn bởi',
+      'drawer.blocks': 'Chặn các task',
+      'drawer.writeScopesHeading': 'Phạm vi sửa tệp',
+      'drawer.diagnosticsHeading': 'Trạng thái & chẩn đoán',
+      'drawer.conflictFiles': 'Tệp xung đột',
+      'drawer.scopeViolations': 'Đường dẫn ngoài phạm vi',
+      'drawer.lastError': 'Lỗi gần nhất',
+      'drawer.lastSummary': 'Tóm tắt gần nhất',
+      'drawer.gitBranch': 'Nhánh',
+      'drawer.gitCommit': 'Commit',
+      'drawer.commitsCount': '{count} commit',
+      'drawer.dirtyFilesCount': '{count} tệp chưa commit',
+      'drawer.assertionsHeading': 'Assertion liên kết ({count})',
+      'drawer.noAssertions': 'Không có assertion liên kết.',
+      'drawer.runHistoryHeading': 'Lịch sử chạy ({count})',
+      'drawer.reportsHeading': 'Báo cáo',
+      'drawer.inspectWorkerChat': 'Xem Chat trực tiếp',
+      'drawer.openWorkerReport': 'Báo cáo Worker',
+      'drawer.openValidatorReport': 'Báo cáo Validator',
       'board.noAssertions': 'Mission không khai báo assertion; Validator xác nhận tiêu chí task.',
       'board.assertionRequired': 'bắt buộc',
       'board.assertionEvidence': 'Bằng chứng',
+      'board.assertionVerifyHint': 'Gợi ý kiểm chứng',
       'board.validationHistoryHeading': 'Lịch sử kiểm định ({count})',
+      'board.validationHistoryShowing': 'Hiển thị {shown} / {total} lượt gần nhất',
+      'board.validationHistoryShowAll': 'Hiện tất cả ({total})',
+      'board.validationHistoryShowLess': 'Thu gọn',
       'board.noValidationHistory': 'Chưa có vòng kiểm định nào.',
       'board.validationMeta': 'vòng {round} · lượt {attempt}',
       'board.integrated': 'đã tích hợp',
       'board.conflictFiles': 'conflict ({count} tệp)',
       'board.outOfScopeFiles': 'out_of_scope ({count} tệp)',
       'board.commit': 'commit {sha}',
-      'board.duration': '{duration}',
       'board.milestoneTitle': '{id} — {title}',
       'board.milestonePending': 'chờ',
       'board.milestoneActive': 'đang chạy',
@@ -750,6 +1012,52 @@ window.__ModuleLoader__.load({
       '  white-space: nowrap;',
       '  border: 0;',
       '}',
+      '.mp-interactive-card {',
+      '  transition: background-color 120ms ease, border-color 120ms ease;',
+      '}',
+      '@media (hover: hover) {',
+      '  .mp-interactive-card:hover {',
+      '    background: var(--dsw-alias-interactive-bg-hover);',
+      '    border-color: var(--dsw-alias-border-l3);',
+      '  }',
+      '}',
+      '.mp-interactive-card[data-highlighted="true"] {',
+      '  border-color: var(--dsw-alias-state-business-primary);',
+      '  background: var(--dsw-alias-state-business-tertiary);',
+      '}',
+      '.mp-interactive-card[data-selected="true"] {',
+      '  border-color: var(--dsw-alias-state-business-primary);',
+      '  box-shadow: inset 0 0 0 1px var(--dsw-alias-state-business-primary);',
+      '}',
+      '.mp-board-body {',
+      '  container-type: inline-size;',
+      '}',
+      '.mp-drawer {',
+      '  position: absolute;',
+      '  inset: 0;',
+      '  z-index: 6;',
+      '  display: flex;',
+      '  flex-direction: column;',
+      '  background: var(--dsw-alias-bg-layer-1);',
+      '  border-left: 1px solid var(--dsw-alias-border-l2);',
+      '  min-width: 0;',
+      '  min-height: 0;',
+      '  overflow: hidden;',
+      '}',
+      '@container (min-width: 720px) {',
+      '  .mp-drawer {',
+      '    position: static;',
+      '    flex: 0 0 min(420px, 44%);',
+      '    max-width: 480px;',
+      '    height: 100%;',
+      '  }',
+      '}',
+      '.mp-markdown {',
+      '  color: var(--dsw-alias-label-primary);',
+      '  font-size: 13px;',
+      '  line-height: 1.65;',
+      '  overflow-wrap: anywhere;',
+      '}',
     ].join('\n')
 
     function injectStyles() {
@@ -759,7 +1067,10 @@ window.__ModuleLoader__.load({
       const existing = typeof document.head.querySelector === 'function'
         ? document.head.querySelector(`style[${STYLE_ATTR}]`)
         : null
-      if (existing) return () => {}
+      if (existing) {
+        existing.textContent = FOCUS_CSS
+        return () => {}
+      }
       const style = document.createElement('style')
       style.setAttribute(STYLE_ATTR, '1')
       style.textContent = FOCUS_CSS
@@ -814,17 +1125,17 @@ window.__ModuleLoader__.load({
         fontSize: '12px',
         lineHeight: '18px',
       },
-      dockHeader: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', minWidth: 0 },
+      dockHeader: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', minWidth: 0, flexShrink: 0 },
       dockMain: { display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0, flex: '1 1 200px' },
       dockTitle: { flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: '12px', lineHeight: '18px', fontWeight: 500, color: 'var(--dsw-alias-label-primary)' },
       dockActions: { display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0, flexWrap: 'wrap' },
       dockBtn: { padding: '2px 8px', fontSize: '11px', lineHeight: '16px', fontWeight: 500, borderRadius: '6px', border: '1px solid var(--dsw-alias-border-l2)', background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-primary)', cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0 },
       dockBtnAccent: { background: 'var(--dsw-alias-state-business-tertiary)', color: 'var(--dsw-alias-state-business-primary)', borderColor: 'transparent' },
       dockToggle: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: '22px', height: '22px', padding: 0, fontSize: '11px', lineHeight: '1', borderRadius: '6px', border: '1px solid var(--dsw-alias-border-l1)', background: 'transparent', color: 'var(--dsw-alias-label-tertiary)', cursor: 'pointer', flexShrink: 0 },
-      dockMeta: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', fontSize: '11px', lineHeight: '16px', fontVariantNumeric: 'tabular-nums', color: 'var(--dsw-alias-label-secondary)' },
+      dockMeta: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', flexShrink: 0, fontSize: '11px', lineHeight: '16px', fontVariantNumeric: 'tabular-nums', color: 'var(--dsw-alias-label-secondary)' },
       dockPill: { padding: '1px 6px', lineHeight: '15px', whiteSpace: 'nowrap', flexShrink: 0 },
-      dockError: { margin: 0, fontSize: '11px', lineHeight: '15px', color: 'var(--dsw-alias-state-error-primary)', overflowWrap: 'anywhere', wordBreak: 'break-word', maxHeight: '46px', overflowY: 'auto' },
-      dockDetails: { display: 'flex', flexDirection: 'column', gap: '5px', paddingTop: '6px', marginTop: '2px', borderTop: '1px solid var(--dsw-alias-border-l1)', maxHeight: '140px', overflowY: 'auto', fontSize: '11px', lineHeight: '16px', color: 'var(--dsw-alias-label-secondary)' },
+      dockError: { margin: 0, flexShrink: 0, fontSize: '11px', lineHeight: '15px', color: 'var(--dsw-alias-state-error-primary)', overflowWrap: 'anywhere', wordBreak: 'break-word', maxHeight: '46px', overflowY: 'auto' },
+      dockDetails: { display: 'flex', flexDirection: 'column', flex: '0 1 auto', minHeight: 0, gap: '5px', paddingTop: '6px', marginTop: '2px', borderTop: '1px solid var(--dsw-alias-border-l1)', maxHeight: '140px', overflowY: 'auto', overscrollBehavior: 'contain', fontSize: '11px', lineHeight: '16px', color: 'var(--dsw-alias-label-secondary)' },
       dockDetailText: { margin: 0, overflowWrap: 'anywhere', wordBreak: 'break-word' },
       dockTaskList: { listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: '3px' },
       dockTaskItem: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', minWidth: 0 },
@@ -834,9 +1145,23 @@ window.__ModuleLoader__.load({
       pillSuccess: { background: 'var(--dsw-alias-state-success-tertiary)', color: 'var(--dsw-alias-state-success-primary)', borderColor: 'transparent' },
       pillWarn: { background: 'var(--dsw-alias-state-warn-tertiary)', color: 'var(--dsw-alias-state-warn-label)', borderColor: 'transparent' },
       pillError: { background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-state-error-primary)', borderColor: 'var(--dsw-alias-state-error-primary)' },
-      boardWrap: { display: 'flex', flexDirection: 'column', gap: '12px', padding: '14px', color: 'var(--dsw-alias-label-primary)', fontSize: '12px' },
+      boardShell: { position: 'relative', display: 'flex', flexDirection: 'column', flex: '1 1 auto', height: '100%', minHeight: 0, minWidth: 0, boxSizing: 'border-box', overflow: 'hidden', color: 'var(--dsw-alias-label-primary)', fontSize: '12px' },
+      boardHeader: { flex: '0 0 auto', display: 'flex', flexDirection: 'column', gap: '8px', padding: '12px 14px 10px', borderBottom: '1px solid var(--dsw-alias-border-l1)', background: 'var(--dsw-alias-bg-layer-1)', minWidth: 0 },
+      boardBodyRow: { position: 'relative', display: 'flex', flex: '1 1 auto', minHeight: 0, minWidth: 0, overflow: 'hidden' },
+      boardScroll: { flex: '1 1 auto', minHeight: 0, minWidth: 0, overflowY: 'auto', overflowX: 'hidden', overscrollBehavior: 'contain', boxSizing: 'border-box', padding: '12px 14px 20px' },
+      boardInner: { display: 'flex', flexDirection: 'column', gap: '12px', minWidth: 0 },
+      boardWrap: { display: 'flex', flexDirection: 'column', flex: '1 1 auto', height: '100%', minHeight: 0, minWidth: 0, boxSizing: 'border-box', overflowY: 'auto', overflowX: 'hidden', overscrollBehavior: 'contain', gap: '12px', padding: '14px', color: 'var(--dsw-alias-label-primary)', fontSize: '12px' },
+      segmented: { display: 'inline-flex', alignItems: 'center', gap: '2px', padding: '2px', borderRadius: '7px', border: '1px solid var(--dsw-alias-border-l2)', background: 'var(--dsw-alias-bg-layer-2)', flexShrink: 0 },
+      segBtn: { padding: '2px 8px', fontSize: '11px', lineHeight: '16px', fontWeight: 500, borderRadius: '5px', border: 'none', background: 'transparent', color: 'var(--dsw-alias-label-secondary)', cursor: 'pointer', whiteSpace: 'nowrap' },
+      segBtnActive: { background: 'var(--dsw-alias-state-business-tertiary)', color: 'var(--dsw-alias-state-business-primary)' },
+      searchInput: { flex: '1 1 140px', minWidth: '120px', boxSizing: 'border-box', padding: '4px 8px', fontSize: '11px', color: 'var(--dsw-alias-label-primary)', background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: '6px' },
       taskList: { listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: '8px' },
-      taskCard: { display: 'flex', flexDirection: 'column', gap: '4px', padding: '10px', borderRadius: '8px', border: '1px solid var(--dsw-alias-border-l1)', background: 'var(--dsw-alias-bg-layer-2)' },
+      taskCard: { display: 'flex', flexDirection: 'column', gap: '4px', padding: '10px', borderRadius: '8px', border: '1px solid var(--dsw-alias-border-l1)', background: 'var(--dsw-alias-bg-layer-2)', minWidth: 0 },
+      taskCardInteractive: { display: 'flex', flexDirection: 'column', gap: '4px', padding: '10px', borderRadius: '8px', border: '1px solid var(--dsw-alias-border-l1)', background: 'var(--dsw-alias-bg-layer-2)', minWidth: 0, cursor: 'pointer' },
+      drawerHeader: { flex: '0 0 auto', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', padding: '10px 14px', borderBottom: '1px solid var(--dsw-alias-border-l1)', background: 'var(--dsw-alias-bg-layer-2)', minWidth: 0 },
+      drawerScroll: { flex: '1 1 auto', minHeight: 0, minWidth: 0, overflowY: 'auto', overflowX: 'hidden', overscrollBehavior: 'contain', boxSizing: 'border-box', padding: '12px 14px 20px' },
+      chipBtn: { display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '1px 7px', borderRadius: '999px', fontSize: '11px', lineHeight: '16px', fontWeight: 500, whiteSpace: 'nowrap', background: 'var(--dsw-alias-bg-layer-3)', color: 'var(--dsw-alias-label-primary)', border: '1px solid var(--dsw-alias-border-l2)', cursor: 'pointer' },
+      codeChip: { display: 'inline-flex', alignItems: 'center', padding: '1px 6px', borderRadius: '5px', fontSize: '11px', lineHeight: '16px', fontFamily: 'monospace', background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-primary)', border: '1px solid var(--dsw-alias-border-l1)', overflowWrap: 'anywhere' },
       headerBtn: { display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '3px 8px', borderRadius: '6px', border: '1px solid var(--dsw-alias-border-l2)', background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-primary)', fontSize: '12px', cursor: 'pointer' },
       dot: { display: 'inline-block', width: '7px', height: '7px', borderRadius: '50%', flexShrink: 0 },
       sessionMark: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: '16px', height: '16px' },
@@ -1317,12 +1642,20 @@ window.__ModuleLoader__.load({
       const [state, setState] = React.useState({ ...empty, status: 'loading' })
       const reqIdRef = React.useRef(0)
       const mountedRef = React.useRef(true)
+      const abortRef = React.useRef(null)
       React.useEffect(() => {
         mountedRef.current = true
-        return () => { mountedRef.current = false }
+        return () => {
+          mountedRef.current = false
+          try { abortRef.current?.abort?.() } catch { /* ignore */ }
+          abortRef.current = null
+        }
       }, [])
       const load = React.useCallback(async () => {
         const reqId = ++reqIdRef.current
+        try { abortRef.current?.abort?.() } catch { /* ignore */ }
+        const controller = typeof AbortController === 'function' ? new AbortController() : null
+        abortRef.current = controller
         const rawKey = readService(ctx, 'uiSession')?.adapter?.current?.getSnapshot?.()?.key
         const activeSessionId = typeof rawKey === 'string' && rawKey ? rawKey : null
         try {
@@ -1332,6 +1665,7 @@ window.__ModuleLoader__.load({
           }
           const response = await fetch(ROUTE_POLICY_ROUTE, {
             method: 'POST',
+            ...(controller ? { signal: controller.signal } : {}),
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(activeSessionId ? { sessionId: activeSessionId } : {}),
           })
@@ -2139,7 +2473,7 @@ window.__ModuleLoader__.load({
             draft.validationBudgetScope === 'mission'
               ? t('budget.scope.summaryMission', { max: String(parseStrictInt(draft.maxValidationRounds) || DEFAULTS.maxValidationRounds) })
               : t('budget.scope.summary', { max: String(parseStrictInt(draft.maxValidationRounds) || DEFAULTS.maxValidationRounds) })),
-          h('p', { style: S.title, marginTop: '6px' }, t('policy.title')),
+          h('p', { style: { ...S.title, marginTop: '6px' } }, t('policy.title')),
           h(PolicyBanner, { policy, t }),
           h(CheckboxField, {
             id: 'mp-enforce-model-policy',
@@ -2283,6 +2617,7 @@ window.__ModuleLoader__.load({
     }
 
     function formatWireDuration(value) {
+      if (value === null || value === undefined || value === '') return null
       const ms = Number(value)
       if (!Number.isFinite(ms) || ms < 0) return null
       const totalSeconds = Math.round(ms / 1000)
@@ -2328,34 +2663,179 @@ window.__ModuleLoader__.load({
 
     function isMissionRunning(mission) {
       if (!mission || mission.phase === 'completed') return false
-      return Number(mission.runningWorkers ?? 0) > 0 || Number(mission.runningValidators ?? 0) > 0
+      const activeJobsCount = Array.isArray(mission.activeJobs) ? mission.activeJobs.length : 0
+      return Number(mission.runningWorkers ?? 0) > 0 || Number(mission.runningValidators ?? 0) > 0 || activeJobsCount > 0
+    }
+
+    // Shared 1Hz clock ref-counted across all mounted <ElapsedTime /> leaf nodes,
+    // so live timers never trigger full-tree re-renders of MissionBoardTab or MissionDock.
+    const liveClockListeners = new Set()
+    let liveClockTick = 0
+    let liveClockHandle = null
+
+    function subscribeLiveClock(listener) {
+      liveClockListeners.add(listener)
+      if (liveClockHandle === null && setTickInterval) {
+        liveClockHandle = setTickInterval(() => {
+          liveClockTick += 1
+          for (const cb of [...liveClockListeners]) cb()
+        }, 1000)
+      }
+      return () => {
+        liveClockListeners.delete(listener)
+        if (liveClockListeners.size === 0 && liveClockHandle !== null) {
+          if (clearTickInterval) clearTickInterval(liveClockHandle)
+          liveClockHandle = null
+        }
+      }
+    }
+
+    function getLiveClockTick() {
+      return liveClockTick
     }
 
     function useLiveTick(active) {
-      const [tick, setTick] = React.useState(0)
-      React.useEffect(() => {
-        if (!active || !setTickInterval) return undefined
-        const handle = setTickInterval(() => {
-          setTick(count => count + 1)
-        }, 1000)
-        return () => {
-          if (clearTickInterval) clearTickInterval(handle)
-        }
-      }, [active])
-      return tick
+      const subscribe = React.useCallback(
+        cb => (active ? subscribeLiveClock(cb) : () => {}),
+        [active],
+      )
+      return React.useSyncExternalStore(subscribe, getLiveClockTick, getLiveClockTick)
     }
 
     function resolveTaskDurationMs(task, nowMs = Date.now()) {
       if (!task || typeof task !== 'object') return null
-      const finishedTask = task.status === 'completed' || task.status === 'failed'
-      if (!finishedTask && typeof task.startedAt === 'number' && Number.isFinite(task.startedAt)) {
+      if (task.status === 'in_progress' && typeof task.startedAt === 'number' && Number.isFinite(task.startedAt)) {
         if (task.finishedAt === null
           || task.finishedAt === undefined
-          || (task.status === 'in_progress' && task.startedAt > 0 && task.finishedAt === 0)) {
+          || (task.startedAt > 0 && task.finishedAt === 0)) {
           return Math.max(0, nowMs - task.startedAt)
         }
       }
-      return task.durationMs
+      return task.durationMs ?? null
+    }
+
+    function ElapsedTime({ task, startedAt, finishedAt, durationMs, active, style, title }) {
+      const taskRunning = Boolean(task && task.status === 'in_progress' && typeof task.startedAt === 'number' && Number.isFinite(task.startedAt) && (task.finishedAt === null || task.finishedAt === undefined || (task.startedAt > 0 && task.finishedAt === 0)))
+      const isRunning = task ? (active !== false && taskRunning) : Boolean(active)
+      useLiveTick(isRunning)
+      const nowMs = Date.now()
+      let ms = null
+      if (task) {
+        ms = resolveTaskDurationMs(task, nowMs)
+      } else if (isRunning && typeof startedAt === 'number' && Number.isFinite(startedAt)) {
+        ms = Math.max(0, nowMs - startedAt)
+      } else if (typeof durationMs === 'number' && Number.isFinite(durationMs)) {
+        ms = durationMs
+      } else if (typeof startedAt === 'number' && Number.isFinite(startedAt) && typeof finishedAt === 'number' && Number.isFinite(finishedAt)) {
+        ms = Math.max(0, finishedAt - startedAt)
+      }
+      const label = formatWireDuration(ms)
+      if (!label) return null
+      return h('span', { style: style || S.pill, title, 'data-mission-elapsed': isRunning ? 'live' : 'final' }, label)
+    }
+
+    function sumTokenUsage(usage) {
+      if (!usage || typeof usage !== 'object') return null
+      if (typeof usage.totalTokens === 'number' && Number.isFinite(usage.totalTokens) && usage.totalTokens >= 0) {
+        return usage.totalTokens
+      }
+      const parts = [usage.uncachedInputTokens, usage.outputTokens, usage.cacheReadTokens, usage.cacheWriteTokens]
+      if (parts.some(value => typeof value === 'number' && Number.isFinite(value))) {
+        return parts.reduce((sum, value) => sum + (typeof value === 'number' && Number.isFinite(value) ? value : 0), 0)
+      }
+      return null
+    }
+
+    function formatCompactTokens(value) {
+      if (value === null || value === undefined || value === '') return null
+      const num = Number(value)
+      if (!Number.isFinite(num) || num < 0) return null
+      const scale = n => (n >= 100 ? String(Math.round(n)) : String(Math.round(n * 10) / 10))
+      if (num < 1_000) return `${Math.round(num)} tok`
+      if (num < 1_000_000) return `${scale(num / 1_000)}K tok`
+      return `${scale(num / 1_000_000)}M tok`
+    }
+
+    function blockedReasonText(mission) {
+      const raw = mission?.blockedReason
+      if (!raw) return null
+      if (typeof raw === 'string') return raw.trim() || null
+      if (typeof raw === 'object') {
+        const msg = String(raw.message ?? '').trim()
+        const code = String(raw.code ?? '').trim()
+        if (msg && code) return `${msg} (${code})`
+        return msg || code || null
+      }
+      return null
+    }
+
+    function markdownLabels(t) {
+      return {
+        code: {
+          copyLabel: t('markdown.copy'),
+          copiedLabel: t('markdown.copied'),
+          toolbarLabels: {
+            codeLabel: t('markdown.codeTitle'),
+            wrapLabel: t('markdown.wrap'),
+            unwrapLabel: t('markdown.unwrap'),
+          },
+        },
+        footnotes: t('markdown.footnotes'),
+      }
+    }
+
+    function isReactComponent(comp) {
+      if (typeof comp === 'function') return true
+      return typeof comp === 'object' && comp !== null && ('$$typeof' in comp || typeof comp.type === 'function')
+    }
+
+    function renderMarkdownBlock({ text, raw = false, t, preStyle, 'data-markdown-view': dataAttr } = {}) {
+      const content = String(text ?? '')
+      if (!raw && isReactComponent(uiPrimitives?.MarkdownText)) {
+        return h('div', { className: 'mp-markdown', 'data-markdown-view': dataAttr || 'rendered' },
+          h(uiPrimitives.MarkdownText, { text: content, labels: markdownLabels(t) }))
+      }
+      return h('pre', {
+        role: 'region',
+        'data-markdown-view': dataAttr || 'raw',
+        style: preStyle || { margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: '12px', fontFamily: 'monospace' },
+      }, content)
+    }
+
+    async function copyToClipboard(text) {
+      try {
+        if (typeof navigator !== 'undefined' && typeof navigator?.clipboard?.writeText === 'function') {
+          await navigator.clipboard.writeText(String(text ?? ''))
+          return true
+        }
+      } catch { /* fall through */ }
+      return false
+    }
+
+    // Cross-surface navigation intent so MissionDock's Plan button can open
+    // MissionBoardTab directly onto the Plan tab without relying on DSH tab params.
+    let boardViewIntent = { sessionId: null, view: null, seq: 0 }
+    const boardViewListeners = new Set()
+
+    function requestMissionBoardView(sessionId, view) {
+      boardViewIntent = { sessionId: sessionId || null, view: view || null, seq: boardViewIntent.seq + 1 }
+      for (const listener of [...boardViewListeners]) listener()
+    }
+
+    function consumeMissionBoardView(sessionId) {
+      if (!sessionId || boardViewIntent.sessionId !== sessionId || !boardViewIntent.view) return null
+      const hit = { sessionId: boardViewIntent.sessionId, view: boardViewIntent.view, seq: boardViewIntent.seq }
+      boardViewIntent = { sessionId: null, view: null, seq: boardViewIntent.seq }
+      return hit
+    }
+
+    function subscribeBoardViewIntent(listener) {
+      boardViewListeners.add(listener)
+      return () => { boardViewListeners.delete(listener) }
+    }
+
+    function getBoardViewIntent() {
+      return boardViewIntent
     }
 
     function taskStatusStyle(status) {
@@ -2373,10 +2853,31 @@ window.__ModuleLoader__.load({
         || task.integrationStatus === 'out_of_scope'
     }
 
-    function filterMissionTasks(tasks, filter) {
-      const list = Array.isArray(tasks) ? tasks : []
-      if (filter === 'running') return list.filter(task => task?.status === 'in_progress')
-      if (filter === 'problems') return list.filter(isProblemTask)
+    function filterMissionTasks(tasks, filter, opts = null) {
+      let list = Array.isArray(tasks) ? tasks : []
+      if (filter === 'running') list = list.filter(task => task?.status === 'in_progress')
+      else if (filter === 'pending') list = list.filter(task => !task?.status || task.status === 'pending' || task.status === 'blocked')
+      else if (filter === 'done') list = list.filter(task => task?.status === 'completed')
+      else if (filter === 'problems') list = list.filter(isProblemTask)
+      if (opts && typeof opts === 'object') {
+        if (opts.milestoneId && opts.milestoneId !== 'all') {
+          list = list.filter(task => (task?.milestoneId || 'M1') === opts.milestoneId)
+        }
+        const query = String(opts.query ?? '').trim().toLowerCase()
+        if (query) {
+          list = list.filter(task => {
+            const haystack = [
+              task?.id,
+              task?.subject,
+              task?.workerName,
+              task?.milestoneId,
+              task?.route?.model,
+              task?.route?.provider,
+            ].filter(Boolean).join(' ').toLowerCase()
+            return haystack.includes(query)
+          })
+        }
+      }
       return list
     }
 
@@ -2453,7 +2954,9 @@ window.__ModuleLoader__.load({
 
     function missionArtifactAddress(sessionId, kind, name = '') {
       if (!sessionId || !ARTIFACT_KINDS.includes(kind)) return null
-      const tail = kind === 'report'
+      const needsName = kind === 'report' || kind === 'plan_version'
+      if (needsName && !name) return null
+      const tail = needsName
         ? `/${encodeURIComponent(name)}`
         : ''
       return `dsh-resource://${ARTIFACT_PROTOCOL}/${encodeURIComponent(sessionId)}/${kind}${tail}`
@@ -2466,7 +2969,8 @@ window.__ModuleLoader__.load({
       if (parts.length < 2 || parts.length > 3 || parts.some(part => !part)) return null
       const [rawSession, kind, rawName] = parts
       if (!ARTIFACT_KINDS.includes(kind)) return null
-      if (kind !== 'report' && rawName !== undefined) return null
+      const needsName = kind === 'report' || kind === 'plan_version'
+      if (!needsName && rawName !== undefined) return null
       try {
         const sessionId = decodeURIComponent(rawSession)
         const name = rawName !== undefined ? decodeURIComponent(rawName) : null
@@ -2476,10 +2980,81 @@ window.__ModuleLoader__.load({
             return null
           }
         }
+        if (kind === 'plan_version') {
+          if (!name || name.includes('..') || !PLAN_VERSION_NAME_RE.test(name)) {
+            return null
+          }
+        }
         return { sessionId, kind, name }
       } catch {
         return null
       }
+    }
+
+    function buildArtifactFetchBody(parsed) {
+      if (!parsed || typeof parsed !== 'object') return null
+      const body = { sessionId: parsed.sessionId, kind: parsed.kind }
+      if (typeof parsed.name === 'string' && parsed.name) {
+        body.name = parsed.name
+      }
+      return body
+    }
+
+    function extractApiError(result, status) {
+      if (typeof result?.error === 'string' && result.error.trim()) return result.error.trim()
+      if (typeof result?.error?.message === 'string' && result.error.message.trim()) return result.error.message.trim()
+      if (typeof result?.message === 'string' && result.message.trim()) return result.message.trim()
+      return String(status ?? 'error')
+    }
+
+    async function fetchMissionArtifact(parsed, { signal } = {}) {
+      const body = buildArtifactFetchBody(parsed)
+      if (!body || typeof fetch !== 'function') {
+        return { ok: false, error: { message: 'artifact unavailable' } }
+      }
+      try {
+        const response = await fetch(ARTIFACT_ROUTE, {
+          method: 'POST',
+          ...(signal ? { signal } : {}),
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        })
+        const result = await response.json()
+        if (!response.ok || !result?.ok) {
+          return { ok: false, error: { message: extractApiError(result, response.status) } }
+        }
+        return { ok: true, value: result.value }
+      } catch (error) {
+        return { ok: false, error: { message: error?.message || String(error) } }
+      }
+    }
+
+    function subagentChatAddress(sessionId, childId, mode = 'one-shot') {
+      if (typeof sessionId !== 'string' || !sessionId || typeof childId !== 'string' || !childId) return null
+      const safeMode = SUBAGENT_CHAT_MODES.includes(mode) ? mode : 'one-shot'
+      return `${SUBAGENT_CHAT_PREFIX}${encodeURIComponent(childId)}?parent=${encodeURIComponent(sessionId)}&mode=${encodeURIComponent(safeMode)}`
+    }
+
+    function openSubagentChat(ctx, sessionId, childId, tabInfo, mode = 'one-shot') {
+      const address = subagentChatAddress(sessionId, childId, mode)
+      if (!address) return false
+      try {
+        const actions = typeof tabInfo?.tab?.actions?.openResource === 'function'
+          ? tabInfo.tab.actions
+          : null
+        if (actions) {
+          actions.openResource(address, { kind: 'subagentchat', preferNewPane: true })
+          return true
+        }
+        const sidebarRight = readService(ctx, 'sidebarRight')
+        if (typeof sidebarRight?.openResource === 'function') {
+          sidebarRight.openResource(address, { kind: 'subagentchat', preferNewPane: true })
+          return true
+        }
+      } catch {
+        return false
+      }
+      return false
     }
 
     function openMissionArtifact(ctx, sessionId, kind, name, tabInfo) {
@@ -2666,7 +3241,7 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function MissionDock({ ctx, sessionId, useProjection, missionFace, sessions, onRunCommand, onOpenBoard, t: propT }) {
+    function MissionDock({ ctx, sessionId, useProjection, missionFace, sessions, onRunCommand, onOpenBoard, onOpenPlan, t: propT }) {
       const t = useMissionT(ctx, propT)
       const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
       const [pending, setPending] = React.useState(false)
@@ -2675,7 +3250,12 @@ window.__ModuleLoader__.load({
       const [dismissedMissionId, setDismissedMissionId] = React.useState(null)
       const rescue = useRescueConfirm(mission)
       const detailsPanelId = usePanelId('mp-dock-details', sessionId)
-      useLiveTick(isMissionRunning(mission))
+      const missionId = mission?.id ?? null
+
+      React.useEffect(() => {
+        setActionError(null)
+        setExpanded(false)
+      }, [missionId, sessionId])
 
       if (!mission) return null
 
@@ -2713,7 +3293,32 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const openPlan = () => {
+        rescue.clear()
+        if (typeof onOpenPlan === 'function') {
+          try {
+            const maybe = onOpenPlan()
+            if (maybe && typeof maybe.then === 'function') {
+              void maybe.then(res => {
+                if (res && res.ok === false) setActionError(res.message || 'Command failed')
+              }).catch(error => {
+                setActionError(error?.message || String(error))
+              })
+            } else if (maybe && maybe.ok === false) {
+              setActionError(maybe.message || 'Command failed')
+            }
+          } catch (error) {
+            setActionError(error?.message || String(error))
+          }
+          return
+        }
+        requestMissionBoardView(sessionId, 'plan')
+        openBoard()
+      }
+
       const titleText = mission.title || mission.objective || mission.id
+      const hasApprovedPlan = Boolean(mission.approved || Number(mission.planVersion ?? 0) > 0)
+      const blockedText = blockedReasonText(mission)
 
       if (mission.phase === 'completed') {
         const hasCompletedSummary = Boolean(mission.integration?.branch || mission.finalSummary)
@@ -2734,6 +3339,16 @@ window.__ModuleLoader__.load({
                   mission.lastValidation.verdict)
                 : null),
             h('div', { style: S.dockActions },
+              hasApprovedPlan
+                ? h('button', {
+                  type: 'button',
+                  className: 'mp-control',
+                  style: S.dockBtn,
+                  disabled: pending,
+                  'data-mission-dock-plan': '',
+                  onClick: openPlan,
+                }, t('dock.plan'))
+                : null,
               h('button', {
                 type: 'button',
                 className: 'mp-control',
@@ -2756,7 +3371,6 @@ window.__ModuleLoader__.load({
       const runningWorkers = Number(mission.runningWorkers ?? 0)
       const maxWorkers = Number(mission.maxWorkers ?? DEFAULTS.maxWorkers)
       const runningValidators = Number(mission.runningValidators ?? 0)
-      const nowMs = Date.now()
       const val = validationMeta(mission, t)
       const keptCount = Number(mission.keptWorktreesCount ?? 0)
       const objectiveText = mission.objective && mission.objective !== titleText ? mission.objective : ''
@@ -2771,6 +3385,8 @@ window.__ModuleLoader__.load({
         || objectiveText
         || mission.lastValidation?.summary
         || mission.stoppingUnconfirmed
+        || blockedText
+        || mission.pendingReapproval
         || keptCount > 0
         || previewTasks.length > 0,
       )
@@ -2810,6 +3426,16 @@ window.__ModuleLoader__.load({
               'aria-pressed': rescue.armed,
               onClick: () => { rescue.trigger(() => { void run('/mission rescue') }) },
             }, rescue.armed ? t('dock.rescueConfirm') : t('dock.rescue')),
+            hasApprovedPlan
+              ? h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: S.dockBtn,
+                disabled: pending,
+                'data-mission-dock-plan': '',
+                onClick: openPlan,
+              }, t('dock.plan'))
+              : null,
             h('button', {
               type: 'button',
               className: 'mp-control',
@@ -2847,9 +3473,15 @@ window.__ModuleLoader__.load({
               title: val.tooltip,
             }, val.attemptsLabel)
             : null,
+          mission.pendingReapproval
+            ? h('span', { style: { ...S.pill, ...S.pillWarn, ...S.dockPill }, 'data-mission-dock-reapproval': '' }, t('dock.pendingReapproval'))
+            : null,
           keptCount > 0
             ? h('span', { style: { ...S.pill, ...S.pillWarn, ...S.dockPill } }, t('board.keptWorktrees', { count: keptCount }))
             : null),
+        blockedText
+          ? h('p', { style: { ...S.warnNotice, padding: '4px 8px', fontSize: '11px', flexShrink: 0 }, role: 'alert', 'data-mission-dock-blocked': '' }, t('dock.blocked', { reason: blockedText }))
+          : null,
         actionError ? h('p', { style: S.dockError, role: 'alert', 'data-mission-dock-error': '' }, actionError) : null,
         detailsOpen
           ? h('div', { id: detailsPanelId, style: S.dockDetails, 'data-mission-dock-details': '' },
@@ -2867,15 +3499,12 @@ window.__ModuleLoader__.load({
               : null,
             previewTasks.length > 0
               ? h('ul', { style: S.dockTaskList },
-                ...previewTasks.map(task => {
-                  const duration = formatWireDuration(resolveTaskDurationMs(task, nowMs))
-                  return h('li', { key: task.id, style: S.dockTaskItem },
-                    h('span', { style: S.dockTaskSubject, title: `${task.id} — ${task.subject || ''}` },
-                      `${task.id} — ${task.subject || ''}`),
-                    h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', flexShrink: 0 } },
-                      duration ? h('span', { style: { ...S.pill, ...S.dockPill } }, duration) : null,
-                      h('span', { style: { ...taskStatusStyle(task.status), ...S.dockPill } }, String(task.status || 'pending'))))
-                }))
+                ...previewTasks.map(task => h('li', { key: task.id, style: S.dockTaskItem },
+                  h('span', { style: S.dockTaskSubject, title: `${task.id} — ${task.subject || ''}` },
+                    `${task.id} — ${task.subject || ''}`),
+                  h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', flexShrink: 0 } },
+                    h(ElapsedTime, { task, active: isMissionRunning(mission), style: { ...S.pill, ...S.dockPill } }),
+                    h('span', { style: { ...taskStatusStyle(task.status), ...S.dockPill } }, String(task.status || 'pending'))))))
               : null)
           : null)
     }
@@ -2901,6 +3530,9 @@ window.__ModuleLoader__.load({
 
     function formatArtifactTabTitleText(parsed, t) {
       if (!parsed) return t('artifact.tabTitle')
+      if (parsed.kind === 'plan_version' && parsed.name) {
+        return t('artifact.tabTitlePlanVersion', { name: parsed.name })
+      }
       if (parsed.name) return t('artifact.tabTitleReport', { kind: parsed.kind, name: parsed.name })
       return t('artifact.tabTitleKind', { kind: parsed.kind })
     }
@@ -2912,44 +3544,159 @@ window.__ModuleLoader__.load({
       const parsed = parseMissionArtifactAddress(address)
       // Call the hook unconditionally: navigating between a valid and invalid
       // address must not change React's hook order.
-      const resource = typeof useResource === 'function' ? useResource(address || '') : null
+      const baseResource = typeof useResource === 'function' ? useResource(address || '') : null
       const foreign = Boolean(parsed && sessionId && parsed.sessionId !== sessionId)
-      const canReload = typeof info?.tab?.actions?.reload === 'function'
+      const [override, setOverride] = React.useState(null)
+      const [refreshing, setRefreshing] = React.useState(false)
+      const [rawMode, setRawMode] = React.useState(false)
+      const [copyStatus, setCopyStatus] = React.useState(null)
+      const mountedRef = React.useRef(true)
+      const abortRef = React.useRef(null)
+      const copyTimerRef = React.useRef(null)
+
+      React.useEffect(() => {
+        mountedRef.current = true
+        return () => {
+          mountedRef.current = false
+          try { abortRef.current?.abort?.() } catch { /* ignore */ }
+          if (copyTimerRef.current !== null && clearTimer) clearTimer(copyTimerRef.current)
+        }
+      }, [])
+
+      React.useEffect(() => {
+        setOverride(null)
+        setRefreshing(false)
+        setCopyStatus(null)
+        try { abortRef.current?.abort?.() } catch { /* ignore */ }
+        abortRef.current = null
+      }, [address])
+
+      const canFetchRefresh = Boolean(parsed && !foreign && typeof fetch === 'function')
+      const canHostReload = typeof info?.tab?.actions?.reload === 'function'
+      const canRefresh = Boolean(parsed && !foreign && (canFetchRefresh || canHostReload))
+
+      const doRefresh = React.useCallback(async () => {
+        if (!parsed || foreign) return
+        if (typeof info?.tab?.actions?.reload === 'function') {
+          try { info.tab.actions.reload() } catch { /* ignore */ }
+        }
+        if (typeof fetch !== 'function') return
+        try { abortRef.current?.abort?.() } catch { /* ignore */ }
+        const controller = typeof AbortController === 'function' ? new AbortController() : null
+        abortRef.current = controller
+        setRefreshing(true)
+        const res = await fetchMissionArtifact(parsed, { signal: controller?.signal })
+        if (!mountedRef.current || controller?.signal?.aborted) return
+        setRefreshing(false)
+        if (res.ok) {
+          setOverride({
+            address,
+            status: 'live',
+            value: { ...res.value, address, kind: parsed.kind, sessionId: parsed.sessionId },
+            failure: null,
+          })
+        } else {
+          setOverride({
+            address,
+            status: 'failed',
+            value: null,
+            failure: { error: { message: res.error?.message || '' } },
+          })
+        }
+      }, [address, foreign, info, parsed?.sessionId, parsed?.kind, parsed?.name])
+
+      React.useEffect(() => {
+        const bind = info?.tab?.actions?.bindCommands
+        if (typeof bind !== 'function' || !canRefresh) return undefined
+        const release = bind({ refresh: () => { void doRefresh() } })
+        return () => { try { release?.() } catch { /* ignore */ } }
+      }, [info, canRefresh, doRefresh])
+
+      const resource = override && override.address === address ? override : baseResource
+      const isMarkdown = Boolean(parsed && parsed.kind !== 'tasks')
+      const formattedText = resource?.value?.text ? formatArtifactText(parsed?.kind, resource.value.text) : ''
       const updatedTime = formatArtifactTimestamp(resource?.value?.updatedAt, activeLocaleOf(ctx))
-      return h('div', { style: S.boardWrap, 'data-mission-artifact': foreign ? 'foreign' : (parsed?.kind ?? 'invalid') },
-        h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
-          h('p', { style: S.title }, formatArtifactTabTitleText(parsed, t)),
-          h('button', {
-            type: 'button',
-            className: 'mp-control',
-            style: S.buttonCompact,
-            disabled: !canReload || resource?.status === 'loading',
-            title: canReload ? t('artifact.refresh') : t('artifact.refreshUnavailable'),
-            onClick: () => { info?.tab?.actions?.reload?.() },
-          }, t('artifact.refresh'))),
-        parsed
-          ? h('div', { style: S.row },
-            h('span', { style: S.note }, `${parsed.kind}${parsed.name ? ` · ${parsed.name}` : ''}`),
-            updatedTime
-              ? h('span', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('artifact.updatedAt', { time: updatedTime }))
-              : null)
-          : h('p', { style: S.error, role: 'alert' }, t('artifact.errorInvalid')),
-        foreign
-          ? h('p', { style: S.error, role: 'alert' }, t('artifact.unavailable'))
-          : !resource ? h('p', { style: S.error, role: 'alert' }, t('artifact.unavailable'))
-            : resource.status === 'loading'
-              ? h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('artifact.loading'))
-              : resource.status === 'none'
-                ? h('p', { style: S.error, role: 'alert' }, t('artifact.unavailable'))
-                : resource.status === 'failed'
-                  ? h('p', { style: S.error, role: 'alert' }, t('artifact.failed', { message: resource.failure?.error?.message || '' }))
-                  : !resource.value?.text
-                    ? h('p', { style: S.note }, t('artifact.empty'))
-                    : h('pre', {
-                      role: 'region',
-                      'aria-live': 'polite',
-                      style: { margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: '12px', fontFamily: 'monospace' },
-                    }, formatArtifactText(parsed?.kind, resource.value.text)))
+
+      const handleCopy = async () => {
+        if (!formattedText) return
+        const ok = await copyToClipboard(formattedText)
+        if (!mountedRef.current) return
+        setCopyStatus(ok ? 'ok' : 'fail')
+        if (copyTimerRef.current !== null && clearTimer) clearTimer(copyTimerRef.current)
+        if (setTimer) {
+          copyTimerRef.current = setTimer(() => {
+            copyTimerRef.current = null
+            if (mountedRef.current) setCopyStatus(null)
+          }, 2000)
+        }
+      }
+
+      return h('div', { style: S.boardShell, 'data-mission-artifact': foreign ? 'foreign' : (parsed?.kind ?? 'invalid') },
+        h('div', { style: S.boardHeader },
+          h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 } },
+            h('p', { style: { ...S.title, minWidth: 0, overflowWrap: 'anywhere' } }, formatArtifactTabTitleText(parsed, t)),
+            h('div', { style: S.row },
+              isMarkdown && formattedText
+                ? h('div', { style: S.segmented, role: 'group', 'aria-label': t('artifact.viewRendered') },
+                  h('button', {
+                    type: 'button',
+                    className: 'mp-control',
+                    'aria-pressed': !rawMode,
+                    style: !rawMode ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
+                    onClick: () => setRawMode(false),
+                  }, t('artifact.viewRendered')),
+                  h('button', {
+                    type: 'button',
+                    className: 'mp-control',
+                    'aria-pressed': rawMode,
+                    style: rawMode ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
+                    onClick: () => setRawMode(true),
+                  }, t('artifact.viewRaw')))
+                : null,
+              formattedText
+                ? h('button', {
+                  type: 'button',
+                  className: 'mp-control',
+                  style: S.buttonCompact,
+                  'data-mission-artifact-copy': '',
+                  onClick: () => { void handleCopy() },
+                }, copyStatus === 'ok' ? t('artifact.copied') : copyStatus === 'fail' ? t('artifact.copyFailed') : t('artifact.copy'))
+                : null,
+              h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: S.buttonCompact,
+                disabled: !canRefresh || refreshing || resource?.status === 'loading',
+                title: canRefresh ? t('artifact.refresh') : t('artifact.refreshUnavailable'),
+                onClick: () => { void doRefresh() },
+              }, refreshing ? t('artifact.refreshing') : t('artifact.refresh')))),
+          parsed
+            ? h('div', { style: S.row },
+              h('span', { style: S.note }, `${parsed.kind}${parsed.name ? ` · ${parsed.name}` : ''}`),
+              updatedTime
+                ? h('span', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('artifact.updatedAt', { time: updatedTime }))
+                : null)
+            : h('p', { style: S.error, role: 'alert' }, t('artifact.errorInvalid'))),
+        h('div', { style: S.boardScroll, 'data-mission-artifact-scroll': '' },
+          h('div', { style: S.boardInner },
+            foreign
+              ? h('p', { style: S.error, role: 'alert' }, t('artifact.unavailable'))
+              : !resource ? h('p', { style: S.error, role: 'alert' }, t('artifact.unavailable'))
+                : resource.status === 'loading'
+                  ? h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('artifact.loading'))
+                  : resource.status === 'none'
+                    ? h('p', { style: S.error, role: 'alert' }, t('artifact.unavailable'))
+                    : resource.status === 'failed'
+                      ? h('p', { style: S.error, role: 'alert' }, t('artifact.failed', { message: resource.failure?.error?.message || '' }))
+                      : !formattedText
+                        ? h('p', { style: S.note }, t('artifact.empty'))
+                        : isMarkdown
+                          ? renderMarkdownBlock({ text: formattedText, raw: rawMode, t })
+                          : h('pre', {
+                            role: 'region',
+                            'aria-live': 'polite',
+                            style: { margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: '12px', fontFamily: 'monospace' },
+                          }, formattedText))))
     }
 
     function MissionArtifactTabTitle({ ctx, useTabInfo, tab, address: propAddress, t: propT }) {
@@ -2982,14 +3729,1031 @@ window.__ModuleLoader__.load({
           : null)
     }
 
-    function MissionBoardTab({ ctx, sessionId, onOpenArtifact, useProjection, useTabInfo, missionFace, sessions, onRunCommand, t: propT }) {
+    function formatRouteLabel(route) {
+      if (!route) return null
+      if (typeof route === 'string') return route.trim() || null
+      if (typeof route === 'object') {
+        const provider = String(route.provider ?? '').trim()
+        const model = String(route.model ?? '').trim()
+        if (!provider && !model) return null
+        const base = provider && model ? `${provider}/${model}` : (model || provider)
+        const effort = route.reasoningEffort ? `@${route.reasoningEffort}` : ''
+        const priority = Number.isInteger(route.priority) ? ` (#${route.priority})` : ''
+        return `${base}${effort}${priority}`
+      }
+      return null
+    }
+
+    function formatDateTime(value, localeId) {
+      if (value === null || value === undefined || value === '') return null
+      try {
+        const d = new Date(value)
+        if (Number.isNaN(d.getTime())) return String(value)
+        return d.toLocaleString(normalizeLocaleId(localeId) === 'vi' ? 'vi-VN' : 'en-US')
+      } catch {
+        return String(value)
+      }
+    }
+
+    function useLiveActivity(sessionId, active) {
+      const [activity, setActivity] = React.useState(null)
+
+      React.useEffect(() => {
+        if (!active || !sessionId || typeof fetch !== 'function') {
+          setActivity(null)
+          return undefined
+        }
+        let disposed = false
+        let controller = null
+
+        const poll = async () => {
+          if (disposed) return
+          try { controller?.abort?.() } catch { /* ignore */ }
+          controller = typeof AbortController === 'function' ? new AbortController() : null
+          try {
+            const response = await fetch(LIVE_ACTIVITY_ROUTE, {
+              method: 'POST',
+              ...(controller ? { signal: controller.signal } : {}),
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ sessionId }),
+            })
+            if (disposed || controller?.signal?.aborted) return
+            if (!response.ok) return
+            const result = await response.json()
+            if (disposed || controller?.signal?.aborted) return
+            if (result && result.ok) {
+              setActivity(result)
+            }
+          } catch {
+            // Graceful degradation on 404/network/abort.
+          }
+        }
+
+        void poll()
+        const handle = setTickInterval ? setTickInterval(() => { void poll() }, 2000) : null
+        return () => {
+          disposed = true
+          if (handle !== null && clearTickInterval) clearTickInterval(handle)
+          try { controller?.abort?.() } catch { /* ignore */ }
+        }
+      }, [sessionId, active])
+
+      return activity
+    }
+
+    function useChildSessionUsage(sessions, childIds, refreshTick = 0) {
+      const listStore = sessions?.list
+        && typeof sessions.list.subscribe === 'function'
+        && typeof sessions.list.getSnapshot === 'function'
+        ? sessions.list
+        : NOOP_STORE
+      const snapshot = React.useSyncExternalStore(
+        React.useCallback(cb => listStore.subscribe(cb), [listStore]),
+        React.useCallback(() => listStore.getSnapshot(), [listStore]),
+        React.useCallback(() => listStore.getSnapshot(), [listStore]),
+      )
+      const lastRefreshRef = React.useRef(new Map())
+      const idsKey = Array.isArray(childIds) ? childIds.filter(Boolean).sort().join(',') : ''
+
+      React.useEffect(() => {
+        if (!idsKey || typeof sessions?.refreshProjections !== 'function') return
+        const nowMs = Date.now()
+        for (const id of idsKey.split(',')) {
+          if (!id) continue
+          const prev = lastRefreshRef.current.get(id) ?? 0
+          if (nowMs - prev < 4000) continue
+          lastRefreshRef.current.set(id, nowMs)
+          try {
+            const maybe = sessions.refreshProjections(id)
+            if (maybe && typeof maybe.catch === 'function') maybe.catch(() => {})
+          } catch { /* ignore */ }
+        }
+      }, [sessions, idsKey, refreshTick])
+
+      return React.useCallback(childId => {
+        if (!childId || !snapshot) return null
+        const full = snapshot.projectionsBySession?.[childId]?.values?.tokenUsage
+        const summary = snapshot.byId?.[childId]?.projectionValues?.tokenUsage
+        return sumTokenUsage(full) ?? sumTokenUsage(summary)
+      }, [snapshot])
+    }
+
+    function mergeActiveJobs(mission, liveActivity) {
+      const base = Array.isArray(mission?.activeJobs) ? mission.activeJobs : []
+      const live = Array.isArray(liveActivity?.activeJobs) ? liveActivity.activeJobs : []
+      const merged = []
+      const byKey = new Map()
+      const keyOf = job => job?.runId || job?.childId || job?.name || null
+
+      for (const job of base) {
+        if (!job || typeof job !== 'object') continue
+        const entry = { ...job }
+        const k = keyOf(entry)
+        if (k) byKey.set(k, entry)
+        if (entry.childId) byKey.set(`c:${entry.childId}`, entry)
+        if (entry.name) byKey.set(`n:${entry.name}`, entry)
+        merged.push(entry)
+      }
+
+      for (const item of live) {
+        if (!item || typeof item !== 'object') continue
+        const existing = (item.runId && byKey.get(item.runId))
+          || (item.childId && byKey.get(`c:${item.childId}`))
+          || (item.name && byKey.get(`n:${item.name}`))
+          || null
+        if (existing) {
+          Object.assign(existing, {
+            ...item,
+            route: item.route ?? existing.route,
+            branch: item.branch ?? existing.branch,
+            mode: item.mode ?? existing.mode,
+            survivedHmr: existing.survivedHmr ?? item.survivedHmr,
+          })
+        } else {
+          merged.push({ ...item })
+        }
+      }
+      return merged
+    }
+
+    function agentRoleLabel(job, t) {
+      if (job?.role === 'validator') {
+        if (job.validatorKind === 'scrutiny') return t('agents.role.scrutiny')
+        if (job.validatorKind === 'user_testing' || job.validatorKind === 'userTesting') return t('agents.role.userTesting')
+        return t('agents.role.validator')
+      }
+      return t('agents.role.worker')
+    }
+
+    function agentStateStyle(state) {
+      if (state === 'running') return { ...S.pill, ...S.pillActive }
+      if (state === 'stopping-unconfirmed' || state === 'stopping') return { ...S.pill, ...S.pillWarn }
+      if (state === 'completed') return { ...S.pill, ...S.pillSuccess }
+      if (state === 'failed' || state === 'timeout' || state === 'error') return { ...S.pill, ...S.pillError }
+      return S.pill
+    }
+
+    function agentStateDotColor(state) {
+      if (state === 'running') return 'var(--dsw-alias-state-business-primary)'
+      if (state === 'stopping-unconfirmed' || state === 'stopping') return 'var(--dsw-alias-state-warn-primary)'
+      if (state === 'completed') return 'var(--dsw-alias-state-done-primary)'
+      if (state === 'failed' || state === 'timeout' || state === 'error') return 'var(--dsw-alias-state-error-primary)'
+      return 'var(--dsw-alias-state-idle-primary)'
+    }
+
+    function agentStateText(state, t) {
+      if (state === 'running') return t('agents.state.running')
+      if (state === 'stopping-unconfirmed' || state === 'stopping') return t('agents.state.stopping')
+      if (state === 'completed') return t('agents.state.completed')
+      if (state === 'failed' || state === 'error') return t('agents.state.failed')
+      if (state === 'timeout') return t('agents.state.timeout')
+      if (state === 'stopped') return t('agents.state.stopped')
+      return String(state || 'running')
+    }
+
+    function buildClientPlanMarkdownFallback(mission) {
+      const lines = [
+        `# ${mission.title || mission.objective || 'Mission Plan'}`,
+        '',
+        mission.planVersion ? `- **Plan version:** v${mission.planVersion}` : null,
+        mission.planHash ? `- **Plan hash:** \`${mission.planHash}\`` : null,
+        mission.approvedAt ? `- **Approved at:** ${mission.approvedAt}` : null,
+        '',
+        '## Objective',
+        '',
+        String(mission.objective || ''),
+      ].filter(line => line !== null)
+      if (mission.summary) {
+        lines.push('', '## Survey & strategy', '', String(mission.summary))
+      }
+      const milestones = Array.isArray(mission.milestones) ? mission.milestones : []
+      if (milestones.length > 0) {
+        lines.push('', '## Milestones', '')
+        for (const ms of milestones) {
+          lines.push(`- **${ms.id} — ${ms.title || ''}** (${ms.status || 'pending'}, ${ms.completed ?? 0}/${ms.total ?? 0})${ms.description ? `: ${ms.description}` : ''}`)
+        }
+      }
+      const tasks = Array.isArray(mission.tasks) ? mission.tasks : []
+      if (tasks.length > 0) {
+        lines.push('', '## Tasks', '')
+        for (const task of tasks) {
+          lines.push(`### ${task.id} — ${task.subject || ''}`, '')
+          lines.push(`- Mode: \`${task.mode || 'readonly'}\` · Milestone: \`${task.milestoneId || 'M1'}\` · Status: \`${task.status || 'pending'}\``)
+          if (Array.isArray(task.blockedBy) && task.blockedBy.length > 0) {
+            lines.push(`- Depends on: ${task.blockedBy.map(id => `\`${id}\``).join(', ')}`)
+          }
+          if (Array.isArray(task.writeScopes) && task.writeScopes.length > 0) {
+            lines.push(`- Write scopes: ${task.writeScopes.map(p => `\`${p}\``).join(', ')}`)
+          }
+          if (task.description) lines.push('', String(task.description))
+          lines.push('')
+        }
+      }
+      const assertions = Array.isArray(mission.validationContract) ? mission.validationContract : []
+      if (assertions.length > 0) {
+        lines.push('## Validation Contract', '')
+        for (const a of assertions) {
+          lines.push(`- **${a.id}** (\`${a.milestoneId || 'M1'}\`, ${a.verifier || 'both'}, ${a.status || 'pending'}): ${a.description || ''}`)
+        }
+      }
+      return `${lines.join('\n').trim()}\n`
+    }
+
+    function FinalizedPlanView({ ctx, sessionId, mission, tabInfo, onOpenArtifact, onInspectTask, t }) {
+      const currentVersion = Number.isInteger(mission?.planVersion) && mission.planVersion > 0 ? mission.planVersion : 1
+      const rawVersions = Array.isArray(mission?.planVersions) && mission.planVersions.length > 0
+        ? [...mission.planVersions].sort((a, b) => Number(b?.version ?? 0) - Number(a?.version ?? 0))
+        : (mission?.approved || Number(mission?.planVersion ?? 0) > 0
+          ? [{ version: currentVersion, planHash: mission.planHash ?? null, approvedAt: mission.approvedAt ?? null, artifactName: null }]
+          : [])
+
+      const [selectedVersion, setSelectedVersion] = React.useState(currentVersion)
+      const [viewMode, setViewMode] = React.useState('structured')
+      const [markdownState, setMarkdownState] = React.useState({ key: null, status: 'idle', text: '', error: null })
+      const [copyFeedback, setCopyFeedback] = React.useState(null)
+      const mountedRef = React.useRef(true)
+      const copyTimerRef = React.useRef(null)
+
+      React.useEffect(() => {
+        mountedRef.current = true
+        return () => {
+          mountedRef.current = false
+          if (copyTimerRef.current !== null && clearTimer) clearTimer(copyTimerRef.current)
+        }
+      }, [])
+
+      React.useEffect(() => {
+        setSelectedVersion(currentVersion)
+        setViewMode('structured')
+        setMarkdownState({ key: null, status: 'idle', text: '', error: null })
+      }, [mission?.id, currentVersion])
+
+      const selectedEntry = rawVersions.find(v => Number(v?.version) === Number(selectedVersion)) ?? rawVersions[0] ?? null
+      const isHistorical = Boolean(selectedEntry && Number(selectedEntry.version) !== currentVersion && selectedEntry.artifactName)
+      const effectiveMode = isHistorical ? 'markdown' : viewMode
+      const fetchKey = selectedEntry
+        ? `${sessionId || ''}:${selectedEntry.version}:${selectedEntry.artifactName || 'plan'}`
+        : null
+
+      React.useEffect(() => {
+        if (effectiveMode !== 'markdown' || !sessionId || !fetchKey) return undefined
+        if (markdownState.key === fetchKey && (markdownState.status === 'ready' || markdownState.status === 'loading')) {
+          return undefined
+        }
+        let cancelled = false
+        const controller = typeof AbortController === 'function' ? new AbortController() : null
+        setMarkdownState({ key: fetchKey, status: 'loading', text: '', error: null })
+        const loadMarkdown = async () => {
+          const signal = controller?.signal
+          if (selectedEntry?.artifactName) {
+            const versionRes = await fetchMissionArtifact(
+              { sessionId, kind: 'plan_version', name: selectedEntry.artifactName },
+              { signal },
+            )
+            if (cancelled || !mountedRef.current) return
+            if (versionRes.ok && versionRes.value?.text) {
+              setMarkdownState({ key: fetchKey, status: 'ready', text: String(versionRes.value.text), error: null })
+              return
+            }
+            if (isHistorical) {
+              setMarkdownState({ key: fetchKey, status: 'error', text: '', error: versionRes.error?.message || 'unavailable' })
+              return
+            }
+          }
+          const planRes = await fetchMissionArtifact({ sessionId, kind: 'plan', name: null }, { signal })
+          if (cancelled || !mountedRef.current) return
+          if (planRes.ok && planRes.value?.text) {
+            setMarkdownState({ key: fetchKey, status: 'ready', text: String(planRes.value.text), error: null })
+          } else {
+            setMarkdownState({ key: fetchKey, status: 'ready', text: buildClientPlanMarkdownFallback(mission), error: null })
+          }
+        }
+        void loadMarkdown()
+        return () => {
+          cancelled = true
+          try { controller?.abort?.() } catch { /* ignore */ }
+        }
+      }, [effectiveMode, sessionId, fetchKey, isHistorical, selectedEntry?.artifactName])
+
+      if (!mission?.approved && !(Number(mission?.planVersion ?? 0) > 0)) {
+        return h('div', { style: S.boardInner, 'data-mission-plan-view': 'empty' },
+          h('p', { style: S.note }, t('planView.noPlanYet')))
+      }
+
+      const activeHash = selectedEntry?.planHash ?? mission.planHash ?? null
+      const activeApprovedAt = formatDateTime(selectedEntry?.approvedAt ?? mission.approvedAt, activeLocaleOf(ctx))
+      const milestones = Array.isArray(mission.milestones) ? mission.milestones : []
+      const tasks = Array.isArray(mission.tasks) ? mission.tasks : []
+      const assertions = Array.isArray(mission.validationContract) ? mission.validationContract : []
+      const routing = mission.approvedRoutingSnapshot && typeof mission.approvedRoutingSnapshot === 'object'
+        ? mission.approvedRoutingSnapshot
+        : null
+
+      const flashCopy = (kind, ok) => {
+        if (!mountedRef.current || !ok) return
+        setCopyFeedback(kind)
+        if (copyTimerRef.current !== null && clearTimer) clearTimer(copyTimerRef.current)
+        if (setTimer) {
+          copyTimerRef.current = setTimer(() => {
+            copyTimerRef.current = null
+            if (mountedRef.current) setCopyFeedback(null)
+          }, 2000)
+        }
+      }
+
+      const handleCopyMarkdown = async () => {
+        const textToCopy = markdownState.key === fetchKey && markdownState.text
+          ? markdownState.text
+          : buildClientPlanMarkdownFallback(mission)
+        const ok = await copyToClipboard(textToCopy)
+        flashCopy('md', ok)
+      }
+
+      const handleCopyHash = async () => {
+        if (!activeHash) return
+        const ok = await copyToClipboard(String(activeHash))
+        flashCopy('hash', ok)
+      }
+
+      const groupedTasks = (() => {
+        if (milestones.length === 0) return [{ milestone: null, tasks }]
+        const groups = milestones.map(ms => ({
+          milestone: ms,
+          tasks: tasks.filter(task => (task?.milestoneId || 'M1') === ms.id),
+        }))
+        const known = new Set(milestones.map(ms => ms.id))
+        const extras = tasks.filter(task => !known.has(task?.milestoneId || 'M1'))
+        if (extras.length > 0) groups.push({ milestone: null, tasks: extras })
+        return groups.filter(g => g.tasks.length > 0 || g.milestone)
+      })()
+
+      return h('div', { style: S.boardInner, 'data-mission-plan-view': effectiveMode },
+        h('section', { style: S.section, 'data-mission-plan-lock-header': '' },
+          h('div', { style: S.row },
+            h('span', {
+              style: mission.pendingReapproval
+                ? { ...S.pill, ...S.pillWarn }
+                : mission.approved
+                  ? { ...S.pill, ...S.pillSuccess }
+                  : S.pill,
+            }, mission.pendingReapproval
+              ? t('planView.reapprovalRequired')
+              : mission.approved
+                ? t('planView.locked')
+                : t('planView.draft')),
+            h('span', { style: S.pill }, `v${selectedEntry?.version ?? currentVersion}`),
+            activeHash
+              ? h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: S.chipBtn,
+                title: `${t('planView.copyHash')}: ${activeHash}`,
+                onClick: () => { void handleCopyHash() },
+              }, copyFeedback === 'hash' ? t('planView.copied') : t('planView.planHash', { hash: shortCommit(activeHash) }))
+              : null,
+            mission.validationMode
+              ? h('span', { style: S.pill }, t('planView.validationMode', { mode: mission.validationMode }))
+              : null,
+            activeApprovedAt
+              ? h('span', { style: S.note }, t('planView.approvedAt', { time: activeApprovedAt }))
+              : null),
+          h('div', { style: S.row },
+            rawVersions.length > 1
+              ? h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '11px', color: 'var(--dsw-alias-label-secondary)' } },
+                h('span', null, t('planView.version')),
+                h('select', {
+                  className: 'mp-control',
+                  'data-mission-plan-version-select': '',
+                  style: { ...S.select, width: 'auto', padding: '2px 6px', fontSize: '11px' },
+                  value: String(selectedVersion),
+                  onChange: event => {
+                    const next = Number(event.target.value)
+                    if (Number.isInteger(next)) setSelectedVersion(next)
+                  },
+                }, ...rawVersions.map(v => h('option', { key: v.version, value: String(v.version) },
+                  Number(v.version) === currentVersion
+                    ? t('planView.versionLatest', { version: v.version })
+                    : t('planView.versionOption', { version: v.version })))))
+              : null,
+            !isHistorical
+              ? h('div', { style: S.segmented, role: 'group', 'aria-label': t('board.viewPlan') },
+                h('button', {
+                  type: 'button',
+                  className: 'mp-control',
+                  'aria-pressed': effectiveMode === 'structured',
+                  style: effectiveMode === 'structured' ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
+                  onClick: () => setViewMode('structured'),
+                }, t('planView.viewStructured')),
+                h('button', {
+                  type: 'button',
+                  className: 'mp-control',
+                  'aria-pressed': effectiveMode === 'markdown',
+                  style: effectiveMode === 'markdown' ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
+                  onClick: () => setViewMode('markdown'),
+                }, t('planView.viewMarkdown')))
+              : null,
+            h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.buttonCompact,
+              'data-mission-plan-copy': '',
+              onClick: () => { void handleCopyMarkdown() },
+            }, copyFeedback === 'md' ? t('planView.copied') : t('planView.copyMarkdown')),
+            h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.buttonCompact,
+              disabled: !sessionId || typeof onOpenArtifact !== 'function',
+              title: t('board.openPlanSplit'),
+              onClick: () => {
+                if (selectedEntry?.artifactName) {
+                  onOpenArtifact?.('plan_version', selectedEntry.artifactName, tabInfo)
+                } else {
+                  onOpenArtifact?.('plan', undefined, tabInfo)
+                }
+              },
+            }, t('board.openPlanSplit')))),
+        effectiveMode === 'markdown'
+          ? h('section', { style: S.section, 'data-mission-plan-markdown': '' },
+            markdownState.status === 'loading'
+              ? h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('planView.loadingVersion'))
+              : markdownState.status === 'error'
+                ? h('p', { style: S.error, role: 'alert' }, t('planView.versionLoadError', { message: markdownState.error || '' }))
+                : renderMarkdownBlock({ text: markdownState.text || buildClientPlanMarkdownFallback(mission), raw: false, t }))
+          : h('div', { style: S.boardInner },
+            h('section', { style: S.section },
+              h('p', { style: S.title }, t('planView.objectiveHeading')),
+              h('p', { style: { ...S.note, color: 'var(--dsw-alias-label-primary)', overflowWrap: 'anywhere' } }, mission.objective || mission.title || ''),
+              h('p', { style: { ...S.title, marginTop: '6px' } }, t('planView.strategyHeading')),
+              mission.summary
+                ? renderMarkdownBlock({ text: mission.summary, raw: false, t })
+                : h('p', { style: S.note }, t('planView.noStrategy'))),
+            routing
+              ? h('section', { style: S.section, 'data-mission-plan-routing': '' },
+                h('p', { style: S.title }, t('planView.routingHeading')),
+                h('div', { style: S.row },
+                  routing.lead ? h('span', { style: S.pill }, `${t('planView.routingLead')}: ${formatRouteLabel(routing.lead)}`) : null,
+                  Array.isArray(routing.workerPool) && routing.workerPool.length > 0
+                    ? h('span', { style: S.pill }, `${t('planView.routingWorkerPool')}: ${routing.workerPool.map(formatRouteLabel).filter(Boolean).join(', ')}`)
+                    : (routing.worker ? h('span', { style: S.pill }, `${t('planView.routingWorker')}: ${formatRouteLabel(routing.worker)}`) : null),
+                  routing.validator ? h('span', { style: S.pill }, `${t('planView.routingValidator')}: ${formatRouteLabel(routing.validator)}`) : null,
+                  routing.maxValidationRounds ? h('span', { style: S.pill }, t('planView.routingBudget', { max: routing.maxValidationRounds })) : null))
+              : null,
+            milestones.length > 0
+              ? h('section', { style: S.section },
+                h('p', { style: S.title }, t('planView.milestonesHeading', { count: milestones.length })),
+                h('ul', { style: S.taskList },
+                  ...milestones.map(ms => h('li', { key: ms.id, style: S.taskCard },
+                    h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                      h('strong', { style: { fontSize: '12px' } }, t('board.milestoneTitle', { id: ms.id, title: ms.title || '' })),
+                      h('div', { style: S.row },
+                        h('span', { style: S.pill }, t('board.milestoneTasks', { done: Number(ms.completed ?? 0), total: Number(ms.total ?? 0) })),
+                        h('span', { style: milestoneStatusStyle(ms.status) },
+                          t(ms.status === 'validated' ? 'board.milestoneValidated' : ms.status === 'failed' ? 'board.milestoneFailed' : ms.status === 'active' ? 'board.milestoneActive' : 'board.milestonePending')))),
+                    ms.description ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, ms.description) : null))))
+              : null,
+            h('section', { style: S.section },
+              h('p', { style: S.title }, t('planView.tasksHeading', { count: tasks.length })),
+              ...groupedTasks.map((group, idx) => h('div', { key: group.milestone?.id || `group-${idx}`, style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+                group.milestone
+                  ? h('p', { style: { ...S.label, fontWeight: 600, margin: '4px 0 0' } }, t('board.milestoneTitle', { id: group.milestone.id, title: group.milestone.title || '' }))
+                  : null,
+                h('ul', { style: S.taskList },
+                  ...group.tasks.map(task => h('li', { key: task.id, style: S.taskCard },
+                    h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                      h('strong', { style: { fontSize: '12px' } }, `${task.id} — ${task.subject || ''}`),
+                      h('div', { style: S.row },
+                        h('span', { style: taskStatusStyle(task.status) }, String(task.status || 'pending')),
+                        typeof onInspectTask === 'function'
+                          ? h('button', {
+                            type: 'button',
+                            className: 'mp-control',
+                            style: S.buttonCompact,
+                            'data-mission-plan-inspect-task': task.id,
+                            onClick: () => onInspectTask(task.id),
+                          }, t('planView.inspectOnBoard'))
+                          : null)),
+                    h('div', { style: S.row },
+                      h('span', { style: S.pill }, String(task.mode || 'readonly')),
+                      Array.isArray(task.blockedBy) && task.blockedBy.length > 0
+                        ? h('span', { style: S.pill }, `${t('planView.dependsOn')}: ${task.blockedBy.join(', ')}`)
+                        : null,
+                      Array.isArray(task.assertionIds) && task.assertionIds.length > 0
+                        ? h('span', { style: S.pill }, `${t('planView.assertions')}: ${task.assertionIds.join(', ')}`)
+                        : null),
+                    Array.isArray(task.writeScopes) && task.writeScopes.length > 0
+                      ? h('div', { style: S.row },
+                        h('span', { style: S.label }, `${t('planView.writeScopes')}:`),
+                        ...task.writeScopes.map((scope, sIdx) => h('code', { key: `${task.id}-ws-${sIdx}`, style: S.codeChip }, scope)))
+                      : null,
+                    task.description
+                      ? h('p', { style: { ...S.note, color: 'var(--dsw-alias-label-primary)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, task.description)
+                      : null)))))),
+            assertions.length > 0
+              ? h('section', { style: S.section },
+                h('p', { style: S.title }, t('planView.assertionsHeading', { count: assertions.length })),
+                h('ul', { style: S.taskList },
+                  ...assertions.map(a => h('li', { key: a.id, style: S.taskCard },
+                    h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                      h('strong', { style: { fontSize: '12px' } }, `${a.id} — ${a.description || ''}`),
+                      h('span', { style: assertionStatusStyle(a.status) }, String(a.status || 'pending').toUpperCase())),
+                    h('div', { style: S.row },
+                      h('span', { style: S.pill }, String(a.milestoneId || 'M1')),
+                      h('span', { style: S.pill }, String(a.verifier || 'both')),
+                      a.required !== false ? h('span', { style: S.pill }, t('board.assertionRequired')) : null),
+                    a.verifyHint ? h('p', { style: S.note }, `${t('planView.verifyHint')}: ${a.verifyHint}`) : null,
+                    a.evidence ? h('p', { style: S.note }, `${t('board.assertionEvidence')}: ${a.evidence}`) : null))))
+              : null))
+    }
+
+    function ActiveAgentsStrip({
+      sessionId,
+      mission,
+      liveActivity,
+      tokenTotalFor,
+      tabInfo,
+      open,
+      onToggle,
+      hoveredTaskId,
+      selectedTaskId,
+      onHoverTask,
+      onSelectTask,
+      onFilterMilestone,
+      onOpenArtifact,
+      onOpenSubagent,
+      onRescue,
+      pending,
+      t,
+    }) {
+      const [showRecent, setShowRecent] = React.useState(false)
+      const [expandedToolsFor, setExpandedToolsFor] = React.useState(null)
+      const activeJobs = mergeActiveJobs(mission, liveActivity)
+      const recentJobs = Array.isArray(mission?.recentJobs) ? mission.recentJobs : []
+      const denials = Array.isArray(liveActivity?.recentGuardDenials) ? liveActivity.recentGuardDenials : []
+
+      if (activeJobs.length === 0 && recentJobs.length === 0 && Number(mission?.runningWorkers ?? 0) === 0 && Number(mission?.runningValidators ?? 0) === 0) {
+        return null
+      }
+
+      const heading = activeJobs.length > 0
+        ? t('agents.heading', { count: activeJobs.length })
+        : t('agents.headingIdle', { count: recentJobs.length })
+
+      const renderJobCard = (job, isActiveJob, idx) => {
+        const key = job.runId || job.childId || `${job.name || 'agent'}-${idx}`
+        const highlighted = Boolean(job.taskId && (job.taskId === hoveredTaskId || job.taskId === selectedTaskId))
+        const isRunning = isActiveJob && (job.state === 'running' || !job.state)
+        const isStopping = job.state === 'stopping-unconfirmed' || job.state === 'stopping'
+        const routeText = formatRouteLabel(job.route)
+        const liveTokens = job.childId && typeof tokenTotalFor === 'function' ? formatCompactTokens(tokenTotalFor(job.childId)) : null
+        const toolName = job.currentTool?.name ? String(job.currentTool.name) : null
+        const toolTarget = job.currentTool?.target ? String(job.currentTool.target) : null
+        const recentTools = Array.isArray(job.recentTools) ? job.recentTools : []
+        const toolsOpen = expandedToolsFor === key
+
+        return h('li', {
+          key,
+          className: 'mp-interactive-card',
+          'data-mission-agent-card': key,
+          'data-highlighted': highlighted ? 'true' : undefined,
+          style: S.taskCard,
+          onMouseEnter: () => { if (job.taskId) onHoverTask?.(job.taskId) },
+          onMouseLeave: () => { if (job.taskId) onHoverTask?.(null) },
+        },
+          h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+            h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', minWidth: 0, flexWrap: 'wrap' } },
+              h('span', { style: { ...S.dot, background: agentStateDotColor(job.state || (isActiveJob ? 'running' : 'completed')) }, 'aria-hidden': true }),
+              h('span', { style: { ...S.pill, ...(job.role === 'validator' ? S.pillWarn : S.pillActive) } }, agentRoleLabel(job, t)),
+              h('strong', { style: { fontSize: '12px' } }, job.name ? `@${job.name}` : (job.childId || key)),
+              job.survivedHmr ? h('span', { style: S.pill }, t('agents.survivedHmr')) : null),
+            h('span', { style: agentStateStyle(job.state || (isActiveJob ? 'running' : 'completed')) }, agentStateText(job.state || (isActiveJob ? 'running' : 'completed'), t))),
+          h('div', { style: S.row },
+            job.taskId
+              ? h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: S.chipBtn,
+                'data-mission-agent-target-task': job.taskId,
+                onClick: () => onSelectTask?.(job.taskId),
+              }, t('agents.targetTask', { id: job.taskId }))
+              : null,
+            job.milestoneId
+              ? h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: S.chipBtn,
+                onClick: () => onFilterMilestone?.(job.milestoneId),
+              }, t('agents.targetMilestone', { id: job.milestoneId }))
+              : null,
+            routeText ? h('span', { style: S.pill, title: routeText }, routeText) : null,
+            h(ElapsedTime, {
+              startedAt: job.startedAt,
+              finishedAt: job.finishedAt,
+              durationMs: job.durationMs,
+              active: isRunning,
+              style: S.pill,
+            }),
+            liveTokens ? h('span', { style: S.pill, 'data-mission-agent-tokens': '' }, liveTokens) : null,
+            typeof job.toolCallsCount === 'number'
+              ? h('span', { style: S.pill }, t('agents.toolStats', { calls: job.toolCallsCount, errors: Number(job.toolErrorsCount ?? 0) }))
+              : null,
+            Number(job.guardDenialsCount ?? 0) > 0
+              ? h('span', { style: { ...S.pill, ...S.pillWarn } }, t('agents.guardDenials', { count: job.guardDenialsCount }))
+              : null),
+          isRunning
+            ? h('p', { style: { ...S.note, fontFamily: toolName ? 'monospace' : undefined, overflowWrap: 'anywhere' }, 'data-mission-agent-activity': '' },
+              toolName ? `${t('agents.currentTool', { name: toolName })}${toolTarget ? ` · ${toolTarget}` : ''}` : t('agents.idle'))
+            : null,
+          job.error
+            ? h('p', { style: { ...S.error, overflowWrap: 'anywhere' }, role: 'alert' }, String(job.error))
+            : null,
+          h('div', { style: S.row },
+            job.childId
+              ? h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: { ...S.buttonCompact, ...S.dockBtnAccent },
+                'data-mission-agent-chat': job.childId,
+                onClick: () => onOpenSubagent?.(job.childId, job.subagentMode || 'one-shot'),
+              }, t('agents.inspectChat'))
+              : null,
+            job.reportName
+              ? h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: S.buttonCompact,
+                disabled: typeof onOpenArtifact !== 'function',
+                title: job.reportName,
+                onClick: () => onOpenArtifact?.('report', job.reportName, tabInfo),
+              }, t('agents.openReport'))
+              : null,
+            recentTools.length > 0
+              ? h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: S.buttonCompact,
+                'aria-expanded': toolsOpen,
+                onClick: () => setExpandedToolsFor(cur => (cur === key ? null : key)),
+              }, `${t('agents.recentTools')} (${recentTools.length})`)
+              : null,
+            isStopping && typeof onRescue === 'function'
+              ? h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: { ...S.buttonCompact, ...S.pillWarn },
+                disabled: pending,
+                onClick: onRescue,
+              }, t('agents.rescueStuck'))
+              : null),
+          toolsOpen && recentTools.length > 0
+            ? h('ul', { style: { listStyle: 'none', margin: '4px 0 0', padding: '6px 8px', borderRadius: '6px', background: 'var(--dsw-alias-bg-layer-1)', display: 'flex', flexDirection: 'column', gap: '3px', fontFamily: 'monospace', fontSize: '11px' } },
+              ...recentTools.slice(-6).reverse().map((tool, tIdx) => h('li', { key: `${key}-t-${tIdx}`, style: { display: 'flex', justifyContent: 'space-between', gap: '6px', color: tool.denied || tool.ok === false ? 'var(--dsw-alias-state-error-primary)' : 'var(--dsw-alias-label-secondary)' } },
+                h('span', { style: { overflowWrap: 'anywhere' } }, `${tool.name || '?'}${tool.target ? ` ${tool.target}` : ''}`),
+                tool.durationMs !== undefined ? h('span', { style: { flexShrink: 0 } }, formatWireDuration(tool.durationMs) || `${tool.durationMs}ms`) : null)))
+            : null)
+      }
+
+      return h(BoardSection, {
+        id: 'agents',
+        sessionId,
+        title: heading,
+        badge: activeJobs.length > 0
+          ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('agents.runningCount', { count: activeJobs.length }))
+          : null,
+        open,
+        onToggle,
+      },
+        activeJobs.length === 0
+          ? h('p', { style: S.note }, t('agents.empty'))
+          : h('ul', { style: S.taskList }, ...activeJobs.map((job, idx) => renderJobCard(job, true, idx))),
+        denials.length > 0
+          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', padding: '6px 8px', borderRadius: '6px', background: 'var(--dsw-alias-state-warn-tertiary)', color: 'var(--dsw-alias-state-warn-label)', fontSize: '11px' } },
+            h('strong', null, t('agents.recentGuardDenials', { count: denials.length })),
+            ...denials.slice(-3).reverse().map((d, idx) => h('span', { key: `gd-${idx}`, style: { overflowWrap: 'anywhere' } },
+              `${d.agent || d.role || 'agent'} · ${d.tool || '?'} (${d.code || 'denied'})`)))
+          : null,
+        recentJobs.length > 0
+          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+            h('div', { style: S.row },
+              h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: S.buttonCompact,
+                'data-mission-agents-recent-toggle': '',
+                'aria-expanded': showRecent,
+                onClick: () => setShowRecent(v => !v),
+              }, showRecent ? t('agents.hideRecent') : t('agents.showRecent', { count: recentJobs.length }))),
+            showRecent
+              ? h('ul', { style: S.taskList }, ...recentJobs.map((job, idx) => renderJobCard(job, false, idx)))
+              : null)
+          : null)
+    }
+
+    function TaskDetailDrawer({
+      sessionId,
+      mission,
+      task,
+      liveJob,
+      tokenTotalFor,
+      tabInfo,
+      onClose,
+      onSelectTask,
+      onFilterMilestone,
+      onOpenArtifact,
+      onOpenSubagent,
+      t,
+    }) {
+      React.useEffect(() => {
+        if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return undefined
+        const onKeyDown = event => {
+          if (event?.key === 'Escape') {
+            event.preventDefault?.()
+            onClose?.()
+          }
+        }
+        document.addEventListener('keydown', onKeyDown)
+        return () => { document.removeEventListener('keydown', onKeyDown) }
+      }, [onClose])
+
+      if (!task) return null
+
+      const allTasks = Array.isArray(mission?.tasks) ? mission.tasks : []
+      const taskById = new Map(allTasks.map(item => [item.id, item]))
+      const blockedBy = Array.isArray(task.blockedBy) ? task.blockedBy.filter(Boolean) : []
+      const blocks = allTasks
+        .filter(other => other.id !== task.id && Array.isArray(other.blockedBy) && other.blockedBy.includes(task.id))
+        .map(other => other.id)
+      const writeScopes = Array.isArray(task.writeScopes) ? task.writeScopes.filter(Boolean) : []
+      const conflictFiles = Array.isArray(task.conflictFiles) ? task.conflictFiles.filter(Boolean) : []
+      const violatingPaths = Array.isArray(task.scopeViolation?.violatingPaths) ? task.scopeViolation.violatingPaths.filter(Boolean) : []
+      const runHistory = Array.isArray(task.runHistory) ? task.runHistory : []
+
+      const linkedAssertionIds = new Set([
+        ...(Array.isArray(task.assertionIds) ? task.assertionIds : []),
+        ...(Array.isArray(task.fixForAssertions) ? task.fixForAssertions : []),
+      ])
+      const assertions = (Array.isArray(mission?.validationContract) ? mission.validationContract : [])
+        .filter(a => linkedAssertionIds.has(a.id))
+
+      const childId = task.childId || liveJob?.childId || null
+      const routeText = formatRouteLabel(task.route || liveJob?.route)
+      const tokenCount = sumTokenUsage(task.usage) ?? (childId && typeof tokenTotalFor === 'function' ? tokenTotalFor(childId) : null)
+      const tokenText = formatCompactTokens(tokenCount)
+      const commitSha = shortCommit(task.integratedHead || task.gitSummary?.head)
+      const baseSha = shortCommit(task.gitSummary?.baseHead)
+      const integration = taskIntegrationBadge(task, t)
+
+      const milestoneValidationReport = (() => {
+        const hist = Array.isArray(mission?.validationHistory) ? mission.validationHistory : []
+        const match = [...hist].reverse().find(hItem => hItem?.reportName && (!task.milestoneId || !hItem.milestoneId || hItem.milestoneId === task.milestoneId))
+        return match?.reportName ?? mission?.lastValidation?.reportName ?? null
+      })()
+
+      const hasDiagnostics = Boolean(
+        integration
+        || task.branch
+        || commitSha
+        || conflictFiles.length > 0
+        || violatingPaths.length > 0
+        || task.lastError
+        || task.lastSummary,
+      )
+
+      return h('aside', {
+        className: 'mp-drawer',
+        role: 'region',
+        'aria-label': t('drawer.aria', { id: task.id }),
+        'data-mission-task-drawer': task.id,
+      },
+        h('div', { style: S.drawerHeader },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', minWidth: 0 } },
+            h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.buttonCompact,
+              'data-mission-drawer-close': '',
+              'aria-label': t('drawer.close'),
+              onClick: onClose,
+            }, `← ${t('drawer.back')}`),
+            h('strong', { style: { fontSize: '12px', fontFamily: 'monospace' } }, task.id),
+            h('span', { style: taskStatusStyle(task.status) }, String(task.status || 'pending')),
+            h('span', { style: S.pill }, String(task.mode || 'readonly')),
+            task.milestoneId
+              ? h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: S.chipBtn,
+                onClick: () => {
+                  onFilterMilestone?.(task.milestoneId)
+                  onClose?.()
+                },
+              }, task.milestoneId)
+              : null,
+            task.origin === 'fix' ? h('span', { style: { ...S.pill, ...S.pillWarn } }, t('board.taskOriginFix')) : null,
+            Number(task.attempts ?? 0) > 0 ? h('span', { style: S.pill }, t('drawer.attempt', { count: task.attempts })) : null),
+          h('button', {
+            type: 'button',
+            className: 'mp-control',
+            style: S.dockToggle,
+            'aria-label': t('drawer.close'),
+            title: t('drawer.close'),
+            onClick: onClose,
+          }, '×')),
+        h('div', { style: S.drawerScroll, 'data-mission-drawer-scroll': '' },
+          h('div', { style: S.boardInner },
+            h('p', { style: { ...S.title, fontSize: '14px', overflowWrap: 'anywhere' } }, task.subject || task.id),
+            h('section', { style: S.section },
+              h('p', { style: S.title }, t('drawer.assignedWorker')),
+              h('div', { style: S.row },
+                h('span', { style: S.pill }, task.workerName ? `@${task.workerName}` : t('drawer.unassigned')),
+                routeText ? h('span', { style: S.pill, title: routeText }, routeText) : null,
+                h(ElapsedTime, { task, active: isMissionRunning(mission), style: S.pill }),
+                tokenText ? h('span', { style: S.pill }, tokenText) : null),
+              liveJob?.currentTool?.name
+                ? h('p', { style: { ...S.note, fontFamily: 'monospace' } },
+                  `${t('agents.currentTool', { name: liveJob.currentTool.name })}${liveJob.currentTool.target ? ` · ${liveJob.currentTool.target}` : ''}`)
+                : null,
+              h('div', { style: S.row },
+                childId
+                  ? h('button', {
+                    type: 'button',
+                    className: 'mp-control',
+                    style: { ...S.buttonCompact, ...S.dockBtnAccent },
+                    'data-mission-drawer-chat': childId,
+                    onClick: () => onOpenSubagent?.(childId, liveJob?.subagentMode || 'one-shot'),
+                  }, t('drawer.inspectWorkerChat'))
+                  : null,
+                task.reportName
+                  ? h('button', {
+                    type: 'button',
+                    className: 'mp-control',
+                    style: S.buttonCompact,
+                    disabled: typeof onOpenArtifact !== 'function',
+                    title: task.reportName,
+                    onClick: () => onOpenArtifact?.('report', task.reportName, tabInfo),
+                  }, t('drawer.openWorkerReport'))
+                  : null,
+                milestoneValidationReport
+                  ? h('button', {
+                    type: 'button',
+                    className: 'mp-control',
+                    style: S.buttonCompact,
+                    disabled: typeof onOpenArtifact !== 'function',
+                    title: milestoneValidationReport,
+                    onClick: () => onOpenArtifact?.('report', milestoneValidationReport, tabInfo),
+                  }, t('drawer.openValidatorReport'))
+                  : null)),
+            h('section', { style: S.section },
+              h('p', { style: S.title }, t('drawer.descriptionHeading')),
+              task.description
+                ? renderMarkdownBlock({ text: task.description, raw: false, t, preStyle: { margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: '12px', fontFamily: 'inherit', lineHeight: '1.6' } })
+                : h('p', { style: S.note }, t('drawer.noDescription'))),
+            (blockedBy.length > 0 || blocks.length > 0)
+              ? h('section', { style: S.section },
+                h('p', { style: S.title }, t('drawer.dependenciesHeading')),
+                blockedBy.length > 0
+                  ? h('div', { style: S.row },
+                    h('span', { style: S.label }, `${t('drawer.blockedBy')}:`),
+                    ...blockedBy.map(depId => {
+                      const dep = taskById.get(depId)
+                      return h('button', {
+                        key: `dep-${depId}`,
+                        type: 'button',
+                        className: 'mp-control',
+                        style: S.chipBtn,
+                        'data-mission-drawer-jump-task': depId,
+                        onClick: () => { if (dep) onSelectTask?.(depId) },
+                      },
+                        h('span', { style: { ...S.dot, background: agentStateDotColor(dep?.status || 'pending') }, 'aria-hidden': true }),
+                        depId)
+                    }))
+                  : null,
+                blocks.length > 0
+                  ? h('div', { style: S.row },
+                    h('span', { style: S.label }, `${t('drawer.blocks')}:`),
+                    ...blocks.map(childTaskId => {
+                      const dep = taskById.get(childTaskId)
+                      return h('button', {
+                        key: `blk-${childTaskId}`,
+                        type: 'button',
+                        className: 'mp-control',
+                        style: S.chipBtn,
+                        'data-mission-drawer-jump-task': childTaskId,
+                        onClick: () => { if (dep) onSelectTask?.(childTaskId) },
+                      },
+                        h('span', { style: { ...S.dot, background: agentStateDotColor(dep?.status || 'pending') }, 'aria-hidden': true }),
+                        childTaskId)
+                    }))
+                  : null)
+              : null,
+            writeScopes.length > 0
+              ? h('section', { style: S.section },
+                h('p', { style: S.title }, t('drawer.writeScopesHeading')),
+                h('div', { style: S.row },
+                  ...writeScopes.map((scope, idx) => h('code', { key: `ws-${idx}`, style: S.codeChip }, scope))))
+              : null,
+            hasDiagnostics
+              ? h('section', { style: S.section },
+                h('p', { style: S.title }, t('drawer.diagnosticsHeading')),
+                h('div', { style: S.row },
+                  integration ? h('span', { style: integration.style, title: integration.title || '' }, integration.label) : null,
+                  task.branch ? h('code', { style: S.codeChip }, `${t('drawer.gitBranch')}: ${task.branch}`) : null,
+                  commitSha ? h('code', { style: S.codeChip }, baseSha ? `${baseSha} → ${commitSha}` : `${t('drawer.gitCommit')}: ${commitSha}`) : null,
+                  typeof task.gitSummary?.commits === 'number' && task.gitSummary.commits > 0
+                    ? h('span', { style: S.pill }, t('drawer.commitsCount', { count: task.gitSummary.commits }))
+                    : null,
+                  typeof task.gitSummary?.dirtyFiles === 'number' && task.gitSummary.dirtyFiles > 0
+                    ? h('span', { style: { ...S.pill, ...S.pillWarn } }, t('drawer.dirtyFilesCount', { count: task.gitSummary.dirtyFiles }))
+                    : null),
+                task.lastError
+                  ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+                    h('span', { style: S.label }, t('drawer.lastError')),
+                    h('p', { style: { ...S.error, overflowWrap: 'anywhere' }, role: 'alert' }, String(task.lastError)))
+                  : null,
+                task.lastSummary
+                  ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+                    h('span', { style: S.label }, t('drawer.lastSummary')),
+                    h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, String(task.lastSummary)))
+                  : null,
+                conflictFiles.length > 0
+                  ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+                    h('span', { style: S.label }, t('drawer.conflictFiles')),
+                    h('div', { style: S.row }, ...conflictFiles.map((file, idx) => h('code', { key: `cf-${idx}`, style: S.codeChip }, file))))
+                  : null,
+                violatingPaths.length > 0
+                  ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+                    h('span', { style: S.label }, t('drawer.scopeViolations')),
+                    h('div', { style: S.row }, ...violatingPaths.map((file, idx) => h('code', { key: `vp-${idx}`, style: { ...S.codeChip, borderColor: 'var(--dsw-alias-state-error-primary)' } }, file))))
+                  : null)
+              : null,
+            h('section', { style: S.section },
+              h('p', { style: S.title }, t('drawer.assertionsHeading', { count: assertions.length })),
+              assertions.length === 0
+                ? h('p', { style: S.note }, t('drawer.noAssertions'))
+                : h('ul', { style: S.taskList },
+                  ...assertions.map(a => h('li', { key: a.id, style: S.taskCard },
+                    h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                      h('strong', { style: { fontSize: '12px' } }, `${a.id} — ${a.description || ''}`),
+                      h('span', { style: assertionStatusStyle(a.status) }, String(a.status || 'pending').toUpperCase())),
+                    h('div', { style: S.row },
+                      h('span', { style: S.pill }, String(a.verifier || 'both')),
+                      a.required !== false ? h('span', { style: S.pill }, t('board.assertionRequired')) : null),
+                    a.verifyHint ? h('p', { style: S.note }, `${t('board.assertionVerifyHint')}: ${a.verifyHint}`) : null,
+                    a.evidence ? h('p', { style: S.note }, `${t('board.assertionEvidence')}: ${a.evidence}`) : null)))),
+            runHistory.length > 0
+              ? h('section', { style: S.section },
+                h('p', { style: S.title }, t('drawer.runHistoryHeading', { count: runHistory.length })),
+                h('ul', { style: S.taskList },
+                  ...runHistory.slice().reverse().map((run, idx) => h('li', { key: `rh-${run.attempt ?? idx}-${idx}`, style: S.taskCard },
+                    h('div', { style: S.row },
+                      h('span', { style: S.pill }, t('drawer.attempt', { count: run.attempt ?? idx + 1 })),
+                      run.workerName ? h('span', { style: S.pill }, `@${run.workerName}`) : null,
+                      h('span', { style: taskStatusStyle(run.status) }, String(run.status || 'completed')),
+                      run.route ? h('span', { style: S.pill }, formatRouteLabel(run.route)) : null,
+                      h(ElapsedTime, { startedAt: run.startedAt, finishedAt: run.finishedAt, active: false, style: S.pill }),
+                      run.childId
+                        ? h('button', {
+                          type: 'button',
+                          className: 'mp-control',
+                          style: S.buttonCompact,
+                          onClick: () => onOpenSubagent?.(run.childId, 'one-shot'),
+                        }, t('agents.inspectChat'))
+                        : null,
+                      run.reportName
+                        ? h('button', {
+                          type: 'button',
+                          className: 'mp-control',
+                          style: S.buttonCompact,
+                          disabled: typeof onOpenArtifact !== 'function',
+                          title: run.reportName,
+                          onClick: () => onOpenArtifact?.('report', run.reportName, tabInfo),
+                        }, t('board.taskReport'))
+                        : null)))))
+              : null)))
+    }
+
+    function MissionBoardTab({ ctx, sessionId, onOpenArtifact, onOpenSubagent, useProjection, useTabInfo, missionFace, sessions, onRunCommand, t: propT }) {
       const t = useMissionT(ctx, propT)
       const tabInfo = typeof useTabInfo === 'function' ? useTabInfo() : null
       const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
+      const resolvedSessions = sessions ?? readService(ctx, 'sessions')
+      const viewIntent = React.useSyncExternalStore(subscribeBoardViewIntent, getBoardViewIntent, getBoardViewIntent)
       const [pending, setPending] = React.useState(false)
       const [actionError, setActionError] = React.useState(null)
+      const [activeView, setActiveView] = React.useState(() => {
+        const hit = consumeMissionBoardView(sessionId)
+        return hit?.view === 'plan' ? 'plan' : 'board'
+      })
       const [taskFilter, setTaskFilter] = React.useState('all')
+      const [milestoneFilter, setMilestoneFilter] = React.useState('all')
+      const [groupByMilestone, setGroupByMilestone] = React.useState(null)
+      const [searchQuery, setSearchQuery] = React.useState('')
+      const [selectedTaskId, setSelectedTaskId] = React.useState(null)
+      const [hoveredTaskId, setHoveredTaskId] = React.useState(null)
+      const [hoveredAssertionId, setHoveredAssertionId] = React.useState(null)
+      const [showAllHistory, setShowAllHistory] = React.useState(false)
       const [sectionsOpen, setSectionsOpen] = React.useState(() => ({
+        agents: true,
         milestones: false,
         contract: false,
         artifacts: false,
@@ -2999,7 +4763,57 @@ window.__ModuleLoader__.load({
         integration: false,
       }))
       const rescue = useRescueConfirm(mission)
-      useLiveTick(isMissionRunning(mission))
+      const missionId = mission?.id ?? null
+      const lastResetKeyRef = React.useRef(`${sessionId ?? ''}:${missionId ?? ''}`)
+
+      // Reset transient board state when switching missions or sessions.
+      React.useEffect(() => {
+        const resetKey = `${sessionId ?? ''}:${missionId ?? ''}`
+        if (lastResetKeyRef.current === resetKey) return
+        lastResetKeyRef.current = resetKey
+        setActionError(null)
+        setTaskFilter('all')
+        setMilestoneFilter('all')
+        setGroupByMilestone(null)
+        setSearchQuery('')
+        setSelectedTaskId(null)
+        setHoveredTaskId(null)
+        setHoveredAssertionId(null)
+        setShowAllHistory(false)
+        const hit = consumeMissionBoardView(sessionId)
+        setActiveView(hit?.view === 'plan' ? 'plan' : 'board')
+      }, [missionId, sessionId])
+
+      // Honor cross-surface navigation intents (e.g. clicking Plan on MissionDock) and consume once.
+      React.useEffect(() => {
+        if (!sessionId || viewIntent.sessionId !== sessionId || !viewIntent.view) return
+        const hit = consumeMissionBoardView(sessionId)
+        if (!hit) return
+        if (hit.view === 'plan') {
+          setSelectedTaskId(null)
+          setActiveView('plan')
+        } else if (hit.view === 'board') {
+          setActiveView('board')
+        }
+      }, [viewIntent, sessionId])
+
+      const runningActive = isMissionRunning(mission)
+      const liveActivity = useLiveActivity(sessionId, runningActive)
+      const mergedActiveJobs = mergeActiveJobs(mission, liveActivity)
+      const selectedTaskObj = Array.isArray(mission?.tasks) && selectedTaskId
+        ? mission.tasks.find(item => item?.id === selectedTaskId) ?? null
+        : null
+
+      const trackedChildIds = React.useMemo(() => {
+        const ids = []
+        for (const job of mergedActiveJobs) {
+          if (job?.childId) ids.push(job.childId)
+        }
+        if (selectedTaskObj?.childId) ids.push(selectedTaskObj.childId)
+        return ids
+      }, [mergedActiveJobs.map(j => j?.childId || '').join(','), selectedTaskObj?.childId])
+
+      const tokenTotalFor = useChildSessionUsage(resolvedSessions, trackedChildIds, liveActivity?.timestamp ?? 0)
 
       const toggleSection = key => {
         rescue.clear()
@@ -3020,6 +4834,30 @@ window.__ModuleLoader__.load({
         } finally {
           setPending(false)
         }
+      }
+
+      const handleOpenArtifact = (kind, name, info = tabInfo) => {
+        rescue.clear()
+        setActionError(null)
+        const ok = typeof onOpenArtifact === 'function'
+          ? onOpenArtifact(kind, name, info)
+          : openMissionArtifact(ctx, sessionId, kind, name, info)
+        if (ok === false) {
+          setActionError(t('board.artifactOpenFailed'))
+        }
+        return ok
+      }
+
+      const handleOpenSubagent = (childId, mode = 'one-shot') => {
+        rescue.clear()
+        setActionError(null)
+        const ok = typeof onOpenSubagent === 'function'
+          ? onOpenSubagent(childId, tabInfo, mode)
+          : openSubagentChat(ctx, sessionId, childId, tabInfo, mode)
+        if (ok === false) {
+          setActionError(t('board.subagentOpenFailed'))
+        }
+        return ok
       }
 
       const renderQuickActions = () => h('div', { style: S.row },
@@ -3055,12 +4893,15 @@ window.__ModuleLoader__.load({
         }, t('board.quickHistory')))
 
       if (!mission) {
-        return h('div', { style: S.boardWrap, 'data-mission-board': 'empty', 'aria-busy': pending },
-          h('p', { style: S.title }, t('board.title')),
-          h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('board.empty')),
-          h('p', { style: S.note }, t('board.startGuide')),
-          renderQuickActions(),
-          actionError ? h('p', { style: S.error, role: 'alert' }, actionError) : null)
+        return h('div', { style: S.boardShell, 'data-mission-board': 'empty', 'aria-busy': pending },
+          h('div', { style: S.boardHeader },
+            h('p', { style: S.title }, t('board.title'))),
+          h('div', { style: S.boardScroll, 'data-mission-board-scroll': '' },
+            h('div', { style: S.boardInner },
+              h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('board.empty')),
+              h('p', { style: S.note }, t('board.startGuide')),
+              renderQuickActions(),
+              actionError ? h('p', { style: S.error, role: 'alert' }, actionError) : null)))
       }
 
       const { done, total, tasks } = missionTaskStats(mission)
@@ -3069,16 +4910,37 @@ window.__ModuleLoader__.load({
       const runningValidators = Number(mission.runningValidators ?? 0)
       const val = validationMeta(mission, t)
       const keptCount = Number(mission.keptWorktreesCount ?? 0)
-      const nowMs = Date.now()
       const milestones = Array.isArray(mission.milestones) ? mission.milestones : []
       const assertions = Array.isArray(mission.validationContract) ? mission.validationContract : []
       const validationHistory = Array.isArray(mission.validationHistory) ? mission.validationHistory : []
-      const filteredTasks = filterMissionTasks(tasks, taskFilter)
+      const isCompleted = mission.phase === 'completed'
+      const hasApprovedPlan = Boolean(mission.approved || Number(mission.planVersion ?? 0) > 0)
+      const effectiveView = activeView === 'plan' && hasApprovedPlan ? 'plan' : 'board'
+      const blockedText = blockedReasonText(mission)
+
+      const counts = {
+        all: tasks.length,
+        running: tasks.filter(task => task?.status === 'in_progress').length,
+        pending: tasks.filter(task => !task?.status || task.status === 'pending' || task.status === 'blocked').length,
+        done: tasks.filter(task => task?.status === 'completed').length,
+        problems: tasks.filter(isProblemTask).length,
+      }
+      const filteredTasks = filterMissionTasks(tasks, taskFilter, {
+        milestoneId: milestoneFilter,
+        query: searchQuery,
+      })
+      const shouldGroupByMilestone = groupByMilestone !== null
+        ? groupByMilestone
+        : (milestones.length > 1 && milestoneFilter === 'all')
+
       const blockers = Array.isArray(mission.lastValidation?.blockers)
         ? mission.lastValidation.blockers.map(item => String(item ?? '').trim()).filter(Boolean)
         : []
       const notes = Array.isArray(mission.lastValidation?.notes)
         ? mission.lastValidation.notes.map(item => String(item ?? '').trim()).filter(Boolean)
+        : []
+      const lastAssertionResults = Array.isArray(mission.lastValidation?.assertionResults)
+        ? mission.lastValidation.assertionResults
         : []
       const integrationBranch = typeof mission.integration?.branch === 'string' && mission.integration.branch.trim()
         ? mission.integration.branch.trim()
@@ -3090,356 +4952,682 @@ window.__ModuleLoader__.load({
         .filter(task => task?.integrationStatus === 'out_of_scope' && task?.id)
         .map(task => String(task.id))
 
-      return h('div', { style: S.boardWrap, 'data-mission-board': 'active', 'aria-busy': pending },
-        h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 } },
-          h('p', { style: { ...S.title, minWidth: 0, overflowWrap: 'anywhere' } }, mission.title || t('board.title')),
-          h('span', { style: phasePillStyle(mission), role: 'status', 'aria-live': 'polite' }, missionPhaseText(mission, t))),
-        mission.objective
-          ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, `${t('board.objective')}: ${mission.objective}`)
-          : null,
-        h('div', { style: S.row },
-          h('span', { style: S.pill }, t('dock.tasks', { done, total })),
-          h('span', { style: S.pill }, t('dock.workers', { running: runningWorkers, max: maxWorkers })),
-          runningValidators > 0
-            ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('dock.validators', { running: runningValidators }))
+      const hoveredAssertionTaskIds = hoveredAssertionId
+        ? new Set(tasks
+          .filter(task => (Array.isArray(task?.assertionIds) && task.assertionIds.includes(hoveredAssertionId))
+            || (Array.isArray(task?.fixForAssertions) && task.fixForAssertions.includes(hoveredAssertionId)))
+          .map(task => task.id))
+        : null
+
+      const selectedTaskLiveJob = selectedTaskObj
+        ? mergedActiveJobs.find(j => j.taskId === selectedTaskObj.id || (selectedTaskObj.childId && j.childId === selectedTaskObj.childId)) ?? null
+        : null
+
+      const visibleHistory = showAllHistory ? [...validationHistory].reverse() : validationHistory.slice(-8).reverse()
+      const hasActiveFilters = taskFilter !== 'all' || milestoneFilter !== 'all' || Boolean(searchQuery.trim())
+
+      const renderTaskCard = task => {
+        const integration = taskIntegrationBadge(task, t)
+        const commit = shortCommit(task.integratedHead || task.gitSummary?.head)
+        const secondary = taskSecondaryText(task, t)
+        const tokenText = formatCompactTokens(sumTokenUsage(task.usage))
+        const isSelected = selectedTaskId === task.id
+        const isHighlighted = hoveredTaskId === task.id || Boolean(hoveredAssertionTaskIds?.has(task.id))
+        const openDetail = () => {
+          rescue.clear()
+          setSelectedTaskId(cur => (cur === task.id ? null : task.id))
+        }
+
+        return h('li', {
+          key: task.id,
+          role: 'button',
+          tabIndex: 0,
+          className: 'mp-control mp-interactive-card',
+          'data-mission-task-card': task.id,
+          'data-selected': isSelected ? 'true' : undefined,
+          'data-highlighted': isHighlighted ? 'true' : undefined,
+          'aria-expanded': isSelected,
+          style: S.taskCardInteractive,
+          onClick: openDetail,
+          onMouseEnter: () => setHoveredTaskId(task.id),
+          onMouseLeave: () => setHoveredTaskId(cur => (cur === task.id ? null : cur)),
+          onKeyDown: event => {
+            if (event?.key === 'Enter' || event?.key === ' ') {
+              event.preventDefault?.()
+              openDetail()
+            }
+          },
+        },
+          h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+            h('strong', { style: { fontSize: '12px' } }, `${task.id} — ${task.subject || ''}`),
+            h('span', { style: taskStatusStyle(task.status) }, String(task.status || 'pending'))),
+          secondary
+            ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, secondary)
             : null,
-          h('span', { style: S.pill, title: val.tooltip }, val.validationLabel),
-          val.hasAttemptMismatch
-            ? h('span', {
-              style: { ...S.pill, ...val.attemptsTone },
-              'data-mission-validation-attempts': '',
-              title: val.tooltip,
-            }, val.attemptsLabel)
-            : null),
-        mission.stoppingUnconfirmed
-          ? h('p', { style: S.warnNotice, role: 'alert' }, t('board.stoppingWarning'))
-          : null,
-        keptCount > 0
-          ? h('p', { style: S.warnNotice, role: 'status', 'aria-live': 'polite' }, t('board.keptWorktrees', { count: keptCount }))
-          : null,
-        h('div', { style: S.row },
-          h('button', {
-            type: 'button',
-            className: 'mp-control',
-            style: S.buttonCompact,
-            disabled: pending,
-            onClick: () => {
-              rescue.clear()
-              void run(mission.paused ? '/mission resume' : '/mission pause')
-            },
-          }, mission.paused ? t('dock.resume') : t('dock.pause')),
-          h('button', {
-            type: 'button',
-            className: 'mp-control',
-            style: S.buttonCompact,
-            disabled: pending,
-            'aria-pressed': rescue.armed || undefined,
-            onClick: () => { rescue.trigger(() => { void run('/mission rescue') }) },
-          }, rescue.armed ? t('dock.rescueConfirm') : t('dock.rescue')),
-          h('button', {
-            type: 'button',
-            className: 'mp-control',
-            style: S.buttonCompact,
-            disabled: pending,
-            onClick: () => {
-              rescue.clear()
-              void run('/mission status')
-            },
-          }, t('board.status'))),
-        actionError ? h('p', { style: S.error, role: 'alert' }, actionError) : null,
-        h(BoardSection, {
-          id: 'milestones',
-          sessionId,
-          title: t('board.milestonesHeading', { count: milestones.length }),
-          open: sectionsOpen.milestones,
-          onToggle: () => toggleSection('milestones'),
-        },
-          milestones.length === 0
-            ? h('p', { style: S.note }, t('board.noMilestones'))
-            : h('ul', { style: S.taskList },
-              ...milestones.map(milestone => {
-                const msAttempts = typeof milestone.attempts === 'number'
-                  && Number.isInteger(milestone.attempts)
-                  && milestone.attempts >= 0
-                  ? milestone.attempts
-                  : 0
-                const fallbackBudgetMax = typeof mission.validationBudget?.maxRounds === 'number'
-                  && Number.isInteger(mission.validationBudget.maxRounds)
-                  && mission.validationBudget.maxRounds >= 1
-                  ? mission.validationBudget.maxRounds
-                  : (typeof mission.maxValidationRounds === 'number'
-                    && Number.isInteger(mission.maxValidationRounds)
-                    && mission.maxValidationRounds >= 1
-                    ? mission.maxValidationRounds
-                    : null)
-                const msMaxAttempts = typeof milestone.maxAttempts === 'number'
-                  && Number.isInteger(milestone.maxAttempts)
-                  && milestone.maxAttempts >= 1
-                  ? milestone.maxAttempts
-                  : fallbackBudgetMax
-                return h('li', { key: milestone.id, style: S.taskCard },
-                  h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
-                    h('strong', { style: { fontSize: '12px' }, title: milestone.title || '' },
-                      t('board.milestoneTitle', { id: milestone.id, title: milestone.title || '' })),
-                    h('span', { style: milestoneStatusStyle(milestone.status) },
-                      t(milestone.status === 'validated' ? 'board.milestoneValidated' : milestone.status === 'failed' ? 'board.milestoneFailed' : milestone.status === 'active' ? 'board.milestoneActive' : 'board.milestonePending'))),
-                  h('div', { style: S.row },
-                    h('span', { style: S.pill }, t('board.milestoneTasks', { done: Number(milestone.completed ?? 0), total: Number(milestone.total ?? 0) })),
-                    typeof msMaxAttempts === 'number' && Number.isInteger(msMaxAttempts) && msMaxAttempts >= 1
-                      ? h('span', { style: S.pill }, t('board.milestoneBudget', { attempts: msAttempts, max: msMaxAttempts }))
-                      : null,
-                    milestone.budgetExhausted
-                      ? h('span', { style: { ...S.pill, ...S.pillWarn } }, t('board.milestoneBudgetExhausted'))
-                      : null,
-                    h('span', { style: verdictPillStyle(milestone.scrutiny?.verdict) },
-                      `${t('board.validator.scrutiny')}: ${milestone.scrutiny?.verdict || t('board.validator.pending')}`),
-                    h('span', { style: verdictPillStyle(milestone.userTesting?.verdict) },
-                      `${t('board.validator.userTesting')}: ${milestone.userTesting?.verdict || (milestone.userTesting?.skipped ? t('board.validator.skipped') : t('board.validator.pending'))}`)))
-              }))),
-        h(BoardSection, {
-          id: 'contract',
-          sessionId,
-          title: t('board.assertionsHeading', { count: assertions.length }),
-          open: sectionsOpen.contract,
-          onToggle: () => toggleSection('contract'),
-        },
-          assertions.length === 0
-            ? h('p', { style: S.note }, t('board.noAssertions'))
-            : h('ul', { style: S.taskList },
-              ...assertions.map(assertion => h('li', { key: assertion.id, style: S.taskCard },
-                h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
-                  h('strong', { style: { fontSize: '12px' } }, `${assertion.id} — ${assertion.description || ''}`),
-                  h('span', { style: assertionStatusStyle(assertion.status) }, String(assertion.status || 'pending').toUpperCase())),
-                h('div', { style: S.row },
-                  h('span', { style: S.pill }, `${assertion.milestoneId || 'M1'}`),
-                  h('span', { style: S.pill }, String(assertion.verifier || 'both')),
-                  assertion.required !== false ? h('span', { style: S.pill }, t('board.assertionRequired')) : null),
-                assertion.evidence
-                  ? h('p', { style: S.note }, `${t('board.assertionEvidence')}: ${assertion.evidence}`)
-                  : null)))),
-        h(BoardSection, {
-          id: 'artifacts',
-          sessionId,
-          title: t('board.artifactsHeading'),
-          open: sectionsOpen.artifacts,
-          onToggle: () => toggleSection('artifacts'),
-        },
           h('div', { style: S.row },
-            ...[
-              ['plan', t('board.artifactPlan')],
-              ['contract', t('board.artifactContract')],
-              ['tasks', t('board.artifactTasks')],
-              ['knowledge', t('board.artifactKnowledge')],
-            ].map(([kind, label]) => h('button', {
-              key: kind,
+            !shouldGroupByMilestone && task.milestoneId
+              ? h('span', { style: S.pill }, String(task.milestoneId))
+              : null,
+            h('span', { style: S.pill }, String(task.mode || 'readonly')),
+            task.route?.model
+              ? h('span', {
+                style: S.pill,
+                title: `${task.route.provider || '?'}/${task.route.model}${task.route.reasoningEffort ? `@${task.route.reasoningEffort}` : ''}`,
+              }, String(task.route.model))
+              : null,
+            task.workerName ? h('span', { style: S.pill }, `@${task.workerName}`) : null,
+            task.branch ? h('span', { style: S.pill }, task.branch) : null,
+            integration ? h('span', { style: integration.style, title: integration.title || '' }, integration.label) : null,
+            commit ? h('span', { style: S.pill, title: task.integratedHead || task.gitSummary?.head || '' }, t('board.commit', { sha: commit })) : null,
+            h(ElapsedTime, { task, active: runningActive, style: S.pill }),
+            tokenText ? h('span', { style: S.pill }, tokenText) : null,
+            task.reportName
+              ? h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: S.buttonCompact,
+                disabled: typeof onOpenArtifact !== 'function' && !sessionId,
+                title: task.reportName,
+                onClick: event => {
+                  event?.stopPropagation?.()
+                  handleOpenArtifact('report', task.reportName, tabInfo)
+                },
+              }, t('board.taskReport'))
+              : null))
+      }
+
+      const renderTaskList = () => {
+        if (filteredTasks.length === 0) {
+          return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+            h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('board.noFilteredTasks')),
+            hasActiveFilters
+              ? h('div', { style: S.row },
+                h('button', {
+                  type: 'button',
+                  className: 'mp-control',
+                  style: S.buttonCompact,
+                  onClick: () => {
+                    setTaskFilter('all')
+                    setMilestoneFilter('all')
+                    setSearchQuery('')
+                  },
+                }, t('board.clearFilters')))
+              : null)
+        }
+        if (!shouldGroupByMilestone) {
+          return h('ul', { style: S.taskList }, ...filteredTasks.map(renderTaskCard))
+        }
+        const groups = milestones.map(ms => ({
+          id: ms.id,
+          label: t('board.milestoneTitle', { id: ms.id, title: ms.title || '' }),
+          tasks: filteredTasks.filter(task => (task?.milestoneId || 'M1') === ms.id),
+        }))
+        const known = new Set(milestones.map(ms => ms.id))
+        const extras = filteredTasks.filter(task => !known.has(task?.milestoneId || 'M1'))
+        if (extras.length > 0) groups.push({ id: '_other', label: 'Other', tasks: extras })
+        return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+          ...groups.filter(g => g.tasks.length > 0).map(group => h('div', {
+            key: `ms-grp-${group.id}`,
+            'data-mission-milestone-group': group.id,
+            style: { display: 'flex', flexDirection: 'column', gap: '6px' },
+          },
+            h('p', { style: { ...S.label, fontWeight: 600, margin: 0 } }, `${group.label} (${group.tasks.length})`),
+            h('ul', { style: S.taskList }, ...group.tasks.map(renderTaskCard)))))
+      }
+
+      const planTabLabel = Number.isInteger(mission.planVersion) && mission.planVersion > 0
+        ? t('board.viewPlanVersion', { version: mission.planVersion })
+        : t('board.viewPlan')
+
+      return h('div', { style: S.boardShell, 'data-mission-board': 'active', 'aria-busy': pending },
+        h('div', { style: S.boardHeader },
+          h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 } },
+            h('p', { style: { ...S.title, minWidth: 0, overflowWrap: 'anywhere' } }, mission.title || t('board.title')),
+            h('div', { style: S.row },
+              hasApprovedPlan
+                ? h('div', { style: S.segmented, role: 'tablist', 'aria-label': t('board.title') },
+                  h('button', {
+                    type: 'button',
+                    role: 'tab',
+                    className: 'mp-control',
+                    'aria-selected': effectiveView === 'board',
+                    'data-mission-board-view-tab': 'board',
+                    style: effectiveView === 'board' ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
+                    onClick: () => setActiveView('board'),
+                  }, t('board.viewBoard')),
+                  h('button', {
+                    type: 'button',
+                    role: 'tab',
+                    className: 'mp-control',
+                    'aria-selected': effectiveView === 'plan',
+                    'data-mission-board-view-tab': 'plan',
+                    style: effectiveView === 'plan' ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
+                    onClick: () => {
+                      setSelectedTaskId(null)
+                      setActiveView('plan')
+                    },
+                  }, planTabLabel))
+                : null,
+              hasApprovedPlan
+                ? h('button', {
+                  type: 'button',
+                  className: 'mp-control',
+                  style: S.buttonCompact,
+                  disabled: !sessionId && typeof onOpenArtifact !== 'function',
+                  title: t('board.openPlanSplit'),
+                  'aria-label': t('board.openPlanSplit'),
+                  'data-mission-open-plan-split': '',
+                  onClick: () => {
+                    const versions = Array.isArray(mission.planVersions) ? mission.planVersions : []
+                    const latestVersion = [...versions].sort((a, b) => Number(b?.version ?? 0) - Number(a?.version ?? 0))[0]
+                    if (latestVersion?.artifactName) {
+                      handleOpenArtifact('plan_version', latestVersion.artifactName, tabInfo)
+                    } else {
+                      handleOpenArtifact('plan', undefined, tabInfo)
+                    }
+                  },
+                }, '↗')
+                : null,
+              h('span', { style: phasePillStyle(mission), role: 'status', 'aria-live': 'polite' }, missionPhaseText(mission, t)))),
+          mission.objective
+            ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, `${t('board.objective')}: ${mission.objective}`)
+            : null,
+          h('div', { style: S.row },
+            h('span', { style: S.pill }, t('dock.tasks', { done, total })),
+            h('span', { style: S.pill }, t('dock.workers', { running: runningWorkers, max: maxWorkers })),
+            runningValidators > 0
+              ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('dock.validators', { running: runningValidators }))
+              : null,
+            h('span', { style: S.pill, title: val.tooltip }, val.validationLabel),
+            val.hasAttemptMismatch
+              ? h('span', {
+                style: { ...S.pill, ...val.attemptsTone },
+                'data-mission-validation-attempts': '',
+                title: val.tooltip,
+              }, val.attemptsLabel)
+              : null),
+          mission.stoppingUnconfirmed
+            ? h('p', { style: S.warnNotice, role: 'alert' }, t('board.stoppingWarning'))
+            : null,
+          blockedText
+            ? h('p', { style: S.warnNotice, role: 'alert', 'data-mission-board-blocked': '' }, t('board.blockedBanner', { reason: blockedText }))
+            : null,
+          mission.pendingReapproval
+            ? h('p', { style: S.warnNotice, role: 'alert', 'data-mission-board-reapproval': '' }, t('board.pendingReapprovalBanner'))
+            : null,
+          keptCount > 0
+            ? h('p', { style: S.warnNotice, role: 'status', 'aria-live': 'polite' }, t('board.keptWorktrees', { count: keptCount }))
+            : null,
+          h('div', { style: S.row },
+            !isCompleted
+              ? h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: S.buttonCompact,
+                disabled: pending,
+                onClick: () => {
+                  rescue.clear()
+                  void run(mission.paused ? '/mission resume' : '/mission pause')
+                },
+              }, mission.paused ? t('dock.resume') : t('dock.pause'))
+              : null,
+            !isCompleted
+              ? h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: S.buttonCompact,
+                disabled: pending,
+                'aria-pressed': rescue.armed || undefined,
+                onClick: () => { rescue.trigger(() => { void run('/mission rescue') }) },
+              }, rescue.armed ? t('dock.rescueConfirm') : t('dock.rescue'))
+              : null,
+            h('button', {
               type: 'button',
               className: 'mp-control',
               style: S.buttonCompact,
-              disabled: !sessionId || typeof onOpenArtifact !== 'function',
-              title: label,
-              'aria-label': label,
+              disabled: pending,
               onClick: () => {
                 rescue.clear()
-                onOpenArtifact?.(kind, undefined, tabInfo)
+                void run('/mission status')
               },
-            }, label)))),
-        h(BoardSection, {
-          id: 'tasks',
-          sessionId,
-          title: t('board.tasksHeading', { count: tasks.length }),
-          open: sectionsOpen.tasks,
-          onToggle: () => toggleSection('tasks'),
-        },
-          tasks.length === 0
-            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
-              h('p', { style: S.note }, t('board.noTasks')),
-              renderQuickActions())
-            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
-              h('div', { style: S.row },
-                ...[
-                  ['all', t('board.filterAll')],
-                  ['running', t('board.filterRunning')],
-                  ['problems', t('board.filterProblems')],
-                ].map(([key, label]) => h('button', {
-                  key,
-                  type: 'button',
-                  className: 'mp-control',
-                  'aria-pressed': taskFilter === key,
-                  style: taskFilter === key ? { ...S.buttonCompact, ...S.dockBtnAccent } : S.buttonCompact,
-                  onClick: () => {
-                    rescue.clear()
-                    setTaskFilter(key)
+            }, t('board.status'))),
+          actionError ? h('p', { style: S.error, role: 'alert', 'data-mission-board-error': '' }, actionError) : null),
+        h('div', { className: 'mp-board-body', style: S.boardBodyRow },
+          h('div', { style: S.boardScroll, 'data-mission-board-scroll': '' },
+            effectiveView === 'plan'
+              ? h(FinalizedPlanView, {
+                ctx,
+                sessionId,
+                mission,
+                tabInfo,
+                onOpenArtifact: handleOpenArtifact,
+                onInspectTask: id => {
+                  setActiveView('board')
+                  setSelectedTaskId(id)
+                },
+                t,
+              })
+              : h('div', { style: S.boardInner },
+                isCompleted && mission.finalSummary
+                  ? h('section', { style: S.section, 'data-mission-final-summary': '' },
+                    h('p', { style: S.title }, t('board.finalSummaryHeading')),
+                    renderMarkdownBlock({ text: mission.finalSummary, raw: false, t, preStyle: { margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: '12px', fontFamily: 'inherit', lineHeight: '1.6' } }))
+                  : null,
+                h(ActiveAgentsStrip, {
+                  sessionId,
+                  mission,
+                  liveActivity,
+                  tokenTotalFor,
+                  tabInfo,
+                  open: sectionsOpen.agents,
+                  onToggle: () => toggleSection('agents'),
+                  hoveredTaskId,
+                  selectedTaskId,
+                  onHoverTask: setHoveredTaskId,
+                  onSelectTask: id => setSelectedTaskId(id),
+                  onFilterMilestone: id => {
+                    setMilestoneFilter(cur => (cur === id ? 'all' : id))
+                    setSectionsOpen(cur => ({ ...cur, tasks: true }))
                   },
-                }, label))),
-              filteredTasks.length === 0
-                ? h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('board.noFilteredTasks'))
-                : h('ul', { style: S.taskList },
-                  ...filteredTasks.map(task => {
-                    const integration = taskIntegrationBadge(task, t)
-                    const commit = shortCommit(task.integratedHead || task.gitSummary?.head)
-                    const duration = formatWireDuration(resolveTaskDurationMs(task, nowMs))
-                    const secondary = taskSecondaryText(task, t)
-                    return h('li', { key: task.id, style: S.taskCard },
-                      h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
-                        h('strong', { style: { fontSize: '12px' } }, `${task.id} — ${task.subject || ''}`),
-                        h('span', { style: taskStatusStyle(task.status) }, String(task.status || 'pending'))),
-                      secondary
-                        ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, secondary)
-                        : null,
+                  onOpenArtifact: handleOpenArtifact,
+                  onOpenSubagent: handleOpenSubagent,
+                  onRescue: () => { rescue.trigger(() => { void run('/mission rescue') }) },
+                  pending,
+                  t,
+                }),
+                h(BoardSection, {
+                  id: 'milestones',
+                  sessionId,
+                  title: t('board.milestonesHeading', { count: milestones.length }),
+                  badge: milestoneFilter !== 'all'
+                    ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('board.milestoneFiltered', { id: milestoneFilter }))
+                    : null,
+                  open: sectionsOpen.milestones,
+                  onToggle: () => toggleSection('milestones'),
+                },
+                  milestones.length === 0
+                    ? h('p', { style: S.note }, t('board.noMilestones'))
+                    : h('ul', { style: S.taskList },
+                      ...milestones.map(milestone => {
+                        const msAttempts = typeof milestone.attempts === 'number'
+                          && Number.isInteger(milestone.attempts)
+                          && milestone.attempts >= 0
+                          ? milestone.attempts
+                          : 0
+                        const fallbackBudgetMax = typeof mission.validationBudget?.maxRounds === 'number'
+                          && Number.isInteger(mission.validationBudget.maxRounds)
+                          && mission.validationBudget.maxRounds >= 1
+                          ? mission.validationBudget.maxRounds
+                          : (typeof mission.maxValidationRounds === 'number'
+                            && Number.isInteger(mission.maxValidationRounds)
+                            && mission.maxValidationRounds >= 1
+                            ? mission.maxValidationRounds
+                            : null)
+                        const msMaxAttempts = typeof milestone.maxAttempts === 'number'
+                          && Number.isInteger(milestone.maxAttempts)
+                          && milestone.maxAttempts >= 1
+                          ? milestone.maxAttempts
+                          : fallbackBudgetMax
+                        const isFiltered = milestoneFilter === milestone.id
+                        const toggleMsFilter = () => {
+                          setMilestoneFilter(cur => (cur === milestone.id ? 'all' : milestone.id))
+                        }
+                        return h('li', {
+                          key: milestone.id,
+                          role: 'button',
+                          tabIndex: 0,
+                          className: 'mp-control mp-interactive-card',
+                          'data-mission-milestone-card': milestone.id,
+                          'data-selected': isFiltered ? 'true' : undefined,
+                          style: S.taskCardInteractive,
+                          onClick: toggleMsFilter,
+                          onKeyDown: event => {
+                            if (event?.key === 'Enter' || event?.key === ' ') {
+                              event.preventDefault?.()
+                              toggleMsFilter()
+                            }
+                          },
+                        },
+                          h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                            h('strong', { style: { fontSize: '12px' }, title: milestone.title || '' },
+                              t('board.milestoneTitle', { id: milestone.id, title: milestone.title || '' })),
+                            h('span', { style: milestoneStatusStyle(milestone.status) },
+                              t(milestone.status === 'validated' ? 'board.milestoneValidated' : milestone.status === 'failed' ? 'board.milestoneFailed' : milestone.status === 'active' ? 'board.milestoneActive' : 'board.milestonePending'))),
+                          milestone.description
+                            ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, milestone.description)
+                            : null,
+                          h('div', { style: S.row },
+                            h('span', { style: S.pill }, t('board.milestoneTasks', { done: Number(milestone.completed ?? 0), total: Number(milestone.total ?? 0) })),
+                            typeof msMaxAttempts === 'number' && Number.isInteger(msMaxAttempts) && msMaxAttempts >= 1
+                              ? h('span', { style: S.pill }, t('board.milestoneBudget', { attempts: msAttempts, max: msMaxAttempts }))
+                              : null,
+                            milestone.budgetExhausted
+                              ? h('span', { style: { ...S.pill, ...S.pillWarn } }, t('board.milestoneBudgetExhausted'))
+                              : null,
+                            h('span', { style: verdictPillStyle(milestone.scrutiny?.verdict) },
+                              `${t('board.validator.scrutiny')}: ${milestone.scrutiny?.verdict || t('board.validator.pending')}`),
+                            h('span', { style: verdictPillStyle(milestone.userTesting?.verdict) },
+                              `${t('board.validator.userTesting')}: ${milestone.userTesting?.verdict || (milestone.userTesting?.skipped ? t('board.validator.skipped') : t('board.validator.pending'))}`)))
+                      }))),
+                h(BoardSection, {
+                  id: 'contract',
+                  sessionId,
+                  title: t('board.assertionsHeading', { count: assertions.length }),
+                  open: sectionsOpen.contract,
+                  onToggle: () => toggleSection('contract'),
+                },
+                  assertions.length === 0
+                    ? h('p', { style: S.note }, t('board.noAssertions'))
+                    : h('ul', { style: S.taskList },
+                      ...assertions.map(assertion => {
+                        const highlighted = Boolean(
+                          hoveredAssertionId === assertion.id
+                          || (hoveredTaskId && tasks.some(tk => tk.id === hoveredTaskId && ((tk.assertionIds || []).includes(assertion.id) || (tk.fixForAssertions || []).includes(assertion.id)))),
+                        )
+                        return h('li', {
+                          key: assertion.id,
+                          className: 'mp-interactive-card',
+                          'data-mission-assertion-card': assertion.id,
+                          'data-highlighted': highlighted ? 'true' : undefined,
+                          style: S.taskCard,
+                          onMouseEnter: () => setHoveredAssertionId(assertion.id),
+                          onMouseLeave: () => setHoveredAssertionId(cur => (cur === assertion.id ? null : cur)),
+                        },
+                          h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                            h('strong', { style: { fontSize: '12px' } }, `${assertion.id} — ${assertion.description || ''}`),
+                            h('span', { style: assertionStatusStyle(assertion.status) }, String(assertion.status || 'pending').toUpperCase())),
+                          h('div', { style: S.row },
+                            h('span', { style: S.pill }, `${assertion.milestoneId || 'M1'}`),
+                            h('span', { style: S.pill }, String(assertion.verifier || 'both')),
+                            assertion.required !== false ? h('span', { style: S.pill }, t('board.assertionRequired')) : null),
+                          assertion.verifyHint
+                            ? h('p', { style: S.note }, `${t('board.assertionVerifyHint')}: ${assertion.verifyHint}`)
+                            : null,
+                          assertion.evidence
+                            ? h('p', { style: S.note }, `${t('board.assertionEvidence')}: ${assertion.evidence}`)
+                            : null)
+                      }))),
+                h(BoardSection, {
+                  id: 'artifacts',
+                  sessionId,
+                  title: t('board.artifactsHeading'),
+                  open: sectionsOpen.artifacts,
+                  onToggle: () => toggleSection('artifacts'),
+                },
+                  h('div', { style: S.row },
+                    ...[
+                      ['plan', t('board.artifactPlan')],
+                      ['contract', t('board.artifactContract')],
+                      ['tasks', t('board.artifactTasks')],
+                      ['knowledge', t('board.artifactKnowledge')],
+                    ].map(([kind, label]) => h('button', {
+                      key: kind,
+                      type: 'button',
+                      className: 'mp-control',
+                      style: S.buttonCompact,
+                      disabled: !sessionId && typeof onOpenArtifact !== 'function',
+                      title: label,
+                      'aria-label': label,
+                      onClick: () => { handleOpenArtifact(kind, undefined, tabInfo) },
+                    }, label)))),
+                h(BoardSection, {
+                  id: 'tasks',
+                  sessionId,
+                  title: t('board.tasksHeading', { count: tasks.length }),
+                  open: sectionsOpen.tasks,
+                  onToggle: () => toggleSection('tasks'),
+                },
+                  tasks.length === 0
+                    ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+                      h('p', { style: S.note }, t('board.noTasks')),
+                      renderQuickActions())
+                    : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
                       h('div', { style: S.row },
-                        h('span', { style: S.pill }, String(task.mode || 'readonly')),
-                        task.route?.model
-                          ? h('span', {
-                            style: S.pill,
-                            title: `${task.route.provider || '?'}/${task.route.model}${task.route.reasoningEffort ? `@${task.route.reasoningEffort}` : ''}`,
-                          }, String(task.route.model))
+                        ...[
+                          ['all', t('board.filterAll'), counts.all],
+                          ['running', t('board.filterRunning'), counts.running],
+                          ['pending', t('board.filterPending'), counts.pending],
+                          ['done', t('board.filterDone'), counts.done],
+                          ['problems', t('board.filterProblems'), counts.problems],
+                        ].map(([key, label, count]) => h('button', {
+                          key,
+                          type: 'button',
+                          className: 'mp-control',
+                          'data-mission-task-filter': key,
+                          'aria-pressed': taskFilter === key,
+                          style: taskFilter === key ? { ...S.buttonCompact, ...S.dockBtnAccent } : S.buttonCompact,
+                          onClick: () => {
+                            rescue.clear()
+                            setTaskFilter(key)
+                          },
+                        }, `${label} (${count})`))),
+                      h('div', { style: S.row },
+                        h('input', {
+                          type: 'search',
+                          className: 'mp-control',
+                          'data-mission-task-search': '',
+                          'aria-label': t('board.searchPlaceholder'),
+                          placeholder: t('board.searchPlaceholder'),
+                          style: S.searchInput,
+                          value: searchQuery,
+                          onChange: event => setSearchQuery(event?.target?.value ?? ''),
+                        }),
+                        milestones.length > 0
+                          ? h('button', {
+                            type: 'button',
+                            className: 'mp-control',
+                            'data-mission-group-milestone': '',
+                            'aria-pressed': shouldGroupByMilestone,
+                            style: shouldGroupByMilestone ? { ...S.buttonCompact, ...S.dockBtnAccent } : S.buttonCompact,
+                            onClick: () => setGroupByMilestone(!shouldGroupByMilestone),
+                          }, t('board.groupByMilestone'))
+                          : null),
+                      milestones.length > 1
+                        ? h('div', { style: S.row },
+                          h('button', {
+                            type: 'button',
+                            className: 'mp-control',
+                            'data-mission-milestone-filter': 'all',
+                            'aria-pressed': milestoneFilter === 'all',
+                            style: milestoneFilter === 'all' ? { ...S.buttonCompact, ...S.dockBtnAccent } : S.buttonCompact,
+                            onClick: () => setMilestoneFilter('all'),
+                          }, t('board.filterMilestoneAll')),
+                          ...milestones.map(ms => h('button', {
+                            key: `msf-${ms.id}`,
+                            type: 'button',
+                            className: 'mp-control',
+                            'data-mission-milestone-filter': ms.id,
+                            'aria-pressed': milestoneFilter === ms.id,
+                            style: milestoneFilter === ms.id ? { ...S.buttonCompact, ...S.dockBtnAccent } : S.buttonCompact,
+                            onClick: () => setMilestoneFilter(cur => (cur === ms.id ? 'all' : ms.id)),
+                          }, ms.id)))
+                        : null,
+                      renderTaskList())),
+                h(BoardSection, {
+                  id: 'validation',
+                  sessionId,
+                  title: t('board.validationHeading'),
+                  open: sectionsOpen.validation,
+                  onToggle: () => toggleSection('validation'),
+                },
+                  mission.lastValidation
+                    ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+                      h('div', { style: S.row },
+                        h('span', { style: verdictPillStyle(mission.lastValidation.verdict) },
+                          String(mission.lastValidation.verdict || '')),
+                        mission.lastValidation.validatorName
+                          ? h('span', { style: S.note }, `@${mission.lastValidation.validatorName}`)
                           : null,
-                        task.workerName ? h('span', { style: S.pill }, `@${task.workerName}`) : null,
-                        task.branch ? h('span', { style: S.pill }, task.branch) : null,
-                        integration ? h('span', { style: integration.style, title: integration.title || '' }, integration.label) : null,
-                        commit ? h('span', { style: S.pill, title: task.integratedHead || task.gitSummary?.head || '' }, t('board.commit', { sha: commit })) : null,
-                        duration ? h('span', { style: S.pill }, duration) : null,
-                        task.usage?.totalTokens !== undefined
-                          ? h('span', { style: S.pill }, `${task.usage.totalTokens} tok`)
+                        mission.lastValidation.milestoneId
+                          ? h('span', { style: S.pill }, String(mission.lastValidation.milestoneId))
                           : null,
-                        task.reportName
+                        mission.lastValidation.reportName
                           ? h('button', {
                             type: 'button',
                             className: 'mp-control',
                             style: S.buttonCompact,
-                            disabled: typeof onOpenArtifact !== 'function',
-                            title: task.reportName,
-                            onClick: () => {
-                              rescue.clear()
-                              onOpenArtifact?.('report', task.reportName, tabInfo)
-                            },
-                          }, t('board.taskReport'))
-                          : null))
-                  })))),
-        h(BoardSection, {
-          id: 'validation',
-          sessionId,
-          title: t('board.validationHeading'),
-          open: sectionsOpen.validation,
-          onToggle: () => toggleSection('validation'),
-        },
-          mission.lastValidation
-            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
-              h('div', { style: S.row },
-                h('span', { style: verdictPillStyle(mission.lastValidation.verdict) },
-                  String(mission.lastValidation.verdict || '')),
-                mission.lastValidation.validatorName
-                  ? h('span', { style: S.note }, `@${mission.lastValidation.validatorName}`)
-                  : null,
-                mission.lastValidation.milestoneId
-                  ? h('span', { style: S.pill }, String(mission.lastValidation.milestoneId))
-                  : null,
-                mission.lastValidation.reportName
-                  ? h('button', {
-                    type: 'button',
-                    className: 'mp-control',
-                    style: S.buttonCompact,
-                    disabled: typeof onOpenArtifact !== 'function',
-                    title: mission.lastValidation.reportName,
-                    onClick: () => {
-                      rescue.clear()
-                      onOpenArtifact?.('report', mission.lastValidation.reportName, tabInfo)
-                    },
-                  }, t('board.openVerdictReport'))
-                  : null),
-              mission.scrutinyValidation || mission.userTestingValidation
-                ? h('div', { style: S.row },
-                  h('span', { style: verdictPillStyle(mission.scrutinyValidation?.verdict) },
-                    `${t('board.validator.scrutiny')}: ${mission.scrutinyValidation?.verdict || t('board.validator.pending')}`),
-                  h('span', { style: verdictPillStyle(mission.userTestingValidation?.verdict) },
-                    `${t('board.validator.userTesting')}: ${mission.userTestingValidation?.verdict || (mission.userTestingValidation?.skipped ? t('board.validator.skipped') : t('board.validator.pending'))}`))
-                : null,
-              mission.lastValidation.summary
-                ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, mission.lastValidation.summary)
-                : null,
-              blockers.length > 0
-                ? h('ul', {
-                  style: { listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: '3px' },
-                  'aria-label': t('board.validationBlockers'),
+                            disabled: typeof onOpenArtifact !== 'function' && !sessionId,
+                            title: mission.lastValidation.reportName,
+                            onClick: () => { handleOpenArtifact('report', mission.lastValidation.reportName, tabInfo) },
+                          }, t('board.openVerdictReport'))
+                          : null,
+                        mission.lastValidation.childId
+                          ? h('button', {
+                            type: 'button',
+                            className: 'mp-control',
+                            style: S.buttonCompact,
+                            onClick: () => { handleOpenSubagent(mission.lastValidation.childId, 'one-shot') },
+                          }, t('agents.inspectChat'))
+                          : null,
+                        mission.lastValidation.childIds?.scrutiny
+                          ? h('button', {
+                            type: 'button',
+                            className: 'mp-control',
+                            style: S.buttonCompact,
+                            onClick: () => { handleOpenSubagent(mission.lastValidation.childIds.scrutiny, 'one-shot') },
+                          }, `${t('board.validator.scrutiny')} · ${t('agents.inspectChat')}`)
+                          : null,
+                        mission.lastValidation.childIds?.userTesting
+                          ? h('button', {
+                            type: 'button',
+                            className: 'mp-control',
+                            style: S.buttonCompact,
+                            onClick: () => { handleOpenSubagent(mission.lastValidation.childIds.userTesting, 'one-shot') },
+                          }, `${t('board.validator.userTesting')} · ${t('agents.inspectChat')}`)
+                          : null),
+                      mission.scrutinyValidation || mission.userTestingValidation
+                        ? h('div', { style: S.row },
+                          h('span', { style: verdictPillStyle(mission.scrutinyValidation?.verdict) },
+                            `${t('board.validator.scrutiny')}: ${mission.scrutinyValidation?.verdict || t('board.validator.pending')}`),
+                          h('span', { style: verdictPillStyle(mission.userTestingValidation?.verdict) },
+                            `${t('board.validator.userTesting')}: ${mission.userTestingValidation?.verdict || (mission.userTestingValidation?.skipped ? t('board.validator.skipped') : t('board.validator.pending'))}`))
+                        : null,
+                      mission.lastValidation.summary
+                        ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, mission.lastValidation.summary)
+                        : null,
+                      blockers.length > 0
+                        ? h('ul', {
+                          style: { listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: '3px' },
+                          'aria-label': t('board.validationBlockers'),
+                        },
+                          ...blockers.map((item, idx) => h('li', {
+                            key: `blocker-${idx}`,
+                            style: { ...S.error, overflowWrap: 'anywhere', wordBreak: 'break-word' },
+                          }, `• ${item}`)))
+                        : null,
+                      notes.length > 0
+                        ? h('ul', {
+                          style: { listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: '3px' },
+                          'aria-label': t('board.validationNotes'),
+                        },
+                          ...notes.map((item, idx) => h('li', {
+                            key: `note-${idx}`,
+                            style: { ...S.note, overflowWrap: 'anywhere', wordBreak: 'break-word' },
+                          }, `• ${item}`)))
+                        : null,
+                      lastAssertionResults.length > 0
+                        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '3px' }, 'aria-label': t('board.validationAssertionResults') },
+                          ...lastAssertionResults.map((ar, idx) => h('div', { key: `lar-${ar.id || idx}`, style: S.row },
+                            h('span', { style: assertionStatusStyle(ar.status) }, `${ar.id || '?'} · ${String(ar.status || 'pending').toUpperCase()}`),
+                            ar.evidence ? h('span', { style: { ...S.note, overflowWrap: 'anywhere' } }, ar.evidence) : null)))
+                        : null)
+                    : h('p', { style: S.note }, t('board.noValidation'))),
+                h(BoardSection, {
+                  id: 'validationHistory',
+                  sessionId,
+                  title: t('board.validationHistoryHeading', { count: validationHistory.length }),
+                  open: sectionsOpen.validationHistory,
+                  onToggle: () => toggleSection('validationHistory'),
                 },
-                  ...blockers.map((item, idx) => h('li', {
-                    key: `blocker-${idx}`,
-                    style: { ...S.error, overflowWrap: 'anywhere', wordBreak: 'break-word' },
-                  }, `• ${item}`)))
-                : null,
-              notes.length > 0
-                ? h('ul', {
-                  style: { listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: '3px' },
-                  'aria-label': t('board.validationNotes'),
-                },
-                  ...notes.map((item, idx) => h('li', {
-                    key: `note-${idx}`,
-                    style: { ...S.note, overflowWrap: 'anywhere', wordBreak: 'break-word' },
-                  }, `• ${item}`)))
-                : null)
-            : h('p', { style: S.note }, t('board.noValidation'))),
-        h(BoardSection, {
-          id: 'validationHistory',
-          sessionId,
-          title: t('board.validationHistoryHeading', { count: validationHistory.length }),
-          open: sectionsOpen.validationHistory,
-          onToggle: () => toggleSection('validationHistory'),
-        },
-          validationHistory.length === 0
-            ? h('p', { style: S.note }, t('board.noValidationHistory'))
-            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-              ...validationHistory.slice(-8).reverse().map((item, index) => {
-                const duration = formatWireDuration(item.durationMs)
-                const sha = shortCommit(item.headSha)
-                return h('div', { key: `${item.kind}-${item.round}-${item.attempt}-${index}`, style: S.row },
-                  h('span', { style: verdictPillStyle(item.verdict) }, String(item.verdict || '—')),
-                  h('span', { style: S.pill }, String(item.kind || 'validator')),
-                  h('span', { style: S.pill }, t('board.validationMeta', { round: item.round ?? '—', attempt: item.attempt ?? '—' })),
-                  item.route ? h('span', { style: S.pill, title: String(item.route) }, String(item.route)) : null,
-                  sha ? h('span', { style: S.pill }, sha) : null,
-                  duration ? h('span', { style: S.pill }, duration) : null,
-                  item.reportName
-                    ? h('button', {
-                      type: 'button',
-                      className: 'mp-control',
-                      style: S.buttonCompact,
-                      disabled: typeof onOpenArtifact !== 'function',
-                      title: item.reportName,
-                      onClick: () => {
-                        rescue.clear()
-                        onOpenArtifact?.('report', item.reportName, tabInfo)
-                      },
-                    }, t('board.taskReport'))
-                    : null)
-              }))),
-        integrationBranch
-          ? h(BoardSection, {
-            id: 'integration',
-            sessionId,
-            title: t('board.integrationHeading'),
-            badge: h('code', { style: { ...S.pill, fontFamily: 'monospace' } }, integrationBranch),
-            open: sectionsOpen.integration,
-            onToggle: () => toggleSection('integration'),
-          },
-            h('div', { style: S.row },
-              h('span', { style: S.label }, `${t('board.integrationBranch')}:`),
-              h('code', { style: { fontFamily: 'monospace', fontSize: '12px', overflowWrap: 'anywhere' } }, integrationBranch)),
-            h('p', { style: { ...S.note, fontFamily: 'monospace' } },
-              t('board.integrationCommits', {
-                base: shortCommit(mission.integration?.baseHead) || '—',
-                head: shortCommit(mission.integration?.headSha) || '—',
-              })),
-            h('div', { style: S.row },
-              h('span', { style: conflictIds.length > 0 ? { ...S.pill, ...S.pillWarn } : S.pill },
-                conflictIds.length > 0
-                  ? t('board.integrationConflictsList', { count: conflictIds.length, ids: conflictIds.join(', ') })
-                  : t('board.integrationConflicts', { count: 0 })),
-              h('span', { style: outOfScopeIds.length > 0 ? { ...S.pill, ...S.pillError } : S.pill },
-                outOfScopeIds.length > 0
-                  ? t('board.integrationOutOfScopeList', { count: outOfScopeIds.length, ids: outOfScopeIds.join(', ') })
-                  : t('board.integrationOutOfScope', { count: 0 }))),
-            h('p', { style: S.note }, t('board.integrationLeadUnchanged')))
-          : null)
+                  validationHistory.length === 0
+                    ? h('p', { style: S.note }, t('board.noValidationHistory'))
+                    : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+                      validationHistory.length > 8
+                        ? h('div', { style: S.row },
+                          h('span', { style: S.note }, t('board.validationHistoryShowing', { shown: visibleHistory.length, total: validationHistory.length })),
+                          h('button', {
+                            type: 'button',
+                            className: 'mp-control',
+                            style: S.buttonCompact,
+                            'data-mission-history-expand': '',
+                            onClick: () => setShowAllHistory(v => !v),
+                          }, showAllHistory ? t('board.validationHistoryShowLess') : t('board.validationHistoryShowAll', { total: validationHistory.length })))
+                        : null,
+                      ...visibleHistory.map((item, index) => {
+                        const duration = formatWireDuration(item.durationMs)
+                        const sha = shortCommit(item.headSha)
+                        const routeLabel = formatRouteLabel(item.route)
+                        return h('div', { key: `${item.kind}-${item.round}-${item.attempt}-${index}`, style: S.row, title: item.summary || '' },
+                          h('span', { style: verdictPillStyle(item.verdict) }, String(item.verdict || '—')),
+                          h('span', { style: S.pill }, String(item.kind || 'validator')),
+                          item.milestoneId ? h('span', { style: S.pill }, String(item.milestoneId)) : null,
+                          h('span', { style: S.pill }, t('board.validationMeta', { round: item.round ?? '—', attempt: item.attempt ?? '—' })),
+                          routeLabel ? h('span', { style: S.pill, title: routeLabel }, routeLabel) : null,
+                          sha ? h('span', { style: S.pill }, sha) : null,
+                          duration ? h('span', { style: S.pill }, duration) : null,
+                          item.childId
+                            ? h('button', {
+                              type: 'button',
+                              className: 'mp-control',
+                              style: S.buttonCompact,
+                              onClick: () => { handleOpenSubagent(item.childId, 'one-shot') },
+                            }, t('agents.inspectChat'))
+                            : null,
+                          item.reportName
+                            ? h('button', {
+                              type: 'button',
+                              className: 'mp-control',
+                              style: S.buttonCompact,
+                              disabled: typeof onOpenArtifact !== 'function' && !sessionId,
+                              title: item.reportName,
+                              onClick: () => { handleOpenArtifact('report', item.reportName, tabInfo) },
+                            }, t('board.taskReport'))
+                            : null)
+                      }))),
+                integrationBranch
+                  ? h(BoardSection, {
+                    id: 'integration',
+                    sessionId,
+                    title: t('board.integrationHeading'),
+                    badge: h('code', { style: { ...S.pill, fontFamily: 'monospace' } }, integrationBranch),
+                    open: sectionsOpen.integration,
+                    onToggle: () => toggleSection('integration'),
+                  },
+                    h('div', { style: S.row },
+                      h('span', { style: S.label }, `${t('board.integrationBranch')}:`),
+                      h('code', { style: { fontFamily: 'monospace', fontSize: '12px', overflowWrap: 'anywhere' } }, integrationBranch)),
+                    h('p', { style: { ...S.note, fontFamily: 'monospace' } },
+                      t('board.integrationCommits', {
+                        base: shortCommit(mission.integration?.baseHead) || '—',
+                        head: shortCommit(mission.integration?.headSha) || '—',
+                      })),
+                    h('div', { style: S.row },
+                      h('span', { style: conflictIds.length > 0 ? { ...S.pill, ...S.pillWarn } : S.pill },
+                        conflictIds.length > 0
+                          ? t('board.integrationConflictsList', { count: conflictIds.length, ids: conflictIds.join(', ') })
+                          : t('board.integrationConflicts', { count: 0 })),
+                      h('span', { style: outOfScopeIds.length > 0 ? { ...S.pill, ...S.pillError } : S.pill },
+                        outOfScopeIds.length > 0
+                          ? t('board.integrationOutOfScopeList', { count: outOfScopeIds.length, ids: outOfScopeIds.join(', ') })
+                          : t('board.integrationOutOfScope', { count: 0 }))),
+                    h('p', { style: S.note }, t('board.integrationLeadUnchanged')))
+                  : null)),
+          effectiveView === 'board' && selectedTaskObj
+            ? h(TaskDetailDrawer, {
+              sessionId,
+              mission,
+              task: selectedTaskObj,
+              liveJob: selectedTaskLiveJob,
+              tokenTotalFor,
+              tabInfo,
+              onClose: () => setSelectedTaskId(null),
+              onSelectTask: id => setSelectedTaskId(id),
+              onFilterMilestone: id => setMilestoneFilter(id),
+              onOpenArtifact: handleOpenArtifact,
+              onOpenSubagent: handleOpenSubagent,
+              t,
+            })
+            : null))
     }
 
     function MissionBoardTabTitle({ ctx, sessionId, useProjection, missionFace, sessions, t: propT }) {
@@ -3639,6 +5827,13 @@ window.__ModuleLoader__.load({
               }
               return { ok: true }
             },
+            onOpenPlan: () => {
+              requestMissionBoardView(sessionId, 'plan')
+              if (!openMissionBoard(ctx, sessionId)) {
+                return executeMissionCommand(ctx, sessionId, '/mission board')
+              }
+              return { ok: true }
+            },
           }),
         }, props => h(MissionDock, { ...props, ctx })))
 
@@ -3675,22 +5870,12 @@ window.__ModuleLoader__.load({
                   yield { ok: false, error: { message: translateFor(ctx, 'artifact.errorInvalid') } }
                   return
                 }
-                try {
-                  const response = await fetch(ARTIFACT_ROUTE, {
-                    method: 'POST',
-                    signal,
-                    headers: { 'content-type': 'application/json' },
-                    body: JSON.stringify(parsed),
-                  })
-                  const result = await response.json()
-                  if (!response.ok || !result?.ok) {
-                    yield { ok: false, error: { message: result?.error?.message || String(response.status) } }
-                    return
-                  }
-                  yield { ok: true, value: { ...result.value, address, kind: parsed.kind, sessionId: parsed.sessionId } }
-                } catch (error) {
-                  yield { ok: false, error: { message: error?.message || String(error) } }
+                const res = await fetchMissionArtifact(parsed, { signal })
+                if (!res.ok) {
+                  yield { ok: false, error: { message: res.error?.message || '' } }
+                  return
                 }
+                yield { ok: true, value: { ...res.value, address, kind: parsed.kind, sessionId: parsed.sessionId } }
               },
             })
           } catch {
@@ -3744,6 +5929,7 @@ window.__ModuleLoader__.load({
             sessions: sessionsOf(),
             onRunCommand: line => executeMissionCommand(ctx, sessionId, line),
             onOpenArtifact: (kind, name, tabInfo) => openMissionArtifact(ctx, sessionId, kind, name, tabInfo),
+            onOpenSubagent: (childId, tabInfo, mode) => openSubagentChat(ctx, sessionId, childId, tabInfo, mode),
           }),
         }, props => h(MissionBoardTab, { ...props, ctx })))
 
@@ -3766,6 +5952,13 @@ window.__ModuleLoader__.load({
             missionFace: missionFaceOf(sessionId),
             sessions: sessionsOf(),
             onOpenBoard: () => {
+              if (!openMissionBoard(ctx, sessionId)) {
+                return executeMissionCommand(ctx, sessionId, '/mission board')
+              }
+              return { ok: true }
+            },
+            onOpenPlan: () => {
+              requestMissionBoardView(sessionId, 'plan')
               if (!openMissionBoard(ctx, sessionId)) {
                 return executeMissionCommand(ctx, sessionId, '/mission board')
               }
@@ -3807,13 +6000,32 @@ window.__ModuleLoader__.load({
         ARTIFACT_TAB_ID,
         ARTIFACT_TAB_KIND,
         ARTIFACT_PROTOCOL,
+        LIVE_ACTIVITY_ROUTE,
         missionArtifactAddress,
         parseMissionArtifactAddress,
+        buildArtifactFetchBody,
+        extractApiError,
+        fetchMissionArtifact,
         openMissionArtifact,
+        subagentChatAddress,
+        openSubagentChat,
         formatArtifactText,
         formatArtifactTabTitleText,
         MissionArtifactTab,
         MissionArtifactTabTitle,
+        FinalizedPlanView,
+        ActiveAgentsStrip,
+        TaskDetailDrawer,
+        useLiveActivity,
+        useChildSessionUsage,
+        mergeActiveJobs,
+        ElapsedTime,
+        formatCompactTokens,
+        sumTokenUsage,
+        blockedReasonText,
+        requestMissionBoardView,
+        consumeMissionBoardView,
+        isReactComponent,
         taskStatusStyle,
         isProblemTask,
         filterMissionTasks,

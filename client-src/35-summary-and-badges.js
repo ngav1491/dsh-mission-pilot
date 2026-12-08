@@ -35,6 +35,7 @@
     }
 
     function formatWireDuration(value) {
+      if (value === null || value === undefined || value === '') return null
       const ms = Number(value)
       if (!Number.isFinite(ms) || ms < 0) return null
       const totalSeconds = Math.round(ms / 1000)
@@ -80,34 +81,179 @@
 
     function isMissionRunning(mission) {
       if (!mission || mission.phase === 'completed') return false
-      return Number(mission.runningWorkers ?? 0) > 0 || Number(mission.runningValidators ?? 0) > 0
+      const activeJobsCount = Array.isArray(mission.activeJobs) ? mission.activeJobs.length : 0
+      return Number(mission.runningWorkers ?? 0) > 0 || Number(mission.runningValidators ?? 0) > 0 || activeJobsCount > 0
+    }
+
+    // Shared 1Hz clock ref-counted across all mounted <ElapsedTime /> leaf nodes,
+    // so live timers never trigger full-tree re-renders of MissionBoardTab or MissionDock.
+    const liveClockListeners = new Set()
+    let liveClockTick = 0
+    let liveClockHandle = null
+
+    function subscribeLiveClock(listener) {
+      liveClockListeners.add(listener)
+      if (liveClockHandle === null && setTickInterval) {
+        liveClockHandle = setTickInterval(() => {
+          liveClockTick += 1
+          for (const cb of [...liveClockListeners]) cb()
+        }, 1000)
+      }
+      return () => {
+        liveClockListeners.delete(listener)
+        if (liveClockListeners.size === 0 && liveClockHandle !== null) {
+          if (clearTickInterval) clearTickInterval(liveClockHandle)
+          liveClockHandle = null
+        }
+      }
+    }
+
+    function getLiveClockTick() {
+      return liveClockTick
     }
 
     function useLiveTick(active) {
-      const [tick, setTick] = React.useState(0)
-      React.useEffect(() => {
-        if (!active || !setTickInterval) return undefined
-        const handle = setTickInterval(() => {
-          setTick(count => count + 1)
-        }, 1000)
-        return () => {
-          if (clearTickInterval) clearTickInterval(handle)
-        }
-      }, [active])
-      return tick
+      const subscribe = React.useCallback(
+        cb => (active ? subscribeLiveClock(cb) : () => {}),
+        [active],
+      )
+      return React.useSyncExternalStore(subscribe, getLiveClockTick, getLiveClockTick)
     }
 
     function resolveTaskDurationMs(task, nowMs = Date.now()) {
       if (!task || typeof task !== 'object') return null
-      const finishedTask = task.status === 'completed' || task.status === 'failed'
-      if (!finishedTask && typeof task.startedAt === 'number' && Number.isFinite(task.startedAt)) {
+      if (task.status === 'in_progress' && typeof task.startedAt === 'number' && Number.isFinite(task.startedAt)) {
         if (task.finishedAt === null
           || task.finishedAt === undefined
-          || (task.status === 'in_progress' && task.startedAt > 0 && task.finishedAt === 0)) {
+          || (task.startedAt > 0 && task.finishedAt === 0)) {
           return Math.max(0, nowMs - task.startedAt)
         }
       }
-      return task.durationMs
+      return task.durationMs ?? null
+    }
+
+    function ElapsedTime({ task, startedAt, finishedAt, durationMs, active, style, title }) {
+      const taskRunning = Boolean(task && task.status === 'in_progress' && typeof task.startedAt === 'number' && Number.isFinite(task.startedAt) && (task.finishedAt === null || task.finishedAt === undefined || (task.startedAt > 0 && task.finishedAt === 0)))
+      const isRunning = task ? (active !== false && taskRunning) : Boolean(active)
+      useLiveTick(isRunning)
+      const nowMs = Date.now()
+      let ms = null
+      if (task) {
+        ms = resolveTaskDurationMs(task, nowMs)
+      } else if (isRunning && typeof startedAt === 'number' && Number.isFinite(startedAt)) {
+        ms = Math.max(0, nowMs - startedAt)
+      } else if (typeof durationMs === 'number' && Number.isFinite(durationMs)) {
+        ms = durationMs
+      } else if (typeof startedAt === 'number' && Number.isFinite(startedAt) && typeof finishedAt === 'number' && Number.isFinite(finishedAt)) {
+        ms = Math.max(0, finishedAt - startedAt)
+      }
+      const label = formatWireDuration(ms)
+      if (!label) return null
+      return h('span', { style: style || S.pill, title, 'data-mission-elapsed': isRunning ? 'live' : 'final' }, label)
+    }
+
+    function sumTokenUsage(usage) {
+      if (!usage || typeof usage !== 'object') return null
+      if (typeof usage.totalTokens === 'number' && Number.isFinite(usage.totalTokens) && usage.totalTokens >= 0) {
+        return usage.totalTokens
+      }
+      const parts = [usage.uncachedInputTokens, usage.outputTokens, usage.cacheReadTokens, usage.cacheWriteTokens]
+      if (parts.some(value => typeof value === 'number' && Number.isFinite(value))) {
+        return parts.reduce((sum, value) => sum + (typeof value === 'number' && Number.isFinite(value) ? value : 0), 0)
+      }
+      return null
+    }
+
+    function formatCompactTokens(value) {
+      if (value === null || value === undefined || value === '') return null
+      const num = Number(value)
+      if (!Number.isFinite(num) || num < 0) return null
+      const scale = n => (n >= 100 ? String(Math.round(n)) : String(Math.round(n * 10) / 10))
+      if (num < 1_000) return `${Math.round(num)} tok`
+      if (num < 1_000_000) return `${scale(num / 1_000)}K tok`
+      return `${scale(num / 1_000_000)}M tok`
+    }
+
+    function blockedReasonText(mission) {
+      const raw = mission?.blockedReason
+      if (!raw) return null
+      if (typeof raw === 'string') return raw.trim() || null
+      if (typeof raw === 'object') {
+        const msg = String(raw.message ?? '').trim()
+        const code = String(raw.code ?? '').trim()
+        if (msg && code) return `${msg} (${code})`
+        return msg || code || null
+      }
+      return null
+    }
+
+    function markdownLabels(t) {
+      return {
+        code: {
+          copyLabel: t('markdown.copy'),
+          copiedLabel: t('markdown.copied'),
+          toolbarLabels: {
+            codeLabel: t('markdown.codeTitle'),
+            wrapLabel: t('markdown.wrap'),
+            unwrapLabel: t('markdown.unwrap'),
+          },
+        },
+        footnotes: t('markdown.footnotes'),
+      }
+    }
+
+    function isReactComponent(comp) {
+      if (typeof comp === 'function') return true
+      return typeof comp === 'object' && comp !== null && ('$$typeof' in comp || typeof comp.type === 'function')
+    }
+
+    function renderMarkdownBlock({ text, raw = false, t, preStyle, 'data-markdown-view': dataAttr } = {}) {
+      const content = String(text ?? '')
+      if (!raw && isReactComponent(uiPrimitives?.MarkdownText)) {
+        return h('div', { className: 'mp-markdown', 'data-markdown-view': dataAttr || 'rendered' },
+          h(uiPrimitives.MarkdownText, { text: content, labels: markdownLabels(t) }))
+      }
+      return h('pre', {
+        role: 'region',
+        'data-markdown-view': dataAttr || 'raw',
+        style: preStyle || { margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: '12px', fontFamily: 'monospace' },
+      }, content)
+    }
+
+    async function copyToClipboard(text) {
+      try {
+        if (typeof navigator !== 'undefined' && typeof navigator?.clipboard?.writeText === 'function') {
+          await navigator.clipboard.writeText(String(text ?? ''))
+          return true
+        }
+      } catch { /* fall through */ }
+      return false
+    }
+
+    // Cross-surface navigation intent so MissionDock's Plan button can open
+    // MissionBoardTab directly onto the Plan tab without relying on DSH tab params.
+    let boardViewIntent = { sessionId: null, view: null, seq: 0 }
+    const boardViewListeners = new Set()
+
+    function requestMissionBoardView(sessionId, view) {
+      boardViewIntent = { sessionId: sessionId || null, view: view || null, seq: boardViewIntent.seq + 1 }
+      for (const listener of [...boardViewListeners]) listener()
+    }
+
+    function consumeMissionBoardView(sessionId) {
+      if (!sessionId || boardViewIntent.sessionId !== sessionId || !boardViewIntent.view) return null
+      const hit = { sessionId: boardViewIntent.sessionId, view: boardViewIntent.view, seq: boardViewIntent.seq }
+      boardViewIntent = { sessionId: null, view: null, seq: boardViewIntent.seq }
+      return hit
+    }
+
+    function subscribeBoardViewIntent(listener) {
+      boardViewListeners.add(listener)
+      return () => { boardViewListeners.delete(listener) }
+    }
+
+    function getBoardViewIntent() {
+      return boardViewIntent
     }
 
     function taskStatusStyle(status) {
@@ -125,10 +271,31 @@
         || task.integrationStatus === 'out_of_scope'
     }
 
-    function filterMissionTasks(tasks, filter) {
-      const list = Array.isArray(tasks) ? tasks : []
-      if (filter === 'running') return list.filter(task => task?.status === 'in_progress')
-      if (filter === 'problems') return list.filter(isProblemTask)
+    function filterMissionTasks(tasks, filter, opts = null) {
+      let list = Array.isArray(tasks) ? tasks : []
+      if (filter === 'running') list = list.filter(task => task?.status === 'in_progress')
+      else if (filter === 'pending') list = list.filter(task => !task?.status || task.status === 'pending' || task.status === 'blocked')
+      else if (filter === 'done') list = list.filter(task => task?.status === 'completed')
+      else if (filter === 'problems') list = list.filter(isProblemTask)
+      if (opts && typeof opts === 'object') {
+        if (opts.milestoneId && opts.milestoneId !== 'all') {
+          list = list.filter(task => (task?.milestoneId || 'M1') === opts.milestoneId)
+        }
+        const query = String(opts.query ?? '').trim().toLowerCase()
+        if (query) {
+          list = list.filter(task => {
+            const haystack = [
+              task?.id,
+              task?.subject,
+              task?.workerName,
+              task?.milestoneId,
+              task?.route?.model,
+              task?.route?.provider,
+            ].filter(Boolean).join(' ').toLowerCase()
+            return haystack.includes(query)
+          })
+        }
+      }
       return list
     }
 
@@ -205,7 +372,9 @@
 
     function missionArtifactAddress(sessionId, kind, name = '') {
       if (!sessionId || !ARTIFACT_KINDS.includes(kind)) return null
-      const tail = kind === 'report'
+      const needsName = kind === 'report' || kind === 'plan_version'
+      if (needsName && !name) return null
+      const tail = needsName
         ? `/${encodeURIComponent(name)}`
         : ''
       return `dsh-resource://${ARTIFACT_PROTOCOL}/${encodeURIComponent(sessionId)}/${kind}${tail}`
@@ -218,7 +387,8 @@
       if (parts.length < 2 || parts.length > 3 || parts.some(part => !part)) return null
       const [rawSession, kind, rawName] = parts
       if (!ARTIFACT_KINDS.includes(kind)) return null
-      if (kind !== 'report' && rawName !== undefined) return null
+      const needsName = kind === 'report' || kind === 'plan_version'
+      if (!needsName && rawName !== undefined) return null
       try {
         const sessionId = decodeURIComponent(rawSession)
         const name = rawName !== undefined ? decodeURIComponent(rawName) : null
@@ -228,10 +398,81 @@
             return null
           }
         }
+        if (kind === 'plan_version') {
+          if (!name || name.includes('..') || !PLAN_VERSION_NAME_RE.test(name)) {
+            return null
+          }
+        }
         return { sessionId, kind, name }
       } catch {
         return null
       }
+    }
+
+    function buildArtifactFetchBody(parsed) {
+      if (!parsed || typeof parsed !== 'object') return null
+      const body = { sessionId: parsed.sessionId, kind: parsed.kind }
+      if (typeof parsed.name === 'string' && parsed.name) {
+        body.name = parsed.name
+      }
+      return body
+    }
+
+    function extractApiError(result, status) {
+      if (typeof result?.error === 'string' && result.error.trim()) return result.error.trim()
+      if (typeof result?.error?.message === 'string' && result.error.message.trim()) return result.error.message.trim()
+      if (typeof result?.message === 'string' && result.message.trim()) return result.message.trim()
+      return String(status ?? 'error')
+    }
+
+    async function fetchMissionArtifact(parsed, { signal } = {}) {
+      const body = buildArtifactFetchBody(parsed)
+      if (!body || typeof fetch !== 'function') {
+        return { ok: false, error: { message: 'artifact unavailable' } }
+      }
+      try {
+        const response = await fetch(ARTIFACT_ROUTE, {
+          method: 'POST',
+          ...(signal ? { signal } : {}),
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        })
+        const result = await response.json()
+        if (!response.ok || !result?.ok) {
+          return { ok: false, error: { message: extractApiError(result, response.status) } }
+        }
+        return { ok: true, value: result.value }
+      } catch (error) {
+        return { ok: false, error: { message: error?.message || String(error) } }
+      }
+    }
+
+    function subagentChatAddress(sessionId, childId, mode = 'one-shot') {
+      if (typeof sessionId !== 'string' || !sessionId || typeof childId !== 'string' || !childId) return null
+      const safeMode = SUBAGENT_CHAT_MODES.includes(mode) ? mode : 'one-shot'
+      return `${SUBAGENT_CHAT_PREFIX}${encodeURIComponent(childId)}?parent=${encodeURIComponent(sessionId)}&mode=${encodeURIComponent(safeMode)}`
+    }
+
+    function openSubagentChat(ctx, sessionId, childId, tabInfo, mode = 'one-shot') {
+      const address = subagentChatAddress(sessionId, childId, mode)
+      if (!address) return false
+      try {
+        const actions = typeof tabInfo?.tab?.actions?.openResource === 'function'
+          ? tabInfo.tab.actions
+          : null
+        if (actions) {
+          actions.openResource(address, { kind: 'subagentchat', preferNewPane: true })
+          return true
+        }
+        const sidebarRight = readService(ctx, 'sidebarRight')
+        if (typeof sidebarRight?.openResource === 'function') {
+          sidebarRight.openResource(address, { kind: 'subagentchat', preferNewPane: true })
+          return true
+        }
+      } catch {
+        return false
+      }
+      return false
     }
 
     function openMissionArtifact(ctx, sessionId, kind, name, tabInfo) {

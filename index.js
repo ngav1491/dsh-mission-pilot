@@ -9,14 +9,15 @@
 //   validation.js    — dual Scrutiny/User Testing validation chain
 //   history.js       — durable, bounded missions-index.json
 //   plus models/state/worktree/integration/guard/contract/artifacts/pool/dispatch/tools/util
-import { createHash } from 'node:crypto'
-import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs'
-import { join, resolve, sep } from 'node:path'
 import { MISSION_RECORD_TYPE, MISSION_PROJECTION_KEY } from './projection.js'
 import { createController } from './controller.js'
 import { registerMissionTools } from './tools.js'
 import { isPlainObject } from './util.js'
-import { ARTIFACT_FILES, missionArtifactDir } from './artifacts.js'
+import {
+  MAX_ARTIFACT_BYTES,
+  readArtifact,
+  resolveArtifactPath,
+} from './artifacts.js'
 import { readSessionModelPolicy, readSubagentModelSelectionSetting } from './models.js'
 
 export { Config } from './models.js'
@@ -26,79 +27,16 @@ export { printable } from './util.js'
 export { createController } from './controller.js'
 export { MISSION_PROJECTION_KEY, MISSION_RECORD_TYPE, MISSION_GOAL_MAX_ROUNDS } from './projection.js'
 export { parseValidatorVerdict } from './validation.js'
+export { MAX_ARTIFACT_BYTES, resolveArtifactPath, readArtifact } from './artifacts.js'
 
 export const name = 'mission-pilot'
 export const inject = ['commands']
 
-// Read-only, allowlisted artifact access. No caller-supplied host path is ever
-// accepted: only the fixed artifact names below (plus bounded report snapshots)
-// can be resolved inside one session's mission directory (P0-4).
+// Read-only, allowlisted artifact & live-activity routes for the WebUI.
+// No caller-supplied host path is ever accepted (P0-4).
 export const ARTIFACT_ROUTE = '/api/mission-pilot/artifact'
+export const LIVE_ACTIVITY_ROUTE = '/api/mission-pilot/live-activity'
 export const ROUTE_POLICY_ROUTE = '/api/mission-pilot/route-policy'
-export const MAX_ARTIFACT_BYTES = 256 * 1024
-const ARTIFACT_KINDS = Object.freeze({
-  plan: ARTIFACT_FILES.plan,
-  contract: ARTIFACT_FILES.contract,
-  tasks: ARTIFACT_FILES.tasks,
-  knowledge: ARTIFACT_FILES.knowledge,
-})
-
-export function resolveArtifactPath(stateDir, body) {
-  if (typeof stateDir !== 'string' || !stateDir || !isPlainObject(body)) return null
-  const { sessionId, kind, name } = body
-  if (typeof sessionId !== 'string' || !sessionId) return null
-  const base = resolve(missionArtifactDir(stateDir, sessionId) ?? '')
-  if (!base || base === resolve('')) return null
-  let relative
-  if (typeof kind === 'string' && Object.hasOwn(ARTIFACT_KINDS, kind) && name === undefined) {
-    relative = ARTIFACT_KINDS[kind]
-  } else if (kind === 'report' && typeof name === 'string'
-    && /^(?:candidate|validator|worker)-[A-Za-z0-9._-]{1,160}\.md$/.test(name)
-    && !name.includes('..')) {
-    relative = join(ARTIFACT_FILES.reports, name)
-  } else {
-    return null
-  }
-  const full = resolve(base, relative)
-  if (!full.startsWith(base + sep)) return null
-  return { full, label: relative }
-}
-
-function resolveMissionDir(stateDir, sessionId) {
-  if (typeof stateDir !== 'string' || !stateDir || typeof sessionId !== 'string' || !sessionId) return null
-  return missionArtifactDir(stateDir, sessionId)
-}
-
-export function readArtifact(stateDir, body) {
-  const located = resolveArtifactPath(stateDir, body)
-  if (!located) return { ok: false, error: 'invalid artifact address' }
-  try {
-    // Lexical containment is not enough: a symlink planted inside reports/
-    // (e.g. by a worktree Worker) would otherwise be followed out of the
-    // mission directory. Reject links and re-verify the real path.
-    const link = lstatSync(located.full)
-    if (link.isSymbolicLink()) return { ok: false, error: 'artifact unavailable' }
-    const realFile = realpathSync(located.full)
-    const realBase = realpathSync(resolveMissionDir(stateDir, body?.sessionId) ?? resolve(located.full, '..'))
-    if (realFile !== realBase && !realFile.startsWith(realBase + sep)) {
-      return { ok: false, error: 'artifact unavailable' }
-    }
-    const stat = statSync(realFile)
-    if (!stat.isFile() || stat.size > MAX_ARTIFACT_BYTES) return { ok: false, error: 'artifact unavailable or too large' }
-    const text = readFileSync(realFile, 'utf8')
-    return {
-      ok: true,
-      value: {
-        name: located.label,
-        text,
-        updatedAt: stat.mtimeMs,
-        revision: createHash('sha256').update(text).digest('hex').slice(0, 16),
-      },
-    }
-  } catch {
-    return { ok: false, error: 'artifact unavailable' }
-  }
-}
 
 function parseMissionProjectionView(value) {
   if (value === null) return null
@@ -151,6 +89,18 @@ function parseMissionProjectionView(value) {
         throw new Error(`mission projection lastValidation.${key} must be an array`)
       }
     }
+  }
+  for (const arrayKey of ['activeJobs', 'recentJobs', 'planVersions']) {
+    if (value[arrayKey] !== undefined && !Array.isArray(value[arrayKey])) {
+      throw new Error(`mission projection ${arrayKey} must be an array`)
+    }
+  }
+  if (value.blockedReason !== undefined && value.blockedReason !== null && !isPlainObject(value.blockedReason)) {
+    throw new Error('mission projection blockedReason must be an object or null')
+  }
+  if (value.approvedRoutingSnapshot !== undefined && value.approvedRoutingSnapshot !== null
+    && !isPlainObject(value.approvedRoutingSnapshot)) {
+    throw new Error('mission projection approvedRoutingSnapshot must be an object or null')
   }
   return value
 }
@@ -257,6 +207,42 @@ export function apply(ctx, config) {
         })
       },
     }), 'mission-pilot: artifact route')
+
+    // Tier-2 in-memory live worker/validator tool activity route (never writes
+    // to session.v4.jsonl).
+    connectionCtx.effect(() => connectionCtx.connection.fetch.register({
+      path: LIVE_ACTIVITY_ROUTE,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async request => {
+        let body
+        try {
+          body = await request.json()
+        } catch {
+          return Response.json({
+            ok: false,
+            error: { code: 'mission-live-activity/bad-request', message: 'body must be JSON' },
+          }, { status: 400, headers: { 'cache-control': 'no-store' } })
+        }
+        const sessionId = typeof body?.sessionId === 'string' && body.sessionId ? body.sessionId : null
+        if (!sessionId) {
+          return Response.json({
+            ok: false,
+            error: { code: 'mission-live-activity/bad-request', message: 'sessionId is required' },
+          }, { status: 400, headers: { 'cache-control': 'no-store' } })
+        }
+        const known = knownSessions()
+        if (known && !Object.hasOwn(known, sessionId)) {
+          return Response.json({
+            ok: false,
+            error: { code: 'mission-live-activity/session', message: 'live-activity session is not active' },
+          }, { status: 403, headers: { 'cache-control': 'no-store' } })
+        }
+        return Response.json(control.getLiveActivity(sessionId), {
+          headers: { 'cache-control': 'no-store' },
+        })
+      },
+    }), 'mission-pilot: live activity route')
   })
 
   // Read-only route-policy probe for the settings form: tells the WebUI which

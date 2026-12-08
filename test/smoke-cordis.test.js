@@ -151,7 +151,16 @@ test('T-10: real @deepseek-ai/cordis Context smoke test mounts mission-pilot, re
     assert.ok(assembly.contexts.some(c => c.name === 'mission:state' && c.text.includes('maxWorkers="3"')))
     assert.deepEqual(
       assembly.tools.map(t => t.name).sort(),
-      ['mission_add_fix_tasks', 'mission_complete', 'mission_dispatch', 'mission_integrate', 'mission_propose_plan', 'mission_validate'],
+      [
+        'mission_add_fix_tasks',
+        'mission_complete',
+        'mission_dispatch',
+        'mission_git_inspect',
+        'mission_inspect_artifact',
+        'mission_integrate',
+        'mission_propose_plan',
+        'mission_validate',
+      ],
     )
 
     // 6. Real Cordis events (`goal/changed`, `subagent/end`, `agent/disposed`) route cleanly to controller!

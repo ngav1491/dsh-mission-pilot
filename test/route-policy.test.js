@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 
 process.env.DSH_INSTALL_DIR ||= '/usr/lib/node_modules/@deepseek-ai/dsh'
 
-const { apply, ROUTE_POLICY_ROUTE, ARTIFACT_ROUTE } = await import('../index.js')
+const { apply, ROUTE_POLICY_ROUTE, ARTIFACT_ROUTE, LIVE_ACTIVITY_ROUTE } = await import('../index.js')
 
 /**
  * Minimal Cordis-shaped context that runs every `inject` callback immediately
@@ -100,7 +100,7 @@ test('route-policy probe survives missing session, unknown body shape, and absen
 test('artifact route registration is separate from the policy probe', () => {
   const h = harness()
   const paths = h.routes.map(entry => entry.path).sort()
-  assert.deepEqual(paths, [ARTIFACT_ROUTE, ROUTE_POLICY_ROUTE].sort())
+  assert.deepEqual(paths, [ARTIFACT_ROUTE, LIVE_ACTIVITY_ROUTE, ROUTE_POLICY_ROUTE].sort())
   for (const route of h.routes) {
     assert.deepEqual(route.methods, ['POST'])
     assert.equal(route.requestBody, 'buffered')

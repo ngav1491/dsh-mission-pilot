@@ -1,11 +1,15 @@
 // Mission controller core: per-root state, session persistence, job lifecycle,
 // integration/lineage, completion/seal, and wiring of the extracted modules.
-import { existsSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join } from 'node:path'
+import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, realpathSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { promisify } from 'node:util'
 import { dispatchRole } from './dispatch.js'
 import {
   acquireWorktreeLock,
+  buildGitEnv,
   cleanupMissionWorktrees,
   ensureTaskWorktree,
   inspectGitRepo,
@@ -14,7 +18,7 @@ import {
   summarizeWorktreeState,
   validateWorktree,
 } from './worktree.js'
-import { importHostModule } from './schema.js'
+import { importHostModule, schemaAnchor } from './schema.js'
 import {
   INTEGRATION_TASK_STATUS,
   checkTaskScopeDiff,
@@ -53,10 +57,13 @@ import {
   validationBudgetState,
 } from './contract.js'
 import { createValidatorRunner, extractValidatorOutcome, isPassingValidatorVerdict } from './validation.js'
-import { createMissionArtifacts } from './artifacts.js'
+import { createMissionArtifacts, readArtifact } from './artifacts.js'
 import {
   DEFAULT_MAX_VALIDATION_ROUNDS,
   MAX_HISTORY_ENTRIES,
+  MAX_PLAN_VERSIONS,
+  MAX_RECENT_JOBS,
+  MAX_TASK_RUN_HISTORY,
   createMissionStore,
   defaultStorageRoot,
   hydratePlan,
@@ -67,6 +74,7 @@ import {
   checkMissionLeadTool,
   checkPlanningTool,
   checkReadonlyTool,
+  checkRuntimeProtectedTool,
   checkUserTestingTool,
 } from './guard.js'
 import {
@@ -103,6 +111,73 @@ const ABORT_MISSION_LABEL = 'Tạm dừng Mission (chờ xử lý thủ công)'
 const DEFAULT_WAKE_BATCH_MS = 150
 const MAX_SESSION_CACHE_ENTRIES = 500
 const LAZY_GC_INTERVAL_MS = 12 * 60 * 60 * 1000
+const MAX_GIT_INSPECT_BYTES = 32 * 1024
+const MAX_RECENT_GUARD_DENIALS = 20
+const MAX_CHILD_RECENT_TOOLS = 10
+const SAFE_GIT_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._/@~^+-]{0,199}$/
+const VALID_GIT_INSPECT_OPS = new Set([
+  'status', 'log', 'diff', 'show', 'branch', 'worktree_list', 'changed_files',
+])
+
+const execFileAsync = promisify(execFile)
+
+function projectCompactRoute(route) {
+  if (!isPlainObject(route) || !route.provider || !route.model) return null
+  return {
+    provider: route.provider,
+    model: route.model,
+    ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }),
+    ...(route.priority === undefined ? {} : { priority: route.priority }),
+    ...(route.weight === undefined ? {} : { weight: route.weight }),
+  }
+}
+
+function summarizeToolTarget(toolName, args) {
+  if (!args || typeof args !== 'object') return null
+  let raw = null
+  if (toolName === 'mission_git_inspect') {
+    raw = [args.op, args.target, args.path].filter(Boolean).join(' ')
+  } else if (toolName === 'mission_inspect_artifact') {
+    raw = [args.kind, args.name].filter(Boolean).join(':')
+  } else if (toolName === 'grep') {
+    raw = typeof args.pattern === 'string'
+      ? (args.path ? `${args.pattern} (${args.path})` : args.pattern)
+      : (typeof args.path === 'string' ? args.path : null)
+  } else if (toolName === 'working_directory') {
+    raw = typeof args.cd === 'string' && args.cd.trim() ? args.cd : '(cwd)'
+  } else {
+    for (const key of ['file_path', 'path', 'target_file', 'pattern', 'command', 'cmd', 'script', 'url', 'query', 'task_id', 'kind']) {
+      if (typeof args[key] === 'string' && args[key].trim()) {
+        raw = args[key]
+        break
+      }
+    }
+  }
+  if (!raw) return null
+  const singleLine = String(raw).replace(/\s+/gu, ' ').trim()
+  return singleLine ? clipText(singleLine, 160) : null
+}
+
+function childSpillSubdirName(childId) {
+  if (typeof childId !== 'string' || !childId) return null
+  return `session-${createHash('sha256').update(childId).digest('hex').slice(0, 12)}`
+}
+
+function resolveDshPackageDepRoots() {
+  const roots = []
+  if (typeof schemaAnchor !== 'string' || !schemaAnchor) return roots
+  const realAnchor = (() => {
+    try { return realpathSync(schemaAnchor) } catch { return resolve(schemaAnchor) }
+  })()
+  const nestedDeepseek = join(realAnchor, 'node_modules', '@deepseek-ai')
+  if (existsSync(nestedDeepseek)) roots.push(nestedDeepseek)
+  if (basename(realAnchor) === 'dsh' && basename(dirname(realAnchor)) === '@deepseek-ai') {
+    roots.push(dirname(realAnchor))
+  }
+  return roots
+}
+
+const DSH_PACKAGE_DEP_ROOTS = Object.freeze(resolveDshPackageDepRoots())
 
 const sessionHost = await importHostModule('@deepseek-ai/dsh-session').catch(() => null)
 
@@ -199,7 +274,10 @@ export function createController(
   const unsupportedVersionSessions = new Set() // Refuses overwrite when newer schema on disk.
   const leases = new Map() // Exclusive worktree path -> running job.
   const draining = new Set()
-  const readonlyChildren = new Map() // runId -> { childId, name, role, allowedRoots }
+  const missionChildren = new Map() // runId -> unified child tracking + live telemetry entry
+  const recentGuardDenialsBySession = new Map() // sessionId -> bounded last 20 guard denials
+  const denialStreaksByKey = new Map() // agentKey -> { key, count }
+  const denialStreaksByRef = new WeakMap() // fallback for anonymous agent mocks
   let guardInstalled = false
   const pendingWakes = new Map() // agent -> { events: [], timer }
   const latestViews = new Map() // sessionId -> MissionWireView | null
@@ -300,9 +378,14 @@ export function createController(
     if (!(plan.jobs instanceof Set)) plan.jobs = new Set()
     if (!(plan.dispatchingTasks instanceof Set)) plan.dispatchingTasks = new Set()
     if (!(plan.protectedPaths instanceof Set)) plan.protectedPaths = new Set()
+    if (!(plan.queuedWakeIds instanceof Set)) plan.queuedWakeIds = new Set()
+    if (!(plan.queuedWakeEvents instanceof Map)) plan.queuedWakeEvents = new Map()
     if (!Array.isArray(plan.activeJobs)) plan.activeJobs = []
+    if (!Array.isArray(plan.recentJobs)) plan.recentJobs = []
     if (!Array.isArray(plan.keptWorktrees)) plan.keptWorktrees = []
     if (!Array.isArray(plan.history)) plan.history = []
+    if (!Array.isArray(plan.planVersions)) plan.planVersions = []
+    if (plan.approvedRoutingSnapshot === undefined) plan.approvedRoutingSnapshot = null
     if (!isPlainObject(plan.worktrees)) plan.worktrees = {}
     if (!isPlainObject(plan.poolDegraded)) plan.poolDegraded = {}
     if (!Number.isInteger(plan.roundsUsed)) plan.roundsUsed = Number.isInteger(plan.validationAttempts) ? plan.validationAttempts : 0
@@ -339,6 +422,11 @@ export function createController(
       if (!Array.isArray(task.assertionIds)) task.assertionIds = []
       if (!task.origin) task.origin = 'plan'
       if (!Array.isArray(task.fixForAssertions)) task.fixForAssertions = []
+      if (task.childId === undefined) task.childId = null
+      if (task.lastError === undefined) task.lastError = null
+      if (!Array.isArray(task.runHistory)) task.runHistory = []
+      if (!Array.isArray(task.supersedesTaskIds)) task.supersedesTaskIds = []
+      if (task.supersededBy === undefined) task.supersededBy = null
     }
     if (plan.milestones.length > 0) syncMilestoneStatuses(plan)
     return plan
@@ -380,39 +468,139 @@ export function createController(
       && plan.generation === getSessionGeneration(sessionId)
   }
 
-  function trackReadonlyChild(job) {
+  function recordRecentJob(plan, job, { state = 'settled', finishedAt = now(), reportName = null, error = null } = {}) {
+    if (!plan || !job) return
+    if (!Array.isArray(plan.recentJobs)) plan.recentJobs = []
+    const safeReport = typeof reportName === 'string' && reportName.trim()
+      ? basename(reportName.trim())
+      : null
+    const entry = {
+      runId: job.runId ?? null,
+      childId: job.childId ?? job.activation?.childId ?? null,
+      name: job.name ?? null,
+      role: job.role ?? 'worker',
+      mode: job.mode ?? null,
+      validatorKind: job.validatorKind ?? null,
+      taskId: job.taskId ?? null,
+      milestoneId: job.milestoneId ?? null,
+      state,
+      route: projectCompactRoute(job.route),
+      startedAt: typeof job.startedAt === 'number' && Number.isFinite(job.startedAt) ? job.startedAt : null,
+      finishedAt: typeof finishedAt === 'number' && Number.isFinite(finishedAt) ? finishedAt : now(),
+      reportName: safeReport,
+      error: typeof error === 'string' && error.trim() ? clipText(error.trim(), 400) : null,
+    }
+    plan.recentJobs = [
+      ...plan.recentJobs.filter(item => !entry.runId || item?.runId !== entry.runId),
+      entry,
+    ].slice(-MAX_RECENT_JOBS)
+  }
+
+  function resolveRootCwdForSession(sessionId, plan = null) {
+    if (sessionId) {
+      for (const [rootAgent] of plans.entries()) {
+        if (rootAgent?.session?.id === sessionId) {
+          const dir = cwdOf(rootAgent)
+          if (typeof dir === 'string' && dir) return dir
+        }
+      }
+    }
+    if (plan) {
+      const rootAgent = findAgentForPlan(plan)
+      if (rootAgent) {
+        const dir = cwdOf(rootAgent)
+        if (typeof dir === 'string' && dir) return dir
+      }
+      if (typeof plan.integration?.repoRoot === 'string' && plan.integration.repoRoot) {
+        return plan.integration.repoRoot
+      }
+    }
+    return null
+  }
+
+  function buildReadonlyDepRoots(dirs) {
+    const depRoots = new Set(DSH_PACKAGE_DEP_ROOTS)
+    for (const dir of dirs) {
+      if (typeof dir !== 'string' || !dir) continue
+      const nm = join(dir, 'node_modules')
+      if (existsSync(nm)) depRoots.add(nm)
+    }
+    return [...depRoots]
+  }
+
+  function trackMissionChild(job, plan = null) {
+    if (!job?.runId) return
+    const sessionId = job.sessionId ?? job.agentSessionId ?? null
+    const isReadonly = job.role === 'validator' || job.mode === 'readonly' || job.validatorKind === 'user_testing'
+    const allowedRoots = []
+    if (typeof job.cwd === 'string' && job.cwd) allowedRoots.push(job.cwd)
+    if (typeof job.integrationWorktree === 'string' && job.integrationWorktree) {
+      allowedRoots.push(job.integrationWorktree)
+    }
+    if (typeof store.reportsDir === 'string' && store.reportsDir) allowedRoots.push(store.reportsDir)
+    const artifacts = artifactsFor(sessionId)
+    if (artifacts?.dir) allowedRoots.push(artifacts.dir)
+    const rootCwd = resolveRootCwdForSession(sessionId, plan)
+    const readonlyDepRoots = buildReadonlyDepRoots([job.cwd, job.integrationWorktree, rootCwd])
+
+    const existing = missionChildren.get(job.runId)
+    missionChildren.set(job.runId, {
+      runId: job.runId,
+      childId: job.childId ?? job.activation?.childId ?? existing?.childId ?? null,
+      sessionId: sessionId ?? existing?.sessionId ?? null,
+      name: job.name ?? existing?.name ?? null,
+      role: job.role ?? existing?.role ?? 'worker',
+      mode: job.mode ?? existing?.mode ?? null,
+      validatorKind: job.validatorKind ?? existing?.validatorKind ?? null,
+      taskId: job.taskId ?? existing?.taskId ?? null,
+      milestoneId: job.milestoneId ?? existing?.milestoneId ?? null,
+      state: job.state ?? existing?.state ?? 'running',
+      route: job.route ?? existing?.route ?? null,
+      cwd: job.cwd ?? existing?.cwd ?? null,
+      worktreeTop: job.worktreeTop ?? existing?.worktreeTop ?? null,
+      integrationWorktree: job.integrationWorktree ?? existing?.integrationWorktree ?? null,
+      startedAt: job.startedAt ?? existing?.startedAt ?? now(),
+      deadlineMs: Number.isFinite(job.deadlineMs) ? job.deadlineMs : (existing?.deadlineMs ?? 0),
+      isReadonly,
+      allowedRoots: [...new Set(allowedRoots)],
+      readonlyDepRoots,
+      currentTool: existing?.currentTool ?? null,
+      toolCallsCount: existing?.toolCallsCount ?? 0,
+      toolErrorsCount: existing?.toolErrorsCount ?? 0,
+      guardDenialsCount: existing?.guardDenialsCount ?? 0,
+      lastActivityAt: existing?.lastActivityAt ?? (job.startedAt ?? now()),
+      recentTools: Array.isArray(existing?.recentTools) ? existing.recentTools : [],
+    })
+  }
+
+  function untrackMissionChild(runId) {
+    missionChildren.delete(runId)
+  }
+
+  function trackReadonlyChild(job, plan = null) {
     if (job.role === 'validator' || job.mode === 'readonly' || job.validatorKind === 'user_testing') {
-      const allowedRoots = []
-      if (typeof job.cwd === 'string' && job.cwd) allowedRoots.push(job.cwd)
-      if (typeof store.reportsDir === 'string' && store.reportsDir) allowedRoots.push(store.reportsDir)
-      const sessionId = job.sessionId ?? job.agentSessionId ?? null
-      const artifacts = artifactsFor(sessionId)
-      if (artifacts?.dir) allowedRoots.push(artifacts.dir)
-      readonlyChildren.set(job.runId, {
-        childId: job.childId ?? null,
-        sessionId,
-        name: job.name,
-        role: job.role,
-        allowedRoots,
-        validatorKind: job.validatorKind ?? null,
-        integrationWorktree: job.integrationWorktree ?? null,
-      })
+      trackMissionChild(job, plan)
     }
   }
 
   function untrackReadonlyChild(runId) {
-    readonlyChildren.delete(runId)
+    untrackMissionChild(runId)
   }
 
-  function findReadonlyChild(targetAgent) {
+  function findMissionChild(targetAgent) {
     if (!targetAgent) return null
     const id = targetAgent.id ?? targetAgent.session?.id ?? null
     const agentName = targetAgent.name ?? null
-    for (const entry of readonlyChildren.values()) {
+    for (const entry of missionChildren.values()) {
       if (id && entry.childId && entry.childId === id) return entry
       if (agentName && entry.name && entry.name === agentName) return entry
     }
     return null
+  }
+
+  function isMissionReadonlyChild(targetAgent) {
+    const tracked = findMissionChild(targetAgent)
+    return Boolean(tracked?.isReadonly)
   }
 
   function findPlanForTrackedChild(tracked) {
@@ -432,54 +620,310 @@ export function createController(
     return undefined
   }
 
+  function resolveDynamicChildRoots(tracked, args) {
+    const roots = [...tracked.allowedRoots]
+    const subdir = childSpillSubdirName(tracked.childId)
+    if (subdir) {
+      const spillRoot = ctx?.get?.('spillStore')?.root
+      if (typeof spillRoot === 'string' && spillRoot.trim()) {
+        roots.push(join(spillRoot.trim(), subdir))
+      }
+      if (args && typeof args === 'object') {
+        const tmpBase = resolve(tmpdir())
+        const realTmpBase = (() => {
+          try { return realpathSync(tmpBase) } catch { return tmpBase }
+        })()
+        for (const key of ['file_path', 'path']) {
+          const raw = args[key]
+          if (typeof raw !== 'string' || !raw.trim()) continue
+          const candidate = resolve(raw)
+          for (const base of new Set([tmpBase, realTmpBase])) {
+            const prefix = `${base}${sep}`
+            if (!candidate.startsWith(prefix)) continue
+            const rest = candidate.slice(prefix.length).split(sep)
+            if (rest.length >= 2 && /^dsh-spill-[A-Za-z0-9._-]+$/.test(rest[0]) && rest[1] === subdir) {
+              roots.push(join(base, rest[0], subdir))
+            }
+          }
+        }
+      }
+    }
+    return roots
+  }
+
+  function streakKeyForAgent(agent) {
+    if (!agent || typeof agent !== 'object') return null
+    return agent.id ?? agent.session?.id ?? agent.name ?? null
+  }
+
+  function getDenialStreak(agent) {
+    const id = streakKeyForAgent(agent)
+    if (id) return denialStreaksByKey.get(id) ?? null
+    return agent && typeof agent === 'object' ? (denialStreaksByRef.get(agent) ?? null) : null
+  }
+
+  function setDenialStreak(agent, value) {
+    const id = streakKeyForAgent(agent)
+    if (id) {
+      if (value === null) {
+        denialStreaksByKey.delete(id)
+      } else {
+        if (!denialStreaksByKey.has(id) && denialStreaksByKey.size >= MAX_SESSION_CACHE_ENTRIES) {
+          const oldest = denialStreaksByKey.keys().next().value
+          if (oldest !== undefined) denialStreaksByKey.delete(oldest)
+        }
+        denialStreaksByKey.set(id, value)
+      }
+      return
+    }
+    if (agent && typeof agent === 'object') {
+      if (value === null) denialStreaksByRef.delete(agent)
+      else denialStreaksByRef.set(agent, value)
+    }
+  }
+
+  function applyDenialCircuitBreaker(agent, toolName, denialObj) {
+    if (!denialObj) return denialObj
+    const code = denialObj.info?.code || 'MISSION_GUARD_DENIED'
+    const compositeKey = `${toolName}::${code}`
+    const prev = getDenialStreak(agent)
+    const count = prev?.key === compositeKey ? prev.count + 1 : 1
+    setDenialStreak(agent, { key: compositeKey, count })
+    if (count < 2) return denialObj
+    return {
+      ...denialObj,
+      reason: `${denialObj.reason}\n[LẶP LẠI LẦN ${count} — KHÔNG THỬ LẠI] Công cụ "${toolName}" đã bị từ chối liên tiếp (${code}). Hãy chuyển ngay sang công cụ thay thế đã nêu ở trên thay vì gọi lặp lại.`,
+    }
+  }
+
+  function recordGuardDenial(sessionId, { agentLabel, role, tool, code, at }) {
+    if (!sessionId) return
+    let list = recentGuardDenialsBySession.get(sessionId)
+    if (!list) {
+      list = []
+      recentGuardDenialsBySession.set(sessionId, list)
+    }
+    list.push({ agent: agentLabel, role, tool, code, at })
+    if (list.length > MAX_RECENT_GUARD_DENIALS) {
+      list.splice(0, list.length - MAX_RECENT_GUARD_DENIALS)
+    }
+  }
+
   function checkToolGuard(exec) {
     if (!exec?.agent || !exec?.name) return undefined
+    const at = now()
+    const toolArgs = exec.arguments ?? exec.input
     const plan = getPlan(exec.agent)
     if (isMissionLead(exec.agent)) {
+      const sessionId = exec.agent?.session?.id ?? null
+      const finishLeadDenial = denialObj => {
+        if (!denialObj) return undefined
+        const code = denialObj.info?.code || 'MISSION_LEAD_TOOL_DENIED'
+        recordGuardDenial(sessionId, {
+          agentLabel: 'lead',
+          role: 'lead',
+          tool: exec.name,
+          code,
+          at,
+        })
+        return applyDenialCircuitBreaker(exec.agent, exec.name, denialObj)
+      }
       const goalDenial = checkGoalTool(exec.name, { isMissionLead: true, plan })
-      if (goalDenial) return goalDenial
-      const leadCheck = checkMissionLeadTool(exec.name, exec.arguments ?? exec.input, {
+      if (goalDenial) return finishLeadDenial(goalDenial)
+      const leadCheck = checkMissionLeadTool(exec.name, toolArgs, {
         dshHome: resolveDshHome(),
         storageDir: store.stateDir ?? undefined,
         cwd: cwdOf(exec.agent),
       })
       if (leadCheck && leadCheck.allowed === false) {
-        return {
+        return finishLeadDenial({
           reason: leadCheck.reason,
           info: {
             name: 'MissionLeadGuardError',
             code: leadCheck.code || 'MISSION_LEAD_TOOL_DENIED',
           },
-        }
+        })
       }
       if (leadCheck && leadCheck.allowed === undefined && leadCheck.reason) {
-        return leadCheck
+        return finishLeadDenial(leadCheck)
       }
       const planningDenial = checkPlanningTool(exec.name, {
         approved: Boolean(plan?.approved),
         phase: plan?.phase ?? 'planning',
       })
-      if (planningDenial) return planningDenial
+      if (planningDenial) return finishLeadDenial(planningDenial)
       return undefined
     }
-    const tracked = findReadonlyChild(exec.agent)
-    if (tracked) {
-      const childPlan = findPlanForTrackedChild(tracked)
-      if (tracked.validatorKind === 'user_testing') {
-        const integrationWorktree = tracked.integrationWorktree
-          ?? (childPlan?.integration?.worktreePath && existsSync(childPlan.integration.worktreePath)
-            ? childPlan.integration.worktreePath
-            : null)
-        return checkUserTestingTool(exec.name, exec.arguments, {
-          allowedRoots: tracked.allowedRoots,
-          integrationWorktree,
-        })
-      }
+
+    const tracked = findMissionChild(exec.agent)
+    if (!tracked) return undefined
+
+    const target = summarizeToolTarget(exec.name, toolArgs)
+    const childPlan = findPlanForTrackedChild(tracked)
+    let denialObj = undefined
+
+    if (tracked.validatorKind === 'user_testing') {
+      const integrationWorktree = tracked.integrationWorktree
+        ?? (childPlan?.integration?.worktreePath && existsSync(childPlan.integration.worktreePath)
+          ? childPlan.integration.worktreePath
+          : null)
+      denialObj = checkUserTestingTool(exec.name, toolArgs, {
+        allowedRoots: resolveDynamicChildRoots(tracked, toolArgs),
+        readonlyDepRoots: tracked.readonlyDepRoots,
+        integrationWorktree,
+        dshHome: resolveDshHome(),
+        storageDir: store.stateDir ?? undefined,
+      })
+    } else if (tracked.isReadonly) {
       // Fail closed for a tracked read-only child: even if tools.guard was
       // installed after spawn, the child may only use the allowlist.
-      return checkReadonlyTool(exec.name, exec.arguments, { allowedRoots: tracked.allowedRoots })
+      denialObj = checkReadonlyTool(exec.name, toolArgs, {
+        allowedRoots: resolveDynamicChildRoots(tracked, toolArgs),
+        readonlyDepRoots: tracked.readonlyDepRoots,
+      })
+    } else {
+      // Writable worktree worker: allow normal coding tools inside its own
+      // worktree, while still protecting Mission Pilot runtime storage,
+      // installed bundles/plugins, and dsh-web.service.
+      const runtimeCheck = checkRuntimeProtectedTool(exec.name, toolArgs, {
+        dshHome: resolveDshHome(),
+        storageDir: store.stateDir ?? undefined,
+        cwd: tracked.worktreeTop || tracked.cwd || undefined,
+        allowWorktreePath: tracked.worktreeTop || tracked.cwd || undefined,
+      })
+      if (runtimeCheck && runtimeCheck.allowed === false) {
+        denialObj = {
+          reason: runtimeCheck.reason,
+          info: {
+            name: 'MissionRuntimeGuardError',
+            code: runtimeCheck.code || 'MISSION_RUNTIME_PROTECTED',
+          },
+        }
+      }
     }
+
+    if (denialObj) {
+      const code = denialObj.info?.code || 'MISSION_CHILD_GUARD_DENIED'
+      tracked.currentTool = null
+      tracked.guardDenialsCount = (tracked.guardDenialsCount ?? 0) + 1
+      tracked.toolCallsCount = (tracked.toolCallsCount ?? 0) + 1
+      tracked.toolErrorsCount = (tracked.toolErrorsCount ?? 0) + 1
+      tracked.lastActivityAt = at
+      tracked.recentTools.push({
+        name: exec.name,
+        target,
+        ok: false,
+        denied: true,
+        at,
+        durationMs: 0,
+      })
+      if (tracked.recentTools.length > MAX_CHILD_RECENT_TOOLS) {
+        tracked.recentTools.splice(0, tracked.recentTools.length - MAX_CHILD_RECENT_TOOLS)
+      }
+      recordGuardDenial(tracked.sessionId, {
+        agentLabel: tracked.name || tracked.childId || 'child',
+        role: tracked.validatorKind || tracked.role || 'worker',
+        tool: exec.name,
+        code,
+        at,
+      })
+      return applyDenialCircuitBreaker(exec.agent, exec.name, denialObj)
+    }
+
+    // Record live child tool invocation synchronously (Tier-2 in-memory only;
+    // never written to session.v4.jsonl).
+    tracked.currentTool = { name: exec.name, target, startedAt: at }
+    tracked.lastActivityAt = at
     return undefined
+  }
+
+  function onToolResult(exec, result) {
+    if (!exec?.agent || !exec?.name) return
+    if (!result?.isError) {
+      setDenialStreak(exec.agent, null)
+    }
+    const tracked = findMissionChild(exec.agent)
+    if (!tracked) return
+    const at = now()
+    // Guard denials were already counted synchronously in checkToolGuard.
+    const errCode = result?.error?.info?.code ?? result?.info?.code ?? ''
+    if (typeof errCode === 'string' && errCode.startsWith('MISSION_')) {
+      tracked.currentTool = null
+      return
+    }
+    const lastRecent = tracked.recentTools.length > 0 ? tracked.recentTools[tracked.recentTools.length - 1] : null
+    if (result?.isError && tracked.currentTool === null
+      && lastRecent?.denied === true && lastRecent.name === exec.name && Math.abs(at - lastRecent.at) < 2_000) {
+      return
+    }
+    const started = tracked.currentTool?.name === exec.name ? tracked.currentTool.startedAt : at
+    const target = tracked.currentTool?.name === exec.name
+      ? tracked.currentTool.target
+      : summarizeToolTarget(exec.name, exec.arguments ?? exec.input)
+    tracked.currentTool = null
+    tracked.toolCallsCount = (tracked.toolCallsCount ?? 0) + 1
+    if (result?.isError) tracked.toolErrorsCount = (tracked.toolErrorsCount ?? 0) + 1
+    tracked.lastActivityAt = at
+    tracked.recentTools.push({
+      name: exec.name,
+      target,
+      ok: !result?.isError,
+      denied: false,
+      at,
+      durationMs: Math.max(0, at - started),
+    })
+    if (tracked.recentTools.length > MAX_CHILD_RECENT_TOOLS) {
+      tracked.recentTools.splice(0, tracked.recentTools.length - MAX_CHILD_RECENT_TOOLS)
+    }
+  }
+
+  function getLiveActivity(sessionId) {
+    const sid = typeof sessionId === 'string' ? sessionId : ''
+    let livePlan = null
+    if (sid) {
+      for (const [rootAgent, candidate] of plans.entries()) {
+        if (rootAgent?.session?.id === sid) {
+          livePlan = candidate
+          break
+        }
+      }
+    }
+    const liveJobsByRunId = new Map()
+    for (const job of livePlan?.jobs ?? []) {
+      if (job?.runId) liveJobsByRunId.set(job.runId, job)
+    }
+    const activeJobs = []
+    for (const entry of missionChildren.values()) {
+      if (!sid || entry.sessionId !== sid) continue
+      const liveJob = liveJobsByRunId.get(entry.runId)
+      activeJobs.push({
+        runId: entry.runId,
+        childId: liveJob?.childId ?? entry.childId ?? null,
+        name: liveJob?.name ?? entry.name ?? null,
+        role: liveJob?.role ?? entry.role ?? 'worker',
+        validatorKind: liveJob?.validatorKind ?? entry.validatorKind ?? null,
+        taskId: liveJob?.taskId ?? entry.taskId ?? null,
+        milestoneId: liveJob?.milestoneId ?? entry.milestoneId ?? null,
+        state: liveJob?.state ?? entry.state ?? 'running',
+        route: projectCompactRoute(liveJob?.route ?? entry.route),
+        startedAt: liveJob?.startedAt ?? entry.startedAt ?? null,
+        deadlineMs: Number.isFinite(liveJob?.deadlineMs) ? liveJob.deadlineMs : (entry.deadlineMs ?? 0),
+        currentTool: entry.currentTool ? { ...entry.currentTool } : null,
+        toolCallsCount: entry.toolCallsCount ?? 0,
+        toolErrorsCount: entry.toolErrorsCount ?? 0,
+        guardDenialsCount: entry.guardDenialsCount ?? 0,
+        lastActivityAt: entry.lastActivityAt ?? entry.startedAt ?? null,
+        recentTools: entry.recentTools.map(item => ({ ...item })),
+      })
+    }
+    const recentGuardDenials = (recentGuardDenialsBySession.get(sid) ?? []).map(item => ({ ...item }))
+    return {
+      ok: true,
+      sessionId: sid,
+      timestamp: now(),
+      activeJobs,
+      recentGuardDenials,
+    }
   }
 
   function markGuardInstalled() {
@@ -546,14 +990,15 @@ export function createController(
       if (alreadyTracked) continue
       const task = entry.taskId ? (plan.tasks ?? []).find(t => t.id === entry.taskId) : null
       const mode = entry.role === 'validator' ? 'readonly' : (task?.mode ?? (entry.worktreeTop ? 'worktree' : 'readonly'))
-      const runId = `hmr-${token().slice(0, 8)}`
+      const runId = entry.runId || `hmr-${token().slice(0, 8)}`
       const job = {
         runId,
-        name: task?.previousWorkerName || cid,
+        name: entry.name || task?.previousWorkerName || cid,
         role: entry.role || 'worker',
         mode,
         taskId: entry.taskId ?? null,
-        route: null,
+        route: entry.route ?? null,
+        branch: entry.branch ?? task?.branch ?? null,
         cwd: task?.worktree ?? entry.worktreeTop ?? cwdOf(agent) ?? '',
         worktreeTop: entry.worktreeTop ?? null,
         leaseKey: entry.worktreeTop ?? null,
@@ -563,11 +1008,14 @@ export function createController(
         integrationWorktree: entry.integrationWorktree ?? null,
         milestoneId: entry.milestoneId ?? null,
         targetHeadSha: entry.targetHeadSha ?? null,
+        budgetKey: typeof entry.budgetKey === 'string' && entry.budgetKey ? entry.budgetKey : null,
+        cumulativeRound: entry.cumulativeRound === true,
         childId: cid,
         sessionId: agent.session.id,
         startedAt: entry.startedAt ?? now(),
-        deadlineMs: 0,
+        deadlineMs: Number.isFinite(entry.deadlineMs) ? entry.deadlineMs : 0,
         timer: null,
+        softTimer: null,
         ctrl: new AbortController(),
         start: null,
         activation: null,
@@ -582,15 +1030,26 @@ export function createController(
       if (task && job.state === 'running') {
         task.status = 'in_progress'
         task.workerName = job.name
+        task.childId = cid
       }
       if (job.role === 'validator' && job.state === 'running') {
         plan.phase = 'validating'
       }
-      trackReadonlyChild(job)
+      trackMissionChild(job, plan)
     }
 
     plan.activeJobs = stillActive
     persist(agent, plan)
+  }
+
+  function maybeClearStoppingUnconfirmedBlock(agent, plan) {
+    if (!plan || plan.blockedReason?.code !== 'stopping-unconfirmed') return
+    if (jobCountsOf(plan).stoppingUnconfirmed > 0) return
+    plan.blockedReason = null
+    persist(agent, plan)
+    if (!plan.paused && rootIsLive(agent) && isCurrentPlan(agent, plan)) {
+      syncGoalResume(agent, plan)
+    }
   }
 
   function onSubagentEnd(info) {
@@ -610,15 +1069,38 @@ export function createController(
         if (job.worktreeTop) plan.protectedPaths.delete(job.worktreeTop)
         if (job.role === 'worker' && job.taskId) {
           const task = (plan.tasks ?? []).find(t => t.id === job.taskId)
+          const finishedAt = now()
           if (task && job.survivedHmr) {
             task.status = okRun ? 'completed' : 'failed'
-            task.finishedAt = now()
+            task.finishedAt = finishedAt
             task.lastSummary = sum.text
+            task.lastError = okRun ? null : clipText(sum.text || `stopReason=${sum.reason}`, 400)
+            if (!Array.isArray(task.runHistory)) task.runHistory = []
+            task.runHistory = [
+              ...task.runHistory,
+              {
+                attempt: Number.isInteger(task.attempts) && task.attempts > 0 ? task.attempts : 1,
+                workerName: job.name ?? task.workerName ?? null,
+                childId: job.childId ?? task.childId ?? null,
+                route: projectCompactRoute(job.route ?? task.route),
+                status: okRun ? 'completed' : 'failed',
+                startedAt: job.startedAt ?? task.startedAt ?? null,
+                finishedAt,
+                reportName: task.lastReportPath ? basename(task.lastReportPath) : null,
+              },
+            ].slice(-MAX_TASK_RUN_HISTORY)
           }
+          recordRecentJob(plan, job, {
+            state: okRun ? 'completed' : 'failed',
+            finishedAt,
+            reportName: task?.lastReportPath ? basename(task.lastReportPath) : null,
+            error: okRun ? null : (sum.text || sum.reason),
+          })
           // Force-settle even if job.finished was previously set during stopping-unconfirmed.
           job.finished = false
           job.terminalSettled = false
           finish(agent, plan, job, sum, { terminalState: 'settled' })
+          maybeClearStoppingUnconfirmedBlock(agent, plan)
           if (job.survivedHmr && rootIsLive(agent)) {
             enqueueLeadWake(agent, plan, {
               role: job.role,
@@ -701,12 +1183,18 @@ export function createController(
               )
             }
             const planHash = plan.planHash ?? null
+            const finishedAt = now()
             const side = {
               kind: validatorKind,
               verdict,
               summary: summaryText,
               assertionResults: assertionResults.map(item => ({ ...item })),
-              at: now(),
+              at: finishedAt,
+              startedAt: job.startedAt ?? null,
+              durationMs: typeof job.startedAt === 'number' ? Math.max(0, finishedAt - job.startedAt) : null,
+              route: projectCompactRoute(job.route),
+              childId: job.childId ?? null,
+              validatorName: job.name ?? null,
               headSha,
               planHash,
               skipped: false,
@@ -716,6 +1204,11 @@ export function createController(
             plan.lastValidation = {
               validatorName: job.name,
               validatorKind: job.validatorKind ?? null,
+              childId: job.childId ?? null,
+              childIds: {
+                scrutiny: validatorKind === 'scrutiny' ? (job.childId ?? null) : (plan.scrutinyValidation?.childId ?? null),
+                userTesting: validatorKind === 'user_testing' ? (job.childId ?? null) : (plan.userTestingValidation?.childId ?? null),
+              },
               milestoneId: job.milestoneId ?? null,
               stopReason: sum.reason,
               verdict,
@@ -729,8 +1222,14 @@ export function createController(
               snapshotPath: null,
               headSha,
               planHash,
-              at: now(),
+              at: finishedAt,
             }
+            recordRecentJob(plan, job, {
+              state: verdict === 'ERROR' ? 'failed' : 'settled',
+              finishedAt,
+              reportName: null,
+              error: verdict === 'ERROR' ? (summaryText || sum.reason) : null,
+            })
             const recordOptions = {
               kind: validatorKind,
               verdict,
@@ -760,6 +1259,7 @@ export function createController(
             job.finished = false
             job.terminalSettled = false
             finish(agent, plan, job, { reason: sum.reason, text: summaryText }, { terminalState: 'settled' })
+            maybeClearStoppingUnconfirmedBlock(agent, plan)
             const maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
             if (!isPassingVerdict(verdict)
               && isValidationBudgetExhausted(plan, { defaultMax: maxRounds })
@@ -858,6 +1358,7 @@ export function createController(
         job.finished = false
         job.terminalSettled = false
         finish(agent, plan, job, sum, { terminalState: 'settled' })
+        maybeClearStoppingUnconfirmedBlock(agent, plan)
         if (job.survivedHmr && rootIsLive(agent)) {
           enqueueLeadWake(agent, plan, {
             role: job.role,
@@ -993,21 +1494,90 @@ export function createController(
     pendingWakes.delete(agent)
   }
 
+  function purgeQueuedMissionWakes(agent, plan) {
+    const inbox = agent?.inbox
+    const canRemove = typeof inbox?.remove === 'function'
+    const idsToRemove = new Set()
+    if (plan?.queuedWakeIds instanceof Set) {
+      for (const id of plan.queuedWakeIds) {
+        if (typeof id === 'string' && id) idsToRemove.add(id)
+      }
+      plan.queuedWakeIds.clear()
+    }
+    if (plan?.queuedWakeEvents instanceof Map) {
+      plan.queuedWakeEvents.clear()
+    }
+    const nextTurn = Array.isArray(inbox?.nextTurn) ? inbox.nextTurn : []
+    for (const item of nextTurn) {
+      if (item?.source?.kind === 'mission-pilot' && typeof item.id === 'string' && item.id) {
+        idsToRemove.add(item.id)
+      }
+    }
+    let removed = 0
+    if (canRemove) {
+      for (const id of idsToRemove) {
+        try {
+          if (inbox.remove(id)) removed++
+        } catch { /* already claimed or absent */ }
+      }
+    }
+    return removed
+  }
+
   function flushLeadWake(agent, plan) {
     const buf = pendingWakes.get(agent)
     if (!buf) return
     if (buf.timer) clearTimeout(buf.timer)
     pendingWakes.delete(agent)
     if (buf.events.length === 0) return
-    if (closed || !rootIsLive(agent) || !isCurrentPlan(agent, plan)) return
+    if (closed || !rootIsLive(agent) || !isCurrentPlan(agent, plan) || plan.phase === 'completed') return
     if (typeof agent.followup !== 'function') return
 
+    // Coalesce any still-unread mission-pilot wake notice in `agent.inbox.nextTurn`
+    // so rapid completions produce ONE combined wakeup turn with zero lost events.
+    let events = [...buf.events]
+    const inbox = agent?.inbox
+    if (typeof inbox?.remove === 'function') {
+      const priorEvents = []
+      const idsToCheck = new Set()
+      if (plan.queuedWakeIds instanceof Set) {
+        for (const id of plan.queuedWakeIds) {
+          if (typeof id === 'string' && id) idsToCheck.add(id)
+        }
+        plan.queuedWakeIds.clear()
+      }
+      const nextTurn = Array.isArray(inbox.nextTurn) ? inbox.nextTurn : []
+      for (const item of nextTurn) {
+        if (item?.source?.kind === 'mission-pilot' && typeof item.id === 'string' && item.id) {
+          idsToCheck.add(item.id)
+        }
+      }
+      for (const oldId of idsToCheck) {
+        let removed = false
+        try {
+          removed = Boolean(inbox.remove(oldId))
+        } catch { /* ignore */ }
+        if (removed && plan.queuedWakeEvents instanceof Map && plan.queuedWakeEvents.has(oldId)) {
+          priorEvents.push(...plan.queuedWakeEvents.get(oldId))
+        }
+      }
+      if (plan.queuedWakeEvents instanceof Map) plan.queuedWakeEvents.clear()
+      if (priorEvents.length > 0) {
+        events = [...priorEvents, ...events].slice(-24)
+      }
+    }
+
     const lines = ['[DSH Mission] Cập nhật kết quả từ tác vụ nền:']
-    for (const ev of buf.events) {
+    for (const ev of events) {
       if (ev.role === 'validator') {
         lines.push(`- Validator @${ev.name}: verdict=${ev.verdict ?? 'ERROR'} (stopReason=${ev.stopReason})`)
         if (ev.blockers?.length) lines.push(`  Blockers: ${ev.blockers.join(' | ')}`)
         if (ev.notes?.length) lines.push(`  Notes: ${ev.notes.join(' | ')}`)
+        if (ev.reportPath) {
+          lines.push(`  Biên bản đầy đủ: ${ev.reportPath}`)
+        } else if (ev.reportName) {
+          lines.push(`  Biên bản đầy đủ: reports/${ev.reportName}`)
+        }
         if (ev.summary) lines.push(`  Tóm tắt: ${clipText(ev.summary, 1200)}`)
       } else {
         const gitBit = ev.branch
@@ -1036,19 +1606,26 @@ export function createController(
       lines.push('', 'Trạng thái hiện tại: không còn tác vụ nền đang chạy (runningJobs = 0).')
     }
 
-    const summaryTitle = buf.events.length === 1
-      ? `${buf.events[0].role === 'validator' ? 'Validator' : 'Worker'} @${buf.events[0].name} settled`
-      : `${buf.events.length} Mission jobs settled`
+    const summaryTitle = events.length === 1
+      ? `${events[0].role === 'validator' ? 'Validator' : 'Worker'} @${events[0].name} settled`
+      : `${events.length} Mission jobs settled`
 
     try {
-      agent.followup(requireMissionMessage(lines.join('\n'), summaryTitle))
+      const msg = requireMissionMessage(lines.join('\n'), summaryTitle)
+      agent.followup(msg)
+      if (typeof msg?.id === 'string' && msg.id) {
+        if (!(plan.queuedWakeIds instanceof Set)) plan.queuedWakeIds = new Set()
+        if (!(plan.queuedWakeEvents instanceof Map)) plan.queuedWakeEvents = new Map()
+        plan.queuedWakeIds.add(msg.id)
+        plan.queuedWakeEvents.set(msg.id, events)
+      }
     } catch (error) {
       ctx.logger?.warn?.(`Mission: không thể đánh thức Lead qua followup: ${error?.message || String(error)}`)
     }
   }
 
   function enqueueLeadWake(agent, plan, event, { immediate = false } = {}) {
-    if (closed || !rootIsLive(agent) || !isCurrentPlan(agent, plan)) return
+    if (closed || !rootIsLive(agent) || !isCurrentPlan(agent, plan) || plan.phase === 'completed') return
     let buf = pendingWakes.get(agent)
     if (!buf) {
       buf = { events: [], timer: null }
@@ -1079,6 +1656,10 @@ export function createController(
       clearTimeout(job.timer)
       job.timer = null
     }
+    if (job.softTimer) {
+      clearTimeout(job.softTimer)
+      job.softTimer = null
+    }
 
     if (terminalState === 'stopping-unconfirmed') {
       job.state = 'stopping-unconfirmed'
@@ -1097,7 +1678,7 @@ export function createController(
     }
 
     job.state = terminalState
-    untrackReadonlyChild(job.runId)
+    untrackMissionChild(job.runId)
     plan.jobs.delete(job)
     if (job.leaseKey && leases.get(job.leaseKey) === job) leases.delete(job.leaseKey)
     if (job.lockAcquired && job.worktreeTop) {
@@ -1128,6 +1709,10 @@ export function createController(
     if (job.timer) {
       clearTimeout(job.timer)
       job.timer = null
+    }
+    if (job.softTimer) {
+      clearTimeout(job.softTimer)
+      job.softTimer = null
     }
     job.ctrl.abort()
     return job.stopping ??= (async () => {
@@ -1183,8 +1768,43 @@ export function createController(
 
   function armJobDeadline(agent, plan, job, timeoutMs, graceMs) {
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) return
+    if (job.timer) {
+      clearTimeout(job.timer)
+      job.timer = null
+    }
+    if (job.softTimer) {
+      clearTimeout(job.softTimer)
+      job.softTimer = null
+    }
+    if (job.role === 'worker' && timeoutMs >= 300_000) {
+      const softAtMs = Math.max(Math.floor(timeoutMs * 0.8), timeoutMs - 120_000)
+      if (softAtMs > 0 && softAtMs < timeoutMs) {
+        job.softTimer = setTimeout(() => {
+          job.softTimer = null
+          if (job.finished || job.state !== 'running' || !job.childId) return
+          const remainingSec = Math.max(1, Math.round((timeoutMs - softAtMs) / 1000))
+          try {
+            const childAgent = ctx.get('agents')?.get?.(job.childId)
+            if (typeof childAgent?.steer === 'function') {
+              childAgent.steer(requireMissionMessage(
+                `[DSH Mission] Cảnh báo thời gian: bạn còn khoảng ${remainingSec}s trước khi hết hạn cho task "${job.taskId ?? job.name}". `
+                + 'Hãy dừng mở rộng phạm vi, commit ngay các thay đổi sạch trong write_scopes (nếu là worktree), và xuất báo cáo ngắn gọn nêu rõ phần đã hoàn tất và phần còn lại.',
+                `Wrap-up warning (${remainingSec}s left)`,
+              ))
+            }
+          } catch (error) {
+            ctx.logger?.warn?.(`Mission: không thể gửi soft wrap-up steer tới @${job.name}: ${error?.message || String(error)}`)
+          }
+        }, softAtMs)
+        job.softTimer.unref?.()
+      }
+    }
     job.timer = setTimeout(() => {
       job.timer = null
+      if (job.softTimer) {
+        clearTimeout(job.softTimer)
+        job.softTimer = null
+      }
       if (job.finished || job.state !== 'running') return
       if (!claimTerminalSettlement(job)) return
       job.timedOut = true
@@ -1192,17 +1812,105 @@ export function createController(
       void stopJob(job, 'timeout', graceMs).then(async stopRes => {
         if (job.finished) return
         const unconfirmed = stopRes?.outcome === 'stopping-unconfirmed'
+        const finishedAt = now()
+        let wakeBranch = job.branch ?? null
+        let wakeCommits = 0
+        let wakeDirtyCount = 0
+        let wakeReportPath = null
+        let wakeSummary = timeoutMsg
         if (job.role === 'worker' && job.taskId) {
           const task = (plan.tasks ?? []).find(t => t.id === job.taskId)
           if (task && task.status === 'in_progress') {
+            const baseHead = plan.worktrees?.[job.taskId]?.baseHead ?? task.gitSummary?.baseHead ?? null
+            const partialGit = job.worktreeTop && existsSync(job.worktreeTop)
+              ? await summarizeWorktreeState(job.worktreeTop, baseHead).catch(() => null)
+              : null
+            if (partialGit) {
+              task.gitSummary = {
+                branch: partialGit.branch ?? task.branch ?? job.branch ?? null,
+                head: partialGit.head ?? null,
+                baseHead: baseHead ?? partialGit.head ?? null,
+                commits: partialGit.commits ?? [],
+                dirtyFiles: partialGit.dirtyFiles ?? [],
+              }
+              wakeBranch = task.gitSummary.branch
+              wakeCommits = task.gitSummary.commits.length
+              wakeDirtyCount = task.gitSummary.dirtyFiles.length
+            }
+            const progressParts = []
+            if (wakeCommits > 0) progressParts.push(`${wakeCommits} commit đã ghi`)
+            if (wakeDirtyCount > 0) progressParts.push(`${wakeDirtyCount} tệp đang sửa dở`)
+            wakeSummary = progressParts.length > 0
+              ? `${timeoutMsg} Tiến độ từng phần trong worktree: ${progressParts.join(', ')}.`
+              : timeoutMsg
+            const artifacts = artifactsFor(agent?.session?.id)
+            if (artifacts) {
+              const partialLines = [
+                `# [TIMED OUT — PARTIAL] Worker report: \`${task.id}\``,
+                '',
+                `- **Worker:** @${job.name}`,
+                `- **Timeout:** ${Math.round(timeoutMs / 1000)}s`,
+                `- **Mode:** ${task.mode}`,
+                `- **Branch:** ${wakeBranch ?? '—'}`,
+                `- **Commits ahead:** ${wakeCommits}`,
+                `- **Dirty files:** ${wakeDirtyCount}`,
+                '',
+                '## Trạng thái khi hết thời gian',
+                '',
+                wakeSummary,
+              ]
+              if (partialGit?.commits?.length) {
+                partialLines.push('', '### Commits đã tạo', '')
+                for (const c of partialGit.commits.slice(0, 20)) {
+                  partialLines.push(`- ${typeof c === 'string' ? c : `${c.sha?.slice(0, 10) ?? ''} ${c.subject ?? ''}`.trim()}`)
+                }
+              }
+              if (partialGit?.dirtyFiles?.length) {
+                partialLines.push('', '### Tệp chưa commit', '')
+                for (const f of partialGit.dirtyFiles.slice(0, 30)) {
+                  partialLines.push(`- \`${typeof f === 'string' ? f : (f.path ?? String(f))}\``)
+                }
+              }
+              partialLines.push('', '## Gợi ý tiếp theo', '', '- Có thể gọi `mission_dispatch` để tiếp tục trên worktree hiện tại, hoặc truyền `reset_worktree: true` để bắt đầu lại từ gốc sạch.')
+              wakeReportPath = artifacts.writeWorkerReport({
+                taskId: task.id,
+                attempt: Number.isInteger(task.attempts) && task.attempts > 0 ? task.attempts : 1,
+                content: `${partialLines.join('\n').trim()}\n`,
+              })
+            }
             task.status = 'failed'
-            task.finishedAt = now()
-            task.lastSummary = timeoutMsg
+            task.finishedAt = finishedAt
+            task.lastSummary = wakeSummary
+            task.lastError = clipText(wakeSummary, 400)
+            if (wakeReportPath) task.lastReportPath = wakeReportPath
+            if (!Array.isArray(task.runHistory)) task.runHistory = []
+            task.runHistory = [
+              ...task.runHistory,
+              {
+                attempt: Number.isInteger(task.attempts) && task.attempts > 0 ? task.attempts : 1,
+                workerName: job.name ?? task.workerName ?? null,
+                childId: job.childId ?? task.childId ?? null,
+                route: projectCompactRoute(job.route ?? task.route),
+                status: 'timeout',
+                startedAt: job.startedAt ?? task.startedAt ?? null,
+                finishedAt,
+                reportName: wakeReportPath ? basename(wakeReportPath) : null,
+              },
+            ].slice(-MAX_TASK_RUN_HISTORY)
+            recordRecentJob(plan, job, {
+              state: 'timeout',
+              finishedAt,
+              reportName: wakeReportPath ? basename(wakeReportPath) : null,
+              error: wakeSummary,
+            })
             await syncTeamTaskOnFinish(agent, task, false)
+            syncMissionArtifacts(agent, plan, 'plan')
           }
         } else if (job.role === 'validator') {
           plan.lastValidation = {
             validatorName: job.name,
+            validatorKind: job.validatorKind ?? null,
+            childId: job.childId ?? null,
             stopReason: 'timeout',
             verdict: 'ERROR',
             summary: timeoutMsg,
@@ -1212,11 +1920,17 @@ export function createController(
             round: plan.roundsUsed ?? 0,
             attempt: plan.attemptsRun ?? 0,
             snapshotPath: job.snapshotPath ?? null,
-            at: now(),
+            at: finishedAt,
           }
+          recordRecentJob(plan, job, {
+            state: 'timeout',
+            finishedAt,
+            reportName: null,
+            error: timeoutMsg,
+          })
           if (plan.phase === 'validating') plan.phase = 'executing'
         }
-        finish(agent, plan, job, { reason: 'timeout', text: timeoutMsg }, {
+        finish(agent, plan, job, { reason: 'timeout', text: wakeSummary }, {
           terminalState: unconfirmed ? 'stopping-unconfirmed' : 'stopped',
         })
         if (unconfirmed && isCurrentPlan(agent, plan)) {
@@ -1242,9 +1956,14 @@ export function createController(
           role: job.role,
           name: job.name,
           taskId: job.taskId,
+          mode: job.mode,
+          branch: wakeBranch,
+          commits: wakeCommits,
+          dirtyCount: wakeDirtyCount,
+          ...(wakeReportPath ? { reportPath: wakeReportPath } : {}),
           stopReason: 'timeout',
           verdict: job.role === 'validator' ? 'ERROR' : null,
-          summary: timeoutMsg,
+          summary: wakeSummary,
         }, { immediate: job.role === 'validator' || plan.jobs.size === 0 })
       })
     }, timeoutMs)
@@ -1255,11 +1974,13 @@ export function createController(
     const plan = plans.get(agent)
     const sessionId = agent?.session?.id
     clearPendingWake(agent)
+    purgeQueuedMissionWakes(agent, plan)
     if (deletePersisted && sessionId) {
       bumpSessionGeneration(sessionId)
       boundedAdd(clearedSessions, sessionId, MAX_SESSION_CACHE_ENTRIES)
       boundedAdd(missingSessions, sessionId, MAX_SESSION_CACHE_ENTRIES)
       unsupportedVersionSessions.delete(sessionId)
+      recentGuardDenialsBySession.delete(sessionId)
       store.remove(sessionId)
       removeSessionArtifacts(sessionId)
       publishProjection(agent, null)
@@ -1273,9 +1994,13 @@ export function createController(
         clearTimeout(job.timer)
         job.timer = null
       }
+      if (job.softTimer) {
+        clearTimeout(job.softTimer)
+        job.softTimer = null
+      }
       if (skipStopWait) {
         job.ctrl.abort()
-        untrackReadonlyChild(job.runId)
+        untrackMissionChild(job.runId)
         plan.jobs.delete(job)
         if (job.leaseKey && leases.get(job.leaseKey) === job) leases.delete(job.leaseKey)
         if (job.lockAcquired && job.worktreeTop) {
@@ -1297,7 +2022,7 @@ export function createController(
           anyUnconfirmed = true
           if (job.worktreeTop) plan.protectedPaths.add(job.worktreeTop)
         } else {
-          untrackReadonlyChild(job.runId)
+          untrackMissionChild(job.runId)
           plan.jobs.delete(job)
           if (job.leaseKey && leases.get(job.leaseKey) === job) leases.delete(job.leaseKey)
           if (job.lockAcquired && job.worktreeTop) {
@@ -1318,11 +2043,13 @@ export function createController(
   function onAgentDisposed(agent) {
     const sessionId = agent?.session?.id
     const res = forget(agent, { deletePersisted: false })
+    setDenialStreak(agent, null)
     if (sessionId) {
       clearedSessions.delete(sessionId)
       missingSessions.delete(sessionId)
       unsupportedVersionSessions.delete(sessionId)
       latestViews.delete(sessionId)
+      recentGuardDenialsBySession.delete(sessionId)
     }
     return res
   }
@@ -1365,7 +2092,10 @@ export function createController(
       const isCleanCompleted = t.status === 'completed'
         && t.integrationStatus !== INTEGRATION_TASK_STATUS.conflict
         && t.integrationStatus !== INTEGRATION_TASK_STATUS.outOfScope
-        && (t.mode !== 'worktree' || t.integrationStatus === INTEGRATION_TASK_STATUS.integrated)
+        && (t.mode !== 'worktree'
+          || t.integrationStatus === INTEGRATION_TASK_STATUS.integrated
+          || t.integrationStatus === INTEGRATION_TASK_STATUS.noChanges
+          || t.integrationStatus === INTEGRATION_TASK_STATUS.superseded)
       if (isCleanCompleted && validatedMilestoneIds.has(mId)) {
         let bucket = collapsedByMilestone.get(mId)
         if (!bucket) {
@@ -1431,18 +2161,23 @@ export function createController(
     const passedCurrent = plan.validatedCycle === plan.validationCycle
       && isPassingVerdict(plan.lastValidation?.verdict)
       && !plan.lastValidationDiagnostic
-    const validationLine = plan.lastValidation
-      ? `Validator gần nhất (${plan.lastValidation.validatorName}): verdict=${plan.lastValidation.verdict}${plan.lastValidationDiagnostic ? ' [allow_unmerged diagnostic — không thể seal thường]' : ''} (vòng ${roundsUsed}/${maxRounds}, lượt chạy ${attemptsRun}, cycle=${plan.lastValidation.cycle}/${plan.validationCycle})`
-      : `Validator: chưa chạy cho chu kỳ hiện tại (vòng ${roundsUsed}/${maxRounds}, lượt chạy ${attemptsRun})`
     // Budget is per bucket: comparing the global counters against maxRounds would
     // announce exhaustion while the live milestone still has rounds left.
     const budgetTarget = currentValidationBudgetTarget(plan)
     const budgetView = validationBudgetState(plan, budgetTarget.key, { defaultMax: maxRounds })
+    const budgetUsed = Math.max(budgetView.attempts, budgetView.rounds)
+    const budgetLabel = budgetScope === 'mission'
+      ? 'toàn Mission'
+      : (budgetTarget.cumulative ? 'vòng nghiệm thu cuối' : `milestone ${budgetTarget.milestoneId}`)
+    const reportBit = plan.lastValidation?.reportName ? ` · biên bản: reports/${plan.lastValidation.reportName}` : ''
+    const validationLine = plan.lastValidation
+      ? `Validator gần nhất (${plan.lastValidation.validatorName}): verdict=${plan.lastValidation.verdict}${plan.lastValidationDiagnostic ? ' [allow_unmerged diagnostic — không thể seal thường]' : ''}${reportBit} (ngân sách ${budgetLabel}: ${budgetUsed}/${budgetView.max} · tổng toàn Mission: ${roundsUsed} vòng/${attemptsRun} lượt, cycle=${plan.lastValidation.cycle}/${plan.validationCycle})`
+      : `Validator: chưa chạy cho chu kỳ hiện tại (ngân sách ${budgetLabel}: ${budgetUsed}/${budgetView.max} · tổng toàn Mission: ${roundsUsed} vòng/${attemptsRun} lượt)`
     const limitAlert = !passedCurrent && budgetView.exhausted && plan.jobs.size === 0
       ? `⚠️ ĐÃ DÙNG HẾT NGÂN SÁCH KIỂM ĐỊNH ${budgetScope === 'mission'
         ? 'toàn Mission'
         : `của ${budgetTarget.cumulative ? 'vòng nghiệm thu cuối' : `milestone ${budgetTarget.milestoneId}`}`} `
-        + `(${Math.max(budgetView.attempts, budgetView.rounds)}/${budgetView.max} lượt): hãy gọi mission_complete ngay để mở thẻ xin quyết định của người dùng (không gọi mission_validate thêm).`
+        + `(${budgetUsed}/${budgetView.max} lượt): hãy gọi mission_complete ngay để mở thẻ xin quyết định của người dùng (không gọi mission_validate thêm).`
       : null
     const blockedLine = plan.blockedReason
       ? `Goal đang tạm chặn (${plan.blockedReason.code}): ${clipText(plan.blockedReason.message, 160)}`
@@ -1479,18 +2214,21 @@ export function createController(
   const isSha = value => typeof value === 'string' && GIT_SHA_RE.test(value.trim())
 
   async function resolveTaskHead(repoRoot, task) {
+    const branch = task?.gitSummary?.branch ?? task?.branch ?? null
+    if (branch) {
+      const liveHead = await resolveGitRev(repoRoot, `refs/heads/${branch}`)
+      if (isSha(liveHead)) return liveHead.trim()
+    }
     const fromSummary = task?.gitSummary?.head
     if (isSha(fromSummary)) return fromSummary.trim()
-    const branch = task?.gitSummary?.branch ?? task?.branch ?? null
-    if (!branch) return null
-    return resolveGitRev(repoRoot, `refs/heads/${branch}`)
+    return null
   }
 
   function completedWorktreeEntries(plan, taskIds) {
     const ids = Array.isArray(taskIds) && taskIds.length > 0 ? new Set(taskIds) : null
     return topologicalTaskOrder(plan.tasks ?? [])
       .filter(task => task.mode === 'worktree' && task.status === 'completed')
-      .filter(task => !ids || ids.has(task.id))
+      .filter(task => (ids ? ids.has(task.id) : task.integrationStatus !== INTEGRATION_TASK_STATUS.superseded))
       .map(task => {
         const wt = plan.worktrees?.[task.id] ?? null
         return {
@@ -1570,9 +2308,28 @@ export function createController(
       return { ...result, integrationBranch: plan.integration?.branch ?? null, integrationHead: plan.integration?.headSha ?? null }
     }
 
-    // Resolve heads first: entries without commits need no integration worktree.
+    // Resolve live branch tips first so conflict/out-of-scope fixes committed on
+    // a task branch are picked up cleanly on retry.
     for (const entry of entries) {
-      if (!entry.taskHead) entry.taskHead = await resolveTaskHead(repo.topLevel, entry.task)
+      const liveHead = await resolveTaskHead(repo.topLevel, entry.task)
+      if (liveHead) {
+        entry.taskHead = liveHead
+        if (entry.task.gitSummary) entry.task.gitSummary.head = liveHead
+      }
+    }
+
+    const markSupersededByTask = (winnerTask, targetIntegration) => {
+      if (!Array.isArray(winnerTask?.supersedesTaskIds) || winnerTask.supersedesTaskIds.length === 0) return
+      for (const supId of winnerTask.supersedesTaskIds) {
+        const supTask = (plan.tasks ?? []).find(t => t.id === supId)
+        if (supTask) {
+          supTask.integrationStatus = INTEGRATION_TASK_STATUS.superseded
+          supTask.supersededBy = winnerTask.id
+          supTask.conflictFiles = []
+          supTask.scopeViolation = null
+        }
+        if (targetIntegration?.conflicts) delete targetIntegration.conflicts[supId]
+      }
     }
 
     let integration = plan.integration
@@ -1581,16 +2338,22 @@ export function createController(
       for (const entry of entries) {
         const { task } = entry
         const head = entry.taskHead
+        if (task.integrationStatus === INTEGRATION_TASK_STATUS.superseded) {
+          result.skipped.push({ taskId: entry.taskId, reason: `task đã được thay thế bởi ${task.supersededBy || 'fix task mới'}` })
+          continue
+        }
         if (!head) {
           result.skipped.push({ taskId: entry.taskId, reason: 'không có commit trên nhánh task' })
           continue
         }
-        if (task.integrationStatus === INTEGRATION_TASK_STATUS.conflict) {
+        const recordedConflictHead = integration?.conflicts?.[entry.taskId]?.taskHead ?? null
+        if (task.integrationStatus === INTEGRATION_TASK_STATUS.conflict
+          && (!recordedConflictHead || head === recordedConflictHead)) {
           result.conflicts.push({
             taskId: entry.taskId,
             branch: entry.branch,
             files: Array.isArray(task.conflictFiles) ? [...task.conflictFiles] : [],
-            message: 'task đã ở trạng thái conflict; hãy sửa/xoá conflict trong worktree rồi chạy lại',
+            message: 'task đã ở trạng thái conflict với cùng commit; hãy sửa/commit trên nhánh task hoặc thay thế bằng fix task rồi chạy mission_integrate lại',
           })
           continue
         }
@@ -1603,7 +2366,9 @@ export function createController(
           task.integrationStatus = INTEGRATION_TASK_STATUS.integrated
           task.integratedHead = integratedHead ?? head
           task.conflictFiles = []
+          task.scopeViolation = null
           if (integration?.conflicts) delete integration.conflicts[entry.taskId]
+          markSupersededByTask(task, integration)
           result.alreadyIntegrated.push({ taskId: entry.taskId, headSha: task.integratedHead })
           continue
         }
@@ -1685,6 +2450,7 @@ export function createController(
             files: task.changedFiles,
           }
           delete integration.conflicts[entry.taskId]
+          markSupersededByTask(task, integration)
           if (merged.status === 'already') {
             result.alreadyIntegrated.push({ taskId: entry.taskId, headSha: plan.integration.headSha })
           } else {
@@ -1756,6 +2522,17 @@ export function createController(
     }
     const pending = []
     for (const dep of deps) {
+      if (dep.integrationStatus === INTEGRATION_TASK_STATUS.superseded) continue
+      if (dep.integrationStatus === INTEGRATION_TASK_STATUS.noChanges) continue
+      if (dep.supersededBy) {
+        const replacement = (plan.tasks ?? []).find(candidate => candidate.id === dep.supersededBy)
+        if (replacement && replacement.status === 'completed'
+          && (replacement.mode !== 'worktree'
+            || replacement.integrationStatus === INTEGRATION_TASK_STATUS.integrated
+            || replacement.integrationStatus === INTEGRATION_TASK_STATUS.noChanges)) {
+          continue
+        }
+      }
       const head = await resolveTaskHead(repo.topLevel, dep)
       if (!head) continue
       if (dep.integrationStatus === INTEGRATION_TASK_STATUS.conflict) {
@@ -1798,9 +2575,8 @@ export function createController(
   async function integrateTasks(agent, { taskIds } = {}) {
     if (!rootIsLive(agent)) throw new Error('Chỉ phiên Lead gốc mới được tích hợp kết quả worktree.')
     const sessionId = agent.session.id
-    let plan
-    await withPlanLock(sessionId, async () => {
-      plan = getPlan(agent)
+    const result = await withPlanLock(sessionId, async () => {
+      const plan = getPlan(agent)
       ensureLegacyMilestones(plan)
       if (!plan || !plan.approved) throw new Error('Kế hoạch Mission chưa được duyệt.')
       if (plan.phase === 'completed') throw new Error('Mission này đã đóng.')
@@ -1822,11 +2598,7 @@ export function createController(
       if (!hasCompletedWorktree) {
         throw new Error('Chưa có task worktree nào hoàn tất để tích hợp.')
       }
-    })
-
-    const result = await withPlanLock(sessionId, async () => {
-      const current = getPlan(agent)
-      if (current !== plan) throw new Error('Mission đã thay đổi; hãy thử lại.')
+      purgeQueuedMissionWakes(agent, plan)
       return integrateTaskSet(agent, plan, taskIds)
     })
 
@@ -1874,6 +2646,7 @@ export function createController(
     if (!rootIsLive(agent)) throw new Error('Chỉ phiên Lead gốc mới được thêm fix task Mission.')
     const sessionId = agent.session.id
     let plan
+    let startGen
     let added = []
     await withPlanLock(sessionId, async () => {
       plan = getPlan(agent)
@@ -1887,10 +2660,67 @@ export function createController(
       if (plan.jobs.size > 0 || plan.dispatchingTasks.size > 0 || plan.validatingStarting) {
         throw new Error('Vẫn còn Worker/Validator đang chạy; hãy đợi hoàn tất rồi mới thêm fix task.')
       }
+      startGen = plan.generation
       added = appendFixTasks(plan, tasks, { at: now() })
-      syncMissionArtifacts(agent, plan, 'plan')
+      const artifacts = artifactsFor(sessionId)
+      if (artifacts) {
+        artifacts.ensure()
+        plan.artifactsDir = artifacts.dir
+        artifacts.syncPlan(plan)
+        artifacts.writePlanVersionSnapshot?.(plan, {
+          version: plan.planVersion,
+          routingSnapshot: plan.approvedRoutingSnapshot,
+        })
+      }
+      if (!Array.isArray(plan.planVersions)) plan.planVersions = []
+      const versionEntry = {
+        version: plan.planVersion,
+        planHash: plan.planHash,
+        approvedAt: plan.approvedAt,
+        artifactName: `plan-v${plan.planVersion}.md`,
+      }
+      plan.planVersions = [
+        ...plan.planVersions.filter(entry => entry?.version !== versionEntry.version),
+        versionEntry,
+      ].slice(-MAX_PLAN_VERSIONS)
       await persist(agent, plan)
     })
+    // Best-effort Agent Teams Shared Task Board sync for newly appended fix tasks.
+    try {
+      const teams = await ensureTeamsEnabled(agent, undefined, { autoEnableTeams: safeConfigSnapshot().autoEnableTeams })
+      if (typeof teams?.createTask === 'function') {
+        const idMap = new Map((plan.tasks ?? []).filter(t => t.teamTaskId).map(t => [t.id, t.teamTaskId]))
+        for (const t of added) {
+          if (!rootIsLive(agent) || !isCurrentPlan(agent, plan) || plan.generation !== startGen) break
+          const created = await teams.createTask(agent, {
+            subject: `[${t.id}] ${t.subject}`.slice(0, 200),
+            description: String(t.description ?? '').slice(0, 16_000),
+            writeScopes: t.writeScopes,
+          })
+          t.teamTaskId = created.id
+          idMap.set(t.id, created.id)
+        }
+        if (typeof teams.updateTask === 'function') {
+          for (const t of added) {
+            if (!t.blockedBy?.length || !t.teamTaskId) continue
+            const mappedBlockers = t.blockedBy.map(dep => idMap.get(dep)).filter(Boolean)
+            if (!mappedBlockers.length) continue
+            const latest = teams.getTask ? teams.getTask(agent, t.teamTaskId) : { revision: 1 }
+            await teams.updateTask(agent, {
+              taskId: t.teamTaskId,
+              expectedRevision: latest.revision,
+              action: 'set_dependencies',
+              blockedBy: mappedBlockers,
+            })
+          }
+        }
+        await withPlanLock(sessionId, async () => {
+          if (isCurrentPlan(agent, plan) && plan.generation === startGen) persist(agent, plan)
+        })
+      }
+    } catch (error) {
+      ctx.logger?.warn?.(`Mission: không đồng bộ được Shared Tasks cho fix task mới: ${error?.message || String(error)}`)
+    }
     const readyIds = new Set(readyTasksOf(plan).map(task => task.id))
     return {
       added: added.map(task => ({
@@ -2265,6 +3095,14 @@ export function createController(
         }).catch(() => null)
       }
 
+      if (cleanup.removed.length > 0 && isPlainObject(plan.worktrees)) {
+        const removedSet = new Set(cleanup.removed)
+        for (const [taskId, info] of Object.entries(plan.worktrees)) {
+          const wtPath = info?.worktreeTop || info?.cwd
+          if (wtPath && removedSet.has(wtPath)) delete plan.worktrees[taskId]
+        }
+      }
+
       if (cleanup.kept.length > 0) {
         const keptRecords = cleanup.kept.map(k => ({
           worktreePath: k.cwd,
@@ -2284,6 +3122,8 @@ export function createController(
         if (closed || !rootIsLive(agent) || !isCurrentPlan(agent, plan) || plan.generation !== startGen) {
           throw new Error('Phiên Mission đã đóng hoặc thay đổi trước khi hoàn tất seal.')
         }
+        clearPendingWake(agent)
+        purgeQueuedMissionWakes(agent, plan)
         plan.phase = 'completed'
         plan.sealedWithWarning = sealedWithWarning
         plan.completedAt = now()
@@ -2355,6 +3195,190 @@ export function createController(
   }
 
   // -------------------------------------------------------------------------
+  // Safe read-only inspection tools (`mission_git_inspect`, `mission_inspect_artifact`)
+  // -------------------------------------------------------------------------
+
+  function validateSafeGitRef(raw, label) {
+    if (raw === undefined || raw === null || raw === '') return null
+    const value = String(raw).trim()
+    if (!value) return null
+    if (value.startsWith('-') || value.includes('..') || !SAFE_GIT_REF_RE.test(value)) {
+      throw new Error(`Tham số ${label} ("${value}") không phải git ref hợp lệ (không được bắt đầu bằng "-", chứa khoảng trắng hoặc "..").`)
+    }
+    return value
+  }
+
+  function validateSafeRelPath(raw) {
+    if (raw === undefined || raw === null || raw === '') return null
+    const value = String(raw).trim()
+    if (!value) return null
+    if (value.includes('\0') || isAbsolute(value) || value.startsWith('-')) {
+      throw new Error(`Tham số path ("${value}") phải là đường dẫn tương đối hợp lệ trong repository.`)
+    }
+    const segments = value.split(/[\\/]/u)
+    if (segments.includes('..')) {
+      throw new Error(`Tham số path ("${value}") không được chứa "..".`)
+    }
+    return value
+  }
+
+  async function gitInspect(agent, args = {}) {
+    const isLead = isMissionLead(agent)
+    const tracked = isLead ? null : findMissionChild(agent)
+    if (!isLead && !tracked?.isReadonly) {
+      throw new Error('Chỉ phiên Lead hoặc tác vụ chỉ đọc (Scrutiny/Readonly/User Testing) trong Mission mới được dùng mission_git_inspect.')
+    }
+    const op = String(args?.op ?? '').trim()
+    if (!VALID_GIT_INSPECT_OPS.has(op)) {
+      throw new Error(`Thao tác git op "${op}" không hợp lệ; hỗ trợ: ${[...VALID_GIT_INSPECT_OPS].join(', ')}.`)
+    }
+    const ref = validateSafeGitRef(args?.ref, 'ref')
+    const baseRef = validateSafeGitRef(args?.base_ref, 'base_ref')
+    const safePath = validateSafeRelPath(args?.path)
+    const limitRaw = args?.limit
+    const limit = Number.isInteger(limitRaw) && limitRaw >= 1 ? Math.min(limitRaw, 100) : 20
+
+    const plan = isLead ? getPlan(agent) : findPlanForTrackedChild(tracked)
+    const target = String(args?.target ?? 'workspace').trim() || 'workspace'
+    let targetCwd = null
+    if (target === 'workspace') {
+      targetCwd = isLead ? cwdOf(agent) : (tracked?.cwd || tracked?.integrationWorktree || plan?.integration?.worktreePath)
+    } else if (target === 'integration') {
+      targetCwd = tracked?.integrationWorktree ?? plan?.integration?.worktreePath ?? null
+      if (!targetCwd || !existsSync(targetCwd)) {
+        throw new Error('Integration worktree chưa tồn tại hoặc đã bị dọn; dùng target="workspace" để xem repo chính.')
+      }
+    } else {
+      const wt = plan?.worktrees?.[target]
+      const task = (plan?.tasks ?? []).find(t => t.id === target)
+      targetCwd = wt?.worktreeTop ?? task?.worktree ?? null
+      if (!targetCwd || !existsSync(targetCwd)) {
+        throw new Error(`Không tìm thấy worktree đang tồn tại cho task "${target}".`)
+      }
+    }
+    if (!targetCwd || !existsSync(targetCwd)) {
+      throw new Error(`Không xác định được thư mục Git hợp lệ cho target "${target}".`)
+    }
+
+    let argv
+    if (op === 'status') {
+      argv = ['status', '--short', '--branch', ...(safePath ? ['--', safePath] : [])]
+    } else if (op === 'log') {
+      const range = baseRef && ref ? `${baseRef}..${ref}` : (baseRef ? `${baseRef}..HEAD` : (ref || null))
+      argv = ['log', `--max-count=${limit}`, '--oneline', '--decorate', ...(range ? [range] : []), ...(safePath ? ['--', safePath] : [])]
+    } else if (op === 'diff') {
+      const range = baseRef && ref ? `${baseRef}..${ref}` : (baseRef ? `${baseRef}..HEAD` : (ref || null))
+      argv = ['diff', '--no-color', ...(range ? [range] : []), ...(safePath ? ['--', safePath] : [])]
+    } else if (op === 'show') {
+      argv = ['show', '--no-color', '--stat', '--patch', ref || 'HEAD', ...(safePath ? ['--', safePath] : [])]
+    } else if (op === 'branch') {
+      argv = ['branch', '-a', '-v', '--no-color']
+    } else if (op === 'worktree_list') {
+      argv = ['worktree', 'list', '--porcelain']
+    } else {
+      // changed_files
+      if (baseRef || ref) {
+        const range = baseRef && ref ? `${baseRef}..${ref}` : (baseRef ? `${baseRef}..HEAD` : `${ref}^..${ref}`)
+        argv = ['diff', '--name-status', '-M', '-C', range, ...(safePath ? ['--', safePath] : [])]
+      } else {
+        argv = ['status', '--porcelain=v1', ...(safePath ? ['--', safePath] : [])]
+      }
+    }
+
+    try {
+      const { stdout, stderr } = await execFileAsync('git', ['-C', targetCwd, ...argv], {
+        env: buildGitEnv(),
+        timeout: 15_000,
+        maxBuffer: 512 * 1024,
+      })
+      let output = String(stdout ?? '')
+      if (!output.trim() && typeof stderr === 'string' && stderr.trim()) {
+        output = stderr.trim()
+      }
+      let truncated = false
+      if (Buffer.byteLength(output, 'utf8') > MAX_GIT_INSPECT_BYTES) {
+        output = `${Buffer.from(output, 'utf8').subarray(0, MAX_GIT_INSPECT_BYTES).toString('utf8')}\n... [đã cắt bớt ở giới hạn 32KB]`
+        truncated = true
+      }
+      return {
+        ok: true,
+        op,
+        target,
+        cwd: targetCwd,
+        output,
+        truncated,
+      }
+    } catch (error) {
+      const detail = String(error?.stderr || error?.message || error).trim()
+      throw new Error(`mission_git_inspect (${op}, target=${target}) thất bại: ${clipText(detail, 400)}`)
+    }
+  }
+
+  async function inspectArtifact(agent, args = {}) {
+    if (!isMissionLead(agent)) {
+      throw new Error('Chỉ phiên Lead gốc trong Mission mới được dùng mission_inspect_artifact.')
+    }
+    const sessionId = agent.session.id
+    if (!store.stateDir) {
+      throw new Error('Mission storage chưa được cấu hình nên không có artifact để đọc.')
+    }
+    const plan = getPlan(agent)
+    const kind = String(args?.kind ?? '').trim()
+    let resolvedKind = kind
+    let resolvedName = typeof args?.name === 'string' && args.name.trim() ? args.name.trim() : undefined
+
+    if (kind === 'worker_report') {
+      if (!resolvedName || !resolvedName.startsWith('worker-')) {
+        throw new Error('kind="worker_report" yêu cầu name bắt đầu bằng "worker-" (ví dụ "worker-t1-a1.md").')
+      }
+      resolvedKind = 'report'
+    } else if (kind === 'validator_report') {
+      if (!resolvedName || (!resolvedName.startsWith('validator-') && !resolvedName.startsWith('candidate-'))) {
+        throw new Error('kind="validator_report" yêu cầu name bắt đầu bằng "validator-" hoặc "candidate-" (ví dụ "validator-r1-a1.md").')
+      }
+      resolvedKind = 'report'
+    } else if (kind === 'plan_version') {
+      if (!resolvedName && Number.isInteger(plan?.planVersion) && plan.planVersion >= 1) {
+        resolvedName = `plan-v${plan.planVersion}.md`
+      }
+      if (!resolvedName) {
+        throw new Error('kind="plan_version" yêu cầu name dạng "plan-v1.md" (kế hoạch chưa có phiên bản đã duyệt).')
+      }
+    } else if (kind === 'plan' || kind === 'contract' || kind === 'tasks' || kind === 'knowledge') {
+      resolvedName = undefined
+    } else {
+      throw new Error(`Loại artifact "${kind}" không hợp lệ; hỗ trợ: plan, plan_version, contract, tasks, knowledge, worker_report, validator_report.`)
+    }
+
+    const res = readArtifact(store.stateDir, {
+      sessionId,
+      kind: resolvedKind,
+      name: resolvedName,
+    })
+    if (!res.ok) {
+      const versionHint = kind === 'plan_version' && Array.isArray(plan?.planVersions) && plan.planVersions.length > 0
+        ? ` Các phiên bản hiện có: ${plan.planVersions.map(v => v.artifactName).join(', ')}.`
+        : ''
+      throw new Error(`Không đọc được artifact "${kind}"${resolvedName ? ` (${resolvedName})` : ''}: ${res.error}.${versionHint}`)
+    }
+    const allLines = res.value.text.split(/\r?\n/)
+    const totalLines = allLines.length
+    const startLine = Number.isInteger(args?.offset) && args.offset >= 1 ? args.offset : 1
+    const maxLines = Number.isInteger(args?.limit) && args.limit >= 1 ? Math.min(args.limit, 1000) : 200
+    const slice = allLines.slice(startLine - 1, startLine - 1 + maxLines)
+    const truncated = (startLine - 1 + slice.length) < totalLines
+    return {
+      ok: true,
+      kind,
+      name: res.value.name,
+      text: slice.join('\n'),
+      total_lines: totalLines,
+      truncated,
+      ...(typeof res.value.updatedAt === 'number' ? { updated_at: res.value.updatedAt } : {}),
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // Module wiring
   // -------------------------------------------------------------------------
 
@@ -2404,6 +3428,10 @@ export function createController(
     requireGuardForReadonly,
     trackReadonlyChild,
     untrackReadonlyChild,
+    trackMissionChild,
+    untrackMissionChild,
+    purgeQueuedMissionWakes,
+    recordRecentJob,
     armJobDeadline,
     finish,
     stopJob,
@@ -2439,7 +3467,9 @@ export function createController(
       return { kind: 'error', text: `Mission gặp lỗi: ${error?.message || 'kiểm tra cấu hình vai trò và dịch vụ.'}` }
     }),
     isMissionLead,
+    isMissionReadonlyChild,
     checkToolGuard,
+    onToolResult,
     markGuardInstalled,
     isGuardInstalled,
     renderPromptContext,
@@ -2449,6 +3479,9 @@ export function createController(
     runValidator,
     addFixTasks,
     completeMission,
+    gitInspect,
+    inspectArtifact,
+    getLiveActivity,
     onGoalChanged,
     onSubagentEnd,
     onAgentDisposed,

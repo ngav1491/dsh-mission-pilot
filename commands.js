@@ -236,7 +236,13 @@ export function createCommands(svc) {
         ? [`Worker Pool: chế độ ${cfg.workerPoolMode} · ${poolDistributionLabel(cfg.workerPool, cfg.maxWorkers, cfg.workerPoolMode)}`]
         : []),
       ...(plan.lastValidation || roundsUsed > 0 || attemptsRun > 0
-        ? [`Kiểm định (${roundsUsed}/${maxRounds} vòng · ${attemptsRun} lượt chạy)${plan.lastValidation ? ` — gần nhất (@${plan.lastValidation.validatorName}): ${plan.lastValidation.verdict}` : ''}`]
+        ? [(() => {
+          const scope = plan.validationBudget?.scope === 'mission' ? 'mission' : 'milestone'
+          const countText = scope === 'milestone'
+            ? `tổng toàn Mission: ${roundsUsed} vòng · ${attemptsRun} lượt chạy; trần ${maxRounds}/milestone`
+            : `${roundsUsed}/${maxRounds} vòng · ${attemptsRun} lượt chạy`
+          return `Kiểm định (${countText})${plan.lastValidation ? ` — gần nhất (@${plan.lastValidation.validatorName}): ${plan.lastValidation.verdict}` : ''}`
+        })()]
         : []),
       ...(validationBudgetLines(plan, maxRounds)),
       ...(plan.integration
@@ -251,8 +257,16 @@ export function createCommands(svc) {
             : []),
         ]
         : []),
-      ...plan.history.slice(-4).map(h =>
-        `Kết quả @${h.name}: ${h.reason}${h.text ? '\n' + h.text.slice(0, 600) : ''}`),
+      ...plan.history.slice(-4).map(h => {
+        if (h?.kind === 'fix_tasks_added') {
+          const ids = Array.isArray(h.taskIds) && h.taskIds.length ? ` (${h.taskIds.join(', ')})` : ''
+          return `Cập nhật Lead [fix_tasks_added]${ids}: ${String(h.summary ?? h.text ?? '').slice(0, 600)}`
+        }
+        const actor = h?.name ? `@${h.name}` : (h?.role || 'mission')
+        const reason = h?.reason || h?.kind || 'update'
+        const body = h?.text || h?.summary || ''
+        return `Kết quả ${actor}: ${reason}${body ? '\n' + String(body).slice(0, 600) : ''}`
+      }),
     ].join('\n')
   }
 
@@ -446,6 +460,8 @@ export function createCommands(svc) {
           planHash: null,
           approvedAt: null,
           planVersion: 0,
+          planVersions: [],
+          approvedRoutingSnapshot: null,
           pendingReapproval: false,
           lastValidationDiagnostic: false,
           epoch: 0,
@@ -482,6 +498,7 @@ export function createCommands(svc) {
           dispatchingTasks: new Set(),
           protectedPaths: new Set(),
           activeJobs: [],
+          recentJobs: [],
           keptWorktrees: [],
           history: [],
           revision: 0,
@@ -560,6 +577,10 @@ export function createCommands(svc) {
         clearTimeout(job.timer)
         job.timer = null
       }
+      if (job.softTimer) {
+        clearTimeout(job.softTimer)
+        job.softTimer = null
+      }
       if (job.childId && typeof subagents?.interrupt === 'function') {
         try { subagents.interrupt(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
       }
@@ -589,7 +610,7 @@ export function createCommands(svc) {
       if (job.role === 'validator' && plan.phase === 'validating') {
         plan.phase = 'executing'
       }
-      svc.untrackReadonlyChild(job.runId)
+      svc.untrackMissionChild?.(job.runId) ?? svc.untrackReadonlyChild(job.runId)
       job.terminalSettled = true
       job.finished = true
       job.state = 'stopped'
@@ -829,6 +850,13 @@ export function createCommands(svc) {
             protectedPaths: getProtectedPaths(plan),
           })
           : { removed: [], kept: [] }
+        if (cleanup.removed.length > 0 && isPlainObject(plan.worktrees)) {
+          const removedSet = new Set(cleanup.removed)
+          for (const [taskId, info] of Object.entries(plan.worktrees)) {
+            const wtPath = info?.worktreeTop || info?.cwd
+            if (wtPath && removedSet.has(wtPath)) delete plan.worktrees[taskId]
+          }
+        }
         if (cleanup.kept.length > 0) {
           await store.recordKeptWorktrees(cleanup.kept.map(k => ({
             worktreePath: k.cwd,

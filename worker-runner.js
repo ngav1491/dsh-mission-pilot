@@ -1,9 +1,11 @@
 // Worker dispatch orchestration: prioritized pool failover, isolated worktrees,
 // lineage preparation, deadlines, and result settlement.
+import { existsSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { MAX_DISPATCH_PROMPT_CHARS, makeSubagentName } from './dispatch.js'
 import { writeWorkerReport } from './artifacts.js'
+import { MAX_TASK_RUN_HISTORY } from './state.js'
 import { cleanupMissionWorktrees, summarizeWorktreeState } from './worktree.js'
 import { INTEGRATION_TASK_STATUS, checkTaskScopeDiff } from './integration.js'
 import { DEFAULT_MILESTONE_ID, isMilestoneDispatchable } from './contract.js'
@@ -79,9 +81,14 @@ export function createWorkerRunner(svc) {
     ensureTeamsEnabled,
     syncTeamTaskOnStart,
     syncTeamTaskOnFinish,
+    syncGoalDisarm,
+    purgeQueuedMissionWakes,
+    recordRecentJob,
     requireGuardForReadonly,
     trackReadonlyChild,
     untrackReadonlyChild,
+    trackMissionChild,
+    untrackMissionChild,
     armJobDeadline,
     finish,
     enqueueLeadWake,
@@ -97,7 +104,7 @@ export function createWorkerRunner(svc) {
     isClosed,
   } = svc
 
-  async function dispatchTasks(agent, { taskIds, retryNotes, limit } = {}, signal) {
+  async function dispatchTasks(agent, { taskIds, retryNotes, limit, resetWorktree = false } = {}, signal) {
     if (!rootIsLive(agent)) throw new Error('Chỉ phiên Lead gốc mới được điều phối Worker.')
     if (limit !== undefined && limit !== null) {
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > 8) {
@@ -185,9 +192,15 @@ export function createWorkerRunner(svc) {
       for (const task of toStart) plan.dispatchingTasks.add(task.id)
 
       // P0-1: integrate completed dependency branches BEFORE branching dependents
-      // so a dependent Worker always starts from its prerequisite's integrated tree.
+      // (both worktree tasks and readonly tasks depending on worktree tasks) so
+      // dependent Workers always see every prerequisite's integrated tree.
+      const byIdForLineage = new Map(plan.tasks.map(t => [t.id, t]))
       for (const task of [...toStart]) {
-        if (task.mode !== 'worktree') continue
+        const hasWorktreeDeps = (task.blockedBy ?? []).some(depId => {
+          const dep = byIdForLineage.get(depId)
+          return dep && dep.mode === 'worktree' && dep.status === 'completed'
+        })
+        if (task.mode !== 'worktree' && !hasWorktreeDeps) continue
         const issue = await prepareWorktreeLineage(agent, plan, task)
         if (issue) {
           plan.dispatchingTasks.delete(task.id)
@@ -195,7 +208,9 @@ export function createWorkerRunner(svc) {
           preflightFailures.push({ task_id: task.id, error: issue })
           continue
         }
-        taskBaseRefs.set(task.id, plan.integration?.headSha ?? null)
+        if (task.mode === 'worktree') {
+          taskBaseRefs.set(task.id, plan.integration?.headSha ?? null)
+        }
       }
     })
 
@@ -323,9 +338,45 @@ export function createWorkerRunner(svc) {
       return reportPath
     }
 
+    const reportBaseName = value => {
+      const raw = String(value ?? '').trim()
+      if (!raw) return null
+      const last = raw.split(/[\\/]/u).filter(Boolean).pop() ?? null
+      return last && /^[A-Za-z0-9._-]{1,200}$/u.test(last) ? last : null
+    }
+    const appendTaskRunHistory = (targetTask, activeJob, { status, finishedAt, reportPath }) => {
+      if (!Array.isArray(targetTask.runHistory)) targetTask.runHistory = []
+      targetTask.runHistory.push({
+        attempt: targetTask.attempts ?? 1,
+        workerName: activeJob.name,
+        childId: activeJob.childId ?? null,
+        route: activeJob.route ? { ...activeJob.route } : null,
+        status,
+        startedAt: activeJob.startedAt ?? targetTask.startedAt ?? null,
+        finishedAt: finishedAt ?? now(),
+        reportName: reportBaseName(reportPath),
+      })
+      if (targetTask.runHistory.length > MAX_TASK_RUN_HISTORY) {
+        targetTask.runHistory = targetTask.runHistory.slice(-MAX_TASK_RUN_HISTORY)
+      }
+    }
+    const trackChild = targetJob => {
+      if (typeof trackMissionChild === 'function') trackMissionChild(targetJob, plan)
+      else trackReadonlyChild(targetJob)
+    }
+    const untrackChild = targetRunId => {
+      if (typeof untrackMissionChild === 'function') untrackMissionChild(targetRunId)
+      else untrackReadonlyChild(targetRunId)
+    }
+
+    purgeQueuedMissionWakes?.(agent, plan)
+
     for (const task of toStart) {
       let wtInfo = null
       let targetCwd = rootCwd
+      if (task.mode === 'readonly' && plan.integration?.worktreePath && existsSync(plan.integration.worktreePath)) {
+        targetCwd = plan.integration.worktreePath
+      }
       let leaseKey = null
       let lockAcquired = false
       let job = null
@@ -384,6 +435,7 @@ export function createWorkerRunner(svc) {
             missionId: plan.id,
             taskId: task.id,
             baseRef: taskBaseRefs.get(task.id) ?? null,
+            reset: Boolean(resetWorktree),
           })
           // If /mission clear or pause happened mid-provisioning, cancel & clean up freshly created worktree.
           if (!usable(agent, plan, signal) || plan.generation !== startGen) {
@@ -441,8 +493,10 @@ export function createWorkerRunner(svc) {
           role: 'worker',
           mode: task.mode,
           taskId: task.id,
+          milestoneId: task.milestoneId ?? DEFAULT_MILESTONE_ID,
           route: tierRoute(assignedTier),
           cwd: targetCwd,
+          branch: wtInfo?.branch ?? null,
           worktreeTop: wtInfo?.worktreeTop ?? null,
           leaseKey,
           lockAcquired,
@@ -452,6 +506,7 @@ export function createWorkerRunner(svc) {
           startedAt: now(),
           deadlineMs: live.workerTimeoutMs,
           timer: null,
+          softTimer: null,
           ctrl: new AbortController(),
           start: null,
           activation: null,
@@ -463,7 +518,7 @@ export function createWorkerRunner(svc) {
         if (leaseKey) leases.set(leaseKey, job)
 
         const startSignal = AbortSignal.any([signal, job.ctrl.signal].filter(Boolean))
-        trackReadonlyChild(job)
+        trackChild(job)
         job.start = Promise.resolve().then(async () => {
           startSignal.throwIfAborted()
           if (!usable(agent, plan, startSignal) || plan.generation !== startGen) {
@@ -514,7 +569,7 @@ export function createWorkerRunner(svc) {
             `Không thể khởi chạy Worker trên bất kỳ model nào còn khả dụng trong Worker Pool. Lỗi route cuối: ${detail}`,
           )
         }).catch(error => {
-          untrackReadonlyChild(job.runId)
+          untrackChild(job.runId)
           throw error
         })
 
@@ -525,8 +580,8 @@ export function createWorkerRunner(svc) {
         job.activation = activation
         job.childId = activation.childId ?? reservedChildId
         job.name = activation.name || workerName
-        untrackReadonlyChild(job.runId)
-        trackReadonlyChild(job)
+        untrackChild(job.runId)
+        trackChild(job)
 
         // Check gate BEFORE mutating task fields or attaching `.then` (BUG-P1-03).
         if (!usable(agent, plan, startSignal) || job.stopping || plan.generation !== startGen) {
@@ -539,6 +594,8 @@ export function createWorkerRunner(svc) {
 
         task.status = 'in_progress'
         task.workerName = job.name
+        task.childId = job.childId
+        task.lastError = null
         task.worktree = targetCwd
         task.branch = wtInfo?.branch ?? null
         task.route = job.route ? { ...job.route } : null
@@ -551,6 +608,7 @@ export function createWorkerRunner(svc) {
           bumpedCycle = true
         }
         armJobDeadline(agent, plan, job, live.workerTimeoutMs, live.disposeGraceMs)
+        syncGoalDisarm?.(agent, plan)
         persist(agent, plan)
 
         await syncTeamTaskOnStart(agent, task, activation.childId, startSignal)
@@ -597,8 +655,10 @@ export function createWorkerRunner(svc) {
             role: 'worker',
             mode: task.mode,
             taskId: task.id,
+            milestoneId: task.milestoneId ?? DEFAULT_MILESTONE_ID,
             route: tierRoute(nextTier),
             cwd: targetCwd,
+            branch: wtInfo?.branch ?? null,
             worktreeTop: wtInfo?.worktreeTop ?? null,
             leaseKey,
             lockAcquired: transferLock,
@@ -608,6 +668,7 @@ export function createWorkerRunner(svc) {
             startedAt: now(),
             deadlineMs: live.workerTimeoutMs,
             timer: null,
+            softTimer: null,
             ctrl: new AbortController(),
             start: null,
             activation: null,
@@ -625,7 +686,7 @@ export function createWorkerRunner(svc) {
           )
 
           const retryStartSignal = retryJob.ctrl.signal
-          trackReadonlyChild(retryJob)
+          trackChild(retryJob)
           retryJob.start = Promise.resolve().then(async () => {
             retryStartSignal.throwIfAborted()
             if (isClosed() || !usable(agent, plan, retryStartSignal) || plan.generation !== startGen) {
@@ -672,7 +733,7 @@ export function createWorkerRunner(svc) {
               `Không thể khởi chạy lại Worker trên bất kỳ model nào còn khả dụng trong Worker Pool. Lỗi route cuối: ${detail}`,
             )
           }).catch(error => {
-            untrackReadonlyChild(retryJob.runId)
+            untrackChild(retryJob.runId)
             throw error
           })
 
@@ -684,8 +745,8 @@ export function createWorkerRunner(svc) {
             retryJob.activation = retryActivation
             retryJob.childId = retryActivation.childId ?? nextChildId
             retryJob.name = retryActivation.name || nextWorkerName
-            untrackReadonlyChild(retryJob.runId)
-            trackReadonlyChild(retryJob)
+            untrackChild(retryJob.runId)
+            trackChild(retryJob)
 
             if (isClosed() || !usable(agent, plan, retryStartSignal) || retryJob.stopping || plan.generation !== startGen) {
               const stopRes = typeof svc.stopJob === 'function'
@@ -699,11 +760,14 @@ export function createWorkerRunner(svc) {
 
             task.status = 'in_progress'
             task.workerName = retryJob.name
+            task.childId = retryJob.childId
+            task.lastError = null
             task.route = retryJob.route ? { ...retryJob.route } : null
             task.attempts = (task.attempts ?? 0) + 1
             task.startedAt = now()
             task.finishedAt = null
             armJobDeadline(agent, plan, retryJob, live.workerTimeoutMs, live.disposeGraceMs)
+            syncGoalDisarm?.(agent, plan)
             persist(agent, plan)
 
             await syncTeamTaskOnStart(agent, task, retryActivation.childId, retryStartSignal)
@@ -724,6 +788,9 @@ export function createWorkerRunner(svc) {
               task.status = 'failed'
               task.finishedAt = now()
               task.lastSummary = retryMsg
+              task.lastError = clipText(retryMsg, 400)
+              appendTaskRunHistory(task, retryJob, { status: 'failed', finishedAt: task.finishedAt, reportPath: null })
+              recordRecentJob?.(plan, retryJob, { state: 'failed', finishedAt: task.finishedAt, reportName: null, error: retryMsg })
               await syncTeamTaskOnFinish(agent, task, false).catch(ignore)
               syncMissionArtifacts(agent, plan, 'plan')
               const didFinish = finish(agent, plan, retryJob, { reason: 'error', text: retryMsg }, { terminalState: 'stopped' })
@@ -791,18 +858,39 @@ export function createWorkerRunner(svc) {
                       task.scopeViolation = { violatingPaths: scopeCheck.violatingPaths, checkedAt: now() }
                     }
                   }
+                  if (okRun && !task.integrationStatus && task.gitSummary
+                    && (task.gitSummary.commits?.length ?? 0) === 0
+                    && (task.gitSummary.dirtyFiles?.length ?? 0) === 0) {
+                    task.integrationStatus = INTEGRATION_TASK_STATUS.noChanges
+                  }
                 }
                 if (activeJob.finished || activeJob.terminalSettled) return
                 task.status = okRun ? 'completed' : 'failed'
                 task.lastSummary = sum.text
+                task.lastError = okRun ? null : clipText(sum.text || `stopReason=${sum.reason}`, 400)
                 reportPath = persistWorkerReport(task, sum.fullText)
+                appendTaskRunHistory(task, activeJob, {
+                  status: okRun ? 'completed' : 'failed',
+                  finishedAt: task.finishedAt,
+                  reportPath,
+                })
+                recordRecentJob?.(plan, activeJob, {
+                  state: okRun ? 'completed' : 'failed',
+                  finishedAt: task.finishedAt,
+                  reportName: reportBaseName(reportPath),
+                  error: okRun ? null : (sum.text || sum.reason),
+                })
                 await syncTeamTaskOnFinish(agent, task, okRun)
                 syncMissionArtifacts(agent, plan, 'plan')
               } catch (handlerErr) {
                 ctx.logger?.warn?.(`Mission: lỗi xử lý kết quả Worker @${activeJob.name}: ${handlerErr?.message || String(handlerErr)}`)
                 task.status = 'failed'
                 task.finishedAt = now()
-                sum = { reason: 'error', text: handlerErr?.message || String(handlerErr), fullText: '' }
+                const errText = handlerErr?.message || String(handlerErr)
+                task.lastError = clipText(errText, 400)
+                sum = { reason: 'error', text: errText, fullText: '' }
+                appendTaskRunHistory(task, activeJob, { status: 'failed', finishedAt: task.finishedAt, reportPath: null })
+                recordRecentJob?.(plan, activeJob, { state: 'failed', finishedAt: task.finishedAt, reportName: null, error: errText })
               } finally {
                 if (!handoffRetried) {
                   const didFinish = finish(agent, plan, activeJob, sum, { terminalState: 'settled' })
@@ -849,6 +937,9 @@ export function createWorkerRunner(svc) {
                   task.status = 'failed'
                   task.finishedAt = now()
                   if (msg) task.lastSummary = msg
+                  task.lastError = clipText(msg || 'Worker thất bại', 400)
+                  appendTaskRunHistory(task, activeJob, { status: 'failed', finishedAt: task.finishedAt, reportPath: null })
+                  recordRecentJob?.(plan, activeJob, { state: 'failed', finishedAt: task.finishedAt, reportName: null, error: msg || 'error' })
                   await syncTeamTaskOnFinish(agent, task, false)
                   syncMissionArtifacts(agent, plan, 'plan')
                 }
