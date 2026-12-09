@@ -301,6 +301,7 @@ export const DISPOSABLE_IGNORED_DIRS = Object.freeze(new Set([
   '.yarn',
   '.vitest',
   '.jest-cache',
+  '.mission',
 ]))
 
 export const DISPOSABLE_IGNORED_FILES = Object.freeze(new Set([

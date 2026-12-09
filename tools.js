@@ -15,24 +15,33 @@ export const MISSION_COMPLETE = 'mission_complete'
 export const MISSION_ADD_FIX_TASKS = 'mission_add_fix_tasks'
 export const MISSION_GIT_INSPECT = 'mission_git_inspect'
 export const MISSION_INSPECT_ARTIFACT = 'mission_inspect_artifact'
+export const MISSION_CATALOG_SEARCH = 'mission_catalog_search'
+export const MISSION_PLANNING_RESEARCH = 'mission_planning_research'
+export const MISSION_GRANT_CAPABILITIES = 'mission_grant_capabilities'
 
 export const MISSION_POLICY = `Chế độ DSH Mission đang hoạt động trên phiên Lead này.
 
 Quy trình điều phối bắt buộc trên WebUI:
-1. LẬP KẾ HOẠCH (phase = planning):
-   - Khảo sát nhanh phạm vi liên quan bằng các công cụ đọc: \`glob\`, \`grep\` (CHỈ nhận \`{ pattern, path?, include? }\` — \`include\` là một glob dương duy nhất như \`*.{ts,tsx}\`, KHÔNG dùng phủ định \`!\` hay danh sách phẩy; dùng cờ inline \`(?i)\` trong \`pattern\` để không phân biệt hoa/thường), \`read\`, \`mission_git_inspect\` (xem git status/log/diff/show/branch/worktree_list không cần shell), và \`mission_inspect_artifact\`. Không tự sửa file dự án trước khi kế hoạch được duyệt — trong phase planning, mọi công cụ ghi file/chạy shell/delegation đều bị guard chặn tự động (KHÔNG thử lặp lại \`bash\`).
-   - Chia mục tiêu thành 1–${MAX_MISSION_TASKS} task rõ ràng, độc lập (ưu tiên 1–8 task gọn, thực chất; tối đa ${MAX_MISSION_TASKS} task):
-     * Dùng mode = "readonly" cho mọi task phân tích, đánh giá, rà soát, kiểm tra mà không sửa tệp dự án (có thể bỏ qua mode nếu không có write_scopes, hệ thống sẽ tự mặc định "readonly").
-     * Dùng mode = "worktree" cho các task cần tạo/sửa tệp mã nguồn trong Git repository, kèm write_scopes tách biệt và blocked_by (nếu có phụ thuộc thứ tự).
-   - Quy tắc tự điều tiết số Worker song song (Dynamic Scaling):
-     * Lead tự quyết định số worker song song từ 1 đến maxWorkers tùy độ phức tạp: 1–2 cho việc nhỏ, 3–4 cho việc vừa, 5–8 chỉ cho việc lớn đa mảng; không chia vụn chỉ để lấp đầy maxWorkers.
-   - Gọi công cụ \`mission_propose_plan\` để hiển thị Thẻ Duyệt Kế Hoạch trực tiếp trên giao diện WebUI cho người dùng bấm duyệt. Không yêu cầu người dùng gõ lệnh CLI thủ công.
-   - Với Mission vừa/lớn, khai báo thêm \`milestones\` (mỗi milestone có id/title/description) và \`assertions\` (validation contract: id, description, milestone_id, verify_hint, required, verifier = "scrutiny" | "user_testing" | "both"). Mỗi task có thể gắn \`milestone_id\` và \`assertion_ids\` để Validator kiểm chứng đúng hành vi. Mission nhỏ có thể bỏ trống: hệ thống tự tạo milestone mặc định \`M1\` và giữ tương thích hoàn toàn.
-   - Task ở milestone k+1 chỉ được dispatch sau khi milestone k đã \`validated\`; không khai báo phụ thuộc ngược từ milestone trước sang milestone sau.
-   - Nếu người dùng chọn thảo luận/chỉnh sửa (status = "revise" hoặc "revise_requested"), hãy đợi góp ý hoặc cập nhật kế hoạch theo góp ý và gọi lại \`mission_propose_plan\`.
+1. LẬP KẾ HOẠCH THÍCH ỨNG 3 BƯỚC (Adaptive Planning, phase = planning):
+   - Bước 1 — Khảo sát & Tuyển chọn năng lực (Discovery + Curation):
+     * Khảo sát phạm vi liên quan bằng các công cụ chỉ đọc: \`glob\`, \`grep\` (CHỈ nhận \`{ pattern, path?, include? }\` — \`include\` là một glob dương duy nhất như \`*.{ts,tsx}\`, KHÔNG dùng phủ định \`!\` hay danh sách phẩy; dùng cờ inline \`(?i)\` trong \`pattern\` để không phân biệt hoa/thường), \`read\`, \`mission_git_inspect\` (xem git status/log/diff/show/branch/worktree_list không cần shell), \`mission_inspect_artifact\`, và \`mission_catalog_search\` (tìm nhanh trong 332 Agency persona, Skills và Tool Groups).
+     * Với nhiệm vụ vừa/lớn, nhiều mảng hoặc chế độ \`--deep\`, gọi \`mission_planning_research\` (1–3 subagent chỉ đọc chạy song song: \`capability_curator\`, \`codebase_scout\`, \`web_researcher\`) để vừa khảo sát mã nguồn/web vừa chọn bộ \`tool_groups\`, \`skills\` và \`persona_slug\` tối giản nhất. Không tự sửa file dự án trước khi kế hoạch được duyệt — trong phase planning, mọi công cụ ghi file/chạy shell/delegation đều bị guard chặn tự động (KHÔNG thử lặp lại \`bash\`).
+   - Bước 2 — Thảo luận & Làm rõ phương án (Brainstorm & Clarify):
+     * Khi yêu cầu còn mở, nhiều cách tiếp cận hoặc có đánh đổi kiến trúc quan trọng, hãy hỏi làm rõ bằng \`ask_user_question\` (ngắn gọn, đưa rõ các phương án & khuyến nghị) TRƯỚC khi khóa kế hoạch. Nếu mục tiêu đã rõ ràng và không có đánh đổi lớn, bỏ qua bước hỏi để tránh làm phiền người dùng.
+   - Bước 3 — Đề xuất kế hoạch có cấu trúc (\`mission_propose_plan\`):
+     * Chia mục tiêu thành 1–${MAX_MISSION_TASKS} task rõ ràng, độc lập (ưu tiên 1–8 task gọn, thực chất; tối đa ${MAX_MISSION_TASKS} task):
+       - Dùng mode = "readonly" cho mọi task phân tích, đánh giá, rà soát, kiểm tra mà không sửa tệp dự án (có thể bỏ qua mode nếu không có write_scopes, hệ thống sẽ tự mặc định "readonly").
+       - Dùng mode = "worktree" cho các task cần tạo/sửa tệp mã nguồn trong Git repository, kèm write_scopes tách biệt và blocked_by (nếu có phụ thuộc thứ tự).
+     * Khai báo thêm \`design_options\` (các phương án đã cân nhắc, đánh dấu \`chosen: true\`), \`risks\` (rủi ro & giảm thiểu), \`capabilities\` (\`tool_groups\`, \`extra_tools\`, \`skills\`, \`reason\`), và gắn \`persona_slug\` (đúng slug thực từ \`mission_catalog_search\`), \`skills\`, \`tool_groups\` cho từng task khi phù hợp.
+     * Quy tắc tự điều tiết số Worker song song (Dynamic Scaling): Lead tự quyết định số worker song song từ 1 đến maxWorkers tùy độ phức tạp: 1–2 cho việc nhỏ, 3–4 cho việc vừa, 5–8 chỉ cho việc lớn đa mảng; không chia vụn chỉ để lấp đầy maxWorkers.
+     * Gọi công cụ \`mission_propose_plan\` để hiển thị Thẻ Duyệt Kế Hoạch trực tiếp trên giao diện WebUI cho người dùng bấm duyệt. Không yêu cầu người dùng gõ lệnh CLI thủ công.
+     * Với Mission vừa/lớn, khai báo thêm \`milestones\` (mỗi milestone có id/title/description) và \`assertions\` (validation contract: id, description, milestone_id, verify_hint, required, verifier = "scrutiny" | "user_testing" | "both"). Mỗi task có thể gắn \`milestone_id\` và \`assertion_ids\` để Validator kiểm chứng đúng hành vi. Mission nhỏ có thể bỏ trống: hệ thống tự tạo milestone mặc định \`M1\` và giữ tương thích hoàn toàn.
+     * Task ở milestone k+1 chỉ được dispatch sau khi milestone k đã \`validated\`; không khai báo phụ thuộc ngược từ milestone trước sang milestone sau.
+     * Nếu người dùng chọn thảo luận/chỉnh sửa (status = "revise" hoặc "revise_requested"), hãy đợi góp ý hoặc cập nhật kế hoạch theo góp ý và gọi lại \`mission_propose_plan\`.
 
-2. THỰC THI DÀN WORKER (phase = executing):
+2. THỰC THI DÀN WORKER & MỞ RỘNG NĂNG LỰC (phase = executing):
    - Ngay khi \`mission_propose_plan\` trả về approved = true, gọi \`mission_dispatch\` để khởi chạy song song các task sẵn sàng (có thể truyền \`limit\` từ 1–8 để chủ động điều tiết số worker trong đợt chạy, luôn bị chặn bởi trần maxWorkers). Hệ thống tự quản lý bảng Shared Tasks và tự tạo Git worktree cô lập cho các task mode = "worktree".
+   - Nếu trong quá trình thực thi phát hiện thiếu nhóm tool, skill hoặc cần gán/đổi Agency persona cho Lead hoặc Worker, gọi \`mission_grant_capabilities\` kèm lý do rõ ràng (hệ thống tự chặn tuyệt đối Hard-Denylist, không cấp quyền ghi cho task readonly, và hỏi xác nhận người dùng nếu yêu cầu nhóm nhạy cảm \`mcp:frida\`/\`mcp:windows\`/\`android\` khi \`leadAutoApproveSensitive=false\`).
    - Sau khi gọi \`mission_dispatch\`, nếu chỉ còn chờ các Worker đang chạy hoàn tất, hãy KẾT THÚC LƯỢT NGAY: TUYỆT ĐỐI KHÔNG dùng \`bash\` \`sleep\` hay lặp gọi \`job_output\` để chờ (polling). Hệ thống sẽ tự gộp kết quả và gửi thông báo đánh thức phiên Lead khi tác vụ hoàn tất.
    - Khi được đánh thức mà vẫn còn Worker khác đang chạy (runningJobs > 0):
      * Nếu có task mới vừa mở khóa phụ thuộc (ready) và còn slot trống, gọi \`mission_dispatch\` cho task đó rồi kết thúc lượt.
@@ -59,7 +68,7 @@ Quy trình điều phối bắt buộc trên WebUI:
 
 4. ĐỒNG BỘ THANH GOAL, SHARED TASKS & BẢO VỆ RUNTIME:
    - Thanh Goal và bảng Shared Tasks được Mission Pilot tự động đồng bộ từ \`plan.tasks\` và đóng khi gọi \`mission_complete\`: TUYỆT ĐỐI KHÔNG gọi \`create_goal\`, \`update_goal\`, \`team_task_create\` hoặc \`team_task_update\` thủ công trong khi Mission đang mở.
-   - TUYỆT ĐỐI KHÔNG sửa/xóa tệp runtime storage (\`$DSH_HOME/storages/mission-pilot\`), plugin/bundle cài đặt của DSH (\`dsh-mission-pilot\`) hay khởi động lại \`dsh-web.service\` (guard sẽ chặn tự động).`
+   - TUYỆT ĐỐI KHÔNG sửa/xóa tệp runtime storage (\`$DSH_HOME/storages/mission-pilot\`), gương một chiều \`<repo>/.mission/\`, plugin/bundle cài đặt của DSH (\`dsh-mission-pilot\`) hay khởi động lại \`dsh-web.service\` (guard sẽ chặn tự động).`
 
 /** Hard ceiling for the plan text carried by the tool-call transcript card. */
 const MAX_CALL_PLAN_CHARS = 24_000
@@ -89,6 +98,33 @@ export function buildPlanCallMarkdown(args) {
   const tasks = Array.isArray(args?.tasks) ? args.tasks : []
   const lines = [`# Kế hoạch Mission: ${title}`, '']
   if (summary) lines.push(summary, '')
+  const caps = args?.capabilities
+  if (caps && typeof caps === 'object') {
+    const parts = []
+    if (Array.isArray(caps.tool_groups) && caps.tool_groups.length > 0) {
+      parts.push(`groups: ${caps.tool_groups.map(g => `\`${escapePlanCell(g)}\``).join(', ')}`)
+    }
+    if (Array.isArray(caps.skills) && caps.skills.length > 0) {
+      parts.push(`skills: ${caps.skills.map(s => `\`${escapePlanCell(s)}\``).join(', ')}`)
+    }
+    if (parts.length > 0) lines.push(`**Capabilities:** ${parts.join(' · ')}`, '')
+  }
+  const designOptions = Array.isArray(args?.design_options) ? args.design_options : []
+  if (designOptions.length > 0) {
+    lines.push('**Design options:**')
+    for (const opt of designOptions.slice(0, 8)) {
+      lines.push(`- ${opt?.chosen ? '✅ ' : ''}**${escapePlanCell(opt?.title ?? '')}**: ${escapePlanCell(opt?.summary ?? '')}`)
+    }
+    lines.push('')
+  }
+  const risks = Array.isArray(args?.risks) ? args.risks : []
+  if (risks.length > 0) {
+    lines.push('**Risks & mitigations:**')
+    for (const item of risks.slice(0, 12)) {
+      lines.push(`- ${escapePlanCell(item?.risk ?? '')} → ${escapePlanCell(item?.mitigation ?? '')}`)
+    }
+    lines.push('')
+  }
   const milestones = Array.isArray(args?.milestones) ? args.milestones : []
   if (milestones.length > 0) {
     lines.push(`**Milestones:** ${milestones.map(m => `\`${escapePlanCell(m?.id ?? '?')}\` ${escapePlanCell(m?.title ?? '')}`).join(' → ')}`, '')
@@ -120,7 +156,10 @@ export function buildPlanCallMarkdown(args) {
     for (const task of tasks) {
       const description = String(task?.description ?? '').trim()
       if (!description) continue
-      lines.push(`#### \`${escapePlanCell(task?.id ?? '?')}\` — ${escapePlanCell(task?.subject ?? '')}`, '', description, '')
+      const personaSuffix = typeof task?.persona_slug === 'string' && task.persona_slug.trim()
+        ? ` _(persona: \`${escapePlanCell(task.persona_slug)}\`)_`
+        : ''
+      lines.push(`#### \`${escapePlanCell(task?.id ?? '?')}\` — ${escapePlanCell(task?.subject ?? '')}${personaSuffix}`, '', description, '')
     }
   }
   const markdown = lines.join('\n').trim()
@@ -200,6 +239,44 @@ export function registerMissionTools(toolCtx, control) {
           },
         },
       },
+      design_options: {
+        type: 'array',
+        description: 'Tùy chọn: các phương án thiết kế đã cân nhắc [{ title, summary, pros?, cons?, chosen? }].',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            title: { type: 'string', required: true, description: 'Tên phương án thiết kế.' },
+            summary: { type: 'string', required: true, description: 'Tóm tắt cách tiếp cận của phương án.' },
+            pros: { type: 'array', items: { type: 'string' }, description: 'Ưu điểm chính.' },
+            cons: { type: 'array', items: { type: 'string' }, description: 'Nhược điểm / đánh đổi.' },
+            chosen: { type: 'boolean', description: 'true nếu đây là phương án được chọn.' },
+          },
+        },
+      },
+      risks: {
+        type: 'array',
+        description: 'Tùy chọn: danh sách rủi ro và biện pháp giảm thiểu [{ risk, mitigation }].',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            risk: { type: 'string', required: true, description: 'Rủi ro kỹ thuật hoặc nghiệp vụ.' },
+            mitigation: { type: 'string', required: true, description: 'Biện pháp phòng ngừa / xử lý.' },
+          },
+        },
+      },
+      capabilities: {
+        type: 'object',
+        additionalProperties: false,
+        description: 'Tùy chọn: khai báo bộ năng lực tối giản cho Mission (tool_groups, extra_tools, skills, reason).',
+        properties: {
+          tool_groups: { type: 'array', items: { type: 'string' }, description: 'Các nhóm tool cần bật (ví dụ: core-read, core-dev, web, mnemon-core, mnemon-read).' },
+          extra_tools: { type: 'array', items: { type: 'string' }, description: 'Danh sách tên tool lẻ bổ sung (không thuộc Hard-Denylist).' },
+          skills: { type: 'array', items: { type: 'string' }, description: 'Các skill đã duyệt từ mission_catalog_search.' },
+          reason: { type: 'string', description: 'Lý do chọn bộ năng lực này.' },
+        },
+      },
       tasks: {
         type: 'array',
         required: true,
@@ -246,6 +323,20 @@ export function registerMissionTools(toolCtx, control) {
               type: 'array',
               items: { type: 'string' },
               description: 'Tùy chọn: các assertion trong validation contract mà task này phải thỏa.',
+            },
+            persona_slug: {
+              type: 'string',
+              description: 'Tùy chọn: slug chuyên gia từ Agency catalog (trả về bởi mission_catalog_search) để nạp persona cho Worker thực thi task này.',
+            },
+            skills: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Tùy chọn: danh sách skill cụ thể cần nạp cho Worker của task này.',
+            },
+            tool_groups: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Tùy chọn: các nhóm tool bổ sung riêng cho Worker của task này.',
             },
           },
         },
@@ -596,6 +687,9 @@ export function registerMissionTools(toolCtx, control) {
             mode: { type: 'string', enum: ['readonly', 'worktree'], description: 'readonly cho điều tra; worktree khi cần sửa mã.' },
             write_scopes: { type: 'array', items: { type: 'string' }, description: 'Phạm vi tệp được sửa (bắt buộc với mode="worktree").' },
             blocked_by: { type: 'array', items: { type: 'string' }, description: 'Task phải hoàn tất trước fix task này.' },
+            persona_slug: { type: 'string', description: 'Tùy chọn: slug chuyên gia Agency cho Worker của fix task này.' },
+            skills: { type: 'array', items: { type: 'string' }, description: 'Tùy chọn: danh sách skill cần nạp cho fix task này.' },
+            tool_groups: { type: 'array', items: { type: 'string' }, description: 'Tùy chọn: nhóm tool bổ sung cho fix task này.' },
           },
         },
       },
@@ -817,8 +911,268 @@ export function registerMissionTools(toolCtx, control) {
     },
   })
 
+  const catalogSearchTool = defineTool({
+    name: MISSION_CATALOG_SEARCH,
+    description: 'Tìm kiếm gọn nhẹ trong danh mục 332 chuyên gia Agency, các Skill đã cài và các nhóm Tool (tool groups) kèm ước lượng token, dùng để chọn năng lực tối giản cho Mission.',
+    parameters: {
+      type: {
+        type: 'string',
+        enum: ['all', 'agency', 'skill', 'tool_group'],
+        description: 'Tùy chọn: loại danh mục cần tìm ("all" mặc định, "agency", "skill", hoặc "tool_group").',
+      },
+      query: {
+        type: 'string',
+        description: 'Tùy chọn: từ khóa tìm kiếm theo tên, slug, mô tả hoặc lĩnh vực.',
+      },
+      division: {
+        type: 'string',
+        description: 'Tùy chọn: lọc chuyên gia Agency theo phân khu (division, ví dụ "engineering", "design", "testing").',
+      },
+      limit: {
+        type: 'integer',
+        description: 'Tùy chọn: số kết quả tối đa (1–20, mặc định 12).',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', required: true },
+          type: { type: 'string', required: true },
+          query: { type: 'string', required: true },
+          total_agency: { type: 'integer', required: true },
+          total_skills: { type: 'integer', required: true },
+          total_tool_groups: { type: 'integer', required: true },
+          agency: {
+            type: 'array',
+            required: true,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                slug: { type: 'string', required: true },
+                name: { type: 'string', required: true },
+                name_local: { type: 'string' },
+                emoji: { type: 'string', required: true },
+                division: { type: 'string', required: true },
+                description: { type: 'string', required: true },
+              },
+            },
+          },
+          skills: {
+            type: 'array',
+            required: true,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                name: { type: 'string', required: true },
+                description: { type: 'string', required: true },
+              },
+            },
+          },
+          tool_groups: {
+            type: 'array',
+            required: true,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                id: { type: 'string', required: true },
+                tool_count: { type: 'integer', required: true },
+                estimated_tokens: { type: 'integer', required: true },
+                sensitive: { type: 'boolean', required: true },
+                hard_denied: { type: 'boolean', required: true },
+                sample_tools: { type: 'array', items: { type: 'string' } },
+              },
+            },
+          },
+          summary: { type: 'string', required: true },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.summary }],
+    },
+    presentCall: args => ({
+      card: 'generic',
+      title: `Tìm danh mục năng lực (${args?.type ?? 'all'}${args?.query ? `: ${args.query}` : ''})`,
+      kind: 'read',
+    }),
+    presentResult: (_args, result) => ({
+      card: 'generic',
+      title: result?.isError ? 'Lỗi tìm danh mục năng lực' : 'Danh mục năng lực Mission',
+      content: Array.isArray(result?.content) ? result.content : [],
+    }),
+    async execute(args, exec) {
+      if (!exec.agent) throw new Error('mission_catalog_search yêu cầu phiên Agent hợp lệ.')
+      if (typeof control.searchCatalog !== 'function') {
+        throw new Error('Controller chưa hỗ trợ mission_catalog_search.')
+      }
+      return control.searchCatalog(exec.agent, args, exec.signal)
+    },
+  })
+
+  const planningResearchTool = defineTool({
+    name: MISSION_PLANNING_RESEARCH,
+    timeoutMs: 240_000,
+    description: 'Chạy song song 1–3 subagent khảo sát 100% chỉ đọc trong pha planning (capability_curator, codebase_scout, web_researcher) với cô lập tool nghiêm ngặt theo vai trò, dùng Worker Pool failover.',
+    parameters: {
+      agents: {
+        type: 'array',
+        required: true,
+        description: 'Danh sách 1–3 agent khảo sát song song [{ role, focus, query_hints? }].',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            role: {
+              type: 'string',
+              required: true,
+              enum: ['capability_curator', 'codebase_scout', 'web_researcher'],
+              description: 'Vai trò khảo sát chỉ đọc.',
+            },
+            focus: {
+              type: 'string',
+              required: true,
+              description: 'Trọng tâm khảo sát cụ thể cho agent này.',
+            },
+            query_hints: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Tùy chọn: gợi ý từ khóa, đường dẫn hoặc tên chủ đề cần kiểm tra.',
+            },
+          },
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', required: true },
+          results: {
+            type: 'array',
+            required: true,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                role: { type: 'string', required: true },
+                focus: { type: 'string', required: true },
+                status: { type: 'string', required: true },
+                model: { type: 'string', required: true },
+                summary: { type: 'string', required: true },
+                error: { type: 'string' },
+              },
+            },
+          },
+          message: { type: 'string', required: true },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.message }],
+    },
+    presentCall: args => {
+      const roles = Array.isArray(args?.agents)
+        ? args.agents.map(a => a?.role).filter(Boolean).join(', ')
+        : ''
+      return {
+        card: 'generic',
+        title: roles ? `Khảo sát lập kế hoạch (${roles})` : 'Khảo sát lập kế hoạch song song',
+        kind: 'read',
+      }
+    },
+    presentResult: (_args, result) => ({
+      card: 'generic',
+      title: result?.isError ? 'Lỗi khảo sát lập kế hoạch' : 'Kết quả khảo sát lập kế hoạch',
+      content: Array.isArray(result?.content) ? result.content : [],
+    }),
+    async execute(args, exec) {
+      if (!exec.agent) throw new Error('mission_planning_research yêu cầu phiên Agent hợp lệ.')
+      if (typeof control.runPlanningResearch !== 'function') {
+        throw new Error('Controller chưa hỗ trợ mission_planning_research.')
+      }
+      return control.runPlanningResearch(exec.agent, args, exec.signal)
+    },
+  })
+
+  const grantCapabilitiesTool = defineTool({
+    name: MISSION_GRANT_CAPABILITIES,
+    description: 'Cấp bổ sung nhóm tool, tool lẻ, skill hoặc gán Agency persona cho Lead hoặc Worker trong pha executing/validating. Luôn chặn Hard-Denylist, chặn công cụ ghi cho task readonly, và hỏi xác nhận người dùng cho nhóm nhạy cảm (mcp:frida, mcp:windows, android) khi leadAutoApproveSensitive=false.',
+    parameters: {
+      target: {
+        type: 'string',
+        required: true,
+        description: 'Đối tượng nhận quyền: "lead", "all_workers", hoặc "task:<taskId>".',
+      },
+      add_tool_groups: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Tùy chọn: danh sách nhóm tool cần cấp thêm.',
+      },
+      add_tools: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Tùy chọn: danh sách tên tool lẻ cần cấp thêm.',
+      },
+      add_skills: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Tùy chọn: danh sách tên skill cần cấp thêm.',
+      },
+      set_persona_slug: {
+        type: 'string',
+        description: 'Tùy chọn: gán/đổi Agency persona slug cho task mục tiêu.',
+      },
+      reason: {
+        type: 'string',
+        required: true,
+        description: 'Lý do cụ thể cần mở rộng năng lực (lưu trong nhật ký kiểm toán capabilityGrants).',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          status: { type: 'string', required: true, enum: ['granted', 'denied', 'timed_out'] },
+          granted: { type: 'boolean', required: true },
+          granted_by: { type: 'string' },
+          grant_id: { type: 'string' },
+          target: { type: 'string', required: true },
+          added_tool_groups: { type: 'array', items: { type: 'string' } },
+          added_tools: { type: 'array', items: { type: 'string' } },
+          added_skills: { type: 'array', items: { type: 'string' } },
+          persona_slug: { type: 'string' },
+          message: { type: 'string', required: true },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.message }],
+    },
+    presentCall: args => ({
+      card: 'generic',
+      title: `Mở rộng năng lực (${args?.target ?? '?'})`,
+      kind: 'execute',
+    }),
+    presentResult: (_args, result) => ({
+      card: 'generic',
+      title: result?.isError ? 'Lỗi mở rộng năng lực' : 'Kết quả mở rộng năng lực',
+      content: Array.isArray(result?.content) ? result.content : [],
+    }),
+    async execute(args, exec) {
+      if (!exec.agent) throw new Error('mission_grant_capabilities yêu cầu phiên Agent hợp lệ.')
+      if (typeof control.grantCapabilities !== 'function') {
+        throw new Error('Controller chưa hỗ trợ mission_grant_capabilities.')
+      }
+      return control.grantCapabilities(exec.agent, args, exec)
+    },
+  })
+
   const whenLeadOrReadonlyChild = ({ agent }) =>
     control.isMissionLead(agent) || Boolean(control.isMissionReadonlyChild?.(agent))
+
+  const whenLeadOrCurator = ({ agent }) =>
+    control.isMissionLead(agent) || Boolean(control.isCapabilityCuratorChild?.(agent))
 
   const disposers = [
     disposePolicy,
@@ -831,6 +1185,9 @@ export function registerMissionTools(toolCtx, control) {
     toolCtx.tools.register(completeTool, { when: whenLead }),
     toolCtx.tools.register(gitInspectTool, { when: whenLeadOrReadonlyChild }),
     toolCtx.tools.register(inspectArtifactTool, { when: whenLead }),
+    toolCtx.tools.register(catalogSearchTool, { when: whenLeadOrCurator }),
+    toolCtx.tools.register(planningResearchTool, { when: whenLead }),
+    toolCtx.tools.register(grantCapabilitiesTool, { when: whenLead }),
   ]
 
   if (typeof toolCtx.tools?.guard === 'function' && typeof control.checkToolGuard === 'function') {

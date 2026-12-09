@@ -144,12 +144,27 @@ export function escapeMarkdownCell(text) {
     .replaceAll('|', '\\|')
 }
 
-export function kickoffMessageText(objective) {
+export function kickoffMessageText(objective, { deep = false, fingerprint = null, capabilityCurator = 'auto' } = {}) {
+  const fpMarkers = Array.isArray(fingerprint?.markers) && fingerprint.markers.length > 0
+    ? fingerprint.markers.join(', ')
+    : null
+  const fpGroups = Array.isArray(fingerprint?.suggestedToolGroups) && fingerprint.suggestedToolGroups.length > 0
+    ? fingerprint.suggestedToolGroups.join(', ')
+    : null
+  const fpLine = fpMarkers
+    ? `Repo fingerprint (0-token): markers=[${fpMarkers}]${fpGroups ? `; suggested_tool_groups=[${fpGroups}]` : ''}.`
+    : null
+  const modeHint = deep
+    ? 'Chế độ `--deep` đang BẬT: hãy chạy đầy đủ Adaptive Planning 3 bước — (1) gọi `mission_planning_research` song song (`capability_curator`, `codebase_scout`, và `web_researcher` nếu cần), (2) trao đổi/làm rõ phương án kiến trúc với người dùng qua `ask_user_question` khi có đánh đổi, (3) gọi `mission_propose_plan` kèm đầy đủ `design_options`, `risks`, `capabilities` và `persona_slug`/`skills`/`tool_groups` cho từng task.'
+    : (capabilityCurator === 'always'
+      ? 'Hãy khảo sát hiện trạng và gọi `mission_planning_research` (kèm `capability_curator`) để chọn tối thiểu tool_groups/skills và Agency persona phù hợp, hỏi làm rõ bằng `ask_user_question` nếu yêu cầu còn mở, rồi gọi `mission_propose_plan` để hiển thị Thẻ Duyệt Kế Hoạch trên WebUI.'
+      : 'Hãy khảo sát nhanh hiện trạng bằng công cụ đọc (và dùng `mission_planning_research` hoặc `mission_catalog_search` để chọn năng lực/persona phù hợp; hỏi làm rõ qua `ask_user_question` nếu có đánh đổi kiến trúc, bỏ qua nếu mục tiêu đã rõ), rồi gọi `mission_propose_plan` kèm `capabilities` và phân công task (`mode: "readonly"` hoặc `"worktree"`) để hiển thị Thẻ Duyệt Kế Hoạch trên WebUI cho người dùng bấm duyệt.')
   return [
     '[DSH Mission] Mục tiêu mới từ người dùng:',
     objective,
+    ...(fpLine ? ['', fpLine] : []),
     '',
-    'Hãy khảo sát nhanh hiện trạng liên quan bằng công cụ đọc, chia thành các task hợp lý (`mode: "readonly"` cho tác vụ chỉ đọc/đánh giá; `mode: "worktree"` cho tác vụ sửa code trong Git), rồi gọi ngay công cụ `mission_propose_plan` để hiển thị Thẻ Duyệt Kế Hoạch trên WebUI cho người dùng bấm duyệt.',
+    modeHint,
   ].join('\n')
 }
 

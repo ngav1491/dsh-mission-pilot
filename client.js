@@ -39,6 +39,11 @@ window.__ModuleLoader__.load({
       maxValidationRounds: 3,
       validationBudgetScope: 'milestone',
       enforceSessionModelPolicy: false,
+      toolIsolation: 'strict',
+      leadAutoApproveSensitive: false,
+      capabilityCurator: 'auto',
+      repoMirrorMode: 'on-approve',
+      repoMirrorMaxKeep: 10,
     })
 
     const MIN_TIMEOUT_MS = 60_000
@@ -51,6 +56,11 @@ window.__ModuleLoader__.load({
     const MIN_VALIDATION_ROUNDS = 1
     const MAX_VALIDATION_ROUNDS = 12
     const BUDGET_SCOPES = Object.freeze(['milestone', 'mission'])
+    const TOOL_ISOLATION_MODES = Object.freeze(['strict', 'workers-only', 'off'])
+    const CAPABILITY_CURATOR_MODES = Object.freeze(['auto', 'always', 'inline'])
+    const REPO_MIRROR_MODES = Object.freeze(['on-approve', 'on-seal', 'off'])
+    const MIN_REPO_MIRROR_MAX_KEEP = 1
+    const MAX_REPO_MIRROR_MAX_KEEP = 50
     const MAX_POOL_TIERS = 16
     const MAX_POOL_WEIGHT = 32
     const POOL_MODES = Object.freeze(['weighted', 'priority'])
@@ -131,7 +141,7 @@ window.__ModuleLoader__.load({
       'error.poolTooMany': 'Worker Pool supports at most {max} tiers.',
       'error.unsupportedPoolEffort': 'Worker Pool priority #{priority}: reasoning effort "{effort}" is not supported by {provider}/{model}. Reset Reasoning to default before saving.',
       'advanced.toggle': 'Advanced',
-      'advanced.hint': 'Runtime timeouts, shutdown grace period, Agent Teams automation, and persisted state retention.',
+      'advanced.hint': 'Runtime timeouts, shutdown grace period, Agent Teams automation, capability isolation, repo mirror, and persisted state retention.',
       'advanced.workerTimeoutMs.label': 'Worker timeout (ms)',
       'advanced.workerTimeoutMs.hint': 'Per-Worker timeout in milliseconds (60,000–7,200,000; default 1,200,000 = 20m; 0 disables).',
       'advanced.validatorTimeoutMs.label': 'Validator timeout (ms)',
@@ -144,6 +154,25 @@ window.__ModuleLoader__.load({
       'advanced.autoEnableTeams.hint': 'Automatically enable Agent Teams on the Lead session when starting or dispatching (default enabled).',
       'advanced.stateTtlDays.label': 'State retention (days)',
       'advanced.stateTtlDays.hint': 'Days to retain completed Mission state files before automatic cleanup (0–365; default 14; 0 disables).',
+      'advanced.toolIsolation.label': 'Tool isolation',
+      'advanced.toolIsolation.hint': 'Restricts visible tools and system prompt sections to approved capability groups (default strict).',
+      'advanced.toolIsolation.strict': 'Strict — isolate Lead & Workers',
+      'advanced.toolIsolation.workersOnly': 'Workers only — Lead keeps all tools',
+      'advanced.toolIsolation.off': 'Off — no tool isolation',
+      'advanced.leadAutoApproveSensitive.label': 'Auto-approve sensitive grants',
+      'advanced.leadAutoApproveSensitive.hint': 'Allow Lead to unlock sensitive groups (e.g. Frida, Windows, Android) mid-mission without asking the user (default off).',
+      'advanced.capabilityCurator.label': 'Capability curator',
+      'advanced.capabilityCurator.hint': 'How Lead selects tools, skills, and personas during planning (default auto).',
+      'advanced.capabilityCurator.auto': 'Auto — delegate when catalog is large',
+      'advanced.capabilityCurator.always': 'Always — run dedicated curator subagent',
+      'advanced.capabilityCurator.inline': 'Inline — Lead curates directly',
+      'advanced.repoMirrorMode.label': 'Repo .mission/ mirror',
+      'advanced.repoMirrorMode.hint': 'One-way mirror of Mission artifacts into <repo>/.mission/ (excluded locally from Git; $DSH_HOME remains source of truth).',
+      'advanced.repoMirrorMode.onApprove': 'On approve (default)',
+      'advanced.repoMirrorMode.onSeal': 'On seal only',
+      'advanced.repoMirrorMode.off': 'Off — do not mirror into repo',
+      'advanced.repoMirrorMaxKeep.label': 'Repo mirror retention',
+      'advanced.repoMirrorMaxKeep.hint': 'Maximum mirrored Mission folders kept under <repo>/.mission/ before pruning oldest (1–50; default 10).',
       'budget.title': 'Validation budget',
       'budget.maxRounds.label': 'Rounds per budget unit',
       'budget.maxRounds.hint': 'Maximum validation rounds for each budget unit (1–12, default 3). A dual round still counts as one attempt.',
@@ -175,6 +204,8 @@ window.__ModuleLoader__.load({
       'policy.grantHint': 'Adding routes to @deepseek-ai/dsh-tool-subagent/model-selection-settings (enabled + allowedModels) only affects sessions created afterwards; restart DSH and open a new session.',
       'error.maxValidationRounds': 'maxValidationRounds must be an integer from 1 to 12.',
       'error.enforceSessionModelPolicy': 'enforceSessionModelPolicy must be a boolean.',
+      'error.leadAutoApproveSensitive': 'leadAutoApproveSensitive must be a boolean.',
+      'error.repoMirrorMaxKeep': 'repoMirrorMaxKeep must be an integer from 1 to 50.',
       'warn.validatorCollision': 'Validator ({validator}) uses the same model as Worker ({model}); self-review bias is possible.',
       'actions.save': 'Save configuration',
       'actions.saveAnyway': 'Save without catalog check',
@@ -255,7 +286,7 @@ window.__ModuleLoader__.load({
       'board.filterProblems': 'Problems',
       'board.filterMilestoneAll': 'All milestones',
       'board.groupByMilestone': 'Group by milestone',
-      'board.searchPlaceholder': 'Search tasks, workers, models…',
+      'board.searchPlaceholder': 'Search tasks, workers, personas, models…',
       'board.clearFilters': 'Clear filters',
       'board.milestoneFiltered': 'Filtered by {id}',
       'board.noFilteredTasks': 'No tasks match this filter.',
@@ -288,6 +319,17 @@ window.__ModuleLoader__.load({
       'board.integrationOutOfScope': 'Out of scope: {count}',
       'board.integrationOutOfScopeList': 'Out of scope: {count} ({ids})',
       'board.integrationLeadUnchanged': 'Lead checkout and working tree remain unchanged.',
+      'board.repoMirrorTooltip': 'One-way repo mirror ({mode}): {dir}',
+      'board.repoMirrorError': 'Mirror error',
+      'board.repoMirrorErrorTooltip': 'Repo mirror failed ({mode}): {error}',
+      'board.grantsHeading': 'Capability grants ({count})',
+      'board.grantByLead': '+unlocked by Lead',
+      'board.grantByUser': '+unlocked by User',
+      'board.grantTarget': 'Target: {target}',
+      'board.grantGroups': 'Groups',
+      'board.grantTools': 'Tools',
+      'board.grantSkills': 'Skills',
+      'board.grantPersona': 'Persona',
       'artifact.tabTitle': 'Mission artifact',
       'artifact.tabTitleKind': 'Mission artifact · {kind}',
       'artifact.tabTitleReport': 'Mission artifact · {kind} · {name}',
@@ -346,6 +388,26 @@ window.__ModuleLoader__.load({
       'planView.dependsOn': 'Depends on',
       'planView.assertions': 'Assertions',
       'planView.verifyHint': 'Verify hint',
+      'planView.capabilitiesHeading': 'Capabilities & isolation',
+      'planView.capabilitiesMode': 'Isolation: {mode}',
+      'planView.capabilitiesActiveTokens': 'Active ~{tokens}',
+      'planView.capabilitiesSavedTokens': 'Saved ~{tokens}',
+      'planView.capabilitiesToolGroups': 'Tool groups',
+      'planView.capabilitiesExtraTools': 'Extra tools',
+      'planView.capabilitiesSkills': 'Skills',
+      'planView.capabilitiesHiddenGroups': 'Hidden groups',
+      'planView.capabilitiesReason': 'Rationale',
+      'planView.repoMirrorChip': 'Mirror: {dir}',
+      'planView.repoMirrorModeOnly': 'Mirror: {mode}',
+      'planView.repoMirrorError': 'Mirror error: {error}',
+      'planView.designOptionsHeading': 'Design options & trade-offs ({count})',
+      'planView.optionChosen': 'Chosen',
+      'planView.optionPros': 'Pros',
+      'planView.optionCons': 'Cons',
+      'planView.risksHeading': 'Risks & mitigations ({count})',
+      'planView.riskMitigation': 'Mitigation',
+      'planView.taskSkills': 'Skills',
+      'planView.taskToolGroups': 'Tool groups',
       'agents.heading': 'Active agents ({count})',
       'agents.headingIdle': 'Agents ({count} recent)',
       'agents.runningCount': '{count} running',
@@ -387,6 +449,9 @@ window.__ModuleLoader__.load({
       'drawer.blockedBy': 'Blocked by',
       'drawer.blocks': 'Blocks',
       'drawer.writeScopesHeading': 'Write scopes',
+      'drawer.capabilitiesHeading': 'Task capabilities',
+      'drawer.taskSkills': 'Skills',
+      'drawer.taskToolGroups': 'Tool groups',
       'drawer.diagnosticsHeading': 'Status & diagnostics',
       'drawer.conflictFiles': 'Conflict files',
       'drawer.scopeViolations': 'Out-of-scope paths',
@@ -540,7 +605,7 @@ window.__ModuleLoader__.load({
       'error.poolTooMany': 'Worker Pool tối đa {max} bậc.',
       'error.unsupportedPoolEffort': 'Worker Pool ưu tiên #{priority}: mức suy luận "{effort}" không được model {provider}/{model} hỗ trợ. Hãy đặt lại Reasoning về mặc định trước khi lưu.',
       'advanced.toggle': 'Nâng cao',
-      'advanced.hint': 'Thời gian chờ tối đa, thời gian dừng êm, tự động bật Agent Teams và thời hạn lưu trạng thái.',
+      'advanced.hint': 'Thời gian chờ tối đa, dừng êm, tự động bật Agent Teams, cô lập năng lực, bản sao .mission/ và thời hạn lưu trạng thái.',
       'advanced.workerTimeoutMs.label': 'Timeout Worker (ms)',
       'advanced.workerTimeoutMs.hint': 'Thời gian chờ tối đa mỗi lượt Worker (60.000–7.200.000 ms; mặc định 1.200.000 = 20 phút; 0 để tắt).',
       'advanced.validatorTimeoutMs.label': 'Timeout Validator (ms)',
@@ -553,6 +618,25 @@ window.__ModuleLoader__.load({
       'advanced.autoEnableTeams.hint': 'Tự động bật Agent Teams trên phiên Lead khi khởi chạy hoặc cấp việc (mặc định bật).',
       'advanced.stateTtlDays.label': 'Lưu trạng thái (ngày)',
       'advanced.stateTtlDays.hint': 'Số ngày giữ tệp trạng thái Mission đã hoàn thành trước khi tự dọn (0–365; mặc định 14; 0 để tắt).',
+      'advanced.toolIsolation.label': 'Cô lập công cụ',
+      'advanced.toolIsolation.hint': 'Giới hạn công cụ hiển thị và khối system prompt theo các nhóm năng lực đã duyệt (mặc định strict).',
+      'advanced.toolIsolation.strict': 'Strict — cô lập cả Lead & Worker',
+      'advanced.toolIsolation.workersOnly': 'Workers only — Lead giữ toàn bộ công cụ',
+      'advanced.toolIsolation.off': 'Tắt — không giới hạn công cụ',
+      'advanced.leadAutoApproveSensitive.label': 'Tự duyệt mở khóa nhóm nhạy cảm',
+      'advanced.leadAutoApproveSensitive.hint': 'Cho phép Lead tự mở khóa nhóm công cụ nhạy cảm (như Frida, Windows, Android) giữa Mission mà không hỏi người dùng (mặc định tắt).',
+      'advanced.capabilityCurator.label': 'Tuyển chọn năng lực (Curator)',
+      'advanced.capabilityCurator.hint': 'Cách Lead tuyển chọn công cụ, kỹ năng và persona trong giai đoạn lập kế hoạch (mặc định auto).',
+      'advanced.capabilityCurator.auto': 'Tự động — ủy thác khi danh mục lớn',
+      'advanced.capabilityCurator.always': 'Luôn chạy — dùng subagent curator riêng',
+      'advanced.capabilityCurator.inline': 'Trực tiếp — Lead tự tuyển chọn',
+      'advanced.repoMirrorMode.label': 'Bản sao .mission/ trong repo',
+      'advanced.repoMirrorMode.hint': 'Sao chép một chiều artifact Mission vào <repo>/.mission/ (tự loại trừ cục bộ khỏi Git; $DSH_HOME vẫn là nguồn chuẩn).',
+      'advanced.repoMirrorMode.onApprove': 'Khi duyệt kế hoạch (mặc định)',
+      'advanced.repoMirrorMode.onSeal': 'Chỉ khi chốt Mission',
+      'advanced.repoMirrorMode.off': 'Tắt — không ghi vào repo',
+      'advanced.repoMirrorMaxKeep.label': 'Số Mission giữ trong .mission/',
+      'advanced.repoMirrorMaxKeep.hint': 'Số thư mục Mission tối đa giữ lại trong <repo>/.mission/ trước khi tự dọn cũ nhất (1–50; mặc định 10).',
       'budget.title': 'Ngân sách kiểm định',
       'budget.maxRounds.label': 'Số vòng mỗi đơn vị ngân sách',
       'budget.maxRounds.hint': 'Số vòng kiểm định tối đa cho mỗi đơn vị ngân sách (1–12, mặc định 3). Một vòng dual vẫn chỉ tính một lượt.',
@@ -584,6 +668,8 @@ window.__ModuleLoader__.load({
       'policy.grantHint': 'Việc thêm route vào @deepseek-ai/dsh-tool-subagent/model-selection-settings (enabled + allowedModels) chỉ áp dụng cho các phiên tạo sau đó; hãy khởi động lại DSH và mở phiên mới.',
       'error.maxValidationRounds': 'maxValidationRounds phải là số nguyên từ 1 đến 12.',
       'error.enforceSessionModelPolicy': 'enforceSessionModelPolicy phải là kiểu boolean.',
+      'error.leadAutoApproveSensitive': 'leadAutoApproveSensitive phải là kiểu boolean.',
+      'error.repoMirrorMaxKeep': 'repoMirrorMaxKeep phải là số nguyên từ 1 đến 50.',
       'warn.validatorCollision': 'Validator ({validator}) đang dùng cùng model với Worker ({model}); có thể thiên lệch tự đánh giá.',
       'actions.save': 'Lưu cấu hình',
       'actions.saveAnyway': 'Lưu bỏ qua kiểm tra catalog',
@@ -664,7 +750,7 @@ window.__ModuleLoader__.load({
       'board.filterProblems': 'Có vấn đề',
       'board.filterMilestoneAll': 'Mọi milestone',
       'board.groupByMilestone': 'Nhóm theo milestone',
-      'board.searchPlaceholder': 'Tìm task, worker, model…',
+      'board.searchPlaceholder': 'Tìm task, worker, persona, model…',
       'board.clearFilters': 'Xóa bộ lọc',
       'board.milestoneFiltered': 'Đang lọc theo {id}',
       'board.noFilteredTasks': 'Không có task nào khớp bộ lọc này.',
@@ -697,6 +783,17 @@ window.__ModuleLoader__.load({
       'board.integrationOutOfScope': 'Ngoài phạm vi: {count}',
       'board.integrationOutOfScopeList': 'Ngoài phạm vi: {count} ({ids})',
       'board.integrationLeadUnchanged': 'Nhánh và cây thư mục hiện tại của Lead vẫn giữ nguyên.',
+      'board.repoMirrorTooltip': 'Bản sao một chiều ({mode}): {dir}',
+      'board.repoMirrorError': 'Lỗi bản sao',
+      'board.repoMirrorErrorTooltip': 'Lỗi sao chép vào repo ({mode}): {error}',
+      'board.grantsHeading': 'Cấp quyền năng lực ({count})',
+      'board.grantByLead': '+mở khóa bởi Lead',
+      'board.grantByUser': '+mở khóa bởi người dùng',
+      'board.grantTarget': 'Đích: {target}',
+      'board.grantGroups': 'Nhóm',
+      'board.grantTools': 'Công cụ',
+      'board.grantSkills': 'Kỹ năng',
+      'board.grantPersona': 'Persona',
       'artifact.tabTitle': 'Artifact Mission',
       'artifact.tabTitleKind': 'Artifact Mission · {kind}',
       'artifact.tabTitleReport': 'Artifact Mission · {kind} · {name}',
@@ -755,6 +852,26 @@ window.__ModuleLoader__.load({
       'planView.dependsOn': 'Phụ thuộc',
       'planView.assertions': 'Assertion',
       'planView.verifyHint': 'Gợi ý kiểm chứng',
+      'planView.capabilitiesHeading': 'Năng lực & cô lập',
+      'planView.capabilitiesMode': 'Cô lập: {mode}',
+      'planView.capabilitiesActiveTokens': 'Đang nạp ~{tokens}',
+      'planView.capabilitiesSavedTokens': 'Tiết kiệm ~{tokens}',
+      'planView.capabilitiesToolGroups': 'Nhóm công cụ',
+      'planView.capabilitiesExtraTools': 'Công cụ bổ sung',
+      'planView.capabilitiesSkills': 'Kỹ năng',
+      'planView.capabilitiesHiddenGroups': 'Nhóm đã ẩn',
+      'planView.capabilitiesReason': 'Lý do',
+      'planView.repoMirrorChip': 'Bản sao: {dir}',
+      'planView.repoMirrorModeOnly': 'Bản sao: {mode}',
+      'planView.repoMirrorError': 'Lỗi bản sao: {error}',
+      'planView.designOptionsHeading': 'Phương án thiết kế & đánh đổi ({count})',
+      'planView.optionChosen': 'Đã chọn',
+      'planView.optionPros': 'Ưu điểm',
+      'planView.optionCons': 'Nhược điểm',
+      'planView.risksHeading': 'Rủi ro & giảm thiểu ({count})',
+      'planView.riskMitigation': 'Giảm thiểu',
+      'planView.taskSkills': 'Kỹ năng',
+      'planView.taskToolGroups': 'Nhóm công cụ',
       'agents.heading': 'Agent đang chạy ({count})',
       'agents.headingIdle': 'Agent ({count} gần đây)',
       'agents.runningCount': '{count} đang chạy',
@@ -796,6 +913,9 @@ window.__ModuleLoader__.load({
       'drawer.blockedBy': 'Bị chặn bởi',
       'drawer.blocks': 'Chặn các task',
       'drawer.writeScopesHeading': 'Phạm vi sửa tệp',
+      'drawer.capabilitiesHeading': 'Năng lực của task',
+      'drawer.taskSkills': 'Kỹ năng',
+      'drawer.taskToolGroups': 'Nhóm công cụ',
       'drawer.diagnosticsHeading': 'Trạng thái & chẩn đoán',
       'drawer.conflictFiles': 'Tệp xung đột',
       'drawer.scopeViolations': 'Đường dẫn ngoài phạm vi',
@@ -1223,6 +1343,17 @@ window.__ModuleLoader__.load({
       draft.maxValidationRounds = String(readInt(value, 'maxValidationRounds', DEFAULTS.maxValidationRounds))
       draft.validationBudgetScope = value && value.validationBudgetScope === 'mission' ? 'mission' : 'milestone'
       draft.enforceSessionModelPolicy = readBool(value, 'enforceSessionModelPolicy', DEFAULTS.enforceSessionModelPolicy)
+      draft.toolIsolation = value && TOOL_ISOLATION_MODES.includes(value.toolIsolation)
+        ? value.toolIsolation
+        : DEFAULTS.toolIsolation
+      draft.leadAutoApproveSensitive = readBool(value, 'leadAutoApproveSensitive', DEFAULTS.leadAutoApproveSensitive)
+      draft.capabilityCurator = value && CAPABILITY_CURATOR_MODES.includes(value.capabilityCurator)
+        ? value.capabilityCurator
+        : DEFAULTS.capabilityCurator
+      draft.repoMirrorMode = value && REPO_MIRROR_MODES.includes(value.repoMirrorMode)
+        ? value.repoMirrorMode
+        : DEFAULTS.repoMirrorMode
+      draft.repoMirrorMaxKeep = String(readInt(value, 'repoMirrorMaxKeep', DEFAULTS.repoMirrorMaxKeep))
       return draft
     }
 
@@ -1561,6 +1692,62 @@ window.__ModuleLoader__.load({
         ? enforceSessionModelPolicy !== baseDraft.enforceSessionModelPolicy
         : enforceSessionModelPolicy !== DEFAULTS.enforceSessionModelPolicy) {
         ops.push({ op: 'set', path: ['enforceSessionModelPolicy'], value: enforceSessionModelPolicy })
+      }
+
+      const toolIsolation = TOOL_ISOLATION_MODES.includes(draft.toolIsolation)
+        ? draft.toolIsolation
+        : DEFAULTS.toolIsolation
+      const baseToolIsolation = TOOL_ISOLATION_MODES.includes(baseDraft?.toolIsolation)
+        ? baseDraft.toolIsolation
+        : DEFAULTS.toolIsolation
+      if (baseDraft ? toolIsolation !== baseToolIsolation : toolIsolation !== DEFAULTS.toolIsolation) {
+        ops.push({ op: 'set', path: ['toolIsolation'], value: toolIsolation })
+      }
+
+      const leadAutoApproveSensitive = draft.leadAutoApproveSensitive === undefined
+        ? DEFAULTS.leadAutoApproveSensitive
+        : draft.leadAutoApproveSensitive
+      if (typeof leadAutoApproveSensitive !== 'boolean') {
+        throw new Error(t('error.leadAutoApproveSensitive'))
+      }
+      if (baseDraft
+        ? leadAutoApproveSensitive !== baseDraft.leadAutoApproveSensitive
+        : leadAutoApproveSensitive !== DEFAULTS.leadAutoApproveSensitive) {
+        ops.push({ op: 'set', path: ['leadAutoApproveSensitive'], value: leadAutoApproveSensitive })
+      }
+
+      const capabilityCurator = CAPABILITY_CURATOR_MODES.includes(draft.capabilityCurator)
+        ? draft.capabilityCurator
+        : DEFAULTS.capabilityCurator
+      const baseCapabilityCurator = CAPABILITY_CURATOR_MODES.includes(baseDraft?.capabilityCurator)
+        ? baseDraft.capabilityCurator
+        : DEFAULTS.capabilityCurator
+      if (baseDraft ? capabilityCurator !== baseCapabilityCurator : capabilityCurator !== DEFAULTS.capabilityCurator) {
+        ops.push({ op: 'set', path: ['capabilityCurator'], value: capabilityCurator })
+      }
+
+      const repoMirrorMode = REPO_MIRROR_MODES.includes(draft.repoMirrorMode)
+        ? draft.repoMirrorMode
+        : DEFAULTS.repoMirrorMode
+      const baseRepoMirrorMode = REPO_MIRROR_MODES.includes(baseDraft?.repoMirrorMode)
+        ? baseDraft.repoMirrorMode
+        : DEFAULTS.repoMirrorMode
+      if (baseDraft ? repoMirrorMode !== baseRepoMirrorMode : repoMirrorMode !== DEFAULTS.repoMirrorMode) {
+        ops.push({ op: 'set', path: ['repoMirrorMode'], value: repoMirrorMode })
+      }
+
+      const repoMirrorMaxKeep = draft.repoMirrorMaxKeep === undefined
+        ? DEFAULTS.repoMirrorMaxKeep
+        : parseStrictInt(draft.repoMirrorMaxKeep)
+      if (!Number.isSafeInteger(repoMirrorMaxKeep)
+        || repoMirrorMaxKeep < MIN_REPO_MIRROR_MAX_KEEP
+        || repoMirrorMaxKeep > MAX_REPO_MIRROR_MAX_KEEP) {
+        throw new Error(t('error.repoMirrorMaxKeep'))
+      }
+      if (baseDraft
+        ? String(draft.repoMirrorMaxKeep) !== String(baseDraft.repoMirrorMaxKeep)
+        : repoMirrorMaxKeep !== DEFAULTS.repoMirrorMaxKeep) {
+        ops.push({ op: 'set', path: ['repoMirrorMaxKeep'], value: repoMirrorMaxKeep })
       }
 
       return ops
@@ -2559,6 +2746,58 @@ window.__ModuleLoader__.load({
               step: 1,
               disabled: readonly,
               onChange: value => stageEdit(current => ({ ...current, stateTtlDays: value })),
+            }),
+            h(Choice, {
+              id: 'mp-tool-isolation',
+              label: t('advanced.toolIsolation.label'),
+              hint: t('advanced.toolIsolation.hint'),
+              value: draft.toolIsolation,
+              disabled: readonly,
+              onChange: value => stageEdit(current => ({ ...current, toolIsolation: value })),
+            },
+              h('option', { value: 'strict' }, t('advanced.toolIsolation.strict')),
+              h('option', { value: 'workers-only' }, t('advanced.toolIsolation.workersOnly')),
+              h('option', { value: 'off' }, t('advanced.toolIsolation.off'))),
+            h(CheckboxField, {
+              id: 'mp-lead-auto-approve-sensitive',
+              label: t('advanced.leadAutoApproveSensitive.label'),
+              hint: t('advanced.leadAutoApproveSensitive.hint'),
+              checked: draft.leadAutoApproveSensitive,
+              disabled: readonly,
+              onChange: checked => stageEdit(current => ({ ...current, leadAutoApproveSensitive: checked })),
+            }),
+            h(Choice, {
+              id: 'mp-capability-curator',
+              label: t('advanced.capabilityCurator.label'),
+              hint: t('advanced.capabilityCurator.hint'),
+              value: draft.capabilityCurator,
+              disabled: readonly,
+              onChange: value => stageEdit(current => ({ ...current, capabilityCurator: value })),
+            },
+              h('option', { value: 'auto' }, t('advanced.capabilityCurator.auto')),
+              h('option', { value: 'always' }, t('advanced.capabilityCurator.always')),
+              h('option', { value: 'inline' }, t('advanced.capabilityCurator.inline'))),
+            h(Choice, {
+              id: 'mp-repo-mirror-mode',
+              label: t('advanced.repoMirrorMode.label'),
+              hint: t('advanced.repoMirrorMode.hint'),
+              value: draft.repoMirrorMode,
+              disabled: readonly,
+              onChange: value => stageEdit(current => ({ ...current, repoMirrorMode: value })),
+            },
+              h('option', { value: 'on-approve' }, t('advanced.repoMirrorMode.onApprove')),
+              h('option', { value: 'on-seal' }, t('advanced.repoMirrorMode.onSeal')),
+              h('option', { value: 'off' }, t('advanced.repoMirrorMode.off'))),
+            h(NumberField, {
+              id: 'mp-repo-mirror-max-keep',
+              label: t('advanced.repoMirrorMaxKeep.label'),
+              hint: t('advanced.repoMirrorMaxKeep.hint'),
+              value: draft.repoMirrorMaxKeep,
+              min: MIN_REPO_MIRROR_MAX_KEEP,
+              max: MAX_REPO_MIRROR_MAX_KEEP,
+              step: 1,
+              disabled: readonly,
+              onChange: value => stageEdit(current => ({ ...current, repoMirrorMaxKeep: value })),
             })) : null),
         h('div', { style: S.actions },
           h('button', {
@@ -2853,6 +3092,31 @@ window.__ModuleLoader__.load({
         || task.integrationStatus === 'out_of_scope'
     }
 
+    function formatPersonaBadge(entity, fallbackEmoji = null) {
+      if (!entity || typeof entity !== 'object') return null
+      const label = String(entity.personaName || entity.personaSlug || '').trim()
+      if (!label) return null
+      const emoji = String(entity.personaEmoji || fallbackEmoji || '').trim() || '🧩'
+      const slug = String(entity.personaSlug || '').trim() || null
+      return {
+        emoji,
+        label,
+        slug,
+        text: `${emoji} ${label}`,
+        title: slug && slug !== label ? `${label} (${slug})` : label,
+      }
+    }
+
+    function formatRepoMirrorDir(rawDir) {
+      const text = String(rawDir ?? '').trim()
+      if (!text) return null
+      const normalized = text.replace(/\\/g, '/')
+      const idx = normalized.lastIndexOf('/.mission/')
+      if (idx >= 0) return normalized.slice(idx + 1)
+      if (normalized.endsWith('/.mission')) return '.mission'
+      return normalized
+    }
+
     function filterMissionTasks(tasks, filter, opts = null) {
       let list = Array.isArray(tasks) ? tasks : []
       if (filter === 'running') list = list.filter(task => task?.status === 'in_progress')
@@ -2871,6 +3135,8 @@ window.__ModuleLoader__.load({
               task?.subject,
               task?.workerName,
               task?.milestoneId,
+              task?.personaSlug,
+              task?.personaName,
               task?.route?.model,
               task?.route?.provider,
             ].filter(Boolean).join(' ').toLowerCase()
@@ -3867,6 +4133,9 @@ window.__ModuleLoader__.load({
             route: item.route ?? existing.route,
             branch: item.branch ?? existing.branch,
             mode: item.mode ?? existing.mode,
+            personaSlug: item.personaSlug ?? existing.personaSlug,
+            personaName: item.personaName ?? existing.personaName,
+            personaEmoji: item.personaEmoji ?? existing.personaEmoji,
             survivedHmr: existing.survivedHmr ?? item.survivedHmr,
           })
         } else {
@@ -3926,6 +4195,62 @@ window.__ModuleLoader__.load({
       if (mission.summary) {
         lines.push('', '## Survey & strategy', '', String(mission.summary))
       }
+      const caps = mission.capabilities && typeof mission.capabilities === 'object' ? mission.capabilities : null
+      const repoMirror = mission.repoMirror && typeof mission.repoMirror === 'object' ? mission.repoMirror : null
+      if (caps || repoMirror?.dir || repoMirror?.error) {
+        lines.push('', '## Capabilities & Isolation', '')
+        if (caps?.mode) lines.push(`- Mode: \`${caps.mode}\``)
+        if (Array.isArray(caps?.toolGroups) && caps.toolGroups.length > 0) {
+          lines.push(`- Tool groups: ${caps.toolGroups.map(g => `\`${g}\``).join(', ')}`)
+        }
+        if (Array.isArray(caps?.extraTools) && caps.extraTools.length > 0) {
+          lines.push(`- Extra tools: ${caps.extraTools.map(tool => `\`${tool}\``).join(', ')}`)
+        }
+        if (Array.isArray(caps?.skills) && caps.skills.length > 0) {
+          lines.push(`- Skills: ${caps.skills.map(s => `\`${s}\``).join(', ')}`)
+        }
+        if (Array.isArray(caps?.hiddenGroups) && caps.hiddenGroups.length > 0) {
+          lines.push(`- Hidden groups: ${caps.hiddenGroups.map(g => `\`${g.id}\`${typeof g.toolCount === 'number' ? ` (${g.toolCount})` : ''}`).join(', ')}`)
+        }
+        const activeTok = typeof caps?.estimatedActiveTokens === 'number' && Number.isFinite(caps.estimatedActiveTokens) && caps.estimatedActiveTokens > 0
+          ? formatCompactTokens(caps.estimatedActiveTokens)
+          : null
+        const savedTok = typeof caps?.estimatedSavedTokens === 'number' && Number.isFinite(caps.estimatedSavedTokens) && caps.estimatedSavedTokens > 0
+          ? formatCompactTokens(caps.estimatedSavedTokens)
+          : null
+        if (activeTok || savedTok) {
+          const tokParts = [activeTok ? `active ~${activeTok}` : null, savedTok ? `saved ~${savedTok}` : null].filter(Boolean)
+          lines.push(`- Estimated tokens: ${tokParts.join(', ')}`)
+        }
+        if (caps?.reason) lines.push(`- Rationale: ${caps.reason}`)
+        if (repoMirror?.error) {
+          lines.push(`- Repo mirror (${repoMirror.mode || 'on-approve'}): error — ${repoMirror.error}`)
+        } else if (repoMirror?.dir) {
+          lines.push(`- Repo mirror (${repoMirror.mode || 'on-approve'}): \`${formatRepoMirrorDir(repoMirror.dir)}\``)
+        }
+      }
+      const designOptions = Array.isArray(mission.designOptions) ? mission.designOptions.filter(o => o && typeof o === 'object') : []
+      if (designOptions.length > 0) {
+        lines.push('', '## Design Options & Trade-offs', '')
+        for (const opt of designOptions) {
+          lines.push(`### ${opt.title || 'Option'}${opt.chosen ? ' (chosen)' : ''}`, '')
+          if (opt.summary) lines.push(String(opt.summary), '')
+          if (Array.isArray(opt.pros) && opt.pros.length > 0) {
+            for (const pro of opt.pros) lines.push(`- Pro: ${pro}`)
+          }
+          if (Array.isArray(opt.cons) && opt.cons.length > 0) {
+            for (const con of opt.cons) lines.push(`- Con: ${con}`)
+          }
+          lines.push('')
+        }
+      }
+      const risks = Array.isArray(mission.risks) ? mission.risks.filter(r => r && typeof r === 'object') : []
+      if (risks.length > 0) {
+        lines.push('', '## Risks & Mitigations', '')
+        for (const item of risks) {
+          lines.push(`- **${item.risk || ''}**${item.mitigation ? ` — ${item.mitigation}` : ''}`)
+        }
+      }
       const milestones = Array.isArray(mission.milestones) ? mission.milestones : []
       if (milestones.length > 0) {
         lines.push('', '## Milestones', '')
@@ -3939,6 +4264,16 @@ window.__ModuleLoader__.load({
         for (const task of tasks) {
           lines.push(`### ${task.id} — ${task.subject || ''}`, '')
           lines.push(`- Mode: \`${task.mode || 'readonly'}\` · Milestone: \`${task.milestoneId || 'M1'}\` · Status: \`${task.status || 'pending'}\``)
+          const persona = formatPersonaBadge(task)
+          if (persona) {
+            lines.push(`- Persona: ${persona.text}${persona.slug && persona.slug !== persona.label ? ` (\`${persona.slug}\`)` : ''}`)
+          }
+          if (Array.isArray(task.skills) && task.skills.length > 0) {
+            lines.push(`- Skills: ${task.skills.map(s => `\`${s}\``).join(', ')}`)
+          }
+          if (Array.isArray(task.toolGroups) && task.toolGroups.length > 0) {
+            lines.push(`- Tool groups: ${task.toolGroups.map(g => `\`${g}\``).join(', ')}`)
+          }
           if (Array.isArray(task.blockedBy) && task.blockedBy.length > 0) {
             lines.push(`- Depends on: ${task.blockedBy.map(id => `\`${id}\``).join(', ')}`)
           }
@@ -4048,6 +4383,41 @@ window.__ModuleLoader__.load({
       const routing = mission.approvedRoutingSnapshot && typeof mission.approvedRoutingSnapshot === 'object'
         ? mission.approvedRoutingSnapshot
         : null
+      const capabilities = mission.capabilities && typeof mission.capabilities === 'object'
+        ? mission.capabilities
+        : null
+      const repoMirror = mission.repoMirror && typeof mission.repoMirror === 'object'
+        ? mission.repoMirror
+        : null
+      const designOptions = Array.isArray(mission.designOptions)
+        ? mission.designOptions.filter(opt => opt && typeof opt === 'object')
+        : []
+      const risks = Array.isArray(mission.risks)
+        ? mission.risks.filter(item => item && typeof item === 'object')
+        : []
+      const capToolGroups = Array.isArray(capabilities?.toolGroups) ? capabilities.toolGroups.filter(Boolean) : []
+      const capExtraTools = Array.isArray(capabilities?.extraTools) ? capabilities.extraTools.filter(Boolean) : []
+      const capSkills = Array.isArray(capabilities?.skills) ? capabilities.skills.filter(Boolean) : []
+      const capHiddenGroups = Array.isArray(capabilities?.hiddenGroups)
+        ? capabilities.hiddenGroups.filter(g => g && typeof g === 'object' && g.id)
+        : []
+      const capActiveTokensText = typeof capabilities?.estimatedActiveTokens === 'number'
+        && Number.isFinite(capabilities.estimatedActiveTokens)
+        && capabilities.estimatedActiveTokens > 0
+        ? formatCompactTokens(capabilities.estimatedActiveTokens)
+        : null
+      const capSavedTokensText = typeof capabilities?.estimatedSavedTokens === 'number'
+        && Number.isFinite(capabilities.estimatedSavedTokens)
+        && capabilities.estimatedSavedTokens > 0
+        ? formatCompactTokens(capabilities.estimatedSavedTokens)
+        : null
+      const repoMirrorShortDir = formatRepoMirrorDir(repoMirror?.dir)
+      const showCapabilitiesCard = Boolean(capabilities || repoMirrorShortDir || repoMirror?.error)
+      const capModePillStyle = capabilities?.mode === 'strict'
+        ? { ...S.pill, ...S.pillActive }
+        : capabilities?.mode === 'workers-only'
+          ? { ...S.pill, ...S.pillWarn }
+          : S.pill
 
       const flashCopy = (kind, ok) => {
         if (!mountedRef.current || !ok) return
@@ -4199,6 +4569,112 @@ window.__ModuleLoader__.load({
                   routing.validator ? h('span', { style: S.pill }, `${t('planView.routingValidator')}: ${formatRouteLabel(routing.validator)}`) : null,
                   routing.maxValidationRounds ? h('span', { style: S.pill }, t('planView.routingBudget', { max: routing.maxValidationRounds })) : null))
               : null,
+            showCapabilitiesCard
+              ? h('section', { style: S.section, 'data-mission-plan-capabilities': '' },
+                h('p', { style: S.title }, t('planView.capabilitiesHeading')),
+                h('div', { style: S.row },
+                  capabilities?.mode
+                    ? h('span', { style: capModePillStyle, 'data-mission-cap-mode': capabilities.mode }, t('planView.capabilitiesMode', { mode: capabilities.mode }))
+                    : null,
+                  capActiveTokensText
+                    ? h('span', { style: S.pill, 'data-mission-cap-active-tokens': '' }, t('planView.capabilitiesActiveTokens', { tokens: capActiveTokensText }))
+                    : null,
+                  capSavedTokensText
+                    ? h('span', { style: { ...S.pill, ...S.pillSuccess }, 'data-mission-cap-saved-tokens': '' }, t('planView.capabilitiesSavedTokens', { tokens: capSavedTokensText }))
+                    : null,
+                  repoMirror?.error
+                    ? h('span', {
+                      style: { ...S.pill, ...S.pillError },
+                      'data-mission-plan-repo-mirror': 'error',
+                      title: t('board.repoMirrorErrorTooltip', { mode: repoMirror.mode || 'on-approve', error: repoMirror.error }),
+                    }, t('planView.repoMirrorError', { error: repoMirror.error }))
+                    : repoMirrorShortDir
+                      ? h('span', {
+                        style: { ...S.pill, ...S.pillSuccess },
+                        'data-mission-plan-repo-mirror': 'active',
+                        title: t('board.repoMirrorTooltip', { mode: repoMirror.mode || 'on-approve', dir: repoMirror.dir }),
+                      }, t('planView.repoMirrorChip', { dir: repoMirrorShortDir }))
+                      : repoMirror?.mode
+                        ? h('span', { style: S.pill, 'data-mission-plan-repo-mirror': repoMirror.mode }, t('planView.repoMirrorModeOnly', { mode: repoMirror.mode }))
+                        : null),
+                capToolGroups.length > 0
+                  ? h('div', { style: S.row },
+                    h('span', { style: S.label }, `${t('planView.capabilitiesToolGroups')}:`),
+                    ...capToolGroups.map((group, gIdx) => h('code', { key: `cap-tg-${gIdx}`, style: S.codeChip }, String(group))))
+                  : null,
+                capExtraTools.length > 0
+                  ? h('div', { style: S.row },
+                    h('span', { style: S.label }, `${t('planView.capabilitiesExtraTools')}:`),
+                    ...capExtraTools.map((tool, tIdx) => h('code', { key: `cap-et-${tIdx}`, style: S.codeChip }, String(tool))))
+                  : null,
+                capSkills.length > 0
+                  ? h('div', { style: S.row },
+                    h('span', { style: S.label }, `${t('planView.capabilitiesSkills')}:`),
+                    ...capSkills.map((skill, sIdx) => h('span', { key: `cap-sk-${sIdx}`, style: { ...S.pill, ...S.pillActive } }, String(skill))))
+                  : null,
+                capHiddenGroups.length > 0
+                  ? h('div', { style: S.row },
+                    h('span', { style: S.label }, `${t('planView.capabilitiesHiddenGroups')}:`),
+                    ...capHiddenGroups.map((group, hIdx) => {
+                      const estTok = typeof group.estimatedTokens === 'number' && Number.isFinite(group.estimatedTokens) && group.estimatedTokens > 0
+                        ? formatCompactTokens(group.estimatedTokens)
+                        : null
+                      const chipText = typeof group.toolCount === 'number' ? `${group.id} (${group.toolCount})` : String(group.id)
+                      return h('span', {
+                        key: `cap-hg-${hIdx}`,
+                        style: S.pill,
+                        title: estTok ? `${chipText} · ~${estTok}` : chipText,
+                      }, chipText)
+                    }))
+                  : null,
+                capabilities?.reason
+                  ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, `${t('planView.capabilitiesReason')}: ${capabilities.reason}`)
+                  : null)
+              : null,
+            designOptions.length > 0
+              ? h('section', { style: S.section, 'data-mission-plan-design-options': '' },
+                h('p', { style: S.title }, t('planView.designOptionsHeading', { count: designOptions.length })),
+                h('ul', { style: S.taskList },
+                  ...designOptions.map((opt, optIdx) => {
+                    const pros = Array.isArray(opt.pros) ? opt.pros.filter(Boolean) : []
+                    const cons = Array.isArray(opt.cons) ? opt.cons.filter(Boolean) : []
+                    const chosen = opt.chosen === true
+                    return h('li', {
+                      key: `opt-${optIdx}`,
+                      'data-mission-design-option': String(optIdx),
+                      'data-chosen': chosen ? 'true' : undefined,
+                      style: chosen
+                        ? { ...S.taskCard, borderColor: 'var(--dsw-alias-state-business-primary)' }
+                        : S.taskCard,
+                    },
+                      h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                        h('strong', { style: { fontSize: '12px' } }, String(opt.title || '')),
+                        chosen ? h('span', { style: { ...S.pill, ...S.pillSuccess } }, t('planView.optionChosen')) : null),
+                      opt.summary
+                        ? h('p', { style: { ...S.note, color: 'var(--dsw-alias-label-primary)', overflowWrap: 'anywhere' } }, String(opt.summary))
+                        : null,
+                      pros.length > 0
+                        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+                          h('span', { style: { ...S.label, color: 'var(--dsw-alias-state-success-primary)' } }, t('planView.optionPros')),
+                          ...pros.map((pro, pIdx) => h('span', { key: `pro-${pIdx}`, style: { ...S.note, overflowWrap: 'anywhere' } }, `+ ${pro}`)))
+                        : null,
+                      cons.length > 0
+                        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+                          h('span', { style: { ...S.label, color: 'var(--dsw-alias-state-warn-label)' } }, t('planView.optionCons')),
+                          ...cons.map((con, cIdx) => h('span', { key: `con-${cIdx}`, style: { ...S.note, overflowWrap: 'anywhere' } }, `− ${con}`)))
+                        : null)
+                  })))
+              : null,
+            risks.length > 0
+              ? h('section', { style: S.section, 'data-mission-plan-risks': '' },
+                h('p', { style: S.title }, t('planView.risksHeading', { count: risks.length })),
+                h('ul', { style: S.taskList },
+                  ...risks.map((item, rIdx) => h('li', { key: `risk-${rIdx}`, style: S.taskCard },
+                    h('strong', { style: { fontSize: '12px', overflowWrap: 'anywhere' } }, String(item.risk || '')),
+                    item.mitigation
+                      ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, `${t('planView.riskMitigation')}: ${item.mitigation}`)
+                      : null))))
+              : null,
             milestones.length > 0
               ? h('section', { style: S.section },
                 h('p', { style: S.title }, t('planView.milestonesHeading', { count: milestones.length })),
@@ -4219,36 +4695,58 @@ window.__ModuleLoader__.load({
                   ? h('p', { style: { ...S.label, fontWeight: 600, margin: '4px 0 0' } }, t('board.milestoneTitle', { id: group.milestone.id, title: group.milestone.title || '' }))
                   : null,
                 h('ul', { style: S.taskList },
-                  ...group.tasks.map(task => h('li', { key: task.id, style: S.taskCard },
-                    h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
-                      h('strong', { style: { fontSize: '12px' } }, `${task.id} — ${task.subject || ''}`),
+                  ...group.tasks.map(task => {
+                    const persona = formatPersonaBadge(task)
+                    const taskSkills = Array.isArray(task.skills) ? task.skills.filter(Boolean) : []
+                    const taskToolGroups = Array.isArray(task.toolGroups) ? task.toolGroups.filter(Boolean) : []
+                    return h('li', { key: task.id, style: S.taskCard },
+                      h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                        h('strong', { style: { fontSize: '12px' } }, `${task.id} — ${task.subject || ''}`),
+                        h('div', { style: S.row },
+                          h('span', { style: taskStatusStyle(task.status) }, String(task.status || 'pending')),
+                          typeof onInspectTask === 'function'
+                            ? h('button', {
+                              type: 'button',
+                              className: 'mp-control',
+                              style: S.buttonCompact,
+                              'data-mission-plan-inspect-task': task.id,
+                              onClick: () => onInspectTask(task.id),
+                            }, t('planView.inspectOnBoard'))
+                            : null)),
                       h('div', { style: S.row },
-                        h('span', { style: taskStatusStyle(task.status) }, String(task.status || 'pending')),
-                        typeof onInspectTask === 'function'
-                          ? h('button', {
-                            type: 'button',
-                            className: 'mp-control',
-                            style: S.buttonCompact,
-                            'data-mission-plan-inspect-task': task.id,
-                            onClick: () => onInspectTask(task.id),
-                          }, t('planView.inspectOnBoard'))
-                          : null)),
-                    h('div', { style: S.row },
-                      h('span', { style: S.pill }, String(task.mode || 'readonly')),
-                      Array.isArray(task.blockedBy) && task.blockedBy.length > 0
-                        ? h('span', { style: S.pill }, `${t('planView.dependsOn')}: ${task.blockedBy.join(', ')}`)
+                        h('span', { style: S.pill }, String(task.mode || 'readonly')),
+                        persona
+                          ? h('span', {
+                            style: { ...S.pill, ...S.pillActive },
+                            title: persona.title,
+                            'data-mission-persona-badge': persona.slug || persona.label,
+                          }, persona.text)
+                          : null,
+                        Array.isArray(task.blockedBy) && task.blockedBy.length > 0
+                          ? h('span', { style: S.pill }, `${t('planView.dependsOn')}: ${task.blockedBy.join(', ')}`)
+                          : null,
+                        Array.isArray(task.assertionIds) && task.assertionIds.length > 0
+                          ? h('span', { style: S.pill }, `${t('planView.assertions')}: ${task.assertionIds.join(', ')}`)
+                          : null),
+                      taskSkills.length > 0
+                        ? h('div', { style: S.row, 'data-mission-task-skills': task.id },
+                          h('span', { style: S.label }, `${t('planView.taskSkills')}:`),
+                          ...taskSkills.map((skill, sIdx) => h('code', { key: `${task.id}-sk-${sIdx}`, style: S.codeChip }, String(skill))))
                         : null,
-                      Array.isArray(task.assertionIds) && task.assertionIds.length > 0
-                        ? h('span', { style: S.pill }, `${t('planView.assertions')}: ${task.assertionIds.join(', ')}`)
-                        : null),
-                    Array.isArray(task.writeScopes) && task.writeScopes.length > 0
-                      ? h('div', { style: S.row },
-                        h('span', { style: S.label }, `${t('planView.writeScopes')}:`),
-                        ...task.writeScopes.map((scope, sIdx) => h('code', { key: `${task.id}-ws-${sIdx}`, style: S.codeChip }, scope)))
-                      : null,
-                    task.description
-                      ? h('p', { style: { ...S.note, color: 'var(--dsw-alias-label-primary)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, task.description)
-                      : null)))))),
+                      taskToolGroups.length > 0
+                        ? h('div', { style: S.row, 'data-mission-task-tool-groups': task.id },
+                          h('span', { style: S.label }, `${t('planView.taskToolGroups')}:`),
+                          ...taskToolGroups.map((tg, gIdx) => h('code', { key: `${task.id}-tg-${gIdx}`, style: S.codeChip }, String(tg))))
+                        : null,
+                      Array.isArray(task.writeScopes) && task.writeScopes.length > 0
+                        ? h('div', { style: S.row },
+                          h('span', { style: S.label }, `${t('planView.writeScopes')}:`),
+                          ...task.writeScopes.map((scope, sIdx) => h('code', { key: `${task.id}-ws-${sIdx}`, style: S.codeChip }, scope)))
+                        : null,
+                      task.description
+                        ? h('p', { style: { ...S.note, color: 'var(--dsw-alias-label-primary)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, task.description)
+                        : null)
+                  }))))),
             assertions.length > 0
               ? h('section', { style: S.section },
                 h('p', { style: S.title }, t('planView.assertionsHeading', { count: assertions.length })),
@@ -4290,6 +4788,7 @@ window.__ModuleLoader__.load({
       const activeJobs = mergeActiveJobs(mission, liveActivity)
       const recentJobs = Array.isArray(mission?.recentJobs) ? mission.recentJobs : []
       const denials = Array.isArray(liveActivity?.recentGuardDenials) ? liveActivity.recentGuardDenials : []
+      const taskById = new Map((Array.isArray(mission?.tasks) ? mission.tasks : []).map(item => [item.id, item]))
 
       if (activeJobs.length === 0 && recentJobs.length === 0 && Number(mission?.runningWorkers ?? 0) === 0 && Number(mission?.runningValidators ?? 0) === 0) {
         return null
@@ -4310,6 +4809,7 @@ window.__ModuleLoader__.load({
         const toolTarget = job.currentTool?.target ? String(job.currentTool.target) : null
         const recentTools = Array.isArray(job.recentTools) ? job.recentTools : []
         const toolsOpen = expandedToolsFor === key
+        const jobPersona = formatPersonaBadge(job, job.taskId ? taskById.get(job.taskId)?.personaEmoji : null)
 
         return h('li', {
           key,
@@ -4325,6 +4825,13 @@ window.__ModuleLoader__.load({
               h('span', { style: { ...S.dot, background: agentStateDotColor(job.state || (isActiveJob ? 'running' : 'completed')) }, 'aria-hidden': true }),
               h('span', { style: { ...S.pill, ...(job.role === 'validator' ? S.pillWarn : S.pillActive) } }, agentRoleLabel(job, t)),
               h('strong', { style: { fontSize: '12px' } }, job.name ? `@${job.name}` : (job.childId || key)),
+              jobPersona
+                ? h('span', {
+                  style: { ...S.pill, ...S.pillActive },
+                  title: jobPersona.title,
+                  'data-mission-persona-badge': jobPersona.slug || jobPersona.label,
+                }, jobPersona.text)
+                : null,
               job.survivedHmr ? h('span', { style: S.pill }, t('agents.survivedHmr')) : null),
             h('span', { style: agentStateStyle(job.state || (isActiveJob ? 'running' : 'completed')) }, agentStateText(job.state || (isActiveJob ? 'running' : 'completed'), t))),
           h('div', { style: S.row },
@@ -4484,6 +4991,9 @@ window.__ModuleLoader__.load({
         .filter(other => other.id !== task.id && Array.isArray(other.blockedBy) && other.blockedBy.includes(task.id))
         .map(other => other.id)
       const writeScopes = Array.isArray(task.writeScopes) ? task.writeScopes.filter(Boolean) : []
+      const taskSkills = Array.isArray(task.skills) ? task.skills.filter(Boolean) : []
+      const taskToolGroups = Array.isArray(task.toolGroups) ? task.toolGroups.filter(Boolean) : []
+      const taskPersona = formatPersonaBadge(task) || formatPersonaBadge(liveJob, task.personaEmoji)
       const conflictFiles = Array.isArray(task.conflictFiles) ? task.conflictFiles.filter(Boolean) : []
       const violatingPaths = Array.isArray(task.scopeViolation?.violatingPaths) ? task.scopeViolation.violatingPaths.filter(Boolean) : []
       const runHistory = Array.isArray(task.runHistory) ? task.runHistory : []
@@ -4566,6 +5076,13 @@ window.__ModuleLoader__.load({
               h('p', { style: S.title }, t('drawer.assignedWorker')),
               h('div', { style: S.row },
                 h('span', { style: S.pill }, task.workerName ? `@${task.workerName}` : t('drawer.unassigned')),
+                taskPersona
+                  ? h('span', {
+                    style: { ...S.pill, ...S.pillActive },
+                    title: taskPersona.title,
+                    'data-mission-persona-badge': taskPersona.slug || taskPersona.label,
+                  }, taskPersona.text)
+                  : null,
                 routeText ? h('span', { style: S.pill, title: routeText }, routeText) : null,
                 h(ElapsedTime, { task, active: isMissionRunning(mission), style: S.pill }),
                 tokenText ? h('span', { style: S.pill }, tokenText) : null),
@@ -4644,6 +5161,20 @@ window.__ModuleLoader__.load({
                         h('span', { style: { ...S.dot, background: agentStateDotColor(dep?.status || 'pending') }, 'aria-hidden': true }),
                         childTaskId)
                     }))
+                  : null)
+              : null,
+            (taskSkills.length > 0 || taskToolGroups.length > 0)
+              ? h('section', { style: S.section, 'data-mission-drawer-capabilities': '' },
+                h('p', { style: S.title }, t('drawer.capabilitiesHeading')),
+                taskSkills.length > 0
+                  ? h('div', { style: S.row, 'data-mission-drawer-skills': '' },
+                    h('span', { style: S.label }, `${t('drawer.taskSkills')}:`),
+                    ...taskSkills.map((skill, idx) => h('span', { key: `dsk-${idx}`, style: { ...S.pill, ...S.pillActive } }, String(skill))))
+                  : null,
+                taskToolGroups.length > 0
+                  ? h('div', { style: S.row, 'data-mission-drawer-tool-groups': '' },
+                    h('span', { style: S.label }, `${t('drawer.taskToolGroups')}:`),
+                    ...taskToolGroups.map((tg, idx) => h('code', { key: `dtg-${idx}`, style: S.codeChip }, String(tg))))
                   : null)
               : null,
             writeScopes.length > 0
@@ -4754,6 +5285,7 @@ window.__ModuleLoader__.load({
       const [showAllHistory, setShowAllHistory] = React.useState(false)
       const [sectionsOpen, setSectionsOpen] = React.useState(() => ({
         agents: true,
+        capabilityGrants: true,
         milestones: false,
         contract: false,
         artifacts: false,
@@ -4913,6 +5445,12 @@ window.__ModuleLoader__.load({
       const milestones = Array.isArray(mission.milestones) ? mission.milestones : []
       const assertions = Array.isArray(mission.validationContract) ? mission.validationContract : []
       const validationHistory = Array.isArray(mission.validationHistory) ? mission.validationHistory : []
+      const capabilityGrants = Array.isArray(mission.capabilityGrants)
+        ? mission.capabilityGrants.filter(g => g && typeof g === 'object')
+        : []
+      const repoMirror = mission.repoMirror && typeof mission.repoMirror === 'object' ? mission.repoMirror : null
+      const repoMirrorShortDir = formatRepoMirrorDir(repoMirror?.dir)
+      const repoMirrorSyncedAt = formatDateTime(repoMirror?.lastSyncedAt, activeLocaleOf(ctx))
       const isCompleted = mission.phase === 'completed'
       const hasApprovedPlan = Boolean(mission.approved || Number(mission.planVersion ?? 0) > 0)
       const effectiveView = activeView === 'plan' && hasApprovedPlan ? 'plan' : 'board'
@@ -4971,6 +5509,7 @@ window.__ModuleLoader__.load({
         const commit = shortCommit(task.integratedHead || task.gitSummary?.head)
         const secondary = taskSecondaryText(task, t)
         const tokenText = formatCompactTokens(sumTokenUsage(task.usage))
+        const persona = formatPersonaBadge(task)
         const isSelected = selectedTaskId === task.id
         const isHighlighted = hoveredTaskId === task.id || Boolean(hoveredAssertionTaskIds?.has(task.id))
         const openDetail = () => {
@@ -5009,6 +5548,13 @@ window.__ModuleLoader__.load({
               ? h('span', { style: S.pill }, String(task.milestoneId))
               : null,
             h('span', { style: S.pill }, String(task.mode || 'readonly')),
+            persona
+              ? h('span', {
+                style: { ...S.pill, ...S.pillActive },
+                title: persona.title,
+                'data-mission-persona-badge': persona.slug || persona.label,
+              }, persona.text)
+              : null,
             task.route?.model
               ? h('span', {
                 style: S.pill,
@@ -5145,6 +5691,19 @@ window.__ModuleLoader__.load({
                 'data-mission-validation-attempts': '',
                 title: val.tooltip,
               }, val.attemptsLabel)
+              : null,
+            repoMirror && (repoMirrorShortDir || repoMirror.error)
+              ? (repoMirror.error
+                ? h('span', {
+                  style: { ...S.pill, ...S.pillError },
+                  'data-mission-repo-mirror': 'error',
+                  title: t('board.repoMirrorErrorTooltip', { mode: repoMirror.mode || 'on-approve', error: repoMirror.error }),
+                }, repoMirrorShortDir ? `${repoMirrorShortDir} · ${t('board.repoMirrorError')}` : t('board.repoMirrorError'))
+                : h('span', {
+                  style: S.pill,
+                  'data-mission-repo-mirror': 'active',
+                  title: `${t('board.repoMirrorTooltip', { mode: repoMirror.mode || 'on-approve', dir: repoMirror.dir })}${repoMirrorSyncedAt ? ` · ${repoMirrorSyncedAt}` : ''}`,
+                }, repoMirrorShortDir))
               : null),
           mission.stoppingUnconfirmed
             ? h('p', { style: S.warnNotice, role: 'alert' }, t('board.stoppingWarning'))
@@ -5235,6 +5794,67 @@ window.__ModuleLoader__.load({
                   pending,
                   t,
                 }),
+                capabilityGrants.length > 0
+                  ? h(BoardSection, {
+                    id: 'capabilityGrants',
+                    sessionId,
+                    title: t('board.grantsHeading', { count: capabilityGrants.length }),
+                    badge: h('span', { style: { ...S.pill, ...S.pillWarn } }, String(capabilityGrants.length)),
+                    open: sectionsOpen.capabilityGrants,
+                    onToggle: () => toggleSection('capabilityGrants'),
+                  },
+                    h('ul', { style: S.taskList, 'data-mission-capability-grants': '' },
+                      ...[...capabilityGrants].reverse().map((grant, gIdx) => {
+                        const addedGroups = Array.isArray(grant.addedToolGroups) ? grant.addedToolGroups.filter(Boolean) : []
+                        const addedTools = Array.isArray(grant.addedTools) ? grant.addedTools.filter(Boolean) : []
+                        const addedSkills = Array.isArray(grant.addedSkills) ? grant.addedSkills.filter(Boolean) : []
+                        const grantTime = formatDateTime(grant.at, activeLocaleOf(ctx))
+                        const isUser = grant.grantedBy === 'user'
+                        return h('li', {
+                          key: grant.id || `grant-${gIdx}`,
+                          'data-mission-capability-grant': grant.id || String(gIdx),
+                          style: S.taskCard,
+                        },
+                          h('div', { style: S.row },
+                            h('span', {
+                              style: isUser ? { ...S.pill, ...S.pillSuccess } : { ...S.pill, ...S.pillWarn },
+                            }, isUser ? t('board.grantByUser') : t('board.grantByLead')),
+                            grant.target
+                              ? h('span', { style: S.pill }, t('board.grantTarget', { target: grant.target }))
+                              : null,
+                            grantTime ? h('span', { style: S.note }, grantTime) : null),
+                          (addedGroups.length > 0 || addedTools.length > 0 || addedSkills.length > 0 || grant.personaSlug)
+                            ? h('div', { style: S.row },
+                              addedGroups.length > 0
+                                ? [
+                                    h('span', { key: 'gl', style: S.label }, `${t('board.grantGroups')}:`),
+                                    ...addedGroups.map((g, i) => h('code', { key: `gg-${i}`, style: S.codeChip }, String(g))),
+                                  ]
+                                : null,
+                              addedTools.length > 0
+                                ? [
+                                    h('span', { key: 'tl', style: S.label }, `${t('board.grantTools')}:`),
+                                    ...addedTools.map((tool, i) => h('code', { key: `gt-${i}`, style: S.codeChip }, String(tool))),
+                                  ]
+                                : null,
+                              addedSkills.length > 0
+                                ? [
+                                    h('span', { key: 'sl', style: S.label }, `${t('board.grantSkills')}:`),
+                                    ...addedSkills.map((skill, i) => h('span', { key: `gs-${i}`, style: { ...S.pill, ...S.pillActive } }, String(skill))),
+                                  ]
+                                : null,
+                              grant.personaSlug
+                                ? [
+                                    h('span', { key: 'pl', style: S.label }, `${t('board.grantPersona')}:`),
+                                    h('span', { key: 'pv', style: { ...S.pill, ...S.pillActive } }, `🧩 ${grant.personaSlug}`),
+                                  ]
+                                : null)
+                            : null,
+                          grant.reason
+                            ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, String(grant.reason))
+                            : null)
+                      })))
+                  : null,
                 h(BoardSection, {
                   id: 'milestones',
                   sessionId,
@@ -6014,6 +6634,7 @@ window.__ModuleLoader__.load({
         MissionArtifactTab,
         MissionArtifactTabTitle,
         FinalizedPlanView,
+        buildClientPlanMarkdownFallback,
         ActiveAgentsStrip,
         TaskDetailDrawer,
         useLiveActivity,
@@ -6023,6 +6644,8 @@ window.__ModuleLoader__.load({
         formatCompactTokens,
         sumTokenUsage,
         blockedReasonText,
+        formatPersonaBadge,
+        formatRepoMirrorDir,
         requestMissionBoardView,
         consumeMissionBoardView,
         isReactComponent,
@@ -6033,6 +6656,9 @@ window.__ModuleLoader__.load({
         resolveTaskDurationMs,
         validationMeta,
         DEFAULTS,
+        TOOL_ISOLATION_MODES,
+        CAPABILITY_CURATOR_MODES,
+        REPO_MIRROR_MODES,
         ROLES,
         S,
         FOCUS_CSS,

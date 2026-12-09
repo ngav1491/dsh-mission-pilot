@@ -185,6 +185,66 @@ export function normalizeValidationContract(raw, milestones) {
   })
 }
 
+function normalizeStringList(raw, { max = 20, maxLen = 120 } = {}) {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set()
+  const out = []
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const clean = item.trim().slice(0, maxLen)
+    if (!clean || seen.has(clean)) continue
+    seen.add(clean)
+    out.push(clean)
+    if (out.length >= max) break
+  }
+  return out
+}
+
+/** Normalize optional `design_options` declared in `mission_propose_plan`. */
+export function normalizeDesignOptions(raw) {
+  if (raw === undefined || raw === null) return []
+  if (!Array.isArray(raw)) throw new Error('design_options phải là một mảng (có thể bỏ trống).')
+  return raw.slice(0, 8).map((item, idx) => {
+    if (!isPlainObject(item)) throw new Error(`design_options[${idx}] phải là một object.`)
+    return {
+      title: text(item.title, `Tiêu đề phương án thiết kế [${idx}]`, { max: 180, required: true }),
+      summary: text(item.summary, `Tóm tắt phương án thiết kế [${idx}]`, { max: 2_000, required: true }),
+      pros: normalizeStringList(item.pros, { max: 12, maxLen: 400 }),
+      cons: normalizeStringList(item.cons, { max: 12, maxLen: 400 }),
+      chosen: Boolean(item.chosen),
+    }
+  })
+}
+
+/** Normalize optional `risks` declared in `mission_propose_plan`. */
+export function normalizePlanRisks(raw) {
+  if (raw === undefined || raw === null) return []
+  if (!Array.isArray(raw)) throw new Error('risks phải là một mảng (có thể bỏ trống).')
+  return raw.slice(0, 20).map((item, idx) => {
+    if (!isPlainObject(item)) throw new Error(`risks[${idx}] phải là một object.`)
+    return {
+      risk: text(item.risk, `Mô tả rủi ro [${idx}]`, { max: 1_000, required: true }),
+      mitigation: text(item.mitigation, `Phương án giảm thiểu rủi ro [${idx}]`, { max: 1_000, required: true }),
+    }
+  })
+}
+
+/** Normalize optional requested `capabilities` declared in `mission_propose_plan`. */
+export function normalizeRequestedCapabilities(raw) {
+  if (raw === undefined || raw === null) return null
+  if (!isPlainObject(raw)) throw new Error('capabilities phải là một object (có thể bỏ trống).')
+  const toolGroups = normalizeStringList(raw.tool_groups ?? raw.toolGroups, { max: 32, maxLen: 80 })
+  const extraTools = normalizeStringList(raw.extra_tools ?? raw.extraTools, { max: 64, maxLen: 120 })
+  const skills = normalizeStringList(raw.skills, { max: 24, maxLen: 120 })
+  const reason = text(raw.reason, 'capabilities.reason', { max: 600 })
+  return {
+    toolGroups,
+    extraTools,
+    skills,
+    reason: reason || null,
+  }
+}
+
 function normalizePlanTask(item, milestones, assertions) {
   const id = exactId(item?.id, 'Task ID', TASK_ID_RE, 48)
   const milestoneIds = new Set(milestones.map(m => m.id))
@@ -217,6 +277,20 @@ function normalizePlanTask(item, milestones, assertions) {
       throw new Error(`Task "${id}" (milestone ${milestoneId}) không thể nhận assertion "${assertionId}" của milestone ${assertion.milestoneId}.`)
     }
   }
+  const rawPersonaSlug = item?.persona_slug ?? item?.personaSlug
+  const personaSlug = typeof rawPersonaSlug === 'string' && rawPersonaSlug.trim()
+    ? rawPersonaSlug.trim().slice(0, 120)
+    : null
+  const rawPersonaName = item?.persona_name ?? item?.personaName
+  const personaName = typeof rawPersonaName === 'string' && rawPersonaName.trim()
+    ? rawPersonaName.trim().slice(0, 160)
+    : null
+  const rawPersonaEmoji = item?.persona_emoji ?? item?.personaEmoji
+  const personaEmoji = typeof rawPersonaEmoji === 'string' && rawPersonaEmoji.trim()
+    ? rawPersonaEmoji.trim().slice(0, 16)
+    : null
+  const skills = normalizeStringList(item?.skills, { max: 16, maxLen: 120 })
+  const toolGroups = normalizeStringList(item?.tool_groups ?? item?.toolGroups, { max: 16, maxLen: 80 })
   return {
     id,
     subject,
@@ -226,6 +300,11 @@ function normalizePlanTask(item, milestones, assertions) {
     blockedBy,
     milestoneId,
     assertionIds,
+    personaSlug,
+    personaName,
+    personaEmoji,
+    skills,
+    toolGroups,
     origin: 'plan',
     fixForAssertions: [],
     teamTaskId: null,

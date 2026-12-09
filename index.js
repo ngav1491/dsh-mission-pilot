@@ -28,6 +28,15 @@ export { createController } from './controller.js'
 export { MISSION_PROJECTION_KEY, MISSION_RECORD_TYPE, MISSION_GOAL_MAX_ROUNDS } from './projection.js'
 export { parseValidatorVerdict } from './validation.js'
 export { MAX_ARTIFACT_BYTES, resolveArtifactPath, readArtifact } from './artifacts.js'
+export {
+  HARD_DENYLIST,
+  SENSITIVE_GROUPS,
+  buildRepoFingerprint,
+  discoverCapabilitiesCatalog,
+  applyAgentIsolation,
+} from './capabilities.js'
+export { searchCapabilitiesCatalog, runPlanningResearch } from './curator.js'
+export { syncRepoMirror, ensureGitInfoExclude, pruneRepoMirrorDirs } from './repo-mirror.js'
 
 export const name = 'mission-pilot'
 export const inject = ['commands']
@@ -90,10 +99,16 @@ function parseMissionProjectionView(value) {
       }
     }
   }
-  for (const arrayKey of ['activeJobs', 'recentJobs', 'planVersions']) {
+  for (const arrayKey of ['activeJobs', 'recentJobs', 'planVersions', 'designOptions', 'risks', 'capabilityGrants']) {
     if (value[arrayKey] !== undefined && !Array.isArray(value[arrayKey])) {
       throw new Error(`mission projection ${arrayKey} must be an array`)
     }
+  }
+  if (value.capabilities !== undefined && value.capabilities !== null && !isPlainObject(value.capabilities)) {
+    throw new Error('mission projection capabilities must be an object or null')
+  }
+  if (value.repoMirror !== undefined && value.repoMirror !== null && !isPlainObject(value.repoMirror)) {
+    throw new Error('mission projection repoMirror must be an object or null')
   }
   if (value.blockedReason !== undefined && value.blockedReason !== null && !isPlainObject(value.blockedReason)) {
     throw new Error('mission projection blockedReason must be an object or null')
@@ -132,7 +147,7 @@ export function apply(ctx, config) {
   ctx.effect(() => ctx.commands.register({
     name: 'mission',
     description: 'Khởi chạy và điều phối Mission tự động trên WebUI (Lead · Worker · Validator)',
-    input: { hint: '[<mục tiêu> | plan | pause | resume | history | rescue | clear | worktrees | gc | models | board]', attachments: true },
+    input: { hint: '[--deep <mục tiêu> | <mục tiêu> | plan | pause | resume | history | rescue | clear | cancel | worktrees | gc | models | board]', attachments: true },
     handler: control.handler,
   }), 'mission command')
 
@@ -142,6 +157,10 @@ export function apply(ctx, config) {
 
   ctx.on('subagent/end', info => {
     control.onSubagentEnd(info)
+  })
+
+  ctx.on('agent/created', async payload => {
+    await control.onAgentCreated?.(payload)
   })
 
   ctx.on('agent/disposed', ({ agent }) => {

@@ -17,6 +17,10 @@ export const READONLY_ALLOWED_TOOLS = Object.freeze(new Set([
   'grep',
   // Mission safe read-only Git inspection (execFile, zero shell).
   'mission_git_inspect',
+  // Mnemon read-only memory lookups.
+  'mnemon_recall',
+  'mnemon_document_search',
+  'mnemon_related',
   // Network / knowledge, read-only.
   'web_search',
   'web_fetch',
@@ -84,6 +88,9 @@ export const READONLY_DENIED_TOOLS = Object.freeze(new Set([
   'subagent',
   'spawn_subagent',
   'create_agent',
+  'summon_expert',
+  'summon_experts',
+  'summon_expert_team',
   'interrupt_agent',
   'send_message',
   'wait_agent',
@@ -114,6 +121,7 @@ const PLANNING_EXPLICIT_DENY = new Set([
   'mission_validate',
   'mission_add_fix_tasks',
   'mission_complete',
+  'mission_grant_capabilities',
 ])
 
 const PLANNING_SAFE_TOOLS = new Set([
@@ -121,6 +129,8 @@ const PLANNING_SAFE_TOOLS = new Set([
   'mission_propose_plan',
   'mission_git_inspect',
   'mission_inspect_artifact',
+  'mission_catalog_search',
+  'mission_planning_research',
   'ask_user_question',
 ])
 
@@ -233,7 +243,7 @@ export function checkReadonlyPathArgs(toolName, args, allowedRoots, { readonlyDe
  * Read-only `working_directory()` (no `cd`, or `cd` inside `allowedRoots`) is permitted.
  * @returns {{reason: string, info: {name: string, code: string}}|undefined}
  */
-export function checkReadonlyTool(toolName, args, { allowedRoots = [], readonlyDepRoots = [] } = {}) {
+export function checkReadonlyTool(toolName, args, { allowedRoots = [], readonlyDepRoots = [], extraAllowedTools = null } = {}) {
   if (toolName === 'working_directory') {
     const cd = args && typeof args === 'object' ? args.cd : undefined
     if (cd === undefined || cd === null || cd === '') return undefined
@@ -243,7 +253,10 @@ export function checkReadonlyTool(toolName, args, { allowedRoots = [], readonlyD
     }
     return undefined
   }
-  if (READONLY_DENIED_TOOLS.has(toolName) || !READONLY_ALLOWED_TOOLS.has(toolName)) {
+  const extraAllowed = extraAllowedTools instanceof Set
+    ? extraAllowedTools.has(toolName)
+    : (Array.isArray(extraAllowedTools) ? extraAllowedTools.includes(toolName) : false)
+  if (READONLY_DENIED_TOOLS.has(toolName) || (!READONLY_ALLOWED_TOOLS.has(toolName) && !extraAllowed)) {
     const hint = toolName === 'bash' || toolName === 'bash_persistent' || toolName === 'pwsh' || toolName === 'shell'
       ? 'Hãy dùng `read`, `glob`, `grep` (chỉ nhận `{ pattern, path?, include? }`), `mission_git_inspect` (status/log/diff/show/branch) hoặc `working_directory` (không đối số) thay vì shell.'
       : 'Các công cụ được phép: `read`, `read_image`, `glob`, `grep`, `mission_git_inspect`, `working_directory` (đọc cwd), `structured_output`, `web_search`, `web_fetch`.'
@@ -670,6 +683,7 @@ export function checkUserTestingTool(toolName, args, {
   integrationWorktree = null,
   dshHome = undefined,
   storageDir = undefined,
+  repoRoot = undefined,
 } = {}) {
   if (!integrationWorktree) {
     return checkReadonlyTool(toolName, args, { allowedRoots, readonlyDepRoots })
@@ -720,12 +734,14 @@ export function checkUserTestingTool(toolName, args, {
         }
       }
     }
-    // Protect Mission Pilot runtime storage / installed bundles / dsh-web.service.
+    // Protect Mission Pilot runtime storage / installed bundles / dsh-web.service / repo `.mission` mirror.
     const runtimeCheck = checkRuntimeProtectedTool(toolName, args, {
       dshHome,
       storageDir,
       cwd: integrationWorktree,
       allowWorktreePath: integrationWorktree,
+      repoRoot,
+      protectRepoMirror: true,
     })
     if (runtimeCheck && runtimeCheck.allowed === false) {
       return denial(runtimeCheck.reason, 'MissionUserTestingGuardError', runtimeCheck.code || 'MISSION_RUNTIME_PROTECTED')
@@ -800,6 +816,9 @@ export const MISSION_RAW_DELEGATION_TOOLS = Object.freeze(new Set([
   'subagent',
   'spawn_subagent',
   'create_agent',
+  'summon_expert',
+  'summon_experts',
+  'summon_expert_team',
 ]))
 
 /** File-mutating tools checked against Mission runtime/plugin directories on Lead. */
@@ -897,7 +916,11 @@ function uniqueResolvedRoots(paths) {
   return [...seen]
 }
 
-function matchProtectedZone(candidate, { dshHomes, storageDirs, allowedWorktreeRoots = [] }) {
+function matchProtectedZone(candidate, { dshHomes, storageDirs, allowedWorktreeRoots = [], repoMirrorDirs = [] }) {
+  // Never allow Workers or Validators to mutate the one-way `<repo>/.mission/` mirror.
+  for (const mDir of repoMirrorDirs) {
+    if (isPathInside(candidate, mDir)) return 'Mission Pilot repository mirror (.mission)'
+  }
   // A Mission worker or User Testing validator legitimately operates inside its
   // own assigned worktree even when `worktreeRoot` lives under `storages/mission-pilot/worktrees`.
   for (const wt of allowedWorktreeRoots) {
@@ -939,18 +962,18 @@ function matchProtectedZone(candidate, { dshHomes, storageDirs, allowedWorktreeR
   return null
 }
 
-function checkProtectedCandidate(rawPath, { dshHome, dshHomes, storageDirs, baseDirs, allowedWorktreeRoots = [] }) {
+function checkProtectedCandidate(rawPath, { dshHome, dshHomes, storageDirs, baseDirs, allowedWorktreeRoots = [], repoMirrorDirs = [] }) {
   const expanded = expandPathVars(rawPath, dshHome)
   if (!expanded || expanded.includes('\0')) return null
   const candidates = isAbsolute(expanded)
     ? [resolve(expanded)]
     : baseDirs.map(base => resolve(base, expanded))
   for (const candidate of candidates) {
-    const lexicalHit = matchProtectedZone(candidate, { dshHomes, storageDirs, allowedWorktreeRoots })
+    const lexicalHit = matchProtectedZone(candidate, { dshHomes, storageDirs, allowedWorktreeRoots, repoMirrorDirs })
     if (lexicalHit) return { zone: lexicalHit, target: candidate }
     const real = resolveRealpathWithMissingTail(candidate)
     if (real && real !== candidate) {
-      const realHit = matchProtectedZone(real, { dshHomes, storageDirs, allowedWorktreeRoots })
+      const realHit = matchProtectedZone(real, { dshHomes, storageDirs, allowedWorktreeRoots, repoMirrorDirs })
       if (realHit) return { zone: realHit, target: real }
     }
   }
@@ -1089,11 +1112,23 @@ export function checkRuntimeProtectedTool(toolName, input, opts = {}) {
     ? resolve(expandPathVars(opts.cwd.trim(), dshHome))
     : process.cwd()
   const baseDirs = [baseCwd]
+  const rawMirrorDirs = []
+  if (typeof opts?.repoMirrorDir === 'string' && opts.repoMirrorDir.trim()) {
+    rawMirrorDirs.push(expandPathVars(opts.repoMirrorDir.trim(), dshHome))
+  }
+  if (typeof opts?.repoRoot === 'string' && opts.repoRoot.trim()) {
+    rawMirrorDirs.push(join(expandPathVars(opts.repoRoot.trim(), dshHome), '.mission'))
+  }
+  if (opts?.protectRepoMirror === true) {
+    rawMirrorDirs.push(join(baseCwd, '.mission'))
+    for (const wt of allowedWorktreeRoots) rawMirrorDirs.push(join(wt, '.mission'))
+  }
+  const repoMirrorDirs = uniqueResolvedRoots(rawMirrorDirs)
 
   if (isMutating) {
     const paths = collectMutatingPaths(toolName, input)
     for (const rawPath of paths) {
-      const hit = checkProtectedCandidate(rawPath, { dshHome, dshHomes, storageDirs, baseDirs, allowedWorktreeRoots })
+      const hit = checkProtectedCandidate(rawPath, { dshHome, dshHomes, storageDirs, baseDirs, allowedWorktreeRoots, repoMirrorDirs })
       if (hit) {
         return {
           allowed: false,
@@ -1109,7 +1144,7 @@ export function checkRuntimeProtectedTool(toolName, input, opts = {}) {
   if (input && typeof input === 'object') {
     for (const cwdKey of ['cwd', 'workdir', 'working_directory']) {
       if (typeof input[cwdKey] === 'string' && input[cwdKey].trim()) {
-        const hit = checkProtectedCandidate(input[cwdKey], { dshHome, dshHomes, storageDirs, baseDirs, allowedWorktreeRoots })
+        const hit = checkProtectedCandidate(input[cwdKey], { dshHome, dshHomes, storageDirs, baseDirs, allowedWorktreeRoots, repoMirrorDirs })
         if (hit) {
           return {
             allowed: false,
@@ -1139,7 +1174,7 @@ export function checkRuntimeProtectedTool(toolName, input, opts = {}) {
 
   const cdDirs = extractShellCdDirs(command, dshHome, baseDirs)
   for (const dir of cdDirs) {
-    const hit = checkProtectedCandidate(dir, { dshHome, dshHomes, storageDirs, baseDirs, allowedWorktreeRoots })
+    const hit = checkProtectedCandidate(dir, { dshHome, dshHomes, storageDirs, baseDirs, allowedWorktreeRoots, repoMirrorDirs })
     if (hit) {
       return {
         allowed: false,
@@ -1151,7 +1186,7 @@ export function checkRuntimeProtectedTool(toolName, input, opts = {}) {
   }
   const allBaseDirs = [...new Set([...baseDirs, ...cdDirs])]
 
-  const checkBareNames = allBaseDirs.some(dir =>
+  const checkBareNames = repoMirrorDirs.length > 0 || allBaseDirs.some(dir =>
     !allowedWorktreeRoots.some(wt => isPathInside(dir, wt))
     && (dshHomes.some(h => isPathInside(dir, h) || isPathInside(h, dir))
       || storageDirs.some(s => isPathInside(dir, s) || isPathInside(s, dir))))
@@ -1160,7 +1195,7 @@ export function checkRuntimeProtectedTool(toolName, input, opts = {}) {
     if (!/[\\/~$]/.test(token) && !checkBareNames) {
       continue
     }
-    const hit = checkProtectedCandidate(token, { dshHome, dshHomes, storageDirs, baseDirs: allBaseDirs, allowedWorktreeRoots })
+    const hit = checkProtectedCandidate(token, { dshHome, dshHomes, storageDirs, baseDirs: allBaseDirs, allowedWorktreeRoots, repoMirrorDirs })
     if (hit) {
       return {
         allowed: false,

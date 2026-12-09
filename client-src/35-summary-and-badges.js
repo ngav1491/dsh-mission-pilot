@@ -271,6 +271,31 @@
         || task.integrationStatus === 'out_of_scope'
     }
 
+    function formatPersonaBadge(entity, fallbackEmoji = null) {
+      if (!entity || typeof entity !== 'object') return null
+      const label = String(entity.personaName || entity.personaSlug || '').trim()
+      if (!label) return null
+      const emoji = String(entity.personaEmoji || fallbackEmoji || '').trim() || '🧩'
+      const slug = String(entity.personaSlug || '').trim() || null
+      return {
+        emoji,
+        label,
+        slug,
+        text: `${emoji} ${label}`,
+        title: slug && slug !== label ? `${label} (${slug})` : label,
+      }
+    }
+
+    function formatRepoMirrorDir(rawDir) {
+      const text = String(rawDir ?? '').trim()
+      if (!text) return null
+      const normalized = text.replace(/\\/g, '/')
+      const idx = normalized.lastIndexOf('/.mission/')
+      if (idx >= 0) return normalized.slice(idx + 1)
+      if (normalized.endsWith('/.mission')) return '.mission'
+      return normalized
+    }
+
     function filterMissionTasks(tasks, filter, opts = null) {
       let list = Array.isArray(tasks) ? tasks : []
       if (filter === 'running') list = list.filter(task => task?.status === 'in_progress')
@@ -289,6 +314,8 @@
               task?.subject,
               task?.workerName,
               task?.milestoneId,
+              task?.personaSlug,
+              task?.personaName,
               task?.route?.model,
               task?.route?.provider,
             ].filter(Boolean).join(' ').toLowerCase()

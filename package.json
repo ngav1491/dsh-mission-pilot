@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-mission-pilot",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "private": true,
   "type": "module",
   "description": "WebUI Mission orchestration for DSH: /mission with interactive plan review card, parallel Workers (readonly or auto Git worktrees), per-milestone independent Validator gates, durable per-milestone validation budget, and per-role model routing.",
@@ -54,6 +54,9 @@
     "./schema": "./schema.js",
     "./worktree": "./worktree.js",
     "./tools": "./tools.js",
+    "./capabilities": "./capabilities.js",
+    "./curator": "./curator.js",
+    "./repo-mirror": "./repo-mirror.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
@@ -79,6 +82,9 @@
     "validation.js",
     "schema.js",
     "worktree.js",
+    "capabilities.js",
+    "curator.js",
+    "repo-mirror.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",

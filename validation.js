@@ -519,6 +519,9 @@ export function createValidatorRunner(svc) {
     untrackReadonlyChild,
     trackMissionChild,
     untrackMissionChild,
+    registerPendingChildIsolation,
+    clearPendingChildIsolation,
+    syncRepoMirrorForPlan,
     armJobDeadline,
     finish,
     enqueueLeadWake,
@@ -1159,6 +1162,7 @@ export function createValidatorRunner(svc) {
           plan.validatingStarting = false
           persist(agent, plan)
           syncMissionArtifacts(agent, plan, 'validation')
+          void Promise.resolve(syncRepoMirrorForPlan?.(agent, plan)).catch(() => {})
           if (snapshotPath) {
             try { artifactsFor(sessionId)?.mirrorReport({ kind: 'validator', runId, sourcePath: snapshotPath }) } catch { /* best-effort */ }
           }
@@ -1327,7 +1331,18 @@ export function createValidatorRunner(svc) {
         persist(agent, plan)
 
         const startSignal = AbortSignal.any([signal, job.ctrl.signal].filter(Boolean))
-        // Guard must be live before the child loop can run any tool.
+        // Guard & isolation profile must be live before the child loop can run any tool.
+        registerPendingChildIsolation?.(reservedChildId, {
+          role: kind === 'user_testing' ? 'validator_user_testing' : 'validator_scrutiny',
+          plan,
+          task: null,
+          toolIsolation: live.toolIsolation ?? 'strict',
+          skills: [],
+          personaSlug: null,
+          cwd: kindCwd,
+          suppressRuntimeContext: true,
+          filterPromptSections: true,
+        })
         trackChild(job)
         job.start = Promise.resolve().then(() => {
           startSignal.throwIfAborted()
@@ -1349,6 +1364,7 @@ export function createValidatorRunner(svc) {
             signal: startSignal,
           })
         }).catch(error => {
+          clearPendingChildIsolation?.(reservedChildId)
           untrackChild(job.runId)
           throw error
         })

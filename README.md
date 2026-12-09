@@ -1,121 +1,78 @@
 # Mission pilot (`@local/dsh-mission-pilot`)
 
-Interactive WebUI Mission orchestration bundle for DeepSeek Harness (DSH): **Lead → Native Plan Review Card → Dynamic Parallel Workers (`readonly` or auto-managed Git worktrees) → Independent Validator Gate → Seal & Cleanup**.
+Interactive WebUI Mission orchestration bundle for DeepSeek Harness (DSH): **Adaptive Lead Planning & Capability Curation → Native Plan Review Card → Isolated Parallel Workers (`readonly` or auto-managed Git worktrees + optional Agency Personas) → Dual Independent Validator Gate → Seal & One-Way `.mission/` Mirror**.
 
-For full localized guides, see [docs/DETAIL.md](docs/DETAIL.md) (English) and [docs/DETAIL.vi.md](docs/DETAIL.vi.md) (Tiếng Việt).
+- **User guides**: [docs/DETAIL.md](docs/DETAIL.md) (English) · [docs/DETAIL.vi.md](docs/DETAIL.vi.md) (Tiếng Việt)
+- **Engineering & governance docs** *(read before contributing)*: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/WORKFLOWS.md](docs/WORKFLOWS.md) · [docs/FEATURE-REGISTRY.md](docs/FEATURE-REGISTRY.md) · [GLOSSARY.md](GLOSSARY.md) · [docs/adr/](docs/adr/)
 
-## How it works on DSH WebUI
+## How it works on DSH WebUI (`0.4.2`)
 
 1. Open a root session on your workspace directory in DSH WebUI and run:
    ```
    /mission <any objective>
    ```
-   *(Or `/mission plan <objective>` when the objective starts with a reserved subcommand name.)*
-2. Mission Pilot automatically enables **Agent Teams** (when `autoEnableTeams` is `true`), switches the Lead session to the configured `lead` route (if set), attaches a synchronized **Goal UI** bar (without overwriting any existing user Goal), and starts Lead inspection.
-3. Lead inspects the scope and calls `mission_propose_plan`, presenting DSH's native **Plan Review Card** (`PlanReviewPanel` via `userQuestions` `plan-review` intent):
-   - Plans may declare **milestones** (`[{ id, title, description? }]`) and a **validation contract** (`assertions: [{ id, description, milestone_id?, verify_hint?, required?, verifier? }]`). Each task can bind `milestone_id` and `assertion_ids`. Omitting both keeps small missions 100% backward compatible: a single default milestone `M1` is synthesized and all tasks bind to it.
-   - Milestones form a one-way DAG: a task in milestone `k+1` may depend on milestone `k`, never the reverse. Later milestones do not become dispatchable until the previous milestone is **validated**.
-   - Click **Approve** to record an immutable approval binding (`planHash` SHA-256 covering milestones + contract + tasks, `approvedAt`, monotonic `planVersion`) and start execution. The **Agent Teams** Shared Tasks board is populated best-effort afterwards, so a board error cannot discard an approval you already made.
-   - Click **Request changes** to dismiss the card and reply with requested edits directly in the regular chat composer *(DSH's `PlanReviewPanel` has no inline feedback box on the card itself)*.
-   - While the plan is still in `planning`, the Lead is guard-blocked from mutating files, running shell commands, or delegating. Legacy `/mission start` and `/mission confirm` admission is retired: Workers can only start from an approved plan via `mission_dispatch`.
-   - Editing the Mission objective through the **Goal UI** after approval revokes that approval (`approved=false`, `phase=planning`, `pendingReapproval=true`) while preserving worktrees/evidence; the Lead must re-propose and you must approve again before any dispatch or seal.
-4. Lead dispatches ready tasks via `mission_dispatch`:
-   - `maxWorkers` (`1–8`, default `2`) is an **upper ceiling** — Lead dynamically scales between `1..maxWorkers` based on task complexity and can also pass `limit` (`1..maxWorkers`) on `mission_dispatch` to cap an individual wave.
-   - When a **Worker Pool** is configured, each dispatched Worker is assigned to one of its prioritized model tiers (`weighted` share or `priority` quota). A tier rejected by the provider is marked degraded for the Mission and the task fails over to the next healthy tier; worktree/abort errors never trigger failover.
-   - Read-only tasks (`mode: "readonly"`) run directly in the workspace without Git worktrees and are enforced with a strict **`ToolsService.guard`** allowlist: only read-only inspection tools are permitted; every mutation, shell/terminal/Execute, delegation, MCP, and unknown tool is denied by default, and path arguments must stay inside the workspace without symlinks. If the host lacks `tools.guard`, Mission **fails closed** and refuses to spawn the read-only child.
-   - Code-editing tasks (`mode: "worktree"`) automatically receive isolated linked Git worktrees managed outside your checkout so `git status` stays clean.
-   - **Host-side integration (`mission_integrate`)**: completed worktree branches are merged serially in `blocked_by` order into a mission-owned integration branch (`mission/<mission>/integration`) and linked worktree under `$DSH_HOME/storages/mission-pilot/worktrees/`. Your Lead checkout is never merged into, reset, or checked out. A conflicting merge is aborted immediately, the Worker branch/worktree is preserved, conflicting files are surfaced, and dependent tasks stay blocked until the conflict is fixed. A dependent task dispatched after integration has advanced branches from the integrated HEAD (not a stale Lead HEAD).
-   - **`write_scopes` enforcement**: at plan time, two concurrent worktree tasks whose scopes overlap (same path, parent/child directory, or repo-wide `.`/`*`) are rejected; serialize them with `blocked_by` instead. After each Worker, every added/modified/deleted/renamed/copied path across its commits is checked against the declared scopes. A violation is marked `out_of_scope`, surfaced with the exact paths, held out of integration, and blocks validation until fixed or re-planned.
-   - **Ignored-file policy**: `.gitignore`d build/dependency caches (`node_modules`, `coverage`, `dist`, `.next`, `__pycache__`, `.venv`, …) never block integration, validation, or cleanup. Unknown ignored local data (`.env.local`, `local.db`, custom ignored files) is still reported separately and preserved by automatic cleanup.
-   - **Milestone progression gate**: tasks in a later milestone stay out of `ready`/`mission_dispatch` until every earlier milestone has `status = "validated"`. `mission_validate` can target a specific `milestone_id`, or defaults to the next unvalidated milestone whose own tasks are complete.
-5. Once a milestone's Workers finish, Lead calls `mission_validate` to run the independent validation gate:
-   - **Dual independent validators (`validatorMode: "dual"`, default)**: **Scrutiny** performs a strict read-only code/diff and contract audit, then **User Testing** verifies behavior black-box inside the isolated integration worktree. Both inherit the single `validator` route unless `scrutinyValidator` / `userTestingValidator` are overridden in Advanced Settings.
-   - Scrutiny runs first. If it returns `RETRY`/fails, User Testing is skipped to avoid burning tokens (unless Lead explicitly requests `validator_kind: "user_testing"`). A milestone is `validated` only when **both** validators passed for that milestone in dual mode; `single` mode keeps the previous one-validator behavior.
-   - Validators return structured JSON via DSH **`outputSchema`**: `verdict` (`PASS`, `PASS_WITH_NOTES`, `RETRY`), `summary`, `blockers`, `notes`, plus `assertion_results` (`[{ id, status: "pass"|"fail"|"blocked", evidence }]`) and `knowledge_notes`. The assertion evaluator is **fail-closed**: missing required assertions, duplicate/unknown IDs, invalid status or empty evidence downgrade a passing verdict to `RETRY`. Missions with no declared assertions may return `assertion_results: []`.
-   - **User Testing isolation**: the validator may run bounded read-only verification commands (`bash`/`pwsh` only) in the integration worktree; all file-editing, delegation, Goal, destructive Git/remote and filesystem-boundary commands are blocked by `checkUserTestingTool`. When no integration worktree exists (readonly-only mission) it falls back to the strict read-only guard. After User Testing, the Host runs `git status --porcelain` and, if any tracked file was mutated, fails the round closed, restores the worktree to the validated HEAD, and forces `RETRY`.
-   - When every completed worktree task is integrated, validators run **inside the integration worktree** so they see the merged code; otherwise they refuse (unless `allow_unmerged: true`). Each milestone PASS is bound to `validatedHeadSha` + `validatedPlanHash`; if the integrated SHA or plan hash changes afterwards, receipts are invalidated and `mission_complete` refuses an ordinary seal until re-validation.
-   - `candidate_report` can be inline (bounded) or a `report_path` resolved into an immutable snapshot. `report_path` must be absolute, inside the Lead workspace or Mission reports directory, use `.md`/`.txt`/`.json`/`.log`, contain no sensitive component (`/etc/passwd`, `~/.ssh`, `.env`, credentials/keys), and contain no symlink; arbitrary host reads are rejected.
-   - **Cumulative final acceptance**: earlier milestone receipts are never waivers for a regression. `mission_complete` requires every required assertion across all milestones to have passed on the latest integrated HEAD and current `planHash`.
-   - **Targeted fix tasks**: after a `RETRY`/failed assertion, Lead calls `mission_add_fix_tasks` with `assertion_ids` inside the failing milestone. Fix tasks respect `write_scopes` overlap, count against the absolute 32-task cap, are recorded with `origin: "fix"` + `fixForAssertions`, and reset that milestone's validation so a re-validation is mandatory. The whole Mission does not need to restart.
-   - Validation has an **attempt budget** (`maxValidationRounds`, default `3`). Each `mission_validate` call reserves and persists **one attempt** before spawn, even though a dual round runs two validators, so three full dual rounds remain possible before escalation. `ERROR`/timeout consumes the attempt but not a verdict round. With `validationBudgetScope: "milestone"` (default) the budget is tracked **per milestone** (plus a separate bucket for the cumulative final validation), so a multi-milestone Mission is never starved by earlier rounds; `"mission"` keeps one shared allowance. Hitting the cap of the *blocking* bucket triggers an interactive escalation card on `mission_complete` to either **seal with warning** or **grant 1 extra validation round** (an absolute ceiling, never a compounding one).
-   - A diagnostic validation with `allow_unmerged: true` is recorded as evidence only: it **never** mints a milestone/cumulative receipt (so it cannot open the next milestone or hide the seal gate), it can never authorize an ordinary seal, and the Host still requires a clean integrated PASS — or your explicit confirmation of a warning seal at the escalation card.
-6. `mission_complete` seals the Mission, removes clean/merged temporary worktrees (preserving any with unmerged or unknown-ignored changes), completes the synced Goal UI item, and delivers the final verified report. The temporary integration checkout is removed while the integration branch ref is preserved; if it is ahead of your Lead HEAD, the final message includes the exact `git merge <integration-branch>` handoff. Terminal job settlement is single-shot: a late Worker/Validator result arriving after timeout or abort cannot overwrite the settled state.
+   Use `/mission plan <objective>` when the objective starts with a subcommand keyword, or `/mission --deep <objective>` to trigger deep adaptive planning (parallel research + structured clarification).
+2. **Automatic Preparation & Repo Fingerprint**:
+   - Enables **Agent Teams** (when `autoEnableTeams: true`), switches the Lead route (if `lead` is configured), attaches a synchronized **Goal UI** bar (without overwriting any manual Goal), runs a 0-token **Repo Fingerprint** scan (`capabilities.js`), and applies strict Lead planning isolation (`toolIsolation: "strict"`).
+3. **Adaptive Planning & Native Plan Review Card (`PlanReviewPanel`)**:
+   - Lead inspects scope using read-only tools (`read`, `glob`, `grep`, `mission_git_inspect`, `mission_inspect_artifact`, `mission_catalog_search`) and can spawn 1–3 parallel strictly read-only planning subagents via `mission_planning_research` (`capability_curator`, `codebase_scout`, `web_researcher`) on Worker Pool routes.
+   - When requirements or trade-offs are open, Lead clarifies via `ask_user_question`, then calls `mission_propose_plan` with **milestones**, **validation contract** (`assertions`), **design options**, **risks**, **capabilities** (`toolGroups`, `skills`, hidden heavy groups + saved-token estimate), and per-task **Agency persona** (`persona_slug`), `skills`, and `tool_groups`.
+   - Click **Approve** to record an immutable approval binding (`planHash`, `approvedAt`, monotonic `planVersion`), sync Agent Teams best-effort, and start the optional one-way `<repo>/.mission/` mirror (`repoMirrorMode: "on-approve"`). Click **Request changes** to reply with edits in the regular chat composer.
+   - While `phase = planning` (or `pendingReapproval`), Lead is guard-blocked from mutating files, running shells, or delegating. Legacy `/mission start` and `/mission confirm` are retired.
+4. **Isolated Parallel Workers (`1..maxWorkers`), Personas & Runtime Grants**:
+   - `mission_dispatch` scales dynamically (`1..maxWorkers`, optional `limit`, `retry_notes`, `reset_worktree: true`) across the prioritized **Worker Pool** (`weighted` or `priority`, automatic failover on provider/model rejection).
+   - **Dual-layer Capability Isolation ([ADR-0002](docs/adr/0002-capability-isolation-and-curation.md))**: Before each child's first LLM turn (`agent/created`), Mission applies intersected `tools.restrict({ allow })`, `system-prompt/assemble` filtering, `suppressRuntimeContext()`, approved skill content injection (avoiding the ~22 KB global `<available_skills>` dump), and sanitized/capped `@michengai/dsh-agency-agents` persona overlays (placed *after* Mission safety/`write_scopes` rules; Agency `summon_expert*` stays on the Hard-Denylist).
+   - **Read-only enforcement (`ToolsService.guard`)**: `mode: "readonly"` tasks run without worktrees under a fail-closed `ToolsService.guard` allowlist with workspace/symlink containment. `mode: "worktree"` tasks receive isolated linked Git worktrees outside your checkout.
+   - **Mid-mission emergency valve (`mission_grant_capabilities`)**: During `executing`/`validating`, Lead can unlock missing safe tool groups, skills, or personas (`lead` / `all_workers` / `task:<id>`) with an immutable `capabilityGrants[]` audit trail. Hard-Denylist tools are unconditionally rejected; Sensitive Groups (`mcp:frida`, `mcp:windows`, `android`) require user confirmation via `userQuestions.ask()` unless already plan-approved or `leadAutoApproveSensitive: true`.
+   - **Host-side serial integration (`mission_integrate`)**: Merges completed worktree branches in `blocked_by` order into `mission/<slug>/integration` without ever touching your Lead checkout, enforcing net-diff `write_scopes` (`git diff -M -C base..head`) and disposable-vs-unknown ignored-file classification.
+   - **Resilience**: Proactive soft `steer()` wrap-up warnings + partial timeout reports, wake coalescing via `agent.inbox.remove`, and `syncGoalDisarm`.
+5. **Dual Independent Validator Gate & Per-Milestone Budget ([ADR-0001](docs/adr/0001-validation-budget-scope.md))**:
+   - `mission_validate` runs **Scrutiny** (strict read-only code/diff/contract audit) → **User Testing** (black-box verification in the isolated integration worktree, with post-run `git status --porcelain` mutation rollback).
+   - Validators return structured JSON via DSH **`outputSchema`** (`verdict`: `PASS` | `PASS_WITH_NOTES` | `RETRY`, `assertion_results`, `blockers`, `notes`, `knowledge_notes`); the assertion evaluator fails closed on missing required assertions or empty evidence.
+   - Validation budgets are tracked per milestone (`validationBudgetScope: "milestone"`, plus `__final__` cumulative acceptance) in state schema **v4**. Targeted fixes use `mission_add_fix_tasks` (supporting `assertion_ids` and `supersedes_task_ids`) without restarting the Mission. Diagnostic runs (`allow_unmerged: true`) never mint receipts or authorize an ordinary seal.
+6. **Seal, Cleanup & One-Way `.mission/` Mirror ([ADR-0003](docs/adr/0003-repo-mission-mirror.md))**:
+   - `mission_complete` verifies cumulative final acceptance (or opens an escalation card if the blocking budget bucket is exhausted), removes clean/merged temporary worktrees, completes the synced Goal UI, restores Lead's full `tools.restrict`, writes `summary.md` to `<repo>/.mission/<missionId>/`, and outputs the exact `git merge <integration-branch>` handoff when ahead of Lead HEAD.
 
 ## WebUI Surfaces
 
-- **Input Dock (`MissionDock`)**: live phase badge, task progress (`done/total`), running Workers vs `maxWorkers`, validation rounds (`used/max`) with the active budget scope, live task durations while Workers run, and quick **Pause / Resume**, **Rescue** (confirm-guarded when nothing is stuck), and **Board** triggers. A completed Mission leaves a compact, dismissible summary row instead of vanishing.
-- **Mission Board (Right Sidebar & Session Header)**: collapsible sections with a task filter (`All` / `Running` / `Problems`); task cards show **mode**, assigned model (full route tooltip), `@worker`, branch, integration status (`integrated` / `conflict (N files)` / `out_of_scope (N files)`), short commit SHA (`integratedHead` or Git HEAD), live duration, and a **Report** button that opens the Worker's full report; **milestone progress pills** with status, task counts, per-milestone budget (`attempts/max`) and separate Scrutiny / User Testing verdicts; last Validator verdict with its **blockers** and **notes**, a **verdict report** button, plus an expandable **validation history** (round/attempt, kind, route, verdict, short head SHA, duration, per-round report); **assertion evidence list** with `PASS` / `FAIL` / `BLOCKED` / `PENDING` badges and concise evidence; an **Integration** section that shows only the branch name, `base → head` short SHAs and conflicting / out-of-scope task ids (no diffs and no copy-command buttons); kept-worktree notices. Token usage is shown only when the host actually reports it — never fabricated.
-- **Session List Indicator**: compact dot badge on left-sidebar sessions with an active or paused Mission.
-- **`/mission` command chip**: typing `/mission` (Tab to accept) inserts the command and lets you type an objective or subcommand in the normal composer; the Board's empty state and quick actions surface `models`, `worktrees`, and `history` for discovery.
+- **Composer Dock (`MissionDock`)**: live phase, task progress, active Workers vs `maxWorkers`, validation budget with active scope, 1s elapsed ticker, Pause/Resume, confirm-guarded Rescue, Plan/Board shortcuts, dismissible completed summary.
+- **Mission Board & Plan View (Right Sidebar)**: segmented **Board** / **Plan** views inside a bounded scrollport; **Plan** shows Capabilities & Isolation card (active/hidden groups, projection-reported token savings, repo mirror status), Design Options, Risks, Plan Version switcher, and Task Personas/Skills; **Board** adds **Active Agents Strip** (live Tier-2 tool badge via `POST /api/mission-pilot/live-activity`, persona badge, guard denials, native `subagentchat` deep-link), Milestone pills, Assertion evidence, searchable Tasks (matching persona slug/name), `TaskDetailDrawer`, **Capability Grants Audit**, Validation History, Artifact viewer tabs, and a compact **Integration** summary (branch + SHAs + conflict/out-of-scope IDs only — no diffs or copy-git buttons).
+- **Session Header & Left-Sidebar Badge**: quick Board button and active/paused status dot.
 
 ## Commands
 
 | Command | Behavior |
 |---|---|
-| `/mission <objective>` | Start a new WebUI Mission |
-| `/mission plan <objective>` | Explicitly start a new Mission (when objective starts with a subcommand keyword) |
-| `/mission` / `/mission status` | Show live phase, task progress, running Workers/Validators, validation rounds, and role routes |
-| `/mission models` | Show configured role routes, runtime settings, validation budget scope, the session model allowlist, and live LLM preflight diagnostics (with actionable remediation for policy-denied routes) |
-| `/mission board` | Show the current session's Agent Teams Shared Tasks board |
-| `/mission history [limit]` | List recent missions from the durable `missions-index.json` (default 20, max 100) with phase, milestone/task counts, last verdict, integration branch and update time |
-| `/mission resume` | Resume dispatching on a paused Mission in the current session |
-| `/mission resume <missionId>` | Restore a paused/executing/planning/validating mission from history into this session (in-progress tasks reset to pending, stale worker names cleared, worktrees/integration/artifacts preserved); a completed mission prints its full summary instead of being mutated. Refuses if this session already has an open Mission |
-| `/mission worktrees` | Inspect managed Git worktrees, branches, and unmerged changes |
-| `/mission rescue` | Recover a Mission stuck in an unconfirmed stopping or orphaned state |
-| `/mission gc --prune-kept` | Garbage-collect stale managed worktrees (`--prune-kept` also removes preserved unmerged worktrees) |
-| `/mission clear` | Clear current Mission state and remove clean temporary worktrees |
-| `/mission clear --force` | Force-clear current Mission state even when active or stopping jobs must be aborted |
+| `/mission <objective>` / `/mission plan [--deep] <objective>` | Start a new WebUI Mission |
+| `/mission --deep <objective>` | Start a Mission with deep adaptive planning (parallel research + clarification) |
+| `/mission` / `/mission status` | Show live phase, task progress, running jobs, validation budget, and routes |
+| `/mission models` | Show role routes, runtime settings, budget scope, session model allowlist, and live LLM preflight |
+| `/mission board` | Show the Agent Teams Shared Tasks board |
+| `/mission history [limit]` | List recent receipts from `missions-index.json` (default 20, max 100) |
+| `/mission pause` / `/mission resume [<missionId>]` | Pause, resume current Mission, or restore an open Mission from history |
+| `/mission worktrees` | Inspect managed Git worktrees, branches, and preserved unmerged changes |
+| `/mission rescue` | Recover stuck or `stopping-unconfirmed` jobs (worktrees preserved) |
+| `/mission gc [--prune-kept]` | Garbage-collect expired state files and stale managed worktrees |
+| `/mission clear [--force]` / `/mission cancel [--force]` | Clear/cancel current Mission state, restore Lead tools, and clean merged worktrees |
 
-> `/mission start` and `/mission confirm` are **retired**. They no longer dispatch anything; Workers/Validators can only be admitted from an approved plan through `mission_dispatch` / `mission_validate`.
-
-## Module architecture
-
-`index.js` is a small Cordis entry (`apply`, `inject`, `Config`, projection definition, re-exports). The implementation is decomposed into cohesive modules that are independently unit-tested:
-
-| Module | Responsibility |
-|---|---|
-| `controller.js` | Controller factory: per-session state, atomic persistence, job lifecycle/deadlines, integration & lineage, completion/seal, module wiring |
-| `plan-review.js` | Plan proposal validation, plan-review markdown/card, bounded `ask()` + `reviewTimeoutMs` + orphaned `inFlightReview` self-heal, durable approval, Teams sync, Goal re-approval |
-| `projection.js` | `buildMissionWireView` (WebUI projection incl. task timing/commit/integration metadata), milestone pills, Goal UI and Agent Teams sync helpers |
-| `commands.js` | `/mission` parser and handlers, status/models/board/history/rescue/gc/clear/resume |
-| `worker-runner.js` | Prioritized Worker Pool dispatch, tier failover, isolated worktrees, lineage, deadlines, result settlement |
-| `validation.js` | Validator mode/kind resolution, structured assertion contract, strict verdict parsing, and the Scrutiny → User Testing run chain (`validatingStarting` held across the handoff) |
-| `history.js` | Atomic bounded `missions-index.json` receipts + history/resume lookup helpers |
-| `contract.js` / `artifacts.js` / `guard.js` / `integration.js` / `worktree.js` / `state.js` / `models.js` / `pool.js` / `dispatch.js` / `tools.js` / `util.js` | Milestones/assertions, durable artifacts, tool guards, Git integration, state store, routing, pool allocation, tool schemas, shared helpers |
-
-All production modules are listed in `package.json` `files` and exposed through `exports`, so an installed bundle never misses a runtime module.
-
-The WebUI client is generated: `client-src/` holds the factory body split into ordered parts, and `npm run build:client` assembles them into the single `client.js` module that DSH WebUI loads (no bundler, no dependencies). `npm run check:client` — and `test/client-build.test.js` — fail when the committed bundle drifts from its sources.
+> `/mission start` and `/mission confirm` are **retired**.
 
 ## Configuration (`Plugins → Mission pilot → Configure`)
 
-Provider, model, and reasoning effort dropdowns are populated live from `remote.session.modelCatalog()` with English & Vietnamese localization:
+Core controls: `lead`, `worker`, `workerPool`, `workerPoolMode` (`weighted` | `priority`), `validator`, `validatorMode` (`dual` | `single`), `scrutinyValidator`, `userTestingValidator`, `maxWorkers` (`1–8`, default `2`), `maxValidationRounds` (`1–12`, default `3`), `validationBudgetScope` (`milestone` | `mission`), `enforceSessionModelPolicy` (default `false`).
 
-- `lead` — optional; when set, `/mission <objective>` automatically switches the root session via `agent.model.select(...)`. Leave empty to keep the active session route.
-- `worker` — optional; fallback model & reasoning effort for Workers when `workerPool` is empty (inherits from `lead` if omitted).
-- `workerPool` — optional ordered list of Worker model tiers (`#1`, `#2`, …), each with `provider`, `model`, optional `reasoningEffort`, and `weight` (`0–32`; `0` pauses a tier). Empty `[]` keeps the legacy single `worker`/`lead` route.
-- `workerPoolMode` — `weighted` (default, proportional Largest Remainder allocation with priority tie-break) or `priority` (fill tier #1 quota first, then #2, …; overflow distributed proportionally).
-- `validator` — optional; model & reasoning effort for the independent Validator gate (inherits from `lead` if omitted).
-- `validatorMode` — `dual` (default; Scrutiny **and** User Testing, milestone passes only when both pass) or `single` (one validator, previous behavior).
-- `scrutinyValidator` / `userTestingValidator` — optional overrides for the two dual validators; empty inherits the primary `validator` route. Advanced Settings shows a non-blocking warning when a validator route matches a Worker Pool model.
-- `maxWorkers` — upper concurrency ceiling (`1–8`, default `2`); Lead dynamically chooses `1..maxWorkers`.
-- `maxValidationRounds` — validation budget per budget unit (`1–12`, default `3`). One `mission_validate` call reserves exactly one attempt even when dual mode runs two validators, and `ERROR`/timeout consumes an attempt without producing a verdict round.
-- `validationBudgetScope` — `milestone` (default: every milestone carries its own allowance, so validating `M1` never spends `M2`'s rounds) or `mission` (one shared allowance for the whole Mission, the pre-0.4 behavior).
-- `enforceSessionModelPolicy` — default `false`. DSH only applies `subagent/model-selection-policy` to the model-facing `subagent` tool, not to the explicit routes Mission passes to `subagents.startActivation`, so enforcing a (possibly stale) session allowlist here would silently disable valid Worker Pool tiers. Leave it off to keep configured routes usable (the plan card still lists them as advisories); turn it on to hard-fail any route outside the session allowlist before dispatch — including the DSH state where **no allowlist is recorded** (parent route only) and routes inherited from a configured `lead`.
-- **Advanced (collapsible)**:
-  - `workerTimeoutMs` — per-Worker timeout in ms (`60,000–7,200,000`, default `1,200,000`; `0` disables).
-  - `validatorTimeoutMs` — per-Validator timeout in ms (`60,000–7,200,000`, default `600,000`; `0` disables).
-  - `reviewTimeoutMs` — how long the plan approval card waits for you (`60,000–86,400,000`, default `1,800,000` = 30 min; `0` waits forever). When it elapses the plan stays in planning and can be proposed again.
-  - `disposeGraceMs` — shutdown grace period in ms (`5,000–120,000`, default `15,000`).
-  - `autoEnableTeams` — auto-enable Agent Teams on start/dispatch (default `true`).
-  - `stateTtlDays` — retention days for completed Mission state files (`0–365`, default `14`; `0` disables).
+**Advanced (collapsible)**: `workerTimeoutMs`, `validatorTimeoutMs`, `reviewTimeoutMs`, `disposeGraceMs`, `autoEnableTeams`, `stateTtlDays`, plus **`0.4.2` capability & mirror controls**:
+- `toolIsolation` (`strict` | `workers-only` | `off`, default `strict`)
+- `leadAutoApproveSensitive` (boolean, default `false` → `all-except-sensitive`)
+- `capabilityCurator` (`auto` | `always` | `inline`, default `auto`)
+- `repoMirrorMode` (`on-approve` | `on-seal` | `off`, default `on-approve`)
+- `repoMirrorMaxKeep` (`1–50`, default `10`)
 
-  The Advanced pane also shows the profile's **session model allowlist** (read from `@deepseek-ai/dsh-tool-subagent/model-selection-settings`) with the exact routes authorized for child agents, plus a warning when a Validator route collides with an enabled Worker Pool model (self-review bias).
+See [docs/FEATURE-REGISTRY.md](docs/FEATURE-REGISTRY.md) for the complete parameter, tool, route, and projection reference.
 
-## Storage, Persistence & Requirements
+## Storage, Architecture & Requirements
 
-- **Storage (`DSH_HOME`)**: Persisted per session under `$DSH_HOME/storages/mission-pilot/sessions/` (default `~/.dsh/storages/mission-pilot/sessions/`) and managed worktrees under `$DSH_HOME/storages/mission-pilot/worktrees/`. Open Mission state survives plugin HMR reloads.
-- **Mission history index (`P1-6`)**: `$DSH_HOME/storages/mission-pilot/missions-index.json` keeps the latest **100** lightweight receipts, updated non-blocking on creation/approval/pause/resume/validation/complete/clear. The file is written atomically (`temp + rename`, `0o600`) and completed/cleared entries are preserved as history receipts for `/mission history` and `/mission resume <id>`.
-- **Mission directory (`P1-3`)**: each session also keeps `sessions/<sessionKey>/mission/` (`plan.md`, `validation-contract.md`, `tasks.json`, `knowledge.md`, `reports/`), created `0o700` with atomic `0o600` files. `reports/` holds immutable candidate snapshots, the full Worker output (`worker-<taskId>-a<attempt>.md`) and one readable Validator verdict per round (`validator-r<round>-a<attempt>.md`); the WebUI opens them through the read-only artifact route (`worker-*`, `candidate-*`, `validator-*` `.md` only). Workers and both validators may read it directly (their guard allowlists this directory), so prompts point at durable artifacts instead of repeating everything inline. Scrutiny/User Testing `knowledge_notes` are appended to `knowledge.md` (capped at 64 KB, oldest entries dropped first). The directory is removed on `/mission clear` and TTL garbage collection.
-- **Git ≥ 2.36**: Required for `mode: "worktree"` tasks (along with at least one HEAD commit). `mode: "readonly"` tasks do not require Git.
-- **Host-side `git` execution**: Managed worktree creation, inspection, and cleanup run `git` on the DSH Host process outside child subagent sandboxes.
+- **Source of Truth (`$DSH_HOME`)**: `$DSH_HOME/storages/mission-pilot/` holds `sessions/<key>.json` (schema **v4**, atomic `0o600`), `sessions/<key>/mission/` (durable artifacts & reports), `worktrees/`, and `missions-index.json`. Active Missions survive HMR reloads.
+- **One-Way Repo Mirror (`<repo>/.mission/`)**: Optional, best-effort, non-blocking mirror (`on-approve` / `on-seal` / `off`, never written in `planning`), auto-ignored via `<git-common-dir>/info/exclude` (never modifies tracked `.gitignore`).
+- **Module & Client Build**: 23 cohesive server modules (`index.js`, `controller.js`, `capabilities.js`, `curator.js`, `repo-mirror.js`, `guard.js`, `tools.js`, …) and generated `client.js` built from `client-src/00-`..`80-` (`npm run build:client && npm run check:client && npm test`). Full architecture diagram in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+- **Git ≥ 2.36**: Required for `mode: "worktree"` tasks (with at least one HEAD commit); `mode: "readonly"` tasks do not require Git. Host `git` operations run outside child subagent sandboxes.

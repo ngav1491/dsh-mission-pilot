@@ -18,6 +18,7 @@ import {
 } from './history.js'
 import { jobCountsOf } from './projection.js'
 import { MISSION_BUDGET_KEY, milestoneProgress, validationBudgetState } from './contract.js'
+import { buildRepoFingerprint } from './capabilities.js'
 import {
   clipText,
   createMissionMessage,
@@ -34,7 +35,8 @@ import {
 
 const HELP = `Mission — điều phối tự động trên DSH WebUI (Lead · Worker · Validator)
 /mission <mục tiêu> — khởi chạy luồng Mission trên WebUI: Lead khảo sát → hiện Thẻ Duyệt Kế Hoạch → chạy dàn Worker → kiểm định qua Validator độc lập → báo cáo nghiệm thu
-/mission plan <mục tiêu> — dạng tường minh để khởi tạo Mission mới (dùng khi mục tiêu bắt đầu bằng từ khóa lệnh)
+/mission --deep <mục tiêu> — khởi chạy Adaptive Planning chuyên sâu (khảo sát song song + brainstorm phương án/rủi ro + chọn năng lực/persona)
+/mission plan [--deep] <mục tiêu> — dạng tường minh để khởi tạo Mission mới (dùng khi mục tiêu bắt đầu bằng từ khóa lệnh)
 /mission — xem nhanh trạng thái Mission hiện tại, tiến độ các Task và cấu hình 3 vai trò model
 /mission models — kiểm tra chi tiết cấu hình model Lead / Worker / Validator và giới hạn maxWorkers
 /mission board — xem bảng Shared tasks của Agent Teams
@@ -42,7 +44,7 @@ const HELP = `Mission — điều phối tự động trên DSH WebUI (Lead · W
 /mission pause | resume — tạm dừng hoặc mở lại việc cấp phát Worker/Validator mới
 /mission resume <missionId> — khôi phục Mission đã tạm dừng/đang dở từ lịch sử vào phiên hiện tại (hoặc in bản tổng kết nếu đã hoàn tất)
 /mission rescue — ngắt và giải phóng các Worker/Validator đang treo hoặc stopping-unconfirmed (giữ nguyên toàn bộ worktree)
-/mission clear [--force] — đóng/xóa Mission hiện tại (dùng --force để cưỡng bức tách phiên khi có tác vụ stopping-unconfirmed, vẫn giữ nguyên worktree)
+/mission clear [--force] | cancel [--force] — đóng/xóa Mission hiện tại và khôi phục toàn bộ tool của Lead (dùng --force để cưỡng bức tách phiên khi có tác vụ stopping-unconfirmed, vẫn giữ nguyên worktree)
 /mission worktrees — liệt kê các worktree tạm đang được giữ lại (kept) và cảnh báo bản cũ >7 ngày
 /mission gc [--prune-kept] — dọn trạng thái Mission đã hết hạn TTL (thêm --prune-kept để dọn các worktree kept cũ >7 ngày đã sạch/hợp nhất)`
 
@@ -177,6 +179,7 @@ export function createCommands(svc) {
       `maxWorkers: ${cfg.maxWorkers} (Lead tự chọn 1–${cfg.maxWorkers} worker song song theo độ phức tạp)`,
       `Ngân sách kiểm định: ${budgetScope === 'mission' ? 'toàn Mission' : 'theo từng milestone'} · tối đa ${budgetMax} lượt/đơn vị (ERROR/timeout vẫn tính lượt)`,
       `autoEnableTeams: ${cfg.autoEnableTeams} | workerTimeoutMs: ${cfg.workerTimeoutMs} | validatorTimeoutMs: ${cfg.validatorTimeoutMs} | disposeGraceMs: ${cfg.disposeGraceMs} | stateTtlDays: ${cfg.stateTtlDays}`,
+      `toolIsolation: ${cfg.toolIsolation} | capabilityCurator: ${cfg.capabilityCurator} | leadAutoApproveSensitive: ${cfg.leadAutoApproveSensitive} | repoMirrorMode: ${cfg.repoMirrorMode} (maxKeep=${cfg.repoMirrorMaxKeep})`,
       live
         ? 'Preflight: SẴN SÀNG (cả 3 vai trò đều hợp lệ trên DSH runtime).'
         : `Preflight: LỖI — ${preflightError ?? 'kiểm tra cấu hình model/effort trong Plugins → Mission pilot.'}`,
@@ -389,6 +392,9 @@ export function createCommands(svc) {
     }
 
     const adopted = adoptPlan(agent, source)
+    await Promise.resolve(
+      svc.applyLeadIsolation?.(agent, adopted, adopted.approved ? 'lead_executing' : 'lead_planning'),
+    ).catch(() => {})
     return ok([
       `Đã khôi phục Mission [${adopted.id}] vào phiên hiện tại từ ${formatTimestamp(entry.updatedAt)}.`,
       `Mục tiêu: ${adopted.objective}`,
@@ -401,7 +407,7 @@ export function createCommands(svc) {
     ].join('\n'))
   }
 
-  async function beginPlanning(inv, objective) {
+  async function beginPlanning(inv, objective, { deep = false } = {}) {
     const text = String(objective ?? '').trim()
     if (!text || text.length > 6000) return usage('Mục tiêu phải dài 1–6000 ký tự.')
     if (!rootIsLive(inv.agent)) return err('Chỉ bắt đầu Mission từ phiên Lead gốc còn hoạt động.')
@@ -430,6 +436,7 @@ export function createCommands(svc) {
         return err('Phiên Lead đã đóng hoặc lệnh đã hủy trong lúc khởi tạo Mission.')
       }
 
+      const fingerprint = buildRepoFingerprint(cwdOf(inv.agent))
       let plan
       let createdErr = null
       await withPlanLock(sessionId, async () => {
@@ -464,6 +471,13 @@ export function createCommands(svc) {
           approvedRoutingSnapshot: null,
           pendingReapproval: false,
           lastValidationDiagnostic: false,
+          designOptions: [],
+          risks: [],
+          capabilities: null,
+          capabilityGrants: [],
+          repoMirror: null,
+          repoFingerprint: fingerprint,
+          deepPlanning: Boolean(deep),
           epoch: 0,
           validationCycle: 0,
           validatedCycle: -1,
@@ -515,14 +529,18 @@ export function createCommands(svc) {
       })
       if (createdErr) return createdErr
 
+      // Isolate Lead's visible tools & system prompt for planning BEFORE the kickoff turn.
+      await Promise.resolve(svc.applyLeadIsolation?.(inv.agent, plan, 'lead_planning')).catch(() => {})
+
       try {
         const msg = createMissionMessage(
-          kickoffMessageText(text),
+          kickoffMessageText(text, { deep: Boolean(deep), fingerprint, capabilityCurator: cfg.capabilityCurator }),
           `Khởi tạo Mission: ${text}`,
           inv.attachments ?? [],
         )
         inv.agent.followup(msg)
       } catch (error) {
+        svc.disposeLeadIsolation?.(inv.agent)
         plans.delete(inv.agent)
         bumpSessionGeneration(sessionId)
         missingSessions.add(sessionId)
@@ -674,7 +692,9 @@ export function createCommands(svc) {
     }
 
     const COMMAND_HEAD_RE = /^(help|models|status|board|history|pause|resume|clear|rescue|worktrees|gc|start|confirm|plan)(?:\s|$)/u
-    const isCreateInput = /^plan\s/u.test(line) || !COMMAND_HEAD_RE.test(line)
+    const isCancelCmd = line === 'cancel' || line === 'cancel --force'
+    const isDeepObjective = /^--deep(?:\s|$)/u.test(line)
+    const isCreateInput = isDeepObjective || /^plan\s/u.test(line) || (!COMMAND_HEAD_RE.test(line) && !isCancelCmd)
     if (inv.attachments?.length && !isCreateInput) {
       return err('Tệp đính kèm chỉ đi kèm khi khởi tạo mục tiêu: `/mission <mục tiêu>`.')
     }
@@ -804,16 +824,27 @@ export function createCommands(svc) {
       ].filter(Boolean).join('\n'))
     }
 
-    if (/^plan\s/u.test(line)) {
-      const objective = line.slice(5).trim()
+    if (isDeepObjective) {
+      const objective = line.slice('--deep'.length).trim()
       if (!objective || objective.length > 6000) return usage('Mục tiêu phải dài 1–6000 ký tự.')
       if (plan && plan.phase !== 'completed') {
         return err(`Đang có Mission chưa đóng ("${plan.objective.slice(0, 80)}"). Dùng /mission clear trước khi tạo Mission mới.`)
       }
-      return beginPlanning(inv, objective)
+      return beginPlanning(inv, objective, { deep: true })
     }
 
-    const commandLike = COMMAND_HEAD_RE.test(line)
+    if (/^plan\s/u.test(line)) {
+      const rawTail = line.slice(5).trim()
+      const deepFlag = /^--deep(?:\s|$)/u.test(rawTail)
+      const objective = deepFlag ? rawTail.slice('--deep'.length).trim() : rawTail
+      if (!objective || objective.length > 6000) return usage('Mục tiêu phải dài 1–6000 ký tự.')
+      if (plan && plan.phase !== 'completed') {
+        return err(`Đang có Mission chưa đóng ("${plan.objective.slice(0, 80)}"). Dùng /mission clear trước khi tạo Mission mới.`)
+      }
+      return beginPlanning(inv, objective, { deep: deepFlag })
+    }
+
+    const commandLike = COMMAND_HEAD_RE.test(line) || isCancelCmd
     if (!commandLike) {
       if (plan && plan.phase !== 'completed') {
         return err(`Mission hiện tại đang mở ("${plan.objective.slice(0, 80)}"). Dùng /mission clear trước khi bắt đầu Mission mới.`)
@@ -827,8 +858,8 @@ export function createCommands(svc) {
       return handleRescue(agent, plan)
     }
 
-    if (line === 'clear' || line === 'clear --force') {
-      const force = line === 'clear --force'
+    if (line === 'clear' || line === 'clear --force' || isCancelCmd) {
+      const force = line === 'clear --force' || line === 'cancel --force'
       const { runningWorkers, runningValidators, stoppingUnconfirmed } = jobCountsOf(plan)
       const runningTotal = runningWorkers + runningValidators
 

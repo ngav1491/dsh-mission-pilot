@@ -54,6 +54,17 @@
       draft.maxValidationRounds = String(readInt(value, 'maxValidationRounds', DEFAULTS.maxValidationRounds))
       draft.validationBudgetScope = value && value.validationBudgetScope === 'mission' ? 'mission' : 'milestone'
       draft.enforceSessionModelPolicy = readBool(value, 'enforceSessionModelPolicy', DEFAULTS.enforceSessionModelPolicy)
+      draft.toolIsolation = value && TOOL_ISOLATION_MODES.includes(value.toolIsolation)
+        ? value.toolIsolation
+        : DEFAULTS.toolIsolation
+      draft.leadAutoApproveSensitive = readBool(value, 'leadAutoApproveSensitive', DEFAULTS.leadAutoApproveSensitive)
+      draft.capabilityCurator = value && CAPABILITY_CURATOR_MODES.includes(value.capabilityCurator)
+        ? value.capabilityCurator
+        : DEFAULTS.capabilityCurator
+      draft.repoMirrorMode = value && REPO_MIRROR_MODES.includes(value.repoMirrorMode)
+        ? value.repoMirrorMode
+        : DEFAULTS.repoMirrorMode
+      draft.repoMirrorMaxKeep = String(readInt(value, 'repoMirrorMaxKeep', DEFAULTS.repoMirrorMaxKeep))
       return draft
     }
 
@@ -392,6 +403,62 @@
         ? enforceSessionModelPolicy !== baseDraft.enforceSessionModelPolicy
         : enforceSessionModelPolicy !== DEFAULTS.enforceSessionModelPolicy) {
         ops.push({ op: 'set', path: ['enforceSessionModelPolicy'], value: enforceSessionModelPolicy })
+      }
+
+      const toolIsolation = TOOL_ISOLATION_MODES.includes(draft.toolIsolation)
+        ? draft.toolIsolation
+        : DEFAULTS.toolIsolation
+      const baseToolIsolation = TOOL_ISOLATION_MODES.includes(baseDraft?.toolIsolation)
+        ? baseDraft.toolIsolation
+        : DEFAULTS.toolIsolation
+      if (baseDraft ? toolIsolation !== baseToolIsolation : toolIsolation !== DEFAULTS.toolIsolation) {
+        ops.push({ op: 'set', path: ['toolIsolation'], value: toolIsolation })
+      }
+
+      const leadAutoApproveSensitive = draft.leadAutoApproveSensitive === undefined
+        ? DEFAULTS.leadAutoApproveSensitive
+        : draft.leadAutoApproveSensitive
+      if (typeof leadAutoApproveSensitive !== 'boolean') {
+        throw new Error(t('error.leadAutoApproveSensitive'))
+      }
+      if (baseDraft
+        ? leadAutoApproveSensitive !== baseDraft.leadAutoApproveSensitive
+        : leadAutoApproveSensitive !== DEFAULTS.leadAutoApproveSensitive) {
+        ops.push({ op: 'set', path: ['leadAutoApproveSensitive'], value: leadAutoApproveSensitive })
+      }
+
+      const capabilityCurator = CAPABILITY_CURATOR_MODES.includes(draft.capabilityCurator)
+        ? draft.capabilityCurator
+        : DEFAULTS.capabilityCurator
+      const baseCapabilityCurator = CAPABILITY_CURATOR_MODES.includes(baseDraft?.capabilityCurator)
+        ? baseDraft.capabilityCurator
+        : DEFAULTS.capabilityCurator
+      if (baseDraft ? capabilityCurator !== baseCapabilityCurator : capabilityCurator !== DEFAULTS.capabilityCurator) {
+        ops.push({ op: 'set', path: ['capabilityCurator'], value: capabilityCurator })
+      }
+
+      const repoMirrorMode = REPO_MIRROR_MODES.includes(draft.repoMirrorMode)
+        ? draft.repoMirrorMode
+        : DEFAULTS.repoMirrorMode
+      const baseRepoMirrorMode = REPO_MIRROR_MODES.includes(baseDraft?.repoMirrorMode)
+        ? baseDraft.repoMirrorMode
+        : DEFAULTS.repoMirrorMode
+      if (baseDraft ? repoMirrorMode !== baseRepoMirrorMode : repoMirrorMode !== DEFAULTS.repoMirrorMode) {
+        ops.push({ op: 'set', path: ['repoMirrorMode'], value: repoMirrorMode })
+      }
+
+      const repoMirrorMaxKeep = draft.repoMirrorMaxKeep === undefined
+        ? DEFAULTS.repoMirrorMaxKeep
+        : parseStrictInt(draft.repoMirrorMaxKeep)
+      if (!Number.isSafeInteger(repoMirrorMaxKeep)
+        || repoMirrorMaxKeep < MIN_REPO_MIRROR_MAX_KEEP
+        || repoMirrorMaxKeep > MAX_REPO_MIRROR_MAX_KEEP) {
+        throw new Error(t('error.repoMirrorMaxKeep'))
+      }
+      if (baseDraft
+        ? String(draft.repoMirrorMaxKeep) !== String(baseDraft.repoMirrorMaxKeep)
+        : repoMirrorMaxKeep !== DEFAULTS.repoMirrorMaxKeep) {
+        ops.push({ op: 'set', path: ['repoMirrorMaxKeep'], value: repoMirrorMaxKeep })
       }
 
       return ops

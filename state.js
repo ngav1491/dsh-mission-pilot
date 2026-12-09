@@ -299,6 +299,8 @@ function normalizeActiveJob(job, now) {
     // settlement books the round where the attempt was reserved.
     budgetKey: typeof job.budgetKey === 'string' && job.budgetKey ? job.budgetKey : null,
     cumulativeRound: job.cumulativeRound === true,
+    ...(typeof job.personaSlug === 'string' && job.personaSlug ? { personaSlug: job.personaSlug.slice(0, 120) } : {}),
+    ...(typeof job.personaName === 'string' && job.personaName ? { personaName: job.personaName.slice(0, 160) } : {}),
   }
 }
 
@@ -369,6 +371,8 @@ function normalizeRecentJobEntry(raw) {
     finishedAt: typeof raw.finishedAt === 'number' && Number.isFinite(raw.finishedAt) ? raw.finishedAt : null,
     reportName: typeof raw.reportName === 'string' && raw.reportName ? raw.reportName.slice(0, 200) : null,
     error: typeof raw.error === 'string' && raw.error ? raw.error.slice(0, 400) : null,
+    ...(typeof raw.personaSlug === 'string' && raw.personaSlug ? { personaSlug: raw.personaSlug.slice(0, 120) } : {}),
+    ...(typeof raw.personaName === 'string' && raw.personaName ? { personaName: raw.personaName.slice(0, 160) } : {}),
   }
 }
 
@@ -463,6 +467,91 @@ function normalizeOptionalStringArray(value, max = 256) {
   return Array.isArray(value)
     ? value.filter(item => typeof item === 'string' && item.trim()).map(item => item.trim()).slice(0, max)
     : []
+}
+
+function normalizeDesignOptionsState(raw) {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter(isPlainObject)
+    .slice(0, 12)
+    .map(item => ({
+      title: typeof item.title === 'string' ? item.title.trim().slice(0, 180) : '',
+      summary: typeof item.summary === 'string' ? item.summary.trim().slice(0, 2_000) : '',
+      pros: normalizeOptionalStringArray(item.pros, 16).map(s => s.slice(0, 400)),
+      cons: normalizeOptionalStringArray(item.cons, 16).map(s => s.slice(0, 400)),
+      chosen: Boolean(item.chosen),
+    }))
+    .filter(item => item.title || item.summary)
+}
+
+function normalizeRisksState(raw) {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter(isPlainObject)
+    .slice(0, 24)
+    .map(item => ({
+      risk: typeof item.risk === 'string' ? item.risk.trim().slice(0, 1_000) : '',
+      mitigation: typeof item.mitigation === 'string' ? item.mitigation.trim().slice(0, 1_000) : '',
+    }))
+    .filter(item => item.risk || item.mitigation)
+}
+
+function normalizeCapabilitiesState(raw) {
+  if (!isPlainObject(raw)) return null
+  const mode = raw.mode === 'workers-only' || raw.mode === 'off' ? raw.mode : 'strict'
+  const hiddenGroups = Array.isArray(raw.hiddenGroups)
+    ? raw.hiddenGroups
+      .filter(isPlainObject)
+      .slice(0, 64)
+      .map(entry => ({
+        id: typeof entry.id === 'string' ? entry.id.trim().slice(0, 80) : 'other',
+        toolCount: Number.isInteger(entry.toolCount) && entry.toolCount >= 0 ? entry.toolCount : 0,
+        estimatedTokens: Number.isInteger(entry.estimatedTokens) && entry.estimatedTokens >= 0 ? entry.estimatedTokens : 0,
+      }))
+    : []
+  return {
+    mode,
+    toolGroups: normalizeOptionalStringArray(raw.toolGroups, 48).map(s => s.slice(0, 80)),
+    extraTools: normalizeOptionalStringArray(raw.extraTools, 96).map(s => s.slice(0, 120)),
+    skills: normalizeOptionalStringArray(raw.skills, 32).map(s => s.slice(0, 120)),
+    hiddenGroups,
+    ...(Number.isInteger(raw.estimatedActiveTokens) && raw.estimatedActiveTokens >= 0
+      ? { estimatedActiveTokens: raw.estimatedActiveTokens }
+      : {}),
+    ...(Number.isInteger(raw.estimatedSavedTokens) && raw.estimatedSavedTokens >= 0
+      ? { estimatedSavedTokens: raw.estimatedSavedTokens }
+      : {}),
+    reason: typeof raw.reason === 'string' && raw.reason.trim() ? raw.reason.trim().slice(0, 600) : null,
+  }
+}
+
+function normalizeCapabilityGrantsState(raw) {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter(isPlainObject)
+    .slice(-64)
+    .map(item => ({
+      id: typeof item.id === 'string' && item.id.trim() ? item.id.trim().slice(0, 64) : 'grant',
+      at: typeof item.at === 'string' && item.at.trim() ? item.at.trim().slice(0, 64) : '',
+      target: typeof item.target === 'string' && item.target.trim() ? item.target.trim().slice(0, 80) : 'lead',
+      grantedBy: item.grantedBy === 'user' ? 'user' : 'lead',
+      addedToolGroups: normalizeOptionalStringArray(item.addedToolGroups, 32).map(s => s.slice(0, 80)),
+      addedTools: normalizeOptionalStringArray(item.addedTools, 64).map(s => s.slice(0, 120)),
+      addedSkills: normalizeOptionalStringArray(item.addedSkills, 24).map(s => s.slice(0, 120)),
+      personaSlug: typeof item.personaSlug === 'string' && item.personaSlug.trim() ? item.personaSlug.trim().slice(0, 120) : null,
+      reason: typeof item.reason === 'string' ? item.reason.trim().slice(0, 1_000) : '',
+    }))
+}
+
+function normalizeRepoMirrorState(raw) {
+  if (!isPlainObject(raw)) return null
+  const mode = raw.mode === 'on-seal' || raw.mode === 'off' ? raw.mode : 'on-approve'
+  return {
+    mode,
+    dir: typeof raw.dir === 'string' && raw.dir.trim() ? raw.dir.trim().slice(0, 200) : null,
+    lastSyncedAt: typeof raw.lastSyncedAt === 'string' && raw.lastSyncedAt.trim() ? raw.lastSyncedAt.trim().slice(0, 64) : null,
+    error: typeof raw.error === 'string' && raw.error.trim() ? raw.error.trim().slice(0, 400) : null,
+  }
 }
 
 function normalizeMilestoneEntry(raw, index) {
@@ -740,6 +829,11 @@ export function validateSnapshotTasks(rawTasks) {
       fixForAssertions: normalizeOptionalStringArray(task.fixForAssertions),
       supersedesTaskIds: normalizeOptionalStringArray(task.supersedesTaskIds),
       supersededBy: typeof task.supersededBy === 'string' && task.supersededBy.trim() ? task.supersededBy.trim() : null,
+      personaSlug: typeof task.personaSlug === 'string' && task.personaSlug.trim() ? task.personaSlug.trim().slice(0, 120) : null,
+      personaName: typeof task.personaName === 'string' && task.personaName.trim() ? task.personaName.trim().slice(0, 160) : null,
+      personaEmoji: typeof task.personaEmoji === 'string' && task.personaEmoji.trim() ? task.personaEmoji.trim().slice(0, 16) : null,
+      skills: normalizeOptionalStringArray(task.skills, 24).map(s => s.slice(0, 120)),
+      toolGroups: normalizeOptionalStringArray(task.toolGroups, 24).map(s => s.slice(0, 80)),
       childId: typeof task.childId === 'string' && task.childId ? task.childId : null,
       lastError: typeof task.lastError === 'string' && task.lastError ? task.lastError.slice(0, 1_000) : null,
       runHistory: Array.isArray(task.runHistory)
@@ -1001,6 +1095,12 @@ export function migrateSnapshot(raw, { now = Date.now } = {}) {
     scrutinyValidation: normalizeValidatorSideState(current.scrutinyValidation),
     userTestingValidation: normalizeValidatorSideState(current.userTestingValidation),
     artifactsDir: typeof current.artifactsDir === 'string' ? current.artifactsDir : null,
+    designOptions: normalizeDesignOptionsState(current.designOptions),
+    risks: normalizeRisksState(current.risks),
+    capabilities: normalizeCapabilitiesState(current.capabilities),
+    capabilityGrants: normalizeCapabilityGrantsState(current.capabilityGrants),
+    repoMirror: normalizeRepoMirrorState(current.repoMirror),
+    ...(current.deepPlanning === true ? { deepPlanning: true } : {}),
     validatedHeadSha: typeof current.validatedHeadSha === 'string' ? current.validatedHeadSha : null,
     validatedPlanHash: typeof current.validatedPlanHash === 'string' ? current.validatedPlanHash : null,
     validationCycle: Number.isInteger(current.validationCycle) ? current.validationCycle : 0,
@@ -1077,6 +1177,8 @@ export function serializePlan(plan, { now = Date.now } = {}) {
         targetHeadSha: job?.targetHeadSha ?? null,
         budgetKey: job?.budgetKey ?? null,
         cumulativeRound: job?.cumulativeRound === true,
+        personaSlug: job?.personaSlug ?? null,
+        personaName: job?.personaName ?? null,
       }, () => timestamp))
       .filter(Boolean)
   } else if (Array.isArray(plan.activeJobs)) {
@@ -1120,6 +1222,12 @@ export function serializePlan(plan, { now = Date.now } = {}) {
     scrutinyValidation: normalizeValidatorSideState(plan.scrutinyValidation),
     userTestingValidation: normalizeValidatorSideState(plan.userTestingValidation),
     artifactsDir: typeof plan.artifactsDir === 'string' ? plan.artifactsDir : null,
+    designOptions: normalizeDesignOptionsState(plan.designOptions),
+    risks: normalizeRisksState(plan.risks),
+    capabilities: normalizeCapabilitiesState(plan.capabilities),
+    capabilityGrants: normalizeCapabilityGrantsState(plan.capabilityGrants),
+    repoMirror: normalizeRepoMirrorState(plan.repoMirror),
+    ...(plan.deepPlanning === true ? { deepPlanning: true } : {}),
     validatedHeadSha: typeof plan.validatedHeadSha === 'string' ? plan.validatedHeadSha : null,
     validatedPlanHash: typeof plan.validatedPlanHash === 'string' ? plan.validatedPlanHash : null,
     validationCycle: Number.isInteger(plan.validationCycle) ? plan.validationCycle : 0,
@@ -1267,6 +1375,12 @@ export function hydratePlan(snapshot, { now = Date.now } = {}) {
     scrutinyValidation: migrated.scrutinyValidation ? { ...migrated.scrutinyValidation } : null,
     userTestingValidation: migrated.userTestingValidation ? { ...migrated.userTestingValidation } : null,
     artifactsDir: migrated.artifactsDir ?? null,
+    designOptions: normalizeDesignOptionsState(migrated.designOptions),
+    risks: normalizeRisksState(migrated.risks),
+    capabilities: normalizeCapabilitiesState(migrated.capabilities),
+    capabilityGrants: normalizeCapabilityGrantsState(migrated.capabilityGrants),
+    repoMirror: normalizeRepoMirrorState(migrated.repoMirror),
+    ...(migrated.deepPlanning === true ? { deepPlanning: true } : {}),
     validatedHeadSha: migrated.validatedHeadSha ?? null,
     validatedPlanHash: migrated.validatedPlanHash ?? null,
     epoch: 0,

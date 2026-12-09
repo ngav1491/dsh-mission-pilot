@@ -24,6 +24,11 @@ const CONFIG_FIELDS = [
   'maxValidationRounds',
   'validationBudgetScope',
   'enforceSessionModelPolicy',
+  'toolIsolation',
+  'leadAutoApproveSensitive',
+  'capabilityCurator',
+  'repoMirrorMode',
+  'repoMirrorMaxKeep',
 ]
 
 export const DEFAULT_WORKERS = 2
@@ -41,6 +46,16 @@ export const MAX_VALIDATION_ROUNDS = 12
 export const DEFAULT_VALIDATION_BUDGET_SCOPE = 'milestone'
 export const VALIDATION_BUDGET_SCOPES = Object.freeze(['milestone', 'mission'])
 export const DEFAULT_ENFORCE_SESSION_MODEL_POLICY = false
+export const DEFAULT_TOOL_ISOLATION = 'strict'
+export const TOOL_ISOLATION_MODES = Object.freeze(['strict', 'workers-only', 'off'])
+export const DEFAULT_LEAD_AUTO_APPROVE_SENSITIVE = false
+export const DEFAULT_CAPABILITY_CURATOR = 'auto'
+export const CAPABILITY_CURATOR_MODES = Object.freeze(['auto', 'always', 'inline'])
+export const DEFAULT_REPO_MIRROR_MODE = 'on-approve'
+export const REPO_MIRROR_MODES = Object.freeze(['on-approve', 'on-seal', 'off'])
+export const DEFAULT_REPO_MIRROR_MAX_KEEP = 10
+export const MIN_REPO_MIRROR_MAX_KEEP = 1
+export const MAX_REPO_MIRROR_MAX_KEEP = 50
 
 const MIN_TIMEOUT_MS = 60_000
 const MAX_TIMEOUT_MS = 7_200_000
@@ -122,6 +137,25 @@ export const Config = z.object({
     .volatile(),
   enforceSessionModelPolicy: z.boolean().default(DEFAULT_ENFORCE_SESSION_MODEL_POLICY)
     .description('Khi bật, route nằm ngoài subagent/model-selection-policy của phiên bị coi là không khả dụng. Mặc định tắt vì DSH không áp chính sách này cho route do Host chỉ định (startActivation).')
+    .volatile(),
+  toolIsolation: z.union([z.const('strict'), z.const('workers-only'), z.const('off')])
+    .default(DEFAULT_TOOL_ISOLATION)
+    .description('Cô lập danh sách tool & system prompt theo vai trò: "strict" (mặc định, áp cho cả Lead và Worker/Validator), "workers-only" (chỉ áp cho subagent), "off" (tắt).')
+    .volatile(),
+  leadAutoApproveSensitive: z.boolean().default(DEFAULT_LEAD_AUTO_APPROVE_SENSITIVE)
+    .description('Khi bật, Lead có thể tự cấp các nhóm tool nhạy cảm (mcp:frida, mcp:windows, android) qua mission_grant_capabilities mà không cần thẻ xác nhận người dùng. Mặc định tắt.')
+    .volatile(),
+  capabilityCurator: z.union([z.const('auto'), z.const('always'), z.const('inline')])
+    .default(DEFAULT_CAPABILITY_CURATOR)
+    .description('Chế độ tuyển chọn năng lực & persona khi lập kế hoạch: "auto" (mặc định), "always" (luôn chạy capability_curator), "inline" (Lead tự gọi mission_catalog_search trực tiếp).')
+    .volatile(),
+  repoMirrorMode: z.union([z.const('on-approve'), z.const('on-seal'), z.const('off')])
+    .default(DEFAULT_REPO_MIRROR_MODE)
+    .description('Đồng bộ một chiều tài liệu Mission sang <repo>/.mission/: "on-approve" (mặc định, ghi từ khi duyệt kế hoạch), "on-seal" (chỉ ghi khi đóng Mission), "off" (tắt).')
+    .volatile(),
+  repoMirrorMaxKeep: z.natural().min(MIN_REPO_MIRROR_MAX_KEEP).max(MAX_REPO_MIRROR_MAX_KEEP)
+    .default(DEFAULT_REPO_MIRROR_MAX_KEEP)
+    .description('Số thư mục Mission giữ lại tối đa trong <repo>/.mission/ (1–50, mặc định 10). Không ảnh hưởng dữ liệu gốc trong $DSH_HOME.')
     .volatile(),
 })
 
@@ -249,6 +283,33 @@ function readValidationBudgetScope(raw) {
   return value
 }
 
+function readToolIsolation(raw) {
+  const value = unwrap(raw)
+  if (value === undefined || value === null || value === '') return DEFAULT_TOOL_ISOLATION
+  if (typeof value !== 'string' || !TOOL_ISOLATION_MODES.includes(value)) {
+    throw new Error(`toolIsolation must be one of: ${TOOL_ISOLATION_MODES.join(', ')}`)
+  }
+  return value
+}
+
+function readCapabilityCurator(raw) {
+  const value = unwrap(raw)
+  if (value === undefined || value === null || value === '') return DEFAULT_CAPABILITY_CURATOR
+  if (typeof value !== 'string' || !CAPABILITY_CURATOR_MODES.includes(value)) {
+    throw new Error(`capabilityCurator must be one of: ${CAPABILITY_CURATOR_MODES.join(', ')}`)
+  }
+  return value
+}
+
+function readRepoMirrorMode(raw) {
+  const value = unwrap(raw)
+  if (value === undefined || value === null || value === '') return DEFAULT_REPO_MIRROR_MODE
+  if (typeof value !== 'string' || !REPO_MIRROR_MODES.includes(value)) {
+    throw new Error(`repoMirrorMode must be one of: ${REPO_MIRROR_MODES.join(', ')}`)
+  }
+  return value
+}
+
 /** Snapshot the live form, including unfinished routes, for read-only display. */
 export function inspectConfig(config = {}) {
   fields(config, CONFIG_FIELDS, 'Mission configuration')
@@ -290,6 +351,21 @@ export function inspectConfig(config = {}) {
     DEFAULT_ENFORCE_SESSION_MODEL_POLICY,
     'enforceSessionModelPolicy',
   )
+  const toolIsolation = readToolIsolation(config.toolIsolation)
+  const leadAutoApproveSensitive = readBoolean(
+    unwrap(config.leadAutoApproveSensitive),
+    DEFAULT_LEAD_AUTO_APPROVE_SENSITIVE,
+    'leadAutoApproveSensitive',
+  )
+  const capabilityCurator = readCapabilityCurator(config.capabilityCurator)
+  const repoMirrorMode = readRepoMirrorMode(config.repoMirrorMode)
+  const repoMirrorMaxKeep = readIntegerRange(
+    unwrap(config.repoMirrorMaxKeep),
+    DEFAULT_REPO_MIRROR_MAX_KEEP,
+    MIN_REPO_MIRROR_MAX_KEEP,
+    MAX_REPO_MIRROR_MAX_KEEP,
+    'repoMirrorMaxKeep',
+  )
   return {
     ...result,
     workerPool,
@@ -305,6 +381,11 @@ export function inspectConfig(config = {}) {
     maxValidationRounds,
     validationBudgetScope,
     enforceSessionModelPolicy,
+    toolIsolation,
+    leadAutoApproveSensitive,
+    capabilityCurator,
+    repoMirrorMode,
+    repoMirrorMaxKeep,
   }
 }
 
@@ -329,6 +410,11 @@ export function normalizeConfig(config = {}) {
     maxValidationRounds,
     validationBudgetScope,
     enforceSessionModelPolicy,
+    toolIsolation,
+    leadAutoApproveSensitive,
+    capabilityCurator,
+    repoMirrorMode,
+    repoMirrorMaxKeep,
   } = inspectConfig(config)
   return {
     lead: Object.keys(lead).length ? readRoute(lead, 'lead') : undefined,
@@ -349,6 +435,11 @@ export function normalizeConfig(config = {}) {
     maxValidationRounds,
     validationBudgetScope,
     enforceSessionModelPolicy,
+    toolIsolation,
+    leadAutoApproveSensitive,
+    capabilityCurator,
+    repoMirrorMode,
+    repoMirrorMaxKeep,
   }
 }
 
@@ -568,6 +659,11 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     maxValidationRounds,
     validationBudgetScope,
     enforceSessionModelPolicy,
+    toolIsolation,
+    leadAutoApproveSensitive,
+    capabilityCurator,
+    repoMirrorMode,
+    repoMirrorMaxKeep,
   } = normalizeConfig(config)
   const sessionRoute = currentSessionRoute(agent)
   const policyInfo = readSessionModelPolicyInfo(ctx, agent)
@@ -819,6 +915,11 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     maxValidationRounds,
     validationBudgetScope,
     enforceSessionModelPolicy: enforcePolicy,
+    toolIsolation,
+    leadAutoApproveSensitive,
+    capabilityCurator,
+    repoMirrorMode,
+    repoMirrorMaxKeep,
     sessionPolicy: sessionPolicy ?? null,
     sessionPolicyAvailable: policyInfo.available,
     policyRemediation: sessionPolicy ? policyRemediationHint({ allowed: sessionPolicy }) : null,

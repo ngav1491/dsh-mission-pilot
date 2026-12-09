@@ -12,6 +12,9 @@ const {
   MISSION_COMPLETE,
   MISSION_GIT_INSPECT,
   MISSION_INSPECT_ARTIFACT,
+  MISSION_CATALOG_SEARCH,
+  MISSION_PLANNING_RESEARCH,
+  MISSION_GRANT_CAPABILITIES,
   MAX_MISSION_TASKS,
 } = await import('../tools.js')
 
@@ -145,6 +148,7 @@ test('apply registers /mission, orchestration tools, guard, projection, policy o
   assert.equal(h.commands[0].name, 'mission')
   assert.equal(typeof h.commands[0].handler, 'function')
 
+  assert.ok(h.listeners.some(entry => entry.event === 'agent/created'))
   assert.ok(h.listeners.some(entry => entry.event === 'agent/disposed'))
   assert.ok(h.listeners.some(entry => entry.event === 'goal/changed'))
   assert.ok(h.listeners.some(entry => entry.event === 'subagent/end'))
@@ -165,6 +169,9 @@ test('apply registers /mission, orchestration tools, guard, projection, policy o
     MISSION_COMPLETE,
     MISSION_GIT_INSPECT,
     MISSION_INSPECT_ARTIFACT,
+    MISSION_CATALOG_SEARCH,
+    MISSION_PLANNING_RESEARCH,
+    MISSION_GRANT_CAPABILITIES,
   ])
   assert.equal(h.guards.length, 1)
 
@@ -204,7 +211,7 @@ test('Cordis ctx.inject defers optional settings and sessionProjections without 
   apply(h.ctx, config)
 
   assert.equal(h.commands.length, 1)
-  assert.equal(h.tools.length, 8)
+  assert.equal(h.tools.length, 11)
   assert.equal(h.configured.length, 0)
   assert.equal(h.projections.length, 0)
 
@@ -300,4 +307,22 @@ test('T-03: tools.js presentCall and presentResult render safely for all 6 Missi
   assert.match(inspectArtifact.presentCall({ kind: 'plan_version', name: 'plan-v1.md' }).title, /plan_version/)
   assert.equal(inspectArtifact.presentResult({ kind: 'plan' }, { isError: false, content: [] }).card, 'generic')
   assert.match(inspectArtifact.presentResult({ kind: 'plan' }, { isError: true, content: [] }).title, /Lỗi/)
+
+  // mission_catalog_search
+  const catalogSearch = byName.get(MISSION_CATALOG_SEARCH)
+  assert.match(catalogSearch.presentCall({ type: 'agency', query: 'backend' }).title, /backend/)
+  assert.equal(catalogSearch.presentResult({ type: 'all' }, { isError: false, content: [] }).card, 'generic')
+  assert.match(catalogSearch.presentResult({ type: 'all' }, { isError: true, content: [] }).title, /Lỗi/)
+
+  // mission_planning_research
+  const planningResearch = byName.get(MISSION_PLANNING_RESEARCH)
+  assert.match(planningResearch.presentCall({ agents: [{ role: 'capability_curator', focus: 'pick tools' }] }).title, /capability_curator/)
+  assert.equal(planningResearch.presentResult({ agents: [{ role: 'capability_curator', focus: 'x' }] }, { isError: false, content: [] }).card, 'generic')
+  assert.match(planningResearch.presentResult({ agents: [{ role: 'capability_curator', focus: 'x' }] }, { isError: true, content: [] }).title, /Lỗi/)
+
+  // mission_grant_capabilities
+  const grantCaps = byName.get(MISSION_GRANT_CAPABILITIES)
+  assert.match(grantCaps.presentCall({ target: 'lead', reason: 'need web' }).title, /lead/)
+  assert.equal(grantCaps.presentResult({ target: 'lead', reason: 'x' }, { isError: false, content: [] }).card, 'generic')
+  assert.match(grantCaps.presentResult({ target: 'lead', reason: 'x' }, { isError: true, content: [] }).title, /Lỗi/)
 })

@@ -4,20 +4,36 @@ Domain vocabulary for `@local/dsh-mission-pilot`. Use these exact terms in issue
 
 ## Mission lifecycle
 
-- **Mission** — one orchestrated objective started by `/mission <objective>` in a root DSH session. Identified by `plan.id` (an 8-character token) and persisted per session.
+- **Mission** — one orchestrated objective started by `/mission <objective>` (or `/mission --deep <objective>`) in a root DSH session. Identified by `plan.id` (an 8-character token) and persisted per session.
 - **Phase** — `planning` → `executing` ↔ `validating` → `completed`. `paused` is an orthogonal flag, not a phase.
+- **Adaptive Planning** — the `0.4.2` 3-step planning flow: 0-token **Repo Fingerprint** + optional parallel read-only **Planning Research** (`mission_planning_research`) → targeted **Brainstorm / Clarify** (`ask_user_question` when requirements or trade-offs are open) → structured `mission_propose_plan` with `design_options`, `risks`, `capabilities`, and per-task Agency personas/skills.
 - **Plan approval** — the immutable binding recorded when the user approves the plan-review card: `planHash` (SHA-256 over objective + milestones + validation contract + tasks), `approvedAt`, monotonic `planVersion`. Approval authorizes *that* plan only; editing the Mission objective revokes it (`pendingReapproval`).
-- **Seal** — `mission_complete` closing the Mission: cleanup of temporary worktrees, Goal completion, and the final verified report.
+- **Seal** — `mission_complete` closing the Mission: cleanup of temporary worktrees, Goal completion, Lead `tools.restrict` restoration, final one-way `.mission/` mirror (`summary.md`), and the final verified report.
+
+## Capabilities, Curation & Isolation (0.4.2 · ADR-0002)
+
+- **Repo Fingerprint** — the 0-token root-directory marker scan (`buildRepoFingerprint` in `capabilities.js`) that detects project markers (`package.json`, `build.gradle*`, `Dockerfile`, `pyproject.toml`, `cordis.patch.yml`, `.obsidian`, etc.) and suggests initial tool groups before Lead's first LLM turn.
+- **Capability Isolation** — visibility and prompt-hygiene scoping applied via `applyAgentIsolation`: intersected `tools.restrict({ allow })`, `system-prompt/assemble` section filtering, `systemPrompt.suppressRuntimeContext()`, and scoped skill/persona injection. Controlled by `toolIsolation` (`strict` | `workers-only` | `off`); orthogonal to `guard.js` security enforcement, which always stays active.
+- **Capability Curator** — the self-contained discovery and recommendation engine (`curator.js` + `capabilities.js`, structured for future Option-B extraction as `dsh-capability-curator`), configured via `capabilityCurator` (`auto` | `always` | `inline`).
+- **Planning Research** — `mission_planning_research` (Lead only, `planning` phase only): spawns 1–3 parallel strictly read-only subagents (`capability_curator`, `codebase_scout`, `web_researcher`) on Worker Pool routes (with failover) to synthesize compact planning evidence.
+- **Catalog Search** — `mission_catalog_search`: compact (~400-token) read-only search over live Tool Groups, installed Skills, and 332 Agency Personas.
+- **Agency Persona Overlay** — an optional domain expert persona resolved from `@michengai/dsh-agency-agents` (`agencyAgentsLibrary` / `agencyAgentsPersona`), template-escaped (`{{` → `{ {`), capped (≤ 6,000 chars), and injected as `mission:worker-persona` *after* Mission safety and `write_scopes` rules so Mission governance always wins.
+- **Hard-Denylist** — tool names unconditionally forbidden from being granted via plans or `mission_grant_capabilities`: raw subagent spawning (`subagent`, `spawn_subagent`, `create_agent`), Agency orchestration (`summon_expert`, `summon_experts`, `summon_expert_team`, `get_expert_team`, `list_expert_teams`), Agent Teams mutations (`team_task_create`, `team_task_update`), Goal mutations (`create_goal`, `update_goal`, `complete_goal`, `clear_goal`, `disarm_goal`), and `undo_*`.
+- **Sensitive Groups** — high-impact host/device tool groups (`mcp:frida`, `mcp:windows`, `android`) that require explicit user confirmation via `userQuestions.ask()` during `mission_grant_capabilities` unless already approved in the Plan or `leadAutoApproveSensitive: true`.
+- **Capability Grant** — a mid-mission expansion issued via `mission_grant_capabilities` (`target`: `lead` | `all_workers` | `task:<id>`), recorded as an immutable audit entry in `plan.capabilityGrants[]`.
 
 ## Execution
 
-- **Task** — one unit of delegated work (`mode: "readonly"` or `mode: "worktree"`), with `write_scopes`, `blocked_by`, and optional `milestone_id` / `assertion_ids`.
+- **Task** — one unit of delegated work (`mode: "readonly"` or `mode: "worktree"`), with `write_scopes`, `blocked_by`, optional `milestone_id` / `assertion_ids`, and optional `personaSlug`, `skills`, and `toolGroups`.
 - **Milestone** — an ordered group of tasks (`M1`, `M2`, …) that gates dispatch: milestone *k+1* does not become dispatchable until milestone *k* is `validated`. Milestones form a one-way DAG.
 - **Worker** — a subagent that executes exactly one task.
 - **Worker Pool** — the prioritized list of Worker model tiers (`weighted` or `priority` allocation, `weight 0` pauses a tier, a rejected tier is marked `degraded` and fails over).
 - **Worktree task** — a task executed in an isolated linked Git worktree outside the Lead checkout.
 - **Integration branch** — `mission/<slug>/integration`, the mission-owned ref that merges completed Worker branches serially in `blocked_by` order. The Lead checkout is never merged into, reset, or checked out.
-- **`write_scopes` enforcement** — plan-time rejection of overlapping concurrent scopes plus post-Worker diff verification; a violation is `out_of_scope` and is held out of integration.
+- **`write_scopes` enforcement (net-diff)** — plan-time rejection of overlapping concurrent scopes plus post-Worker net range diff verification (`git diff --name-status -M -C -z base..head`); a violation is `out_of_scope` and is held out of integration. Retries can cleanly revert edits or use `reset_worktree: true`.
+- **Superseded task** — a failed, conflicting, or `out_of_scope` task replaced in the same milestone by a fix task declaring `supersedes_task_ids` (`supersededBy` set once integrated).
+- **Soft wrap-up steer** — proactive `childAgent.steer()` warning sent at `max(80%, timeout - 120s)` for Workers with `timeoutMs ≥ 300_000`; if the hard timeout still fires, Mission writes a partial timeout report capturing commits and dirty files.
+- **Wake coalescing** — replacing an unread Mission wake notice in `agent.inbox` (`agent.inbox.remove`) so rapid parallel settlements produce one combined Lead wake turn, paired with `syncGoalDisarm` to prevent idle Goal re-arm loops.
 - **Kept worktree** — a worktree preserved because it still holds unmerged or unknown-ignored changes.
 
 ## Validation
@@ -43,9 +59,11 @@ Domain vocabulary for `@local/dsh-mission-pilot`. Use these exact terms in issue
 - **`enforceSessionModelPolicy`** — the opt-in switch that makes Mission treat that allowlist as authoritative for its own Host-selected routes. Default `false`, because DSH does not enforce it on the `startActivation` path.
 - **Policy advisory** — a `policyWarnings[]` entry with `advisory: true`: the route is outside the allowlist but still used.
 
-## Persistence
+## Persistence & Telemetry
 
-- **State schema (v4)** — the per-session snapshot format: `$DSH_HOME/storages/mission-pilot/sessions/<key>.json`, atomic `0o600`, including `validationBudget`.
-- **Mission directory** — `sessions/<key>/mission/` with `plan.md`, `validation-contract.md`, `tasks.json`, `knowledge.md`, and `reports/` (candidate snapshots, `worker-<taskId>-a<attempt>.md`, `validator-r<round>-a<attempt>.md`).
+- **State schema (v4)** — the per-session snapshot format: `$DSH_HOME/storages/mission-pilot/sessions/<key>.json`, atomic `0o600`, including `validationBudget` and additive `0.4.2` fields (`capabilities`, `capabilityGrants`, `designOptions`, `risks`, `repoMirror`).
+- **Mission directory** — `$DSH_HOME/storages/mission-pilot/sessions/<key>/mission/` with `plan.md`, `plan-v<N>.md`, `validation-contract.md`, `tasks.json`, `knowledge.md`, and `reports/` (candidate snapshots, `worker-<taskId>-a<attempt>.md`, `validator-r<round>-a<attempt>.md`). Sole Source of Truth for artifacts.
+- **One-Way Repo Mirror** — optional best-effort export (`repo-mirror.js`, ADR-0003) to `<repo>/.mission/<missionId>/` + `LATEST.md`, hidden via `<git-common-dir>/info/exclude` (never touching `.gitignore`), gated by `repoMirrorMode` (`on-approve` | `on-seal` | `off`, never written in `planning`) and bounded by `repoMirrorMaxKeep`.
 - **History index** — `missions-index.json`, the bounded (100) receipt list behind `/mission history` and `/mission resume <id>`.
-- **Artifact route** — the read-only `POST /api/mission-pilot/artifact` endpoint; accepts only fixed artifact names plus `worker-*` / `candidate-*` / `validator-*` `.md` reports.
+- **Artifact route** — the read-only `POST /api/mission-pilot/artifact` endpoint; serves allowlisted files exclusively from `$DSH_HOME` (`plan`, `plan_version`, `contract`, `tasks`, `knowledge`, plus `worker-*` / `candidate-*` / `validator-*` `.md` reports).
+- **Tier-2 Live Telemetry** — the in-memory activity ring buffer served via `POST /api/mission-pilot/live-activity` (`activeJobs[]`, `recentGuardDenials[]`), polled only while jobs run and never persisted to `session.v4.jsonl`.

@@ -20,6 +20,7 @@
       const [showAllHistory, setShowAllHistory] = React.useState(false)
       const [sectionsOpen, setSectionsOpen] = React.useState(() => ({
         agents: true,
+        capabilityGrants: true,
         milestones: false,
         contract: false,
         artifacts: false,
@@ -179,6 +180,12 @@
       const milestones = Array.isArray(mission.milestones) ? mission.milestones : []
       const assertions = Array.isArray(mission.validationContract) ? mission.validationContract : []
       const validationHistory = Array.isArray(mission.validationHistory) ? mission.validationHistory : []
+      const capabilityGrants = Array.isArray(mission.capabilityGrants)
+        ? mission.capabilityGrants.filter(g => g && typeof g === 'object')
+        : []
+      const repoMirror = mission.repoMirror && typeof mission.repoMirror === 'object' ? mission.repoMirror : null
+      const repoMirrorShortDir = formatRepoMirrorDir(repoMirror?.dir)
+      const repoMirrorSyncedAt = formatDateTime(repoMirror?.lastSyncedAt, activeLocaleOf(ctx))
       const isCompleted = mission.phase === 'completed'
       const hasApprovedPlan = Boolean(mission.approved || Number(mission.planVersion ?? 0) > 0)
       const effectiveView = activeView === 'plan' && hasApprovedPlan ? 'plan' : 'board'
@@ -237,6 +244,7 @@
         const commit = shortCommit(task.integratedHead || task.gitSummary?.head)
         const secondary = taskSecondaryText(task, t)
         const tokenText = formatCompactTokens(sumTokenUsage(task.usage))
+        const persona = formatPersonaBadge(task)
         const isSelected = selectedTaskId === task.id
         const isHighlighted = hoveredTaskId === task.id || Boolean(hoveredAssertionTaskIds?.has(task.id))
         const openDetail = () => {
@@ -275,6 +283,13 @@
               ? h('span', { style: S.pill }, String(task.milestoneId))
               : null,
             h('span', { style: S.pill }, String(task.mode || 'readonly')),
+            persona
+              ? h('span', {
+                style: { ...S.pill, ...S.pillActive },
+                title: persona.title,
+                'data-mission-persona-badge': persona.slug || persona.label,
+              }, persona.text)
+              : null,
             task.route?.model
               ? h('span', {
                 style: S.pill,
@@ -411,6 +426,19 @@
                 'data-mission-validation-attempts': '',
                 title: val.tooltip,
               }, val.attemptsLabel)
+              : null,
+            repoMirror && (repoMirrorShortDir || repoMirror.error)
+              ? (repoMirror.error
+                ? h('span', {
+                  style: { ...S.pill, ...S.pillError },
+                  'data-mission-repo-mirror': 'error',
+                  title: t('board.repoMirrorErrorTooltip', { mode: repoMirror.mode || 'on-approve', error: repoMirror.error }),
+                }, repoMirrorShortDir ? `${repoMirrorShortDir} · ${t('board.repoMirrorError')}` : t('board.repoMirrorError'))
+                : h('span', {
+                  style: S.pill,
+                  'data-mission-repo-mirror': 'active',
+                  title: `${t('board.repoMirrorTooltip', { mode: repoMirror.mode || 'on-approve', dir: repoMirror.dir })}${repoMirrorSyncedAt ? ` · ${repoMirrorSyncedAt}` : ''}`,
+                }, repoMirrorShortDir))
               : null),
           mission.stoppingUnconfirmed
             ? h('p', { style: S.warnNotice, role: 'alert' }, t('board.stoppingWarning'))
@@ -501,6 +529,67 @@
                   pending,
                   t,
                 }),
+                capabilityGrants.length > 0
+                  ? h(BoardSection, {
+                    id: 'capabilityGrants',
+                    sessionId,
+                    title: t('board.grantsHeading', { count: capabilityGrants.length }),
+                    badge: h('span', { style: { ...S.pill, ...S.pillWarn } }, String(capabilityGrants.length)),
+                    open: sectionsOpen.capabilityGrants,
+                    onToggle: () => toggleSection('capabilityGrants'),
+                  },
+                    h('ul', { style: S.taskList, 'data-mission-capability-grants': '' },
+                      ...[...capabilityGrants].reverse().map((grant, gIdx) => {
+                        const addedGroups = Array.isArray(grant.addedToolGroups) ? grant.addedToolGroups.filter(Boolean) : []
+                        const addedTools = Array.isArray(grant.addedTools) ? grant.addedTools.filter(Boolean) : []
+                        const addedSkills = Array.isArray(grant.addedSkills) ? grant.addedSkills.filter(Boolean) : []
+                        const grantTime = formatDateTime(grant.at, activeLocaleOf(ctx))
+                        const isUser = grant.grantedBy === 'user'
+                        return h('li', {
+                          key: grant.id || `grant-${gIdx}`,
+                          'data-mission-capability-grant': grant.id || String(gIdx),
+                          style: S.taskCard,
+                        },
+                          h('div', { style: S.row },
+                            h('span', {
+                              style: isUser ? { ...S.pill, ...S.pillSuccess } : { ...S.pill, ...S.pillWarn },
+                            }, isUser ? t('board.grantByUser') : t('board.grantByLead')),
+                            grant.target
+                              ? h('span', { style: S.pill }, t('board.grantTarget', { target: grant.target }))
+                              : null,
+                            grantTime ? h('span', { style: S.note }, grantTime) : null),
+                          (addedGroups.length > 0 || addedTools.length > 0 || addedSkills.length > 0 || grant.personaSlug)
+                            ? h('div', { style: S.row },
+                              addedGroups.length > 0
+                                ? [
+                                    h('span', { key: 'gl', style: S.label }, `${t('board.grantGroups')}:`),
+                                    ...addedGroups.map((g, i) => h('code', { key: `gg-${i}`, style: S.codeChip }, String(g))),
+                                  ]
+                                : null,
+                              addedTools.length > 0
+                                ? [
+                                    h('span', { key: 'tl', style: S.label }, `${t('board.grantTools')}:`),
+                                    ...addedTools.map((tool, i) => h('code', { key: `gt-${i}`, style: S.codeChip }, String(tool))),
+                                  ]
+                                : null,
+                              addedSkills.length > 0
+                                ? [
+                                    h('span', { key: 'sl', style: S.label }, `${t('board.grantSkills')}:`),
+                                    ...addedSkills.map((skill, i) => h('span', { key: `gs-${i}`, style: { ...S.pill, ...S.pillActive } }, String(skill))),
+                                  ]
+                                : null,
+                              grant.personaSlug
+                                ? [
+                                    h('span', { key: 'pl', style: S.label }, `${t('board.grantPersona')}:`),
+                                    h('span', { key: 'pv', style: { ...S.pill, ...S.pillActive } }, `🧩 ${grant.personaSlug}`),
+                                  ]
+                                : null)
+                            : null,
+                          grant.reason
+                            ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, String(grant.reason))
+                            : null)
+                      })))
+                  : null,
                 h(BoardSection, {
                   id: 'milestones',
                   sessionId,

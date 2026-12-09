@@ -11,6 +11,7 @@ import { INTEGRATION_TASK_STATUS, checkTaskScopeDiff } from './integration.js'
 import { DEFAULT_MILESTONE_ID, isMilestoneDispatchable } from './contract.js'
 import { pickNextPoolTier, routeKey } from './pool.js'
 import { validateLiveConfig } from './models.js'
+import { buildRoleAllowlist, discoverCapabilitiesCatalog } from './capabilities.js'
 import { buildWorkerPrompt } from './plan-review.js'
 import { ensureLegacyMilestones } from './projection.js'
 import {
@@ -89,6 +90,8 @@ export function createWorkerRunner(svc) {
     untrackReadonlyChild,
     trackMissionChild,
     untrackMissionChild,
+    registerPendingChildIsolation,
+    clearPendingChildIsolation,
     armJobDeadline,
     finish,
     enqueueLeadWake,
@@ -370,6 +373,9 @@ export function createWorkerRunner(svc) {
     }
 
     purgeQueuedMissionWakes?.(agent, plan)
+    const waveCatalog = toStart.some(t => t.mode === 'readonly')
+      ? await discoverCapabilitiesCatalog(ctx, rootCwd, signal, { scope: agent }).catch(() => null)
+      : null
 
     for (const task of toStart) {
       let wtInfo = null
@@ -484,9 +490,31 @@ export function createWorkerRunner(svc) {
           retries: 0,
           maxRetries: Math.max(0, (live.workerPool?.length ?? 1) - 1),
         }
-        // Reserve the child id before dispatch so a guard hit during startup can
-        // still be matched to this job (C4).
+        // Reserve the child id before dispatch so a guard hit or agent/created
+        // isolation hook during startup can still be matched to this job (C4).
         const reservedChildId = randomUUID()
+        const grantedTaskSkills = (Array.isArray(plan.capabilityGrants) ? plan.capabilityGrants : [])
+          .filter(g => g?.target === 'all_workers' || g?.target === `task:${task.id}`)
+          .flatMap(g => (Array.isArray(g.addedSkills) ? g.addedSkills : []))
+        const taskSkills = [...new Set([
+          ...(Array.isArray(plan.capabilities?.skills) ? plan.capabilities.skills : []),
+          ...(Array.isArray(task.skills) ? task.skills : []),
+          ...grantedTaskSkills,
+        ])]
+        const readonlyExtraAllowedTools = task.mode === 'readonly'
+          ? buildRoleAllowlist('worker_readonly', { plan, task, catalog: waveCatalog })
+          : []
+        const buildWorkerIsolationProfile = () => ({
+          role: task.mode === 'readonly' ? 'worker_readonly' : 'worker_worktree',
+          plan,
+          task,
+          toolIsolation: live.toolIsolation ?? 'strict',
+          skills: taskSkills,
+          personaSlug: task.personaSlug ?? null,
+          cwd: targetCwd,
+          suppressRuntimeContext: true,
+          filterPromptSections: true,
+        })
         job = {
           runId,
           name: workerName,
@@ -494,6 +522,9 @@ export function createWorkerRunner(svc) {
           mode: task.mode,
           taskId: task.id,
           milestoneId: task.milestoneId ?? DEFAULT_MILESTONE_ID,
+          personaSlug: task.personaSlug ?? null,
+          personaName: task.personaName ?? null,
+          ...(readonlyExtraAllowedTools.length > 0 ? { extraAllowedTools: readonlyExtraAllowedTools } : {}),
           route: tierRoute(assignedTier),
           cwd: targetCwd,
           branch: wtInfo?.branch ?? null,
@@ -518,6 +549,7 @@ export function createWorkerRunner(svc) {
         if (leaseKey) leases.set(leaseKey, job)
 
         const startSignal = AbortSignal.any([signal, job.ctrl.signal].filter(Boolean))
+        registerPendingChildIsolation?.(reservedChildId, buildWorkerIsolationProfile())
         trackChild(job)
         job.start = Promise.resolve().then(async () => {
           startSignal.throwIfAborted()
@@ -569,6 +601,7 @@ export function createWorkerRunner(svc) {
             `Không thể khởi chạy Worker trên bất kỳ model nào còn khả dụng trong Worker Pool. Lỗi route cuối: ${detail}`,
           )
         }).catch(error => {
+          clearPendingChildIsolation?.(reservedChildId)
           untrackChild(job.runId)
           throw error
         })
@@ -656,6 +689,9 @@ export function createWorkerRunner(svc) {
             mode: task.mode,
             taskId: task.id,
             milestoneId: task.milestoneId ?? DEFAULT_MILESTONE_ID,
+            personaSlug: task.personaSlug ?? null,
+            personaName: task.personaName ?? null,
+            ...(readonlyExtraAllowedTools.length > 0 ? { extraAllowedTools: readonlyExtraAllowedTools } : {}),
             route: tierRoute(nextTier),
             cwd: targetCwd,
             branch: wtInfo?.branch ?? null,
@@ -686,6 +722,7 @@ export function createWorkerRunner(svc) {
           )
 
           const retryStartSignal = retryJob.ctrl.signal
+          registerPendingChildIsolation?.(nextChildId, buildWorkerIsolationProfile())
           trackChild(retryJob)
           retryJob.start = Promise.resolve().then(async () => {
             retryStartSignal.throwIfAborted()
@@ -733,6 +770,7 @@ export function createWorkerRunner(svc) {
               `Không thể khởi chạy lại Worker trên bất kỳ model nào còn khả dụng trong Worker Pool. Lỗi route cuối: ${detail}`,
             )
           }).catch(error => {
+            clearPendingChildIsolation?.(nextChildId)
             untrackChild(retryJob.runId)
             throw error
           })

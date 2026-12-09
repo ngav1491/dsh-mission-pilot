@@ -211,6 +211,45 @@ export function renderPlanVersionMarkdown(plan, { version = null, routingSnapsho
   if (plan?.summary) {
     lines.push('## Survey & strategy', '', String(plan.summary), '')
   }
+  if (Array.isArray(plan?.designOptions) && plan.designOptions.length > 0) {
+    lines.push('## Design options & trade-offs', '')
+    for (const opt of plan.designOptions) {
+      lines.push(`### ${opt.chosen ? '✅ ' : ''}${opt.title}`, '', opt.summary || '')
+      if (Array.isArray(opt.pros) && opt.pros.length > 0) lines.push(`- **Pros:** ${opt.pros.join('; ')}`)
+      if (Array.isArray(opt.cons) && opt.cons.length > 0) lines.push(`- **Cons:** ${opt.cons.join('; ')}`)
+      lines.push('')
+    }
+  }
+  if (Array.isArray(plan?.risks) && plan.risks.length > 0) {
+    lines.push('## Risks & mitigations', '')
+    for (const item of plan.risks) {
+      lines.push(`- **Risk:** ${item.risk} — **Mitigation:** ${item.mitigation}`)
+    }
+    lines.push('')
+  }
+  if (plan?.capabilities && typeof plan.capabilities === 'object') {
+    const cap = plan.capabilities
+    lines.push('## Capabilities & isolation', '')
+    lines.push(`- **Mode:** \`${cap.mode ?? 'strict'}\``)
+    if (Array.isArray(cap.toolGroups) && cap.toolGroups.length > 0) {
+      lines.push(`- **Tool groups:** ${cap.toolGroups.map(g => `\`${cell(g)}\``).join(', ')}`)
+    }
+    if (Array.isArray(cap.extraTools) && cap.extraTools.length > 0) {
+      lines.push(`- **Extra tools:** ${cap.extraTools.map(t => `\`${cell(t)}\``).join(', ')}`)
+    }
+    if (Array.isArray(cap.skills) && cap.skills.length > 0) {
+      lines.push(`- **Approved skills:** ${cap.skills.map(s => `\`${cell(s)}\``).join(', ')}`)
+    }
+    if (Array.isArray(cap.hiddenGroups) && cap.hiddenGroups.length > 0) {
+      const hiddenText = cap.hiddenGroups.map(g => `\`${cell(g.id)}\` (${g.toolCount})`).join(', ')
+      const savedText = Number.isInteger(cap.estimatedSavedTokens) && cap.estimatedSavedTokens > 0
+        ? ` (~${cap.estimatedSavedTokens} tok saved)`
+        : ''
+      lines.push(`- **Hidden groups:** ${hiddenText}${savedText}`)
+    }
+    if (cap.reason) lines.push(`- **Reason:** ${cap.reason}`)
+    lines.push('')
+  }
   if (routing && typeof routing === 'object') {
     lines.push('## Approved routing snapshot', '')
     if (routing.lead) lines.push(`- **Lead:** \`${formatCompactRoute(routing.lead)}\``)
@@ -258,6 +297,11 @@ export function renderPlanVersionMarkdown(plan, { version = null, routingSnapsho
   lines.push('', '## Task details')
   for (const task of tasks) {
     lines.push('', `### \`${cell(task.id)}\` — ${cell(task.subject)}`, '', String(task.description ?? ''))
+    const meta = []
+    if (task.personaSlug) meta.push(`Persona: ${task.personaEmoji || '🧩'} ${task.personaName || task.personaSlug} (\`${cell(task.personaSlug)}\`)`)
+    if (Array.isArray(task.skills) && task.skills.length > 0) meta.push(`Skills: ${task.skills.map(s => `\`${cell(s)}\``).join(', ')}`)
+    if (Array.isArray(task.toolGroups) && task.toolGroups.length > 0) meta.push(`Tool groups: ${task.toolGroups.map(g => `\`${cell(g)}\``).join(', ')}`)
+    if (meta.length > 0) lines.push('', `_${meta.join(' · ')}_`)
     if (Array.isArray(task.fixForAssertions) && task.fixForAssertions.length > 0) {
       lines.push('', `_Fix task for assertions: ${task.fixForAssertions.map(id => `\`${cell(id)}\``).join(', ')}_`)
     }
@@ -286,6 +330,58 @@ export function renderPlanMarkdown(plan) {
     '',
   ]
   if (plan?.summary) lines.push('## Survey & strategy', '', String(plan.summary), '')
+  if (Array.isArray(plan?.designOptions) && plan.designOptions.length > 0) {
+    lines.push('## Design options & trade-offs', '')
+    for (const opt of plan.designOptions) {
+      lines.push(`### ${opt.chosen ? '✅ ' : ''}${opt.title}`, '', opt.summary || '')
+      if (Array.isArray(opt.pros) && opt.pros.length > 0) lines.push(`- **Pros:** ${opt.pros.join('; ')}`)
+      if (Array.isArray(opt.cons) && opt.cons.length > 0) lines.push(`- **Cons:** ${opt.cons.join('; ')}`)
+      lines.push('')
+    }
+  }
+  if (Array.isArray(plan?.risks) && plan.risks.length > 0) {
+    lines.push('## Risks & mitigations', '')
+    for (const item of plan.risks) {
+      lines.push(`- **Risk:** ${item.risk} — **Mitigation:** ${item.mitigation}`)
+    }
+    lines.push('')
+  }
+  if (plan?.capabilities && typeof plan.capabilities === 'object') {
+    const cap = plan.capabilities
+    lines.push('## Capabilities & isolation', '')
+    lines.push(`- **Mode:** \`${cap.mode ?? 'strict'}\``)
+    if (Array.isArray(cap.toolGroups) && cap.toolGroups.length > 0) {
+      lines.push(`- **Tool groups:** ${cap.toolGroups.map(g => `\`${cell(g)}\``).join(', ')}`)
+    }
+    if (Array.isArray(cap.extraTools) && cap.extraTools.length > 0) {
+      lines.push(`- **Extra tools:** ${cap.extraTools.map(t => `\`${cell(t)}\``).join(', ')}`)
+    }
+    if (Array.isArray(cap.skills) && cap.skills.length > 0) {
+      lines.push(`- **Approved skills:** ${cap.skills.map(s => `\`${cell(s)}\``).join(', ')}`)
+    }
+    if (Array.isArray(cap.hiddenGroups) && cap.hiddenGroups.length > 0) {
+      const hiddenText = cap.hiddenGroups.map(g => `\`${cell(g.id)}\` (${g.toolCount})`).join(', ')
+      const savedText = Number.isInteger(cap.estimatedSavedTokens) && cap.estimatedSavedTokens > 0
+        ? ` (~${cap.estimatedSavedTokens} tok saved)`
+        : ''
+      lines.push(`- **Hidden groups:** ${hiddenText}${savedText}`)
+    }
+    if (cap.reason) lines.push(`- **Reason:** ${cap.reason}`)
+    lines.push('')
+  }
+  if (Array.isArray(plan?.capabilityGrants) && plan.capabilityGrants.length > 0) {
+    lines.push('## Capability grants', '')
+    for (const grant of plan.capabilityGrants) {
+      const details = [
+        ...(Array.isArray(grant.addedToolGroups) && grant.addedToolGroups.length ? [`groups=${grant.addedToolGroups.join(',')}`] : []),
+        ...(Array.isArray(grant.addedTools) && grant.addedTools.length ? [`tools=${grant.addedTools.join(',')}`] : []),
+        ...(Array.isArray(grant.addedSkills) && grant.addedSkills.length ? [`skills=${grant.addedSkills.join(',')}`] : []),
+        ...(grant.personaSlug ? [`persona=${grant.personaSlug}`] : []),
+      ].join('; ')
+      lines.push(`- [${grant.at}] \`${grant.grantedBy}\` → \`${grant.target}\` (${details || 'update'}): ${grant.reason}`)
+    }
+    lines.push('')
+  }
   const milestones = sortedMilestones(plan)
   const tasks = Array.isArray(plan?.tasks) ? plan.tasks : []
   if (milestones.length > 0) {
@@ -307,6 +403,11 @@ export function renderPlanMarkdown(plan) {
   lines.push('', '## Task details')
   for (const task of tasks) {
     lines.push('', `### \`${cell(task.id)}\` — ${cell(task.subject)}`, '', String(task.description ?? ''))
+    const meta = []
+    if (task.personaSlug) meta.push(`Persona: ${task.personaEmoji || '🧩'} ${task.personaName || task.personaSlug} (\`${cell(task.personaSlug)}\`)`)
+    if (Array.isArray(task.skills) && task.skills.length > 0) meta.push(`Skills: ${task.skills.map(s => `\`${cell(s)}\``).join(', ')}`)
+    if (Array.isArray(task.toolGroups) && task.toolGroups.length > 0) meta.push(`Tool groups: ${task.toolGroups.map(g => `\`${cell(g)}\``).join(', ')}`)
+    if (meta.length > 0) lines.push('', `_${meta.join(' · ')}_`)
     if (Array.isArray(task.fixForAssertions) && task.fixForAssertions.length > 0) {
       lines.push('', `_Fix task for assertions: ${task.fixForAssertions.map(id => `\`${cell(id)}\``).join(', ')}_`)
     }
@@ -373,6 +474,11 @@ export function renderTasksJson(plan) {
       fixForAssertions: Array.isArray(task.fixForAssertions) ? task.fixForAssertions : [],
       blockedBy: Array.isArray(task.blockedBy) ? task.blockedBy : [],
       writeScopes: Array.isArray(task.writeScopes) ? task.writeScopes : [],
+      personaSlug: task.personaSlug ?? null,
+      personaName: task.personaName ?? null,
+      personaEmoji: task.personaEmoji ?? null,
+      skills: Array.isArray(task.skills) ? task.skills : [],
+      toolGroups: Array.isArray(task.toolGroups) ? task.toolGroups : [],
       workerName: task.workerName ?? null,
       branch: task.branch ?? null,
       attempts: task.attempts ?? 0,
@@ -403,6 +509,11 @@ export function renderTasksJson(plan) {
       milestoneValidations: isPlainObject(plan?.milestoneValidations) ? plan.milestoneValidations : {},
     },
     knowledgeFile: ARTIFACT_FILES.knowledge,
+    ...(Array.isArray(plan?.designOptions) && plan.designOptions.length > 0 ? { designOptions: plan.designOptions } : {}),
+    ...(Array.isArray(plan?.risks) && plan.risks.length > 0 ? { risks: plan.risks } : {}),
+    ...(plan?.capabilities ? { capabilities: plan.capabilities } : {}),
+    ...(Array.isArray(plan?.capabilityGrants) && plan.capabilityGrants.length > 0 ? { capabilityGrants: plan.capabilityGrants } : {}),
+    ...(plan?.repoMirror ? { repoMirror: plan.repoMirror } : {}),
   }
   return `${JSON.stringify(payload, null, 2)}\n`
 }

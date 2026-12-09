@@ -3449,3 +3449,553 @@ test('Task Detail Drawer, search/milestone filtering, completed controls, banner
   assert.ok(findAll(dock.tree, n => n.props?.['data-mission-dock-reapproval'] !== undefined).length === 1)
   dock.unmount()
 })
+
+test('0.4.2 Config Form settings: toolIsolation, leadAutoApproveSensitive, capabilityCurator, repoMirrorMode, repoMirrorMaxKeep (draft, save, validation, EN+VI)', async () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const {
+    DEFAULTS,
+    toDraft,
+    operations,
+    MissionForm,
+    createLocalTranslator,
+    DICT_EN,
+    DICT_VI,
+  } = mod.__internals
+
+  // Defaults match pinned 0.4.2 contract.
+  assert.equal(DEFAULTS.toolIsolation, 'strict')
+  assert.equal(DEFAULTS.leadAutoApproveSensitive, false)
+  assert.equal(DEFAULTS.capabilityCurator, 'auto')
+  assert.equal(DEFAULTS.repoMirrorMode, 'on-approve')
+  assert.equal(DEFAULTS.repoMirrorMaxKeep, 10)
+
+  const base = toDraft({})
+  assert.equal(base.toolIsolation, 'strict')
+  assert.equal(base.leadAutoApproveSensitive, false)
+  assert.equal(base.capabilityCurator, 'auto')
+  assert.equal(base.repoMirrorMode, 'on-approve')
+  assert.equal(base.repoMirrorMaxKeep, '10')
+  assert.deepEqual(plain(operations(base, base)), [])
+
+  // Minimal diff mutations for all 5 new fields.
+  const changedOps = operations({
+    ...base,
+    toolIsolation: 'workers-only',
+    leadAutoApproveSensitive: true,
+    capabilityCurator: 'always',
+    repoMirrorMode: 'on-seal',
+    repoMirrorMaxKeep: '25',
+  }, base)
+  assert.deepEqual(plain(changedOps), [
+    { op: 'set', path: ['toolIsolation'], value: 'workers-only' },
+    { op: 'set', path: ['leadAutoApproveSensitive'], value: true },
+    { op: 'set', path: ['capabilityCurator'], value: 'always' },
+    { op: 'set', path: ['repoMirrorMode'], value: 'on-seal' },
+    { op: 'set', path: ['repoMirrorMaxKeep'], value: 25 },
+  ])
+
+  // Unknown enum strings normalize safely to defaults without emitting invalid values.
+  assert.deepEqual(plain(operations({
+    ...base,
+    toolIsolation: 'bogus',
+    capabilityCurator: 'bogus',
+    repoMirrorMode: 'bogus',
+  }, base)), [])
+
+  // Validation enforces 1..50 integer range on repoMirrorMaxKeep and boolean on leadAutoApproveSensitive (EN & VI).
+  const tEn = createLocalTranslator('en')
+  const tVi = createLocalTranslator('vi')
+  assert.throws(() => operations({ ...base, repoMirrorMaxKeep: '0' }, base, tEn), /1 to 50/)
+  assert.throws(() => operations({ ...base, repoMirrorMaxKeep: '51' }, base, tEn), /1 to 50/)
+  assert.throws(() => operations({ ...base, repoMirrorMaxKeep: 'abc' }, base, tEn), /1 to 50/)
+  assert.throws(() => operations({ ...base, repoMirrorMaxKeep: '0' }, base, tVi), /1 đến 50/)
+  assert.throws(() => operations({ ...base, leadAutoApproveSensitive: 'yes' }, base, tEn), /boolean/)
+  assert.throws(() => operations({ ...base, leadAutoApproveSensitive: 'yes' }, base, tVi), /boolean/)
+
+  // Stored out-of-range integer is preserved verbatim so Save surfaces the validation error.
+  const storedBad = toDraft({ repoMirrorMaxKeep: 0 })
+  assert.equal(storedBad.repoMirrorMaxKeep, '0')
+  assert.throws(() => operations(storedBad, base, tEn), /1 to 50/)
+
+  // Interactive MissionForm UI under collapsible Advanced section (EN + VI + a11y + Save).
+  const form = createMockForm({ maxWorkers: 2 }, 1)
+  const ctx = createMockCtx({
+    form,
+    localeActive: 'en',
+    catalogFn: async () => ({ ok: true, value: { groups: SAMPLE_GROUPS, failures: [] } }),
+  })
+  const view = mount(MissionForm, { ctx })
+  await flush()
+  view.rerender()
+
+  // Open Advanced section.
+  findAll(view.tree, n => n.type === 'button' && n.props.id === 'mp-advanced-toggle')[0].props.onClick()
+  view.rerender()
+
+  const newFieldIds = [
+    'mp-tool-isolation',
+    'mp-lead-auto-approve-sensitive',
+    'mp-capability-curator',
+    'mp-repo-mirror-mode',
+    'mp-repo-mirror-max-keep',
+  ]
+  const allIds = new Set(findAll(view.tree, n => typeof n.props?.id === 'string').map(n => n.props.id))
+  for (const fieldId of newFieldIds) {
+    const ctrl = findAll(view.tree, n => n.props?.id === fieldId)[0]
+    assert.ok(ctrl, `expected Advanced field #${fieldId}`)
+    assert.ok(ctrl.props['aria-describedby'], `field #${fieldId} must have aria-describedby`)
+    assert.ok(allIds.has(ctrl.props['aria-describedby']), `aria-describedby target for #${fieldId} must exist`)
+  }
+  const enText = textOf(view.tree)
+  assert.ok(enText.includes(DICT_EN['advanced.toolIsolation.label']))
+  assert.ok(enText.includes(DICT_EN['advanced.leadAutoApproveSensitive.label']))
+  assert.ok(enText.includes(DICT_EN['advanced.capabilityCurator.label']))
+  assert.ok(enText.includes(DICT_EN['advanced.repoMirrorMode.label']))
+  assert.ok(enText.includes(DICT_EN['advanced.repoMirrorMaxKeep.label']))
+
+  // Switch to Vietnamese and verify localized labels.
+  ctx.locale.setActive('vi')
+  view.rerender()
+  const viText = textOf(view.tree)
+  assert.ok(viText.includes(DICT_VI['advanced.toolIsolation.label']))
+  assert.ok(viText.includes(DICT_VI['advanced.leadAutoApproveSensitive.label']))
+  assert.ok(viText.includes(DICT_VI['advanced.capabilityCurator.label']))
+  assert.ok(viText.includes(DICT_VI['advanced.repoMirrorMode.label']))
+  assert.ok(viText.includes(DICT_VI['advanced.repoMirrorMaxKeep.label']))
+
+  // Edit all 5 fields and save.
+  ctx.locale.setActive('en')
+  view.rerender()
+  findAll(view.tree, n => n.props?.id === 'mp-tool-isolation')[0].props.onChange({ target: { value: 'off' } })
+  view.rerender()
+  findAll(view.tree, n => n.props?.id === 'mp-lead-auto-approve-sensitive')[0].props.onChange({ target: { checked: true } })
+  view.rerender()
+  findAll(view.tree, n => n.props?.id === 'mp-capability-curator')[0].props.onChange({ target: { value: 'inline' } })
+  view.rerender()
+  findAll(view.tree, n => n.props?.id === 'mp-repo-mirror-mode')[0].props.onChange({ target: { value: 'on-seal' } })
+  view.rerender()
+  findAll(view.tree, n => n.props?.id === 'mp-repo-mirror-max-keep')[0].props.onChange({ target: { value: '15' } })
+  view.rerender()
+
+  const saveBtn = findAll(view.tree, n => n.type === 'button' && textOf(n).includes('Save configuration'))[0]
+  await saveBtn.props.onClick()
+  view.rerender()
+  assert.equal(form.mutateCalls.length, 1)
+  assert.deepEqual(plain(form.mutateCalls[0].ops), [
+    { op: 'set', path: ['toolIsolation'], value: 'off' },
+    { op: 'set', path: ['leadAutoApproveSensitive'], value: true },
+    { op: 'set', path: ['capabilityCurator'], value: 'inline' },
+    { op: 'set', path: ['repoMirrorMode'], value: 'on-seal' },
+    { op: 'set', path: ['repoMirrorMaxKeep'], value: 15 },
+  ])
+  view.unmount()
+})
+
+test('0.4.2 FinalizedPlanView renders Capabilities & Isolation, Design Options, Risks, Task Personas/Skills/ToolGroups, markdown fallback, and keeps legacy missions clean', () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { FinalizedPlanView, buildClientPlanMarkdownFallback } = mod.__internals
+  const ctx = createMockCtx({ localeActive: 'en' })
+  const t = mod.__internals.createLocalTranslator('en')
+
+  // 1. Legacy v0.4.0/0.4.1 mission (no 0.4.2 fields) stays clean without empty sections.
+  const legacyMission = {
+    id: 'm-legacy',
+    title: 'Legacy Plan',
+    objective: 'Keep backwards compatibility',
+    summary: 'Classic summary',
+    phase: 'executing',
+    approved: true,
+    planVersion: 1,
+    tasks: [{ id: 't1', subject: 'Classic task', status: 'pending', mode: 'worktree', milestoneId: 'M1' }],
+  }
+  const legacyView = mount(FinalizedPlanView, { ctx, sessionId: 's-leg', mission: legacyMission, t })
+  assert.equal(findAll(legacyView.tree, n => n.props?.['data-mission-plan-capabilities'] !== undefined).length, 0)
+  assert.equal(findAll(legacyView.tree, n => n.props?.['data-mission-plan-design-options'] !== undefined).length, 0)
+  assert.equal(findAll(legacyView.tree, n => n.props?.['data-mission-plan-risks'] !== undefined).length, 0)
+  assert.equal(findAll(legacyView.tree, n => n.props?.['data-mission-persona-badge'] !== undefined).length, 0)
+  legacyView.unmount()
+
+  // 2. Capabilities WITHOUT estimatedActiveTokens / estimatedSavedTokens NEVER fabricates token counts.
+  const noTokMission = {
+    ...legacyMission,
+    id: 'm-notok',
+    capabilities: {
+      mode: 'strict',
+      toolGroups: ['core-fs', 'git'],
+      hiddenGroups: [{ id: 'mcp:frida', toolCount: 71 }],
+    },
+  }
+  const noTokView = mount(FinalizedPlanView, { ctx, sessionId: 's-nt', mission: noTokMission, t })
+  assert.equal(findAll(noTokView.tree, n => n.props?.['data-mission-plan-capabilities'] !== undefined).length, 1)
+  assert.equal(findAll(noTokView.tree, n => n.props?.['data-mission-cap-active-tokens'] !== undefined).length, 0)
+  assert.equal(findAll(noTokView.tree, n => n.props?.['data-mission-cap-saved-tokens'] !== undefined).length, 0)
+  assert.ok(textOf(noTokView.tree).includes('mcp:frida (71)'))
+  assert.equal(textOf(noTokView.tree).includes('tok'), false, 'must never fabricate token counts')
+  noTokView.unmount()
+
+  // 3. Full 0.4.2 mission projection renders every new section & badge cleanly.
+  const richMission = {
+    id: 'm-042',
+    title: 'Capability Isolation Rollout',
+    objective: 'Curate tools and personas cleanly',
+    summary: 'Curated strict tool groups and specialist personas.',
+    phase: 'executing',
+    approved: true,
+    planVersion: 1,
+    capabilities: {
+      mode: 'strict',
+      toolGroups: ['core-fs', 'shell', 'git'],
+      extraTools: ['mission_git_inspect'],
+      skills: ['tdd-workflow', 'node-test'],
+      hiddenGroups: [
+        { id: 'mcp:frida', toolCount: 71, estimatedTokens: 18_500 },
+        { id: 'android', toolCount: 20, estimatedTokens: 5_200 },
+      ],
+      estimatedActiveTokens: 3_200,
+      estimatedSavedTokens: 23_700,
+      reason: 'Node.js repository; mobile/frida toolsets excluded.',
+    },
+    repoMirror: {
+      mode: 'on-approve',
+      dir: '/mnt/data/repo/.mission/m-042',
+      lastSyncedAt: '2026-12-09T03:00:00.000Z',
+      error: null,
+    },
+    designOptions: [
+      {
+        title: 'Strict tools.restrict() allowlist',
+        summary: 'Intersect target allowlist with global tool registry.',
+        pros: ['Saves ~23.7K tokens per turn', 'Reversible on seal'],
+        cons: ['Requires emergency grant tool'],
+        chosen: true,
+      },
+      {
+        title: 'Prompt-only soft rules',
+        summary: 'Keep all tools visible and instruct model not to call them.',
+        pros: ['Zero runtime wiring'],
+        cons: ['Zero token savings'],
+        chosen: false,
+      },
+    ],
+    risks: [
+      { risk: 'Worker needs unexpected diagnostic tool', mitigation: 'Use mission_grant_capabilities audit valve.' },
+    ],
+    milestones: [{ id: 'M1', title: 'Core', status: 'active', completed: 0, total: 2 }],
+    tasks: [
+      {
+        id: 't1',
+        subject: 'Implement capability catalog',
+        status: 'in_progress',
+        mode: 'worktree',
+        milestoneId: 'M1',
+        personaSlug: 'engineering-backend-architect',
+        personaName: 'Backend Architect',
+        personaEmoji: '🏗️',
+        skills: ['tdd-workflow'],
+        toolGroups: ['core-fs', 'shell'],
+        writeScopes: ['capabilities.js'],
+      },
+      {
+        id: 't2',
+        subject: 'Audit prompt filter',
+        status: 'pending',
+        mode: 'readonly',
+        milestoneId: 'M1',
+        personaSlug: 'security-auditor',
+      },
+    ],
+  }
+
+  const richView = mount(FinalizedPlanView, { ctx, sessionId: 's-042', mission: richMission, t })
+  const text = textOf(richView.tree)
+
+  // Capabilities & Isolation Card
+  assert.equal(findAll(richView.tree, n => n.props?.['data-mission-plan-capabilities'] !== undefined).length, 1)
+  assert.ok(text.includes('Isolation: strict'))
+  assert.ok(text.includes('Active ~3.2K tok'))
+  assert.ok(text.includes('Saved ~23.7K tok'))
+  assert.ok(text.includes('core-fs'))
+  assert.ok(text.includes('mission_git_inspect'))
+  assert.ok(text.includes('tdd-workflow'))
+  assert.ok(text.includes('mcp:frida (71)'))
+  assert.ok(text.includes('android (20)'))
+  assert.ok(text.includes('Node.js repository; mobile/frida toolsets excluded.'))
+  assert.ok(text.includes('Mirror: .mission/m-042'))
+
+  // Design Options & Trade-offs
+  assert.equal(findAll(richView.tree, n => n.props?.['data-mission-plan-design-options'] !== undefined).length, 1)
+  const chosenCards = findAll(richView.tree, n => n.props?.['data-chosen'] === 'true')
+  assert.equal(chosenCards.length, 1)
+  assert.ok(textOf(chosenCards[0]).includes('Strict tools.restrict() allowlist'))
+  assert.ok(textOf(chosenCards[0]).includes('Chosen'))
+  assert.ok(textOf(chosenCards[0]).includes('+ Saves ~23.7K tokens per turn'))
+  assert.ok(textOf(chosenCards[0]).includes('− Requires emergency grant tool'))
+  assert.ok(text.includes('Prompt-only soft rules'))
+
+  // Risks & Mitigations
+  assert.equal(findAll(richView.tree, n => n.props?.['data-mission-plan-risks'] !== undefined).length, 1)
+  assert.ok(text.includes('Worker needs unexpected diagnostic tool'))
+  assert.ok(text.includes('Use mission_grant_capabilities audit valve.'))
+
+  // Tasks in Plan: Persona badges (custom emoji + default 🧩 fallback) + skills + toolGroups
+  const personaBadges = findAll(richView.tree, n => n.props?.['data-mission-persona-badge'] !== undefined)
+  assert.equal(personaBadges.length, 2)
+  assert.equal(textOf(personaBadges[0]), '🏗️ Backend Architect')
+  assert.equal(textOf(personaBadges[1]), '🧩 security-auditor')
+  assert.equal(findAll(richView.tree, n => n.props?.['data-mission-task-skills'] === 't1').length, 1)
+  assert.equal(findAll(richView.tree, n => n.props?.['data-mission-task-tool-groups'] === 't1').length, 1)
+  richView.unmount()
+
+  // Markdown fallback includes Capabilities, Design Options, Risks, and Task Personas/Skills/ToolGroups.
+  const fallbackMd = buildClientPlanMarkdownFallback(richMission)
+  assert.ok(fallbackMd.includes('## Capabilities & Isolation'))
+  assert.ok(fallbackMd.includes('`mcp:frida` (71)'))
+  assert.ok(fallbackMd.includes('saved ~23.7K tok'))
+  assert.ok(fallbackMd.includes('.mission/m-042'))
+  assert.ok(fallbackMd.includes('## Design Options & Trade-offs'))
+  assert.ok(fallbackMd.includes('Strict tools.restrict() allowlist (chosen)'))
+  assert.ok(fallbackMd.includes('## Risks & Mitigations'))
+  assert.ok(fallbackMd.includes('🏗️ Backend Architect (`engineering-backend-architect`)'))
+  assert.ok(fallbackMd.includes('🧩 security-auditor'))
+  assert.ok(fallbackMd.includes('Skills: `tdd-workflow`'))
+  assert.ok(fallbackMd.includes('Tool groups: `core-fs`, `shell`'))
+
+  // Fallback markdown for legacy mission omits empty 0.4.2 sections and never fabricates tokens.
+  const legacyMd = buildClientPlanMarkdownFallback(legacyMission)
+  assert.equal(legacyMd.includes('## Capabilities & Isolation'), false)
+  assert.equal(legacyMd.includes('## Design Options'), false)
+  assert.equal(legacyMd.includes('## Risks'), false)
+})
+
+test('0.4.2 MissionBoardTab, ActiveAgentsStrip, and TaskDetailDrawer render personas, skills/toolGroups, Capability Grants Audit, Repo Mirror chip, and persona search', async () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React, {
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        sessionId: 's-042-b',
+        timestamp: 200_000,
+        activeJobs: [{
+          runId: 'run-live-1',
+          childId: 'child-1',
+          name: 'mw-t1',
+          role: 'worker',
+          taskId: 't1',
+          state: 'running',
+          currentTool: { name: 'edit_file', target: 'capabilities.js' },
+        }],
+        recentGuardDenials: [],
+      }),
+    }),
+    setInterval: () => 1,
+    clearInterval: () => {},
+    AbortController,
+  })
+  const { MissionBoardTab, formatRepoMirrorDir, DICT_EN, DICT_VI } = mod.__internals
+
+  // 100% EN/VI i18n parity check after all 0.4.2 additions.
+  assert.deepEqual(Object.keys(DICT_EN).sort(), Object.keys(DICT_VI).sort())
+
+  // formatRepoMirrorDir normalizes absolute & relative paths cleanly.
+  assert.equal(formatRepoMirrorDir('/mnt/data/repo/.mission/m-42'), '.mission/m-42')
+  assert.equal(formatRepoMirrorDir('.mission/m-42'), '.mission/m-42')
+  assert.equal(formatRepoMirrorDir(null), null)
+
+  const face = createObservable({
+    id: 'm-042-b',
+    title: 'Board 0.4.2',
+    objective: 'Verify personas, grants, and mirror UI',
+    phase: 'executing',
+    paused: false,
+    approved: true,
+    planVersion: 1,
+    maxWorkers: 2,
+    runningWorkers: 1,
+    runningValidators: 0,
+    stoppingUnconfirmed: 0,
+    roundsUsed: 0,
+    attemptsRun: 0,
+    maxValidationRounds: 3,
+    repoMirror: {
+      mode: 'on-approve',
+      dir: '/mnt/data/repo/.mission/m-042-b',
+      lastSyncedAt: '2026-12-09T03:15:00.000Z',
+      error: null,
+    },
+    capabilityGrants: [
+      {
+        id: 'g-1',
+        at: '2026-12-09T03:10:00.000Z',
+        target: 'task:t1',
+        grantedBy: 'lead',
+        addedToolGroups: ['web'],
+        addedTools: ['fetch_url'],
+        addedSkills: ['api-design'],
+        personaSlug: 'engineering-backend-architect',
+        reason: 'Need HTTP spec check during implementation.',
+      },
+      {
+        id: 'g-2',
+        at: '2026-12-09T03:12:00.000Z',
+        target: 'all_workers',
+        grantedBy: 'user',
+        addedToolGroups: ['mcp:frida'],
+        reason: 'User approved runtime instrumentation.',
+      },
+    ],
+    activeJobs: [{
+      runId: 'run-live-1',
+      childId: 'child-1',
+      name: 'mw-t1',
+      role: 'worker',
+      taskId: 't1',
+      milestoneId: 'M1',
+      state: 'running',
+      personaSlug: 'engineering-backend-architect',
+      personaName: 'Backend Architect',
+    }],
+    recentJobs: [{
+      runId: 'run-prev-0',
+      childId: 'child-0',
+      name: 'mw-t0',
+      role: 'worker',
+      taskId: 't2',
+      milestoneId: 'M1',
+      state: 'completed',
+      personaSlug: 'testing-api-tester',
+      personaName: 'API Tester',
+    }],
+    tasks: [
+      {
+        id: 't1',
+        subject: 'Build catalog module',
+        description: 'Implement dynamic group catalog.',
+        status: 'in_progress',
+        mode: 'worktree',
+        milestoneId: 'M1',
+        workerName: 'mw-t1',
+        childId: 'child-1',
+        personaSlug: 'engineering-backend-architect',
+        personaName: 'Backend Architect',
+        personaEmoji: '🏗️',
+        skills: ['tdd-workflow', 'node-test'],
+        toolGroups: ['core-fs', 'shell', 'web'],
+      },
+      {
+        id: 't2',
+        subject: 'Write integration tests',
+        description: 'Verify API contracts.',
+        status: 'pending',
+        mode: 'worktree',
+        milestoneId: 'M1',
+        personaSlug: 'testing-api-tester',
+        personaName: 'API Tester',
+      },
+    ],
+  })
+
+  const ctx = createMockCtx({ localeActive: 'en' })
+  const board = mount(MissionBoardTab, { ctx, sessionId: 's-042-b', missionFace: face })
+  await flush()
+  board.rerender()
+
+  // 1. Repo Mirror compact header indicator pill (active state).
+  const mirrorPill = findAll(board.tree, n => n.props?.['data-mission-repo-mirror'] === 'active')[0]
+  assert.ok(mirrorPill, 'expected active repoMirror pill in Board header')
+  assert.equal(textOf(mirrorPill), '.mission/m-042-b')
+  assert.ok(mirrorPill.props.title.includes('on-approve'))
+
+  // 2. Active Agents Strip preserves persona across live-activity merge & borrows task emoji.
+  const activeAgentCard = findAll(board.tree, n => n.props?.['data-mission-agent-card'] === 'run-live-1')[0]
+  assert.ok(activeAgentCard)
+  assert.ok(textOf(activeAgentCard).includes('🏗️ Backend Architect'))
+
+  // Expanding recent agents shows default 🧩 fallback for persona without emoji.
+  findAll(board.tree, n => n.type === 'button' && n.props?.['data-mission-agents-recent-toggle'] !== undefined)[0].props.onClick()
+  board.rerender()
+  const recentAgentCard = findAll(board.tree, n => n.props?.['data-mission-agent-card'] === 'run-prev-0')[0]
+  assert.ok(recentAgentCard)
+  assert.ok(textOf(recentAgentCard).includes('🧩 API Tester'))
+
+  // 3. Capability Grants Audit collapsible section renders both Lead & User grants and toggles cleanly.
+  const grantsSection = findAll(board.tree, n => n.props?.['data-mission-capability-grants'] !== undefined)[0]
+  assert.ok(grantsSection, 'expected capability grants audit list')
+  const grantsText = textOf(grantsSection)
+  assert.ok(grantsText.includes('+unlocked by Lead'))
+  assert.ok(grantsText.includes('+unlocked by User'))
+  assert.ok(grantsText.includes('Target: task:t1'))
+  assert.ok(grantsText.includes('Target: all_workers'))
+  assert.ok(grantsText.includes('mcp:frida'))
+  assert.ok(grantsText.includes('fetch_url'))
+  assert.ok(grantsText.includes('api-design'))
+  assert.ok(grantsText.includes('🧩 engineering-backend-architect'))
+  assert.ok(grantsText.includes('User approved runtime instrumentation.'))
+  // Collapsing capabilityGrants toggles aria-expanded and hides panel.
+  const grantsToggle = findAll(board.tree, n => n.type === 'button' && n.props?.['data-mission-board-toggle'] === 'capabilityGrants')[0]
+  assert.equal(grantsToggle.props['aria-expanded'], true)
+  grantsToggle.props.onClick()
+  board.rerender()
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-capability-grants'] !== undefined).length, 0)
+
+  // 4. Task Cards display persona badges.
+  const cardT1 = findAll(board.tree, n => n.props?.['data-mission-task-card'] === 't1')[0]
+  const cardT2 = findAll(board.tree, n => n.props?.['data-mission-task-card'] === 't2')[0]
+  assert.ok(textOf(cardT1).includes('🏗️ Backend Architect'))
+  assert.ok(textOf(cardT2).includes('🧩 API Tester'))
+
+  // 5. Clicking task t1 opens TaskDetailDrawer with persona badge + skills + toolGroups chips.
+  cardT1.props.onClick()
+  board.rerender()
+  const drawer = findAll(board.tree, n => n.props?.['data-mission-task-drawer'] === 't1')[0]
+  assert.ok(drawer)
+  const drawerText = textOf(drawer)
+  assert.ok(drawerText.includes('🏗️ Backend Architect'))
+  assert.equal(findAll(drawer, n => n.props?.['data-mission-drawer-capabilities'] !== undefined).length, 1)
+  assert.ok(drawerText.includes('tdd-workflow'))
+  assert.ok(drawerText.includes('node-test'))
+  assert.ok(drawerText.includes('core-fs'))
+  assert.ok(drawerText.includes('shell'))
+  assert.ok(drawerText.includes('web'))
+  findAll(board.tree, n => n.type === 'button' && n.props?.['data-mission-drawer-close'] !== undefined)[0].props.onClick()
+  board.rerender()
+
+  // 6. Quick search matches task.personaSlug and task.personaName.
+  const searchInput = findAll(board.tree, n => n.props?.['data-mission-task-search'] !== undefined)[0]
+  searchInput.props.onChange({ target: { value: 'testing-api-tester' } })
+  board.rerender()
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-task-card'] === 't2').length, 1)
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-task-card'] === 't1').length, 0)
+
+  findAll(board.tree, n => n.props?.['data-mission-task-search'] !== undefined)[0].props.onChange({ target: { value: 'backend architect' } })
+  board.rerender()
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-task-card'] === 't1').length, 1)
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-task-card'] === 't2').length, 0)
+
+  // 7. Repo Mirror error state shows error pill with error tooltip; empty grants hides audit section.
+  face.set({
+    ...face.getSnapshot(),
+    capabilityGrants: [],
+    repoMirror: { mode: 'on-approve', dir: null, lastSyncedAt: null, error: 'EROFS: read-only filesystem' },
+  })
+  board.rerender()
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-board-section'] === 'capabilityGrants').length, 0)
+  const errPill = findAll(board.tree, n => n.props?.['data-mission-repo-mirror'] === 'error')[0]
+  assert.ok(errPill, 'expected error repoMirror pill when mirror fails')
+  assert.ok(errPill.props.title.includes('EROFS: read-only filesystem'))
+
+  // 8. Vietnamese locale renders localized grants & mirror labels cleanly.
+  ctx.locale.setActive('vi')
+  face.set({
+    ...face.getSnapshot(),
+    capabilityGrants: [{ id: 'g-vi', at: '2026-12-09T03:20:00.000Z', target: 'lead', grantedBy: 'lead', addedToolGroups: ['web'], reason: 'Kiểm tra tài liệu' }],
+  })
+  board.rerender()
+  const viBoardText = textOf(board.tree)
+  assert.ok(viBoardText.includes('Cấp quyền năng lực (1)'))
+  assert.ok(viBoardText.includes('Lỗi bản sao'))
+  board.unmount()
+})

@@ -98,6 +98,11 @@ function projectTask(task, nowMs) {
     blockedBy: Array.isArray(task.blockedBy) ? [...task.blockedBy] : [],
     writeScopes: Array.isArray(task.writeScopes) ? [...task.writeScopes] : [],
     assertionIds: Array.isArray(task.assertionIds) ? [...task.assertionIds] : [],
+    personaSlug: typeof task.personaSlug === 'string' && task.personaSlug ? task.personaSlug : null,
+    personaName: typeof task.personaName === 'string' && task.personaName ? task.personaName : null,
+    personaEmoji: typeof task.personaEmoji === 'string' && task.personaEmoji ? task.personaEmoji : null,
+    skills: Array.isArray(task.skills) ? [...task.skills] : [],
+    toolGroups: Array.isArray(task.toolGroups) ? [...task.toolGroups] : [],
     origin: task.origin ?? 'plan',
     fixForAssertions: Array.isArray(task.fixForAssertions) ? [...task.fixForAssertions] : [],
     supersedesTaskIds: Array.isArray(task.supersedesTaskIds) ? [...task.supersedesTaskIds] : [],
@@ -173,6 +178,8 @@ function projectActiveJobs(plan) {
     startedAt: typeof job?.startedAt === 'number' && Number.isFinite(job.startedAt) ? job.startedAt : null,
     deadlineMs: Number.isFinite(job?.deadlineMs) && job.deadlineMs >= 0 ? job.deadlineMs : 0,
     survivedHmr: Boolean(job?.survivedHmr),
+    personaSlug: typeof job?.personaSlug === 'string' && job.personaSlug ? job.personaSlug : null,
+    personaName: typeof job?.personaName === 'string' && job.personaName ? job.personaName : null,
   }))
 }
 
@@ -194,6 +201,8 @@ function projectRecentJobs(plan) {
       finishedAt: typeof job?.finishedAt === 'number' && Number.isFinite(job.finishedAt) ? job.finishedAt : null,
       reportName: reportBaseName(job?.reportName),
       error: typeof job?.error === 'string' && job.error ? clipText(job.error, 400) : null,
+      personaSlug: typeof job?.personaSlug === 'string' && job.personaSlug ? job.personaSlug : null,
+      personaName: typeof job?.personaName === 'string' && job.personaName ? job.personaName : null,
     }))
 }
 
@@ -360,6 +369,66 @@ export function buildMissionWireView(plan, {
     scrutinyValidation: plan.scrutinyValidation ?? null,
     userTestingValidation: plan.userTestingValidation ?? null,
     artifactsDir: plan.artifactsDir ?? null,
+    designOptions: Array.isArray(plan.designOptions)
+      ? plan.designOptions.slice(0, 12).map(opt => ({
+        title: clipText(String(opt?.title ?? ''), 180),
+        summary: clipText(String(opt?.summary ?? ''), 2_000),
+        pros: Array.isArray(opt?.pros) ? opt.pros.slice(0, 12).map(p => clipText(String(p ?? ''), 400)) : [],
+        cons: Array.isArray(opt?.cons) ? opt.cons.slice(0, 12).map(c => clipText(String(c ?? ''), 400)) : [],
+        chosen: Boolean(opt?.chosen),
+      }))
+      : [],
+    risks: Array.isArray(plan.risks)
+      ? plan.risks.slice(0, 24).map(item => ({
+        risk: clipText(String(item?.risk ?? ''), 1_000),
+        mitigation: clipText(String(item?.mitigation ?? ''), 1_000),
+      }))
+      : [],
+    capabilities: isPlainObject(plan.capabilities)
+      ? {
+        mode: plan.capabilities.mode === 'workers-only' || plan.capabilities.mode === 'off' ? plan.capabilities.mode : 'strict',
+        toolGroups: Array.isArray(plan.capabilities.toolGroups) ? [...plan.capabilities.toolGroups] : [],
+        extraTools: Array.isArray(plan.capabilities.extraTools) ? [...plan.capabilities.extraTools] : [],
+        skills: Array.isArray(plan.capabilities.skills) ? [...plan.capabilities.skills] : [],
+        hiddenGroups: Array.isArray(plan.capabilities.hiddenGroups)
+          ? plan.capabilities.hiddenGroups.slice(0, 64).map(g => ({
+            id: String(g?.id ?? 'other'),
+            toolCount: Number.isInteger(g?.toolCount) ? g.toolCount : 0,
+            estimatedTokens: Number.isInteger(g?.estimatedTokens) ? g.estimatedTokens : 0,
+          }))
+          : [],
+        ...(Number.isInteger(plan.capabilities.estimatedActiveTokens)
+          ? { estimatedActiveTokens: plan.capabilities.estimatedActiveTokens }
+          : {}),
+        ...(Number.isInteger(plan.capabilities.estimatedSavedTokens)
+          ? { estimatedSavedTokens: plan.capabilities.estimatedSavedTokens }
+          : {}),
+        reason: typeof plan.capabilities.reason === 'string' && plan.capabilities.reason
+          ? clipText(plan.capabilities.reason, 600)
+          : null,
+      }
+      : null,
+    capabilityGrants: Array.isArray(plan.capabilityGrants)
+      ? plan.capabilityGrants.slice(-64).map(grant => ({
+        id: String(grant?.id ?? 'grant'),
+        at: String(grant?.at ?? ''),
+        target: String(grant?.target ?? 'lead'),
+        grantedBy: grant?.grantedBy === 'user' ? 'user' : 'lead',
+        addedToolGroups: Array.isArray(grant?.addedToolGroups) ? [...grant.addedToolGroups] : [],
+        addedTools: Array.isArray(grant?.addedTools) ? [...grant.addedTools] : [],
+        addedSkills: Array.isArray(grant?.addedSkills) ? [...grant.addedSkills] : [],
+        personaSlug: typeof grant?.personaSlug === 'string' && grant.personaSlug ? grant.personaSlug : null,
+        reason: clipText(String(grant?.reason ?? ''), 1_000),
+      }))
+      : [],
+    repoMirror: isPlainObject(plan.repoMirror)
+      ? {
+        mode: plan.repoMirror.mode === 'on-seal' || plan.repoMirror.mode === 'off' ? plan.repoMirror.mode : 'on-approve',
+        dir: typeof plan.repoMirror.dir === 'string' && plan.repoMirror.dir ? plan.repoMirror.dir : null,
+        lastSyncedAt: typeof plan.repoMirror.lastSyncedAt === 'string' && plan.repoMirror.lastSyncedAt ? plan.repoMirror.lastSyncedAt : null,
+        error: typeof plan.repoMirror.error === 'string' && plan.repoMirror.error ? clipText(plan.repoMirror.error, 400) : null,
+      }
+      : null,
     keptWorktreesCount,
     createdAt: plan.createdAt ?? null,
     completedAt: plan.completedAt ?? null,

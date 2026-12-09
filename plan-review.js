@@ -3,9 +3,21 @@
 import {
   DEFAULT_MILESTONE_ID,
   computePlanHash,
+  normalizeDesignOptions,
   normalizePlanContract,
+  normalizePlanRisks,
+  normalizeRequestedCapabilities,
   syncMilestoneStatuses,
 } from './contract.js'
+import {
+  buildRoleAllowlist,
+  computeCapabilitiesSummary,
+  discoverCapabilitiesCatalog,
+  expandToolAllowlist,
+  isHardDeniedGroup,
+  isHardDeniedTool,
+  lookupAgencyExpert,
+} from './capabilities.js'
 import { inspectGitRepo } from './worktree.js'
 import { currentValidationBudgetTarget, validationBudgetState } from './contract.js'
 import { formatRoute, resolveDisplayNames, validateLiveConfig } from './models.js'
@@ -24,7 +36,19 @@ const REVIEW_QUESTION_ID = 'mission-plan-review'
 const REVIEW_STALE_GRACE_MS = 60_000
 export const DEFAULT_REVIEW_TIMEOUT_MS = 1_800_000
 
-export function buildPlanReviewMarkdown({ title, objective, summary, tasks, milestones = [], validationContract = [], live, displayNames }) {
+export function buildPlanReviewMarkdown({
+  title,
+  objective,
+  summary,
+  tasks,
+  milestones = [],
+  validationContract = [],
+  designOptions = [],
+  risks = [],
+  capabilities = null,
+  live,
+  displayNames,
+}) {
   const initialReady = tasks.filter(t => t.blockedBy.length === 0).length
   const firstWave = Math.min(initialReady, live.maxWorkers)
   const lines = [
@@ -68,6 +92,44 @@ export function buildPlanReviewMarkdown({ title, objective, summary, tasks, mile
     summary,
     '',
   ]
+  if (capabilities && typeof capabilities === 'object') {
+    lines.push('### Năng lực & Cô lập (Capabilities & Isolation)')
+    lines.push(`- **Chế độ cô lập:** \`${capabilities.mode ?? 'strict'}\``)
+    if (Array.isArray(capabilities.toolGroups) && capabilities.toolGroups.length > 0) {
+      lines.push(`- **Nhóm tool bật:** ${capabilities.toolGroups.map(g => `\`${escapeMarkdownCell(g)}\``).join(', ')}`)
+    }
+    if (Array.isArray(capabilities.extraTools) && capabilities.extraTools.length > 0) {
+      lines.push(`- **Tool bổ sung:** ${capabilities.extraTools.map(t => `\`${escapeMarkdownCell(t)}\``).join(', ')}`)
+    }
+    if (Array.isArray(capabilities.skills) && capabilities.skills.length > 0) {
+      lines.push(`- **Skills được duyệt:** ${capabilities.skills.map(s => `\`${escapeMarkdownCell(s)}\``).join(', ')}`)
+    }
+    if (Array.isArray(capabilities.hiddenGroups) && capabilities.hiddenGroups.length > 0) {
+      const hidden = capabilities.hiddenGroups.slice(0, 8).map(g => `\`${escapeMarkdownCell(g.id)}\` (${g.toolCount})`).join(', ')
+      const saved = Number.isInteger(capabilities.estimatedSavedTokens) && capabilities.estimatedSavedTokens > 0
+        ? ` — tiết kiệm ~${capabilities.estimatedSavedTokens.toLocaleString('en-US')} tok/lượt`
+        : ''
+      lines.push(`- **Nhóm tool đã ẩn:** ${hidden}${saved}`)
+    }
+    if (capabilities.reason) lines.push(`- **Lý do chọn:** ${capabilities.reason}`)
+    lines.push('')
+  }
+  if (Array.isArray(designOptions) && designOptions.length > 0) {
+    lines.push('### Phương án thiết kế & Đánh đổi (Design Options)')
+    for (const opt of designOptions) {
+      lines.push(`- ${opt.chosen ? '✅ **[Đã chọn]** ' : ''}**${opt.title}:** ${opt.summary}`)
+      if (Array.isArray(opt.pros) && opt.pros.length > 0) lines.push(`  - Ưu điểm: ${opt.pros.join('; ')}`)
+      if (Array.isArray(opt.cons) && opt.cons.length > 0) lines.push(`  - Nhược điểm: ${opt.cons.join('; ')}`)
+    }
+    lines.push('')
+  }
+  if (Array.isArray(risks) && risks.length > 0) {
+    lines.push('### Rủi ro & Phương án giảm thiểu (Risks)')
+    for (const item of risks) {
+      lines.push(`- **Rủi ro:** ${item.risk} → **Giảm thiểu:** ${item.mitigation}`)
+    }
+    lines.push('')
+  }
   if (milestones.length > 0 && !(milestones.length === 1 && milestones[0].id === DEFAULT_MILESTONE_ID)) {
     lines.push('### Milestones', '| ID | Tiêu đề | Mô tả |', '|---|---|---|')
     for (const milestone of milestones) {
@@ -98,7 +160,13 @@ export function buildPlanReviewMarkdown({ title, objective, summary, tasks, mile
   }
   lines.push('', '### Chi tiết tiêu chí nghiệm thu từng Task')
   for (const t of tasks) {
-    lines.push(`#### \`${t.id}\` — ${t.subject}`, t.description, '')
+    const personaTag = t.personaSlug ? ` · ${t.personaEmoji || '🧩'} ${t.personaName || t.personaSlug}` : ''
+    lines.push(`#### \`${t.id}\` — ${t.subject}${personaTag}`, t.description)
+    const extras = []
+    if (Array.isArray(t.skills) && t.skills.length > 0) extras.push(`Skills: ${t.skills.map(s => `\`${escapeMarkdownCell(s)}\``).join(', ')}`)
+    if (Array.isArray(t.toolGroups) && t.toolGroups.length > 0) extras.push(`Tool groups: ${t.toolGroups.map(g => `\`${escapeMarkdownCell(g)}\``).join(', ')}`)
+    if (extras.length > 0) lines.push(`_${extras.join(' · ')}_`)
+    lines.push('')
   }
   return lines.join('\n')
 }
@@ -339,6 +407,37 @@ export function createPlanReview(svc) {
         milestones: args?.milestones,
         assertions: args?.assertions,
       })
+      const designOptions = normalizeDesignOptions(args?.design_options)
+      const risks = normalizePlanRisks(args?.risks)
+      const requestedCaps = normalizeRequestedCapabilities(args?.capabilities)
+
+      // Enforce Hard-Denylist & readonly write-group restrictions on plan/task capabilities.
+      const badGroups = [
+        ...(requestedCaps?.toolGroups ?? []),
+        ...tasks.flatMap(t => t.toolGroups ?? []),
+      ].filter(isHardDeniedGroup)
+      const badTools = (requestedCaps?.extraTools ?? []).filter(isHardDeniedTool)
+      if (badGroups.length > 0 || badTools.length > 0) {
+        const deniedList = [...new Set([...badGroups.map(g => `group:${g}`), ...badTools])]
+        throw new Error(
+          `Kế hoạch yêu cầu năng lực thuộc Hard-Denylist không bao giờ được cấp trong Mission: ${deniedList.join(', ')}.`,
+        )
+      }
+      for (const t of tasks) {
+        if (t.mode === 'readonly' && (t.toolGroups ?? []).includes('core-dev')) {
+          throw new Error(`Task readonly "${t.id}" không được khai báo tool_groups "core-dev".`)
+        }
+      }
+
+      // Enrich tasks with Agency persona display name/emoji when available (best-effort).
+      await Promise.all(tasks.map(async task => {
+        if (!task.personaSlug) return
+        const expert = await lookupAgencyExpert(ctx, task.personaSlug).catch(() => null)
+        if (expert) {
+          task.personaName = task.personaName || expert.nameEn || expert.name || task.personaSlug
+          task.personaEmoji = task.personaEmoji || expert.emoji || '🧩'
+        }
+      }))
       if (tasks.some(t => t.mode === 'worktree')) {
         const rootCwd = cwdOf(agent)
         const repo = await inspectGitRepo(rootCwd)
@@ -367,6 +466,42 @@ export function createPlanReview(svc) {
         throw new Error('Phiên Mission đã thay đổi hoặc tạm dừng trước khi mở thẻ duyệt.')
       }
 
+      const rootCwdForCatalog = cwdOf(agent)
+      const catalog = await discoverCapabilitiesCatalog(ctx, rootCwdForCatalog, exec?.signal, { scope: agent }).catch(() => null)
+      const defaultGroups = tasks.some(t => t.mode === 'worktree')
+        ? ['core-read', 'core-dev', 'web', 'mnemon-core']
+        : ['core-read', 'web', 'mnemon-read']
+      const effectiveToolGroups = requestedCaps?.toolGroups?.length
+        ? requestedCaps.toolGroups
+        : defaultGroups
+      const effectiveExtraTools = requestedCaps?.extraTools ?? []
+      // Keep mission-wide baseline skills distinct from per-task skills so a
+      // skill attached to one task never leaks onto sibling tasks.
+      const effectiveSkills = [...new Set(requestedCaps?.skills ?? [])]
+      const previewPlanCaps = {
+        toolGroups: effectiveToolGroups,
+        extraTools: effectiveExtraTools,
+        skills: effectiveSkills,
+      }
+      const activeToolNames = buildRoleAllowlist('lead_executing', {
+        plan: { capabilities: previewPlanCaps, capabilityGrants: [] },
+        catalog,
+      })
+      const taskExtraUnion = expandToolAllowlist({
+        groups: tasks.flatMap(t => t.toolGroups ?? []),
+        catalog,
+        readonly: false,
+      }).allow
+      const capabilitiesSummary = computeCapabilitiesSummary({
+        mode: live.toolIsolation ?? 'strict',
+        activeToolNames: [...new Set([...activeToolNames, ...taskExtraUnion])],
+        toolGroups: effectiveToolGroups,
+        extraTools: effectiveExtraTools,
+        skills: effectiveSkills,
+        catalog,
+        reason: requestedCaps?.reason ?? null,
+      })
+
       const markdown = buildPlanReviewMarkdown({
         title,
         objective: plan.objective,
@@ -374,6 +509,9 @@ export function createPlanReview(svc) {
         tasks,
         milestones,
         validationContract,
+        designOptions,
+        risks,
+        capabilities: capabilitiesSummary,
         live,
         displayNames,
       })
@@ -502,6 +640,10 @@ export function createPlanReview(svc) {
         plan.tasks = tasks
         plan.milestones = milestones
         plan.validationContract = validationContract
+        plan.designOptions = designOptions
+        plan.risks = risks
+        plan.capabilities = capabilitiesSummary
+        if (!Array.isArray(plan.capabilityGrants)) plan.capabilityGrants = []
         plan.milestoneValidations = {}
         plan.validationHistory = []
         plan.scrutinyValidation = null
@@ -598,6 +740,10 @@ export function createPlanReview(svc) {
       }
 
       syncGoalOnApprove(agent, plan)
+
+      // Apply Lead executing-phase tool isolation & trigger one-way repo mirror (best-effort).
+      await Promise.resolve(svc.applyLeadIsolation?.(agent, plan, 'lead_executing')).catch(() => {})
+      await Promise.resolve(svc.syncRepoMirrorForPlan?.(agent, plan)).catch(() => {})
 
       const readyIds = readyTasksOf(plan).map(t => t.id)
       const boardLine = boardWarning || ` (${tasks.length} task đã được tạo trên bảng Shared Tasks)`
