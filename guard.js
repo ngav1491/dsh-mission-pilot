@@ -7,6 +7,7 @@
 import { lstatSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { isAbsoluteCrossPlatform, isPathInsideCrossPlatform, normalizePathCrossPlatform } from './platform.js'
 
 /** Tools a read-only Worker or read-only Validator may call (fail-closed). */
 export const READONLY_ALLOWED_TOOLS = Object.freeze(new Set([
@@ -15,8 +16,9 @@ export const READONLY_ALLOWED_TOOLS = Object.freeze(new Set([
   'read_image',
   'glob',
   'grep',
-  // Mission safe read-only Git inspection (execFile, zero shell).
+  // Mission safe read-only Git & FS inspection (zero shell).
   'mission_git_inspect',
+  'mission_fs_inspect',
   // Mnemon read-only memory lookups.
   'mnemon_recall',
   'mnemon_document_search',
@@ -53,6 +55,7 @@ export const READONLY_PATH_ARGS = Object.freeze({
   read_image: ['file_path'],
   glob: ['path'],
   grep: ['path'],
+  mission_fs_inspect: ['path'],
 })
 
 /** Tool names that must never run on a read-only child, even if allowlisted by mistake. */
@@ -139,12 +142,14 @@ const PLANNING_SHELL_RE = /(?:bash|pwsh|terminal|shell)/iu
 
 /**
  * True when `child` is the same path as `parent` or lives underneath it.
+ * Cross-platform aware (handles Windows drive casing, `\\?\` prefixes, mixed `/` and `\`).
  * Purely lexical; callers must additionally resolve symlinks when the target exists.
  */
-export function isPathInside(child, parent) {
-  if (typeof child !== 'string' || typeof parent !== 'string' || !child || !parent) return false
-  const rel = relative(resolve(parent), resolve(child))
-  return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel))
+export function isPathInside(child, parent, opts = undefined) {
+  return isPathInsideCrossPlatform(child, parent, {
+    allowEqual: true,
+    ...(opts && typeof opts === 'object' ? opts : {}),
+  })
 }
 
 function denial(reason, name, code) {
@@ -165,7 +170,8 @@ export function assertNoSymlinkWithin(root, target) {
   const rel = relative(resolvedRoot, resolvedTarget)
   if (!rel) return
   let cursor = resolvedRoot
-  for (const part of rel.split(sep)) {
+  for (const part of rel.split(/[\\/]/)) {
+    if (!part) continue
     cursor = resolve(cursor, part)
     let st
     try {
@@ -311,6 +317,20 @@ function shellCommandOf(args) {
 const UT_DENIED_COMMANDS = new Set([
   'sudo', 'su', 'chmod', 'chown', 'chgrp', 'mount', 'umount',
   'cp', 'mv', 'mkdir', 'rmdir', 'touch', 'truncate', 'dd', 'ln', 'tee',
+  // Windows & PowerShell mutating cmdlets, aliases, and utilities
+  'md',
+  'set-content', 'sc', 'add-content', 'ac', 'out-file',
+  'new-item', 'ni', 'remove-item', 'ri', 'del', 'erase', 'rd',
+  'copy-item', 'cpi', 'copy', 'move-item', 'mi', 'move',
+  'rename-item', 'ren', 'rni', 'clear-content', 'clc', 'tee-object',
+  'set-item', 'si', 'set-itemproperty', 'sp',
+  'clear-item', 'cli', 'clear-itemproperty', 'clp',
+  'remove-itemproperty', 'rp', 'new-itemproperty',
+  'rename-itemproperty', 'rnp',
+  'set-acl', 'icacls', 'takeown', 'attrib', 'robocopy', 'xcopy', 'mklink',
+  'export-csv', 'epcsv', 'export-clixml', 'compress-archive', 'expand-archive',
+  'restart-service', 'stop-service', 'start-service', 'sasv', 'spsv',
+  'stop-process', 'spps', 'kill', 'taskkill',
 ])
 
 const UT_DENIED_GIT_SUBCMDS = new Set([
@@ -325,16 +345,38 @@ const UT_DENIED_PKG_SUBCMDS = new Set([
 
 const UT_WRAPPER_COMMANDS = new Set(['env', 'command', 'time', 'nice', 'nohup', 'timeout', 'stdbuf'])
 
-function unquoteShellWord(word) {
+function isNullRedirSink(target) {
+  return /^(?:\/dev\/null|nul|\$null)$/i.test(String(target ?? '').trim())
+}
+
+function isFdOrNullRedirSink(target) {
+  return /^(?:\d+|-|\/dev\/null|nul|\$null)$/i.test(String(target ?? '').trim())
+}
+
+function unquoteShellWord(word, { isPwsh = false } = {}) {
   let out = ''
   let quote = null
   for (let i = 0; i < word.length; i++) {
     const ch = word[i]
     if (quote === "'") {
-      if (ch === "'") quote = null
-      else out += ch
+      if (isPwsh && ch === "'" && word[i + 1] === "'") {
+        out += "'"
+        i++
+      } else if (ch === "'") {
+        quote = null
+      } else {
+        out += ch
+      }
     } else if (quote === '"') {
-      if (ch === '\\' && i + 1 < word.length) {
+      if (isPwsh) {
+        if (ch === '`' && i + 1 < word.length) {
+          out += word[++i]
+        } else if (ch === '"') {
+          quote = null
+        } else {
+          out += ch
+        }
+      } else if (ch === '\\' && i + 1 < word.length) {
         out += word[++i]
       } else if (ch === '"') {
         quote = null
@@ -343,7 +385,9 @@ function unquoteShellWord(word) {
       }
     } else if (ch === "'" || ch === '"') {
       quote = ch
-    } else if (ch === '\\' && i + 1 < word.length) {
+    } else if (isPwsh && ch === '`' && i + 1 < word.length) {
+      out += word[++i]
+    } else if (!isPwsh && ch === '\\' && i + 1 < word.length) {
       out += word[++i]
     } else {
       out += ch
@@ -352,22 +396,71 @@ function unquoteShellWord(word) {
   return out
 }
 
-function cmdBasename(word) {
-  const clean = unquoteShellWord(word)
+function cmdBasename(word, { isPwsh = false } = {}) {
+  const clean = unquoteShellWord(word, { isPwsh })
   const slash = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'))
-  return (slash >= 0 ? clean.slice(slash + 1) : clean).toLowerCase()
+  const base = (slash >= 0 ? clean.slice(slash + 1) : clean).toLowerCase()
+  return base.replace(/\.(?:exe|cmd|bat|ps1|com)$/i, '')
 }
 
-function extractSubshells(command) {
+function findPwshHereStringEnd(command, startAfterOpenLine, quoteChar) {
+  let pos = startAfterOpenLine
+  const n = command.length
+  while (pos < n) {
+    const nl = command.indexOf('\n', pos)
+    const end = nl === -1 ? n : nl
+    const line = command.slice(pos, end).replace(/\r$/, '')
+    if (line === `${quoteChar}@`) {
+      return nl === -1 ? n : nl + 1
+    }
+    pos = nl === -1 ? n : nl + 1
+  }
+  return n
+}
+
+function matchPwshHereStringStart(command, idx) {
+  if (command[idx] !== '@') return null
+  const q = command[idx + 1]
+  if (q !== "'" && q !== '"') return null
+  let j = idx + 2
+  while (j < command.length && (command[j] === ' ' || command[j] === '\t')) j++
+  if (command[j] === '\r') j++
+  if (command[j] !== '\n') return null
+  return { quoteChar: q, bodyStart: j + 1 }
+}
+
+function extractSubshells(command, { isPwsh = false } = {}) {
   const nested = []
   let quote = null
   for (let i = 0; i < command.length; i++) {
     const ch = command[i]
+    if (isPwsh && !quote) {
+      const hs = matchPwshHereStringStart(command, i)
+      if (hs) {
+        const endPos = findPwshHereStringEnd(command, hs.bodyStart, hs.quoteChar)
+        if (hs.quoteChar === '"') {
+          // Double-quoted PowerShell here-strings can interpolate `$(...)` subexpressions.
+          const body = command.slice(hs.bodyStart, endPos)
+          nested.push(...extractSubshells(body, { isPwsh: true }))
+        }
+        i = endPos - 1
+        continue
+      }
+    }
     if (quote === "'") {
+      if (isPwsh && ch === "'" && command[i + 1] === "'") {
+        i++
+        continue
+      }
       if (ch === "'") quote = null
       continue
     }
-    if (ch === '\\') {
+    if (isPwsh) {
+      if (ch === '`') {
+        i++
+        continue
+      }
+    } else if (ch === '\\') {
       i++
       continue
     }
@@ -386,8 +479,11 @@ function extractSubshells(command) {
       while (j < command.length && depth > 0) {
         const c = command[j]
         if (innerQ === "'") {
-          if (c === "'") innerQ = null
-        } else if (c === '\\') {
+          if (isPwsh && c === "'" && command[j + 1] === "'") j++
+          else if (c === "'") innerQ = null
+        } else if (isPwsh && c === '`') {
+          j++
+        } else if (!isPwsh && c === '\\') {
           j++
         } else if (c === '"') {
           innerQ = innerQ === '"' ? null : '"'
@@ -405,7 +501,7 @@ function extractSubshells(command) {
       }
       continue
     }
-    if (ch === '`') {
+    if (!isPwsh && ch === '`') {
       let j = i + 1
       while (j < command.length && command[j] !== '`') {
         if (command[j] === '\\') j++
@@ -421,15 +517,18 @@ function extractSubshells(command) {
 }
 
 /**
- * Quote- and heredoc-aware shell command inspector for User Testing Validator.
+ * Quote-, heredoc-, and PowerShell-aware shell command inspector for User Testing Validator.
  * Ignores `>` comparisons, `->` annotations, and command-like words inside
- * quoted strings (`node -e "..."`) or heredoc bodies (`python3 - <<'EOF'`),
- * while catching shell-level file redirections and mutating commands.
+ * quoted strings (`node -e "..."`), POSIX heredocs (`python3 - <<'EOF'`), or
+ * PowerShell here-strings (`@'...'@` / `@"..."@`), while catching shell-level
+ * file redirections and mutating commands on both POSIX (`bash`) and Windows (`pwsh`).
  * @returns {string|null} denial detail when denied, or `null` when allowed
  */
-export function inspectUserTestingShellCommand(command, depth = 0) {
+export function inspectUserTestingShellCommand(command, depth = 0, { shell = null, platform = process.platform } = {}) {
   if (typeof command !== 'string' || !command.trim()) return 'lệnh rỗng'
   if (depth > 4) return null
+
+  const isPwsh = shell === 'pwsh' || (shell !== 'bash' && platform === 'win32')
 
   const clauses = []
   let current = []
@@ -464,11 +563,22 @@ export function inspectUserTestingShellCommand(command, depth = 0) {
     while (i < n) {
       const ch = command[i]
       if (quote === "'") {
+        if (isPwsh && ch === "'" && command[i + 1] === "'") {
+          i += 2
+          continue
+        }
         if (ch === "'") quote = null
         i++
       } else if (quote === '"') {
-        if (ch === '\\' && i + 1 < n) i += 2
-        else {
+        if (isPwsh) {
+          if (ch === '`' && i + 1 < n) i += 2
+          else {
+            if (ch === '"') quote = null
+            i++
+          }
+        } else if (ch === '\\' && i + 1 < n) {
+          i += 2
+        } else {
           if (ch === '"') quote = null
           i++
         }
@@ -476,7 +586,9 @@ export function inspectUserTestingShellCommand(command, depth = 0) {
         if (ch === "'" || ch === '"') {
           quote = ch
           i++
-        } else if (ch === '\\' && i + 1 < n) {
+        } else if (isPwsh && ch === '`' && i + 1 < n) {
+          i += 2
+        } else if (!isPwsh && ch === '\\' && i + 1 < n) {
           i += 2
         } else if (/[\s;|&<>()]/.test(ch)) {
           break
@@ -505,6 +617,15 @@ export function inspectUserTestingShellCommand(command, depth = 0) {
       i = nl === -1 ? n : nl
       continue
     }
+    if (isPwsh && ch === '@') {
+      const hs = matchPwshHereStringStart(command, i)
+      if (hs) {
+        const endPos = findPwshHereStringEnd(command, hs.bodyStart, hs.quoteChar)
+        current.push("''")
+        i = endPos
+        continue
+      }
+    }
     if (ch === ';' || ch === '(' || ch === ')') {
       pushClause()
       i++
@@ -515,8 +636,8 @@ export function inspectUserTestingShellCommand(command, depth = 0) {
         // `&> target` or `&>> target`
         i += command[i + 2] === '>' ? 3 : 2
         while (i < n && (command[i] === ' ' || command[i] === '\t')) i++
-        const target = unquoteShellWord(readWord())
-        if (target !== '/dev/null') return `chuyển hướng ghi tệp (&> ${target || '?'})`
+        const target = unquoteShellWord(readWord(), { isPwsh })
+        if (!isNullRedirSink(target)) return `chuyển hướng ghi tệp (&> ${target || '?'})`
         continue
       }
       pushClause()
@@ -542,7 +663,7 @@ export function inspectUserTestingShellCommand(command, depth = 0) {
         }
         while (i < n && (command[i] === ' ' || command[i] === '\t')) i++
         const rawDelim = readWord()
-        const delim = unquoteShellWord(rawDelim)
+        const delim = unquoteShellWord(rawDelim, { isPwsh })
         if (delim) pendingHeredocs.push({ delim, stripTabs })
         continue
       }
@@ -550,14 +671,14 @@ export function inspectUserTestingShellCommand(command, depth = 0) {
       continue
     }
     if (ch === '>') {
-      // Output redirection (`>`, `>>`, `>|`, `>&2`, `>/dev/null`)
+      // Output redirection (`>`, `>>`, `>|`, `>&2`, `>/dev/null`, `>$null`, `> NUL`)
       if (command[i + 1] === '>') i += 2
       else if (command[i + 1] === '|') i += 2
       else if (command[i + 1] === '&') {
         i += 2
         while (i < n && (command[i] === ' ' || command[i] === '\t')) i++
-        const target = unquoteShellWord(readWord())
-        if (!/^(?:\d+|-|\/dev\/null)$/.test(target)) {
+        const target = unquoteShellWord(readWord(), { isPwsh })
+        if (!isFdOrNullRedirSink(target)) {
           return `chuyển hướng ghi tệp (>&${target || '?'})`
         }
         continue
@@ -565,20 +686,21 @@ export function inspectUserTestingShellCommand(command, depth = 0) {
         i++
       }
       while (i < n && (command[i] === ' ' || command[i] === '\t')) i++
-      const target = unquoteShellWord(readWord())
-      if (target !== '/dev/null') return `chuyển hướng ghi tệp (> ${target || '?'})`
+      const target = unquoteShellWord(readWord(), { isPwsh })
+      if (!isNullRedirSink(target)) return `chuyển hướng ghi tệp (> ${target || '?'})`
       continue
     }
 
-    // Check fd-prefixed output redirection like `2>/dev/null`, `1>file.txt`, `2>&1`
-    const fdRedir = /^(\d+)>(>|&|\|)?/.exec(command.slice(i))
+    // Check fd-prefixed or PowerShell stream-prefixed output redirection like
+    // `2>/dev/null`, `2>$null`, `*>$null`, `1>file.txt`, `2>&1`, `*>&1`
+    const fdRedir = /^(\d+|\*)>(>|&|\|)?/.exec(command.slice(i))
     if (fdRedir) {
       i += fdRedir[0].length
       while (i < n && (command[i] === ' ' || command[i] === '\t')) i++
-      const target = unquoteShellWord(readWord())
+      const target = unquoteShellWord(readWord(), { isPwsh })
       if (fdRedir[2] === '&') {
-        if (!/^(?:\d+|-|\/dev\/null)$/.test(target)) return `chuyển hướng ghi tệp (${fdRedir[0]}${target})`
-      } else if (target !== '/dev/null') {
+        if (!isFdOrNullRedirSink(target)) return `chuyển hướng ghi tệp (${fdRedir[0]}${target})`
+      } else if (!isNullRedirSink(target)) {
         return `chuyển hướng ghi tệp (${fdRedir[0]} ${target || '?'})`
       }
       continue
@@ -593,32 +715,33 @@ export function inspectUserTestingShellCommand(command, depth = 0) {
     let idx = 0
     // Skip leading VAR=val assignments and transparent wrappers.
     while (idx < tokens.length) {
-      const w = unquoteShellWord(tokens[idx])
+      const w = unquoteShellWord(tokens[idx], { isPwsh })
       if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) {
         idx++
         continue
       }
-      const base = cmdBasename(tokens[idx])
+      const base = cmdBasename(tokens[idx], { isPwsh })
       if (UT_WRAPPER_COMMANDS.has(base)) {
         idx++
-        while (idx < tokens.length && unquoteShellWord(tokens[idx]).startsWith('-')) {
-          const flag = unquoteShellWord(tokens[idx])
+        while (idx < tokens.length && unquoteShellWord(tokens[idx], { isPwsh }).startsWith('-')) {
+          const flag = unquoteShellWord(tokens[idx], { isPwsh })
           idx++
           if ((base === 'timeout' || base === 'nice' || base === 'stdbuf') && /^-(?:k|s|n|i|o|e)$/.test(flag)) idx++
         }
-        if (base === 'timeout' && idx < tokens.length && /^\d/.test(unquoteShellWord(tokens[idx]))) idx++
+        if (base === 'timeout' && idx < tokens.length && /^\d/.test(unquoteShellWord(tokens[idx], { isPwsh }))) idx++
         continue
       }
       break
     }
     if (idx >= tokens.length) continue
-    const cmd = cmdBasename(tokens[idx])
-    const args = tokens.slice(idx + 1).map(unquoteShellWord)
+    const cmd = cmdBasename(tokens[idx], { isPwsh })
+    const args = tokens.slice(idx + 1).map(w => unquoteShellWord(w, { isPwsh }))
 
     if (UT_DENIED_COMMANDS.has(cmd)) {
       return `lệnh "${cmd}" có thể sửa đổi hệ thống tệp`
     }
     if (cmd === 'rm') {
+      if (isPwsh) return 'lệnh "rm" (Remove-Item) có thể xóa tệp'
       const hasRecursiveOrForce = args.some(a => /^-[a-zA-Z]*[rR]/.test(a) || a === '--recursive')
       if (hasRecursiveOrForce) return 'lệnh "rm -r" bị cấm'
     }
@@ -656,13 +779,21 @@ export function inspectUserTestingShellCommand(command, depth = 0) {
     if ((cmd === 'pip' || cmd === 'pip3') && args.some(a => a.toLowerCase() === 'install' || a.toLowerCase() === 'uninstall')) {
       return `lệnh "${cmd}" cài đặt/gỡ gói`
     }
-    if ((cmd === 'curl' || cmd === 'wget') && args.some(a => a === '-o' || a === '-O' || a === '--output' || a === '--output-document' || a === '--remote-name' || a.startsWith('-o') || a.startsWith('--output='))) {
+    if ((cmd === 'curl' || cmd === 'wget') && args.some(a =>
+      a === '-o' || a === '-O' || a === '--output' || a === '--output-document'
+      || a === '--remote-name' || a.startsWith('-o') || a.startsWith('--output=')
+      || /^-outf(?:i(?:l(?:e)?)?)?(?:$|:|=)/i.test(a)
+    )) {
+      return `lệnh "${cmd}" ghi tệp ra đĩa`
+    }
+    if ((cmd === 'invoke-webrequest' || cmd === 'iwr' || cmd === 'invoke-restmethod' || cmd === 'irm')
+      && args.some(a => /^-outf(?:i(?:l(?:e)?)?)?(?:$|:|=)/i.test(a))) {
       return `lệnh "${cmd}" ghi tệp ra đĩa`
     }
   }
 
-  for (const sub of extractSubshells(command)) {
-    const subHit = inspectUserTestingShellCommand(sub, depth + 1)
+  for (const sub of extractSubshells(command, { isPwsh })) {
+    const subHit = inspectUserTestingShellCommand(sub, depth + 1, { shell, platform })
     if (subHit) return subHit
   }
   return null
@@ -746,7 +877,8 @@ export function checkUserTestingTool(toolName, args, {
     if (runtimeCheck && runtimeCheck.allowed === false) {
       return denial(runtimeCheck.reason, 'MissionUserTestingGuardError', runtimeCheck.code || 'MISSION_RUNTIME_PROTECTED')
     }
-    const shellViolation = inspectUserTestingShellCommand(command)
+    const shell = toolName.startsWith('pwsh') ? 'pwsh' : 'bash'
+    const shellViolation = inspectUserTestingShellCommand(command, 0, { shell })
     if (shellViolation) {
       return denial(
         `Mission từ chối "${toolName}": lệnh "${command.slice(0, 160)}" bị chặn (${shellViolation}) vì có thể thay đổi mã nguồn, Git hoặc vượt phạm vi integration worktree. `
@@ -895,8 +1027,8 @@ function expandPathVars(raw, dshHome) {
   let value = String(raw ?? '').trim()
   if (!value) return ''
   const home = homedir()
-  value = value.replace(/\$\{DSH_HOME\}|\$DSH_HOME\b|%DSH_HOME%/g, dshHome)
-  value = value.replace(/\$\{HOME\}|\$HOME\b/g, home)
+  value = value.replace(/\$\{env:DSH_HOME\}|\$env:DSH_HOME\b|\$\{DSH_HOME\}|\$DSH_HOME\b|%DSH_HOME%/gi, dshHome)
+  value = value.replace(/\$\{env:USERPROFILE\}|\$env:USERPROFILE\b|%USERPROFILE%|\$\{env:HOME\}|\$env:HOME\b|\$\{HOME\}|\$HOME\b/gi, home)
   if (value === '~') return home
   if (value.startsWith('~/') || value.startsWith('~\\')) {
     return join(home, value.slice(2))
@@ -916,65 +1048,73 @@ function uniqueResolvedRoots(paths) {
   return [...seen]
 }
 
-function matchProtectedZone(candidate, { dshHomes, storageDirs, allowedWorktreeRoots = [], repoMirrorDirs = [] }) {
+function relativeSegmentsCrossPlatform(parent, child, platform = process.platform) {
+  const np = normalizePathCrossPlatform(parent, platform)
+  const nc = normalizePathCrossPlatform(child, platform)
+  if (!np || !nc) return []
+  const prefix = np.endsWith('/') ? np : `${np}/`
+  if (!nc.startsWith(prefix)) return []
+  return nc.slice(prefix.length).split('/').filter(Boolean)
+}
+
+function matchProtectedZone(candidate, { dshHomes, storageDirs, allowedWorktreeRoots = [], repoMirrorDirs = [], platform = process.platform }) {
+  const pathOpts = { platform }
   // Never allow Workers or Validators to mutate the one-way `<repo>/.mission/` mirror.
   for (const mDir of repoMirrorDirs) {
-    if (isPathInside(candidate, mDir)) return 'Mission Pilot repository mirror (.mission)'
+    if (isPathInside(candidate, mDir, pathOpts)) return 'Mission Pilot repository mirror (.mission)'
   }
   // A Mission worker or User Testing validator legitimately operates inside its
   // own assigned worktree even when `worktreeRoot` lives under `storages/mission-pilot/worktrees`.
   for (const wt of allowedWorktreeRoots) {
-    if (isPathInside(candidate, wt)) return null
+    if (isPathInside(candidate, wt, pathOpts)) return null
   }
   for (const sDir of storageDirs) {
-    if (isPathInside(candidate, sDir)) return 'Mission Pilot runtime storage'
+    if (isPathInside(candidate, sDir, pathOpts)) return 'Mission Pilot runtime storage'
   }
   for (const home of dshHomes) {
-    if (isPathInside(candidate, join(home, 'storages', 'mission-pilot'))) {
+    if (isPathInside(candidate, join(home, 'storages', 'mission-pilot'), pathOpts)) {
       return 'Mission Pilot runtime storage'
     }
     const bundlesDir = join(home, 'bundles')
-    if (isPathInside(candidate, bundlesDir)) {
-      const rel = relative(bundlesDir, candidate)
-      if (rel) {
-        const first = rel.split(sep)[0]
-        if (first && first.startsWith('dsh-mission-pilot')) {
-          return 'DSH Mission Pilot bundle'
-        }
+    if (isPathInside(candidate, bundlesDir, pathOpts)) {
+      const parts = relativeSegmentsCrossPlatform(bundlesDir, candidate, platform)
+      const first = (parts[0] ?? '').toLowerCase()
+      if (first && first.startsWith('dsh-mission-pilot')) {
+        return 'DSH Mission Pilot bundle'
       }
     }
     const profilesDir = join(home, 'profiles')
-    if (isPathInside(candidate, profilesDir)) {
-      const rel = relative(profilesDir, candidate)
-      if (rel) {
-        const parts = rel.split(sep)
-        if (parts.length >= 4 && parts[0] && parts[1] === 'node_modules' && parts[2] === '@local'
-          && parts[3].startsWith('dsh-mission-pilot')) {
-          return 'DSH Mission Pilot installed plugin'
-        }
-        if (parts.length >= 3 && parts[0] && parts[1] === 'node_modules'
-          && parts[2].startsWith('dsh-mission-pilot')) {
-          return 'DSH Mission Pilot installed plugin'
-        }
+    if (isPathInside(candidate, profilesDir, pathOpts)) {
+      const parts = relativeSegmentsCrossPlatform(profilesDir, candidate, platform)
+      if (parts.length >= 4 && parts[0] && parts[1].toLowerCase() === 'node_modules' && parts[2].toLowerCase() === '@local'
+        && parts[3].toLowerCase().startsWith('dsh-mission-pilot')) {
+        return 'DSH Mission Pilot installed plugin'
+      }
+      if (parts.length >= 3 && parts[0] && parts[1].toLowerCase() === 'node_modules'
+        && parts[2].toLowerCase().startsWith('dsh-mission-pilot')) {
+        return 'DSH Mission Pilot installed plugin'
       }
     }
   }
   return null
 }
 
-function checkProtectedCandidate(rawPath, { dshHome, dshHomes, storageDirs, baseDirs, allowedWorktreeRoots = [], repoMirrorDirs = [] }) {
+function checkProtectedCandidate(rawPath, { dshHome, dshHomes, storageDirs, baseDirs, allowedWorktreeRoots = [], repoMirrorDirs = [], platform = process.platform }) {
   const expanded = expandPathVars(rawPath, dshHome)
   if (!expanded || expanded.includes('\0')) return null
-  const candidates = isAbsolute(expanded)
-    ? [resolve(expanded)]
+  const isAbs = isAbsoluteCrossPlatform(expanded, platform)
+  const candidates = isAbs
+    ? [platform === process.platform ? resolve(expanded) : expanded]
     : baseDirs.map(base => resolve(base, expanded))
   for (const candidate of candidates) {
-    const lexicalHit = matchProtectedZone(candidate, { dshHomes, storageDirs, allowedWorktreeRoots, repoMirrorDirs })
+    const lexicalHit = matchProtectedZone(candidate, { dshHomes, storageDirs, allowedWorktreeRoots, repoMirrorDirs, platform })
     if (lexicalHit) return { zone: lexicalHit, target: candidate }
-    const real = resolveRealpathWithMissingTail(candidate)
-    if (real && real !== candidate) {
-      const realHit = matchProtectedZone(real, { dshHomes, storageDirs, allowedWorktreeRoots, repoMirrorDirs })
-      if (realHit) return { zone: realHit, target: real }
+    if (platform === process.platform) {
+      const real = resolveRealpathWithMissingTail(candidate)
+      if (real && real !== candidate) {
+        const realHit = matchProtectedZone(real, { dshHomes, storageDirs, allowedWorktreeRoots, repoMirrorDirs, platform })
+        if (realHit) return { zone: realHit, target: real }
+      }
     }
   }
   return null
@@ -1047,15 +1187,16 @@ function extractShellPathTokens(command) {
   return [...tokens]
 }
 
-function extractShellCdDirs(command, dshHome, initialBaseDirs) {
+function extractShellCdDirs(command, dshHome, initialBaseDirs, platform = process.platform) {
   const dirs = []
-  for (const match of command.matchAll(/(?:^|[;&|(\n])\s*cd\s+(?:--?\s+)?(?:"([^"]+)"|'([^']+)'|([^\s;&|)]+))/g)) {
+  const cdRe = /(?:^|[;&|(\n])\s*(?:cd|chdir|set-location|sl|push-location|pushd)\s+(?:(?:\/d|--?|-(?:literal)?path)\s+)*(?:"([^"]+)"|'([^']+)'|([^\s;&|)]+))/gi
+  for (const match of command.matchAll(cdRe)) {
     const raw = (match[1] ?? match[2] ?? match[3] ?? '').trim()
     if (!raw || raw === '-') continue
     const expanded = expandPathVars(raw, dshHome)
     if (!expanded) continue
-    if (isAbsolute(expanded)) {
-      dirs.push(resolve(expanded))
+    if (isAbsoluteCrossPlatform(expanded, platform)) {
+      dirs.push(platform === process.platform ? resolve(expanded) : expanded)
     } else {
       for (const base of initialBaseDirs) dirs.push(resolve(base, expanded))
     }
@@ -1063,8 +1204,14 @@ function extractShellCdDirs(command, dshHome, initialBaseDirs) {
   return dirs
 }
 
+function escapeSlashAgnostic(str) {
+  return String(str ?? '')
+    .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    .replace(/(?:\\\\|\/)/g, '[\\\\/]')
+}
+
 function mentionsProgrammaticProtectedRuntime(command, dshHome) {
-  const escapedHome = dshHome.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const escapedHome = escapeSlashAgnostic(dshHome)
   const hasHomeMarker = new RegExp(`(?:\\bDSH_HOME\\b|\\.dsh\\b|${escapedHome})`, 'i').test(command)
   if (!hasHomeMarker) return false
   if (/\bstorages\b/i.test(command) && /\bmission-pilot\b/i.test(command)) {
@@ -1093,23 +1240,27 @@ export function checkRuntimeProtectedTool(toolName, input, opts = {}) {
   const isShell = LEAD_SHELL_TOOLS.has(toolName)
   if (!isMutating && !isShell) return { allowed: true }
 
+  const effectivePlatform = opts?.platform ?? process.platform
+  const normalizeRoot = p => (effectivePlatform === process.platform ? resolve(p) : p)
   const rawDshHome = typeof opts?.dshHome === 'string' && opts.dshHome.trim()
     ? opts.dshHome.trim()
     : (process.env.DSH_HOME?.trim() || join(homedir(), '.dsh'))
-  const dshHome = resolve(expandPathVars(rawDshHome, homedir()))
-  const dshHomes = uniqueResolvedRoots([dshHome])
-  const storageDirs = uniqueResolvedRoots([
-    typeof opts?.storageDir === 'string' && opts.storageDir.trim()
-      ? expandPathVars(opts.storageDir.trim(), dshHome)
-      : null,
-  ])
-  const allowedWorktreeRoots = uniqueResolvedRoots([
-    typeof opts?.allowWorktreePath === 'string' && opts.allowWorktreePath.trim()
-      ? expandPathVars(opts.allowWorktreePath.trim(), dshHome)
-      : null,
-  ])
+  const dshHome = normalizeRoot(expandPathVars(rawDshHome, homedir()))
+  const dshHomes = effectivePlatform === process.platform ? uniqueResolvedRoots([dshHome]) : [dshHome]
+  const rawStorage = typeof opts?.storageDir === 'string' && opts.storageDir.trim()
+    ? expandPathVars(opts.storageDir.trim(), dshHome)
+    : null
+  const storageDirs = effectivePlatform === process.platform
+    ? uniqueResolvedRoots([rawStorage])
+    : (rawStorage ? [rawStorage] : [])
+  const rawAllowedWt = typeof opts?.allowWorktreePath === 'string' && opts.allowWorktreePath.trim()
+    ? expandPathVars(opts.allowWorktreePath.trim(), dshHome)
+    : null
+  const allowedWorktreeRoots = effectivePlatform === process.platform
+    ? uniqueResolvedRoots([rawAllowedWt])
+    : (rawAllowedWt ? [rawAllowedWt] : [])
   const baseCwd = typeof opts?.cwd === 'string' && opts.cwd.trim()
-    ? resolve(expandPathVars(opts.cwd.trim(), dshHome))
+    ? normalizeRoot(expandPathVars(opts.cwd.trim(), dshHome))
     : process.cwd()
   const baseDirs = [baseCwd]
   const rawMirrorDirs = []
@@ -1123,12 +1274,14 @@ export function checkRuntimeProtectedTool(toolName, input, opts = {}) {
     rawMirrorDirs.push(join(baseCwd, '.mission'))
     for (const wt of allowedWorktreeRoots) rawMirrorDirs.push(join(wt, '.mission'))
   }
-  const repoMirrorDirs = uniqueResolvedRoots(rawMirrorDirs)
+  const repoMirrorDirs = effectivePlatform === process.platform
+    ? uniqueResolvedRoots(rawMirrorDirs)
+    : [...new Set(rawMirrorDirs.filter(Boolean))]
 
   if (isMutating) {
     const paths = collectMutatingPaths(toolName, input)
     for (const rawPath of paths) {
-      const hit = checkProtectedCandidate(rawPath, { dshHome, dshHomes, storageDirs, baseDirs, allowedWorktreeRoots, repoMirrorDirs })
+      const hit = checkProtectedCandidate(rawPath, { dshHome, dshHomes, storageDirs, baseDirs, allowedWorktreeRoots, repoMirrorDirs, platform: effectivePlatform })
       if (hit) {
         return {
           allowed: false,
@@ -1144,7 +1297,7 @@ export function checkRuntimeProtectedTool(toolName, input, opts = {}) {
   if (input && typeof input === 'object') {
     for (const cwdKey of ['cwd', 'workdir', 'working_directory']) {
       if (typeof input[cwdKey] === 'string' && input[cwdKey].trim()) {
-        const hit = checkProtectedCandidate(input[cwdKey], { dshHome, dshHomes, storageDirs, baseDirs, allowedWorktreeRoots, repoMirrorDirs })
+        const hit = checkProtectedCandidate(input[cwdKey], { dshHome, dshHomes, storageDirs, baseDirs, allowedWorktreeRoots, repoMirrorDirs, platform: effectivePlatform })
         if (hit) {
           return {
             allowed: false,
@@ -1155,7 +1308,7 @@ export function checkRuntimeProtectedTool(toolName, input, opts = {}) {
         }
         const expandedCwd = expandPathVars(input[cwdKey], dshHome)
         if (expandedCwd) {
-          baseDirs.push(isAbsolute(expandedCwd) ? resolve(expandedCwd) : resolve(baseCwd, expandedCwd))
+          baseDirs.push(isAbsoluteCrossPlatform(expandedCwd, effectivePlatform) ? normalizeRoot(expandedCwd) : resolve(baseCwd, expandedCwd))
         }
       }
     }
@@ -1172,9 +1325,9 @@ export function checkRuntimeProtectedTool(toolName, input, opts = {}) {
     }
   }
 
-  const cdDirs = extractShellCdDirs(command, dshHome, baseDirs)
+  const cdDirs = extractShellCdDirs(command, dshHome, baseDirs, effectivePlatform)
   for (const dir of cdDirs) {
-    const hit = checkProtectedCandidate(dir, { dshHome, dshHomes, storageDirs, baseDirs, allowedWorktreeRoots, repoMirrorDirs })
+    const hit = checkProtectedCandidate(dir, { dshHome, dshHomes, storageDirs, baseDirs, allowedWorktreeRoots, repoMirrorDirs, platform: effectivePlatform })
     if (hit) {
       return {
         allowed: false,
@@ -1187,15 +1340,15 @@ export function checkRuntimeProtectedTool(toolName, input, opts = {}) {
   const allBaseDirs = [...new Set([...baseDirs, ...cdDirs])]
 
   const checkBareNames = repoMirrorDirs.length > 0 || allBaseDirs.some(dir =>
-    !allowedWorktreeRoots.some(wt => isPathInside(dir, wt))
-    && (dshHomes.some(h => isPathInside(dir, h) || isPathInside(h, dir))
-      || storageDirs.some(s => isPathInside(dir, s) || isPathInside(s, dir))))
+    !allowedWorktreeRoots.some(wt => isPathInside(dir, wt, { platform: effectivePlatform }))
+    && (dshHomes.some(h => isPathInside(dir, h, { platform: effectivePlatform }) || isPathInside(h, dir, { platform: effectivePlatform }))
+      || storageDirs.some(s => isPathInside(dir, s, { platform: effectivePlatform }) || isPathInside(s, dir, { platform: effectivePlatform }))))
 
   for (const token of extractShellPathTokens(command)) {
     if (!/[\\/~$]/.test(token) && !checkBareNames) {
       continue
     }
-    const hit = checkProtectedCandidate(token, { dshHome, dshHomes, storageDirs, baseDirs: allBaseDirs, allowedWorktreeRoots, repoMirrorDirs })
+    const hit = checkProtectedCandidate(token, { dshHome, dshHomes, storageDirs, baseDirs: allBaseDirs, allowedWorktreeRoots, repoMirrorDirs, platform: effectivePlatform })
     if (hit) {
       return {
         allowed: false,
@@ -1214,8 +1367,11 @@ export function checkRuntimeProtectedTool(toolName, input, opts = {}) {
   if (allowedWorktreeRoots.length > 0) {
     const sortedRoots = [...allowedWorktreeRoots].sort((a, b) => b.length - a.length)
     for (const wtRoot of sortedRoots) {
-      const escapedRoot = wtRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      const rootRe = new RegExp(`${escapedRoot}(?![\\/\\\\]\\.\\.(?:$|[\\/\\\\\\s"'` + '`' + `<>|;&(),]))(?=$|[\\s"'` + '`' + `<>|;&(),\\/\\\\])`, 'g')
+      const escapedRoot = effectivePlatform === 'win32'
+        ? escapeSlashAgnostic(wtRoot)
+        : wtRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const flags = effectivePlatform === 'win32' ? 'gi' : 'g'
+      const rootRe = new RegExp(`${escapedRoot}(?![\\/\\\\]\\.\\.(?:$|[\\/\\\\\\s"'` + '`' + `<>|;&(),]))(?=$|[\\s"'` + '`' + `<>|;&(),\\/\\\\])`, flags)
       programmaticCommand = programmaticCommand.replace(rootRe, '')
     }
   }
@@ -1279,7 +1435,7 @@ export const MAX_REPORT_FILE_BYTES = 512 * 1024
 const SENSITIVE_COMPONENT_RE = /^(?:\.env(?:\..*)?|\.git|\.ssh|\.aws|\.gnupg|\.kube|.*credentials.*|.*secrets?.*|id_rsa.*|id_ed25519.*|.*\.pem|.*\.key|.*\.p12|.*\.pfx|.*\.jks)$/iu
 
 function hasSensitiveComponent(path) {
-  return path.split(sep).some(part => part && part !== '.' && part !== '..' && SENSITIVE_COMPONENT_RE.test(part))
+  return String(path ?? '').split(/[\\/]/).some(part => part && part !== '.' && part !== '..' && SENSITIVE_COMPONENT_RE.test(part))
 }
 
 /**

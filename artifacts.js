@@ -17,10 +17,11 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { createHash, randomBytes } from 'node:crypto'
-import { dirname, join, resolve, sep } from 'node:path'
+import { createHash } from 'node:crypto'
+import { join, resolve } from 'node:path'
 import { sanitizeFileKey } from './state.js'
 import { sortedMilestones, milestoneProgress, assertionSummary } from './contract.js'
+import { atomicWriteSyncSafe, isPathInsideCrossPlatform } from './platform.js'
 
 export const MISSION_DIR_NAME = 'mission'
 export const MAX_KNOWLEDGE_BYTES = 64 * 1024
@@ -66,7 +67,7 @@ export function resolveArtifactPath(stateDir, body) {
     return null
   }
   const full = resolve(base, rel)
-  if (!full.startsWith(base + sep)) return null
+  if (!isPathInsideCrossPlatform(full, base, { allowEqual: false })) return null
   return { full, label: rel }
 }
 
@@ -83,7 +84,7 @@ export function readArtifact(stateDir, body) {
     const realFile = realpathSync(located.full)
     const missionDir = missionArtifactDir(stateDir, body?.sessionId)
     const realBase = realpathSync(missionDir ?? resolve(located.full, '..'))
-    if (realFile !== realBase && !realFile.startsWith(realBase + sep)) {
+    if (!isPathInsideCrossPlatform(realFile, realBase, { allowEqual: true })) {
       return { ok: false, error: 'artifact unavailable' }
     }
     const stat = statSync(realFile)
@@ -150,7 +151,7 @@ export function writeWorkerReport(artifactsDir, { taskId, attempt = 1, content, 
     const safeTask = sanitizeReportTaskId(taskId)
     const safeAttempt = Number.isSafeInteger(attempt) && attempt >= 1 ? attempt : 1
     const target = resolve(baseReportsDir, `worker-${safeTask}-a${safeAttempt}.md`)
-    if (!target.startsWith(baseReportsDir + sep)) return null
+    if (!isPathInsideCrossPlatform(target, baseReportsDir, { allowEqual: false })) return null
     mkdirSync(baseDir, { recursive: true, mode: DIR_MODE })
     mkdirSync(baseReportsDir, { recursive: true, mode: DIR_MODE })
     atomicWriteSync(target, content)
@@ -164,16 +165,7 @@ export function writeWorkerReport(artifactsDir, { taskId, attempt = 1, content, 
 }
 
 function atomicWriteSync(filePath, content) {
-  mkdirSync(dirname(filePath), { recursive: true, mode: DIR_MODE })
-  const temp = `${filePath}.${randomBytes(6).toString('hex')}.tmp`
-  try {
-    writeFileSync(temp, content, { encoding: 'utf8', mode: FILE_MODE, flag: 'wx' })
-    renameSync(temp, filePath)
-    chmodSync(filePath, FILE_MODE)
-  } catch (error) {
-    try { rmSync(temp, { force: true }) } catch { /* best-effort temp cleanup */ }
-    throw error
-  }
+  atomicWriteSyncSafe(filePath, content, { mode: FILE_MODE, dirMode: DIR_MODE })
 }
 
 function formatCompactRoute(route) {
@@ -776,7 +768,13 @@ export function createMissionArtifacts({ stateDir, sessionId, now = Date.now, lo
           writeFileSync(target, content, { encoding: 'utf8', mode: FILE_MODE, flag: 'wx' })
         } else if (sourcePath && existsSync(sourcePath)) {
           copyFileSync(sourcePath, target)
-          chmodSync(target, FILE_MODE)
+          try {
+            chmodSync(target, FILE_MODE)
+          } catch (chmodErr) {
+            if (!(process.platform === 'win32' && ['EPERM', 'ENOSYS', 'EINVAL'].includes(chmodErr?.code))) {
+              throw chmodErr
+            }
+          }
         } else {
           return null
         }

@@ -11,20 +11,24 @@
 // - Failures (read-only repo, missing git, permissions) are logged and recorded
 //   in `plan.repoMirror.error` without ever throwing or blocking Mission.
 import { execFile } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
 import {
   existsSync,
   lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
-  renameSync,
   rmSync,
   statSync,
-  writeFileSync,
 } from 'node:fs'
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
+import {
+  atomicWriteSyncSafe,
+  execFilePlatformOptions,
+  gitPlatformArgs,
+  isPathInsideCrossPlatform,
+  resolveGitBinary,
+} from './platform.js'
 import {
   ARTIFACT_FILES,
   MAX_ARTIFACT_BYTES,
@@ -73,15 +77,7 @@ export function safeMirrorMissionId(missionId) {
 }
 
 function atomicWriteMirrorFile(targetPath, content) {
-  mkdirSync(dirname(targetPath), { recursive: true })
-  const temp = `${targetPath}.${randomBytes(5).toString('hex')}.tmp`
-  try {
-    writeFileSync(temp, content, { encoding: 'utf8', flag: 'wx' })
-    renameSync(temp, targetPath)
-  } catch (error) {
-    try { rmSync(temp, { force: true }) } catch { /* ignore temp cleanup */ }
-    throw error
-  }
+  atomicWriteSyncSafe(targetPath, content, { mode: 0o644, dirMode: 0o755 })
 }
 
 function assertNotSymlink(path) {
@@ -104,11 +100,14 @@ export async function ensureGitInfoExclude(repoRoot, { logger = null } = {}) {
   if (typeof repoRoot !== 'string' || !repoRoot.trim()) return { ok: false, reason: 'no-repo-root' }
   const cwd = resolve(repoRoot)
   let gitCommonDir = null
+  const gitBin = resolveGitBinary() ?? 'git'
+  const pArgs = gitPlatformArgs()
+  const execOpts = execFilePlatformOptions({ cwd, env: buildGitEnv(), timeout: 5_000 })
   try {
     const { stdout } = await execFileAsync(
-      'git',
-      ['rev-parse', '--path-format=absolute', '--git-common-dir'],
-      { cwd, env: buildGitEnv(), timeout: 5_000 },
+      gitBin,
+      [...pArgs, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+      execOpts,
     )
     const trimmed = String(stdout ?? '').trim()
     if (trimmed) gitCommonDir = isAbsolute(trimmed) ? resolve(trimmed) : resolve(cwd, trimmed)
@@ -116,9 +115,9 @@ export async function ensureGitInfoExclude(repoRoot, { logger = null } = {}) {
     // Fallback for older git builds without `--path-format=absolute`.
     try {
       const { stdout } = await execFileAsync(
-        'git',
-        ['rev-parse', '--git-common-dir'],
-        { cwd, env: buildGitEnv(), timeout: 5_000 },
+        gitBin,
+        [...pArgs, 'rev-parse', '--git-common-dir'],
+        execOpts,
       )
       const trimmed = String(stdout ?? '').trim()
       if (trimmed) gitCommonDir = isAbsolute(trimmed) ? resolve(trimmed) : resolve(cwd, trimmed)
@@ -249,7 +248,7 @@ export function pruneRepoMirrorDirs(mirrorRoot, { maxKeep = DEFAULT_REPO_MIRROR_
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.isSymbolicLink()) continue
     const full = resolve(resolvedRoot, entry.name)
-    if (!full.startsWith(resolvedRoot + sep)) continue
+    if (!isPathInsideCrossPlatform(full, resolvedRoot, { allowEqual: false })) continue
     let mtimeMs = 0
     try {
       mtimeMs = statSync(full).mtimeMs
@@ -354,7 +353,7 @@ export async function syncRepoMirror({
   const relativeDir = `${REPO_MIRROR_DIR_NAME}/${safeId}`
 
   try {
-    if (!missionDir.startsWith(mirrorRoot + sep)) {
+    if (!isPathInsideCrossPlatform(missionDir, mirrorRoot, { allowEqual: false })) {
       throw new Error('Mirror destination escaped .mission root.')
     }
     assertNotSymlink(mirrorRoot)

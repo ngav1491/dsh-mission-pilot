@@ -8,6 +8,15 @@ import { lstat, mkdir, readFile, realpath, rmdir, stat, unlink, writeFile } from
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import {
+  execFilePlatformOptions,
+  gitInstallHintFor,
+  gitPlatformArgs,
+  isPathInsideCrossPlatform,
+  normalizePathCrossPlatform,
+  resolveGitBinary,
+  samePathCrossPlatform,
+} from './platform.js'
 
 const run = promisify(execFile)
 
@@ -83,12 +92,13 @@ export async function checkGitVersion(options = {}) {
     if (useCustomRunner) {
       rawOutput = String(await options.versionRunner())
     } else {
-      const { stdout } = await run('git', ['--version'], {
+      const gitBin = resolveGitBinary() ?? 'git'
+      const { stdout } = await run(gitBin, ['--version'], execFilePlatformOptions({
         env: buildGitEnv(),
         timeout: 5_000,
         maxBuffer: 256 * 1024,
         encoding: 'utf8',
-      })
+      }))
       rawOutput = stdout
     }
   } catch (error) {
@@ -127,20 +137,7 @@ export async function checkGitVersion(options = {}) {
  * @param {string} [platform=process.platform]
  */
 export function normalizePathForCompare(inputPath, platform = process.platform) {
-  if (typeof inputPath !== 'string') return ''
-  let normalized = inputPath.replaceAll('\\', '/')
-  if (normalized.startsWith('//')) {
-    normalized = `//${normalized.slice(2).replace(/\/+/g, '/')}`
-  } else {
-    normalized = normalized.replace(/\/+/g, '/')
-  }
-  if (normalized.length > 1 && normalized.endsWith('/') && !/^[a-zA-Z]:\/$/.test(normalized)) {
-    normalized = normalized.slice(0, -1)
-  }
-  if (platform === 'win32') {
-    normalized = normalized.toLowerCase()
-  }
-  return normalized
+  return normalizePathCrossPlatform(inputPath, platform)
 }
 
 /**
@@ -150,28 +147,18 @@ export function normalizePathForCompare(inputPath, platform = process.platform) 
  * @param {string} [platform=process.platform]
  */
 export function sameNormalizedPath(a, b, platform = process.platform) {
-  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false
-  return normalizePathForCompare(a, platform) === normalizePathForCompare(b, platform)
+  return samePathCrossPlatform(a, b, platform)
 }
 
 /**
- * Check whether `targetPath` is contained within `rootDir` using `path.relative`.
+ * Check whether `targetPath` is contained within `rootDir`.
  * Rejects `..` escapes, sibling-prefix bypasses, and cross-drive absolute paths.
  * @param {string} rootDir
  * @param {string} targetPath
- * @param {{ allowEqual?: boolean }} [options]
+ * @param {{ allowEqual?: boolean, platform?: string }} [options]
  */
-export function isPathInside(rootDir, targetPath, { allowEqual = false } = {}) {
-  if (typeof rootDir !== 'string' || typeof targetPath !== 'string' || !rootDir || !targetPath) {
-    return false
-  }
-  const rel = relative(rootDir, targetPath)
-  if (rel === '') return Boolean(allowEqual)
-  if (isAbsolute(rel)) return false
-  if (rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || rel.startsWith('..\\')) {
-    return false
-  }
-  return true
+export function isPathInside(rootDir, targetPath, { allowEqual = false, platform = process.platform } = {}) {
+  return isPathInsideCrossPlatform(targetPath, rootDir, { allowEqual, platform })
 }
 
 function isValidGitSha(value) {
@@ -182,13 +169,15 @@ function shortHash(input, len = 6) {
   return createHash('sha256').update(String(input)).digest('hex').slice(0, len)
 }
 
-async function gitRaw(cwd, args, timeout = 10_000) {
-  const { stdout } = await run('git', ['-C', cwd, ...args], {
+async function gitRaw(cwd, args, timeout = 10_000, { gitBinary = undefined } = {}) {
+  const gitBin = gitBinary || resolveGitBinary() || 'git'
+  const pArgs = gitPlatformArgs()
+  const { stdout } = await run(gitBin, [...pArgs, '-C', cwd, ...args], execFilePlatformOptions({
     env: buildGitEnv(),
     timeout,
     maxBuffer: 2 * 1024 * 1024,
     encoding: 'utf8',
-  })
+  }))
   return stdout.replace(/\r?\n$/, '')
 }
 
@@ -568,10 +557,24 @@ export async function isWorktreeLocked(wtPath, options = {}) {
 
 /**
  * Non-throwing Git inspection for diagnostics and read-only vs worktree checks.
- * Detects bare repositories cleanly via `--is-bare-repository`.
+ * Returns explicit `gitState` (`'ready' | 'unborn_head' | 'no_git' | 'bare' | 'no_git_binary'`),
+ * `hasCommits`, and `gitBinary` alongside repository metadata.
  * @param {string} cwd
+ * @param {{ gitBinary?: string | null }} [options]
  */
-export async function inspectGitRepo(cwd) {
+export async function inspectGitRepo(cwd, options = {}) {
+  const gitBinary = Object.hasOwn(options, 'gitBinary') ? options.gitBinary : resolveGitBinary()
+  if (!gitBinary) {
+    return {
+      isGitRepo: false,
+      isBare: false,
+      cwd,
+      gitState: 'no_git_binary',
+      hasCommits: false,
+      gitBinary: null,
+      error: `Không tìm thấy lệnh git trên hệ thống (cài đặt: ${gitInstallHintFor()}).`,
+    }
+  }
   try {
     const dir = await canonicalDirectory(cwd, 'Thư mục làm việc')
     if (await isBareGitDir(dir)) {
@@ -584,25 +587,29 @@ export async function inspectGitRepo(cwd) {
         head: null,
         branch: null,
         dirty: false,
+        gitState: 'bare',
+        hasCommits: false,
+        gitBinary,
         error: `Thư mục "${dir}" là Git bare repository (không có working tree).`,
       }
     }
-    const topRaw = await gitRaw(dir, ['rev-parse', '--show-toplevel'])
+    const topRaw = await gitRaw(dir, ['rev-parse', '--show-toplevel'], 10_000, { gitBinary })
     const topLevel = await canonicalDirectory(topRaw, 'Gốc Git repository')
     let head = null
     try {
-      const candidateHead = await gitRaw(topLevel, ['rev-parse', '--verify', 'HEAD'])
+      const candidateHead = await gitRaw(topLevel, ['rev-parse', '--verify', 'HEAD'], 10_000, { gitBinary })
       head = isValidGitSha(candidateHead) ? candidateHead.trim() : null
     } catch {
       head = null
     }
     let branch = null
     try {
-      branch = await gitRaw(topLevel, ['symbolic-ref', '--short', '-q', 'HEAD'])
+      branch = await gitRaw(topLevel, ['symbolic-ref', '--short', '-q', 'HEAD'], 10_000, { gitBinary })
     } catch {
       branch = null
     }
-    const status = await gitRaw(topLevel, ['status', '--porcelain'])
+    const status = await gitRaw(topLevel, ['status', '--porcelain'], 10_000, { gitBinary })
+    const hasCommits = Boolean(head)
     return {
       isGitRepo: true,
       isBare: false,
@@ -612,10 +619,83 @@ export async function inspectGitRepo(cwd) {
       head,
       branch,
       dirty: status.trim().length > 0,
+      gitState: hasCommits ? 'ready' : 'unborn_head',
+      hasCommits,
+      gitBinary,
     }
-  } catch {
-    return { isGitRepo: false, isBare: false, cwd }
+  } catch (error) {
+    if (error?.code === 'ENOENT' && !existsSync(gitBinary)) {
+      return {
+        isGitRepo: false,
+        isBare: false,
+        cwd,
+        gitState: 'no_git_binary',
+        hasCommits: false,
+        gitBinary: null,
+      }
+    }
+    return {
+      isGitRepo: false,
+      isBare: false,
+      cwd,
+      gitState: 'no_git',
+      hasCommits: false,
+      gitBinary,
+    }
   }
+}
+
+/**
+ * Safe 1-click Git Baseline Bootstrap for non-Git or unborn-HEAD workspaces.
+ * - Verifies `cwd` exists and is not bare.
+ * - If `no_git` and `allowInit`, runs `git init`.
+ * - If still no `HEAD` (`unborn_head`), creates an EMPTY baseline commit via
+ *   `git -c user.name="DSH Mission" -c user.email="mission@local" commit --allow-empty -m "chore: initial baseline before mission"`.
+ * - NEVER runs `git add` — untracked and sensitive files remain completely untouched!
+ */
+export async function bootstrapGitBaseline(cwd, { allowInit = true } = {}) {
+  const dir = await canonicalDirectory(cwd, 'Thư mục làm việc')
+  const gitBinary = resolveGitBinary()
+  if (!gitBinary) {
+    throw new Error(
+      `Không tìm thấy lệnh git trên máy chủ DSH nên không thể khởi tạo Git baseline. `
+      + `Hãy cài đặt Git (>= ${MIN_GIT_VERSION.major}.${MIN_GIT_VERSION.minor}): ${gitInstallHintFor()}`,
+    )
+  }
+  const initial = await inspectGitRepo(dir, { gitBinary })
+  if (initial.gitState === 'bare') {
+    throw new Error(`Thư mục "${dir}" là Git bare repository nên không thể khởi tạo Git baseline.`)
+  }
+  if (initial.gitState === 'ready') {
+    return initial
+  }
+  if (initial.gitState === 'no_git') {
+    if (!allowInit) {
+      throw new Error(`Thư mục "${dir}" chưa phải Git repository và allowInit=false.`)
+    }
+    await gitRaw(dir, ['init'], 15_000, { gitBinary })
+  }
+
+  const afterInit = await inspectGitRepo(dir, { gitBinary })
+  if (afterInit.gitState === 'unborn_head') {
+    const commitTarget = afterInit.topLevel || dir
+    await gitRaw(
+      commitTarget,
+      [
+        '-c', 'user.name=DSH Mission',
+        '-c', 'user.email=mission@local',
+        'commit', '--allow-empty', '-m', 'chore: initial baseline before mission',
+      ],
+      15_000,
+      { gitBinary },
+    )
+  }
+
+  const verified = await inspectGitRepo(dir, { gitBinary })
+  if (verified.gitState !== 'ready') {
+    throw new Error(`Không thể xác minh Git baseline sau khi khởi tạo tại "${dir}" (gitState=${verified.gitState}).`)
+  }
+  return verified
 }
 
 /**

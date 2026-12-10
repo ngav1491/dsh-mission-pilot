@@ -29,6 +29,7 @@ const CONFIG_FIELDS = [
   'capabilityCurator',
   'repoMirrorMode',
   'repoMirrorMaxKeep',
+  'fsInspectFallback',
 ]
 
 export const DEFAULT_WORKERS = 2
@@ -56,6 +57,8 @@ export const REPO_MIRROR_MODES = Object.freeze(['on-approve', 'on-seal', 'off'])
 export const DEFAULT_REPO_MIRROR_MAX_KEEP = 10
 export const MIN_REPO_MIRROR_MAX_KEEP = 1
 export const MAX_REPO_MIRROR_MAX_KEEP = 50
+export const DEFAULT_FS_INSPECT_FALLBACK = 'auto'
+export const FS_INSPECT_FALLBACK_MODES = Object.freeze(['auto', 'always', 'off'])
 
 const MIN_TIMEOUT_MS = 60_000
 const MAX_TIMEOUT_MS = 7_200_000
@@ -156,6 +159,10 @@ export const Config = z.object({
   repoMirrorMaxKeep: z.natural().min(MIN_REPO_MIRROR_MAX_KEEP).max(MAX_REPO_MIRROR_MAX_KEEP)
     .default(DEFAULT_REPO_MIRROR_MAX_KEEP)
     .description('Số thư mục Mission giữ lại tối đa trong <repo>/.mission/ (1–50, mặc định 10). Không ảnh hưởng dữ liệu gốc trong $DSH_HOME.')
+    .volatile(),
+  fsInspectFallback: z.union([z.const('auto'), z.const('always'), z.const('off')])
+    .default(DEFAULT_FS_INSPECT_FALLBACK)
+    .description('Công cụ đọc/tìm tệp dự phòng mission_fs_inspect (thuần Node.js, không cần shell/ripgrep): "auto" (mặc định, tự bật khi Environment Doctor phát hiện thiếu FS tool/ripgrep), "always" (luôn bật), "off" (tắt).')
     .volatile(),
 })
 
@@ -310,6 +317,15 @@ function readRepoMirrorMode(raw) {
   return value
 }
 
+function readFsInspectFallback(raw) {
+  const value = unwrap(raw)
+  if (value === undefined || value === null || value === '') return DEFAULT_FS_INSPECT_FALLBACK
+  if (typeof value !== 'string' || !FS_INSPECT_FALLBACK_MODES.includes(value)) {
+    throw new Error(`fsInspectFallback must be one of: ${FS_INSPECT_FALLBACK_MODES.join(', ')}`)
+  }
+  return value
+}
+
 /** Snapshot the live form, including unfinished routes, for read-only display. */
 export function inspectConfig(config = {}) {
   fields(config, CONFIG_FIELDS, 'Mission configuration')
@@ -366,6 +382,7 @@ export function inspectConfig(config = {}) {
     MAX_REPO_MIRROR_MAX_KEEP,
     'repoMirrorMaxKeep',
   )
+  const fsInspectFallback = readFsInspectFallback(config.fsInspectFallback)
   return {
     ...result,
     workerPool,
@@ -386,6 +403,7 @@ export function inspectConfig(config = {}) {
     capabilityCurator,
     repoMirrorMode,
     repoMirrorMaxKeep,
+    fsInspectFallback,
   }
 }
 
@@ -415,6 +433,7 @@ export function normalizeConfig(config = {}) {
     capabilityCurator,
     repoMirrorMode,
     repoMirrorMaxKeep,
+    fsInspectFallback,
   } = inspectConfig(config)
   return {
     lead: Object.keys(lead).length ? readRoute(lead, 'lead') : undefined,
@@ -440,6 +459,7 @@ export function normalizeConfig(config = {}) {
     capabilityCurator,
     repoMirrorMode,
     repoMirrorMaxKeep,
+    fsInspectFallback,
   }
 }
 
@@ -664,6 +684,7 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     capabilityCurator,
     repoMirrorMode,
     repoMirrorMaxKeep,
+    fsInspectFallback,
   } = normalizeConfig(config)
   const sessionRoute = currentSessionRoute(agent)
   const policyInfo = readSessionModelPolicyInfo(ctx, agent)
@@ -920,6 +941,7 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     capabilityCurator,
     repoMirrorMode,
     repoMirrorMaxKeep,
+    fsInspectFallback,
     sessionPolicy: sessionPolicy ?? null,
     sessionPolicyAvailable: policyInfo.available,
     policyRemediation: sessionPolicy ? policyRemediationHint({ allowed: sessionPolicy }) : null,

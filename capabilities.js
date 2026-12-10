@@ -51,7 +51,14 @@ export const CORE_READ_TOOLS = Object.freeze([
   'grep',
   'working_directory',
   'mission_git_inspect',
+  'mission_fs_inspect',
   'present',
+  'read_file',
+  'view_file',
+  'list_dir',
+  'search_files',
+  'find_by_name',
+  'grep_search',
 ])
 
 export const CORE_DEV_TOOLS = Object.freeze([
@@ -164,7 +171,7 @@ export function isWriteOrMutatingTool(toolName) {
 /** Map a tool name to its canonical primary capability group ID. */
 export function classifyToolGroup(toolName) {
   if (typeof toolName !== 'string' || !toolName) return 'other'
-  if (toolName === 'mission_git_inspect') return 'core-read'
+  if (toolName === 'mission_git_inspect' || toolName === 'mission_fs_inspect') return 'core-read'
   if (MISSION_LEAD_SET.has(toolName)) return 'mission-lead'
   if (CORE_READ_SET.has(toolName)) return 'core-read'
   if (CORE_DEV_SET.has(toolName)) return 'core-dev'
@@ -219,9 +226,19 @@ export function estimateToolTokens(definition) {
  * 0-token synchronous root-level scan of `repoRoot` to detect project markers
  * and suggest initial capability groups without invoking an LLM.
  */
-export function buildRepoFingerprint(repoRoot) {
+export function buildRepoFingerprint(
+  repoRoot,
+  {
+    platform = process.platform,
+    gitState = undefined,
+    fsFallbackActive = false,
+  } = {},
+) {
   const result = {
     repoRoot: typeof repoRoot === 'string' && repoRoot.trim() ? repoRoot.trim() : null,
+    platform,
+    gitState: typeof gitState === 'string' && gitState ? gitState : 'no_git',
+    fsFallbackActive: Boolean(fsFallbackActive),
     markers: [],
     ecosystems: [],
     suggestedToolGroups: ['core-read', 'core-dev'],
@@ -239,6 +256,9 @@ export function buildRepoFingerprint(repoRoot) {
   const names = entries.map(entry => entry.name).sort()
   result.topEntries = names.slice(0, 60)
   const nameSet = new Set(names)
+  if (!gitState) {
+    result.gitState = nameSet.has('.git') ? 'ready' : 'no_git'
+  }
   const markers = new Set()
   const ecosystems = new Set()
   const suggested = new Set(['core-read'])
@@ -627,7 +647,13 @@ export function computeCapabilitiesSummary({
  * Callers still intersect this list with `tools.view(agent).restrictableNames`
  * before calling `agent.ctx.tools.restrict({ allow })`.
  */
-export function buildRoleAllowlist(role, { plan = null, task = null, catalog = null } = {}) {
+export function buildRoleAllowlist(role, {
+  plan = null,
+  task = null,
+  catalog = null,
+  isGitReady = true,
+  fsInspectActive = false,
+} = {}) {
   const planGroups = Array.isArray(plan?.capabilities?.toolGroups) ? plan.capabilities.toolGroups : []
   const planExtraTools = Array.isArray(plan?.capabilities?.extraTools) ? plan.capabilities.extraTools : []
   const taskGroups = Array.isArray(task?.toolGroups) ? task.toolGroups : []
@@ -645,34 +671,47 @@ export function buildRoleAllowlist(role, { plan = null, task = null, catalog = n
     if (Array.isArray(grant.addedTools)) grantTools.push(...grant.addedTools)
   }
 
+  const finalize = (list, { hideGitWhenNotReady = false } = {}) => {
+    const out = new Set(list)
+    if (hideGitWhenNotReady && isGitReady === false) {
+      out.delete('mission_git_inspect')
+    }
+    if (fsInspectActive === true) {
+      out.add('mission_fs_inspect')
+    } else if (fsInspectActive === false) {
+      out.delete('mission_fs_inspect')
+    }
+    return [...out].sort()
+  }
+
   switch (role) {
     case 'lead_planning':
-      return expandToolAllowlist({
+      return finalize(expandToolAllowlist({
         groups: ['core-read', 'web', 'mnemon-read', 'mission-lead'],
         catalog,
         readonly: false,
-      }).allow
+      }).allow)
 
     case 'lead_executing': {
       const effectiveGroups = planGroups.length > 0
         ? ['core-read', 'mission-lead', ...planGroups, ...grantGroups]
         : ['core-read', 'core-dev', 'web', 'mnemon-core', 'mission-lead', ...grantGroups]
-      return expandToolAllowlist({
+      return finalize(expandToolAllowlist({
         groups: effectiveGroups,
         extraTools: [...planExtraTools, ...grantTools],
         catalog,
         readonly: false,
-      }).allow
+      }).allow)
     }
 
     case 'worker_readonly': {
       const groups = ['core-read', 'web', 'mnemon-read', ...planGroups, ...taskGroups, ...grantGroups]
-      return expandToolAllowlist({
+      return finalize(expandToolAllowlist({
         groups,
         extraTools: [...planExtraTools, ...taskExtraTools, ...grantTools],
         catalog,
         readonly: true,
-      }).allow
+      }).allow, { hideGitWhenNotReady: true })
     }
 
     case 'worker_worktree': {
@@ -680,55 +719,55 @@ export function buildRoleAllowlist(role, { plan = null, task = null, catalog = n
       if (!groups.includes('mnemon-core') && !groups.includes('mnemon-read')) {
         groups.push('mnemon-read')
       }
-      return expandToolAllowlist({
+      return finalize(expandToolAllowlist({
         groups,
         extraTools: [...planExtraTools, ...taskExtraTools, ...grantTools],
         catalog,
         readonly: false,
-      }).allow
+      }).allow, { hideGitWhenNotReady: true })
     }
 
     case 'validator_scrutiny':
-      return expandToolAllowlist({
+      return finalize(expandToolAllowlist({
         groups: ['core-read', 'mnemon-read'],
         catalog,
         readonly: true,
-      }).allow
+      }).allow, { hideGitWhenNotReady: true })
 
     case 'validator_user_testing':
-      return expandToolAllowlist({
+      return finalize(expandToolAllowlist({
         groups: ['core-read', 'mnemon-read'],
         extraTools: ['bash', 'pwsh', 'bash_persistent', 'pwsh_persistent'],
         catalog,
         readonly: false,
-      }).allow
+      }).allow, { hideGitWhenNotReady: true })
 
     case 'research_capability_curator':
-      return expandToolAllowlist({
+      return finalize(expandToolAllowlist({
         groups: [],
         extraTools: ['mission_catalog_search', 'read', 'glob', 'working_directory', 'structured_output'],
         catalog,
         readonly: true,
-      }).allow
+      }).allow)
 
     case 'research_codebase_scout':
-      return expandToolAllowlist({
+      return finalize(expandToolAllowlist({
         groups: [],
         extraTools: ['read', 'glob', 'grep', 'mission_git_inspect', 'mnemon_recall', 'mnemon_document_search', 'working_directory'],
         catalog,
         readonly: true,
-      }).allow
+      }).allow, { hideGitWhenNotReady: true })
 
     case 'research_web_researcher':
-      return expandToolAllowlist({
+      return finalize(expandToolAllowlist({
         groups: [],
         extraTools: ['web_search', 'web_fetch', 'read', 'working_directory'],
         catalog,
         readonly: true,
-      }).allow
+      }).allow)
 
     default:
-      return expandToolAllowlist({ groups: ['core-read'], catalog, readonly: true }).allow
+      return finalize(expandToolAllowlist({ groups: ['core-read'], catalog, readonly: true }).allow, { hideGitWhenNotReady: true })
   }
 }
 
@@ -945,7 +984,9 @@ export function shouldKeepPromptSection(sectionName, profile = {}) {
     if (profile.allowToolSet instanceof Set && profile.allowToolSet.size > 0) {
       const toolKey = name.slice('tool:'.length).replaceAll('-', '_')
       if (toolKey === 'jobs') return profile.allowToolSet.has('job_list') || profile.allowToolSet.has('job_output')
-      if (toolKey === 'pty' || toolKey === 'pty_panel') return profile.allowToolSet.has('terminal') || profile.allowToolSet.has('bash')
+      if (toolKey === 'pty' || toolKey === 'pty_panel') {
+        return profile.allowToolSet.has('terminal') || profile.allowToolSet.has('bash') || profile.allowToolSet.has('pwsh')
+      }
       if (toolKey === 'working_directory') return true
       return profile.allowToolSet.has(toolKey)
     }
@@ -1012,9 +1053,32 @@ export async function applyAgentIsolation(agent, profile = {}, { ctx = null, cwd
     const toolsService = safeGetService(agentCtx, 'tools')
     if (toolsService && typeof toolsService.restrict === 'function') {
       const restrictable = resolveRestrictableNames(agent, ctx)
-      const intersected = restrictable instanceof Set
+      let intersected = restrictable instanceof Set
         ? [...allowToolSet].filter(name => restrictable.has(name) && name !== 'run_code')
         : [...allowToolSet]
+      // Anti-blindness safety guard: if `allowToolSet` expected file-reading tools
+      // but host tool names didn't intersect with any file-reading tool, preserve
+      // safe read/inspect tools (including `mission_fs_inspect`) so the agent is
+      // never blinded to zero file tools.
+      const FILE_READ_TOOL_RE = /^(?:read|read_file|view_file|glob|grep|list_dir|search_files|find_by_name|grep_search|mission_fs_inspect)$/i
+      const GENERIC_SAFE_FILE_READ_RE = /(?:^|_)(?:read|view|list|find|search|glob|grep|inspect)(?:_|$)/i
+      if (restrictable instanceof Set) {
+        const wantedFileRead = [...allowToolSet].some(name => FILE_READ_TOOL_RE.test(name))
+        const gotFileRead = intersected.some(name => FILE_READ_TOOL_RE.test(name))
+        if (wantedFileRead && !gotFileRead) {
+          const fallbackSafeReads = [...restrictable].filter(name =>
+            name !== 'run_code'
+            && !isHardDeniedTool(name)
+            && !isWriteOrMutatingTool(name)
+            && (FILE_READ_TOOL_RE.test(name) || GENERIC_SAFE_FILE_READ_RE.test(name)))
+          if (fallbackSafeReads.length > 0) {
+            logger?.warn?.(
+              `Mission capabilities: tools.restrict() giao xuống 0 công cụ đọc tệp; giữ lại ${fallbackSafeReads.length} công cụ đọc an toàn (${fallbackSafeReads.join(', ')}) để không làm mù agent.`,
+            )
+            intersected = [...new Set([...intersected, ...fallbackSafeReads])].sort()
+          }
+        }
+      }
       try {
         const undoRestrict = toolsService.restrict({ allow: intersected })
         if (typeof undoRestrict === 'function') disposers.push(undoRestrict)

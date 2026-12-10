@@ -1,0 +1,1511 @@
+// Cross-platform core utilities, Environment Doctor diagnostics, and pure-Node
+// zero-shell filesystem inspection helper (`executeFsInspect`) for Mission Pilot.
+//
+// Leaf module invariant (FEATURE-REGISTRY Rule R11): depends ONLY on Node.js
+// built-ins so `guard.js`, `capabilities.js`, `worktree.js`, `integration.js`,
+// `artifacts.js`, `state.js`, `repo-mirror.js`, `workspace-config.js`, and
+// `scripts/doctor.mjs` can all import it without circular dependencies.
+import { execFile } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
+import { lstat, open, readdir, readFile, realpath } from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, win32 } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { promisify } from 'node:util'
+
+const execFileAsync = promisify(execFile)
+const localRequire = createRequire(import.meta.url)
+const MODULE_DIR = dirname(fileURLToPath(import.meta.url))
+
+export const MIN_GIT_VERSION = Object.freeze({ major: 2, minor: 36, patch: 0 })
+export const DOCTOR_CACHE_TTL_MS = 60_000
+export const MAX_FS_INSPECT_BYTES = 32 * 1024
+export const DEFAULT_FS_READ_LIMIT = 200
+export const MAX_FS_READ_LIMIT = 1_000
+export const DEFAULT_FS_MAX_RESULTS = 100
+export const MAX_FS_MAX_RESULTS = 500
+
+const SKIP_DIRS = new Set(['.git', 'node_modules'])
+const RETRYABLE_WIN_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
+const WIN_IGNORABLE_CHMOD_CODES = new Set(['EPERM', 'ENOSYS', 'EINVAL'])
+const GIT_SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i
+const CORE_READ_ALIASES = new Set([
+  'read', 'read_file', 'view_file',
+  'glob', 'find_by_name', 'search_files', 'list_dir',
+  'grep', 'grep_search',
+])
+
+const doctorCache = new Map()
+
+// ---------------------------------------------------------------------------
+// Cross-platform path helpers (parameterized by `platform` for Linux testing)
+// ---------------------------------------------------------------------------
+
+/**
+ * Strip Windows extended-length path prefixes (`\\?\UNC\...` -> `\\...`,
+ * `\\?\C:\...` -> `C:\...`, plus forward-slash equivalents `//?/UNC/` & `//?/`).
+ */
+export function stripWinExtendedPrefix(p) {
+  if (typeof p !== 'string' || !p) return ''
+  if (/^\\\\\?\\UNC\\/i.test(p)) return `\\\\${p.slice(8)}`
+  if (/^\/\/\?\/UNC\//i.test(p)) return `//${p.slice(8)}`
+  if (p.startsWith('\\\\?\\')) return p.slice(4)
+  if (p.startsWith('//?/')) return p.slice(4)
+  return p
+}
+
+/** True if `p` is an absolute path for the given `platform` (`win32` vs POSIX). */
+export function isAbsoluteCrossPlatform(p, platform = process.platform) {
+  if (typeof p !== 'string' || !p) return false
+  const clean = stripWinExtendedPrefix(p)
+  if (platform === 'win32') {
+    return /^[a-zA-Z]:[\\/]/.test(clean) || /^\\\\[^\\]/.test(clean) || /^\/\/[^/]/.test(clean) || clean.startsWith('/') || clean.startsWith('\\')
+  }
+  return posix.isAbsolute(clean)
+}
+
+/**
+ * Normalize a filesystem path for cross-platform comparison:
+ * - strips `\\?\` / `\\?\UNC\` extended prefixes
+ * - normalizes `\` -> `/` and resolves lexical `.` / `..` segments
+ * - collapses duplicate slashes while preserving UNC `//server/share`
+ * - strips trailing `/` (except `/` or `C:/`)
+ * - lowercases on `win32`
+ */
+export function normalizePathCrossPlatform(p, platform = process.platform) {
+  if (typeof p !== 'string' || !p) return ''
+  const stripped = stripWinExtendedPrefix(p)
+  if (!stripped) return ''
+
+  let normalized
+  if (platform === 'win32') {
+    const isUnc = /^\\\\[^\\]/.test(stripped) || /^\/\/[^/]/.test(stripped)
+    // Convert forward slashes so `win32.normalize` resolves `.` and `..` consistently.
+    const winInput = stripped.replaceAll('/', '\\')
+    const winNorm = win32.normalize(winInput)
+    normalized = winNorm.replaceAll('\\', '/')
+    if (isUnc) {
+      normalized = `//${normalized.replace(/^\/+/, '').replace(/\/+/g, '/')}`
+    } else if (normalized.startsWith('//')) {
+      normalized = `//${normalized.slice(2).replace(/\/+/g, '/')}`
+    } else {
+      normalized = normalized.replace(/\/+/g, '/')
+    }
+  } else {
+    const slashNorm = stripped.replaceAll('\\', '/')
+    if (slashNorm.startsWith('//') && !slashNorm.startsWith('///')) {
+      const rest = slashNorm.slice(2).replace(/\/+/g, '/')
+      const normRest = posix.normalize(rest)
+      normalized = `//${normRest.replace(/^\/+/, '')}`
+    } else {
+      normalized = posix.normalize(slashNorm).replace(/\/+/g, '/')
+    }
+  }
+
+  if (normalized.length > 1 && normalized.endsWith('/') && !/^[a-zA-Z]:\/$/.test(normalized) && normalized !== '//') {
+    normalized = normalized.slice(0, -1)
+  }
+  if (platform === 'win32') {
+    normalized = normalized.toLowerCase()
+  }
+  return normalized
+}
+
+/** True when `a` and `b` denote the same path under `platform` normalization. */
+export function samePathCrossPlatform(a, b, platform = process.platform) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false
+  if (a.includes('\0') || b.includes('\0')) return false
+  return normalizePathCrossPlatform(a, platform) === normalizePathCrossPlatform(b, platform)
+}
+
+/**
+ * True when `child` is inside `parent` (or equal when `allowEqual: true`).
+ * Case-insensitive on `win32`; handles `C:\` vs `c:\`, mixed `/` and `\`,
+ * `\\?\`, UNC shares, cross-drive `C:` vs `D:`, and rejects `..` / sibling-prefix bypasses.
+ */
+export function isPathInsideCrossPlatform(child, parent, { allowEqual = true, platform = process.platform } = {}) {
+  if (typeof child !== 'string' || typeof parent !== 'string' || !child || !parent) return false
+  if (child.includes('\0') || parent.includes('\0')) return false
+
+  const cleanChild = stripWinExtendedPrefix(child)
+  const cleanParent = stripWinExtendedPrefix(parent)
+  const childAbs = isAbsoluteCrossPlatform(cleanChild, platform)
+  const parentAbs = isAbsoluteCrossPlatform(cleanParent, platform)
+
+  let cInput = cleanChild
+  let pInput = cleanParent
+  if (platform === process.platform && (!childAbs || !parentAbs)) {
+    cInput = resolve(cleanChild)
+    pInput = resolve(cleanParent)
+  } else if (childAbs !== parentAbs) {
+    return false
+  }
+
+  const nc = normalizePathCrossPlatform(cInput, platform)
+  const np = normalizePathCrossPlatform(pInput, platform)
+  if (!nc || !np) return false
+
+  // Reject cross-drive comparisons on Windows (`c:/...` vs `d:/...`) and UNC vs non-UNC.
+  const cUnc = nc.startsWith('//')
+  const pUnc = np.startsWith('//')
+  if (cUnc !== pUnc) return false
+  if (cUnc && pUnc) {
+    const cRoot = nc.slice(2).split('/').slice(0, 2).join('/')
+    const pRoot = np.slice(2).split('/').slice(0, 2).join('/')
+    if (cRoot !== pRoot) return false
+  }
+
+  if (nc === np) return Boolean(allowEqual)
+  if (np === '.') {
+    return nc !== '..' && !nc.startsWith('../')
+  }
+  if (np.endsWith('/')) {
+    return nc.startsWith(np)
+  }
+  return nc.startsWith(`${np}/`)
+}
+
+// ---------------------------------------------------------------------------
+// Git & child_process cross-platform helpers
+// ---------------------------------------------------------------------------
+
+function readPathEnv(env, platform) {
+  if (!env || typeof env !== 'object') return ''
+  if (platform === 'win32') {
+    for (const [k, v] of Object.entries(env)) {
+      if (k.toLowerCase() === 'path' && typeof v === 'string') return v
+    }
+    return ''
+  }
+  return typeof env.PATH === 'string' ? env.PATH : ''
+}
+
+function readEnvCI(env, name) {
+  if (!env || typeof env !== 'object') return undefined
+  if (typeof env[name] === 'string' && env[name].trim()) return env[name].trim()
+  const lower = name.toLowerCase()
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === lower && typeof v === 'string' && v.trim()) return v.trim()
+  }
+  return undefined
+}
+
+function findBinaryOnPath(names, { env = process.env, platform = process.platform, existsFn = existsSync } = {}) {
+  const pathVal = readPathEnv(env, platform)
+  if (!pathVal) return null
+  const sep = platform === 'win32' ? ';' : ':'
+  const pathMod = platform === 'win32' ? win32 : posix
+  const dirs = pathVal.split(sep).map(s => s.trim().replace(/^"(.*)"$/, '$1')).filter(Boolean)
+  for (const dir of dirs) {
+    for (const name of names) {
+      const candidate = pathMod.join(dir, name)
+      try {
+        if (existsFn(candidate)) return candidate
+      } catch { /* ignore unreadable path entry */ }
+    }
+  }
+  return null
+}
+
+/**
+ * Locate the `git` executable on `PATH`, with standard Windows install-path
+ * fallbacks (`%ProgramFiles%\Git\cmd\git.exe`, `%ProgramFiles(x86)%\Git\cmd\git.exe`,
+ * `%LocalAppData%\Programs\Git\cmd\git.exe`).
+ */
+export function resolveGitBinary({ env = process.env, platform = process.platform, existsFn = existsSync } = {}) {
+  if (platform === 'win32') {
+    const fromPath = findBinaryOnPath(['git.exe', 'git.cmd', 'git.bat'], { env, platform, existsFn })
+    if (fromPath) return fromPath
+
+    const pf = readEnvCI(env, 'ProgramFiles') || 'C:\\Program Files'
+    const pf86 = readEnvCI(env, 'ProgramFiles(x86)') || 'C:\\Program Files (x86)'
+    const localAppData = readEnvCI(env, 'LocalAppData')
+    const candidates = [
+      win32.join(pf, 'Git', 'cmd', 'git.exe'),
+      win32.join(pf86, 'Git', 'cmd', 'git.exe'),
+      ...(localAppData ? [win32.join(localAppData, 'Programs', 'Git', 'cmd', 'git.exe')] : []),
+    ]
+    for (const candidate of candidates) {
+      try {
+        if (existsFn(candidate)) return candidate
+      } catch { /* try next */ }
+    }
+    return null
+  }
+
+  return findBinaryOnPath(['git'], { env, platform, existsFn })
+}
+
+/** Return extra Git CLI arguments required for the platform (`-c core.longpaths=true` on win32). */
+export function gitPlatformArgs(platform = process.platform) {
+  return platform === 'win32' ? ['-c', 'core.longpaths=true'] : []
+}
+
+/** Decorate `execFile` options with `windowsHide: true` on `win32`. */
+export function execFilePlatformOptions(opts = {}, platform = process.platform) {
+  const base = opts && typeof opts === 'object' ? { ...opts } : {}
+  if (platform === 'win32' && base.windowsHide === undefined) {
+    base.windowsHide = true
+  }
+  return base
+}
+
+/** Build clean Git environment stripping all `GIT_*` overrides. */
+function buildCleanGitEnv(sourceEnv = process.env, platform = process.platform) {
+  const env = {}
+  for (const [key, value] of Object.entries(sourceEnv ?? {})) {
+    if (value === undefined) continue
+    if (key.startsWith('GIT_') || (platform === 'win32' && /^git_/i.test(key))) continue
+    env[key] = value
+  }
+  env.GIT_OPTIONAL_LOCKS = '0'
+  env.GIT_TERMINAL_PROMPT = '0'
+  return env
+}
+
+// ---------------------------------------------------------------------------
+// Cross-platform atomic write with Windows rename retry & chmod tolerance
+// ---------------------------------------------------------------------------
+
+function sleepSyncMs(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return
+  try {
+    const sab = new SharedArrayBuffer(4)
+    Atomics.wait(new Int32Array(sab), 0, 0, ms)
+  } catch {
+    const until = Date.now() + ms
+    while (Date.now() < until) { /* bounded fallback wait */ }
+  }
+}
+
+/**
+ * Atomic file write using temp `wx` + `renameSync` with bounded Windows retry
+ * (up to 4 retries on `EPERM`/`EBUSY`/`EACCES` on `win32`) and best-effort
+ * `chmodSync` (ignoring `EPERM`/`ENOSYS` on `win32`).
+ */
+export function atomicWriteSyncSafe(
+  filePath,
+  content,
+  {
+    mode = 0o600,
+    dirMode = 0o700,
+    platform = process.platform,
+    maxRetries = 4,
+    retryDelayMs = 25,
+    fsOps = null,
+  } = {},
+) {
+  const ops = {
+    mkdirSync: fsOps?.mkdirSync ?? mkdirSync,
+    writeFileSync: fsOps?.writeFileSync ?? writeFileSync,
+    renameSync: fsOps?.renameSync ?? renameSync,
+    chmodSync: fsOps?.chmodSync ?? chmodSync,
+    rmSync: fsOps?.rmSync ?? rmSync,
+  }
+  ops.mkdirSync(dirname(filePath), { recursive: true, mode: dirMode })
+  const temp = `${filePath}.${randomBytes(6).toString('hex')}.tmp`
+  try {
+    ops.writeFileSync(temp, content, { encoding: 'utf8', mode, flag: 'wx' })
+    const retries = platform === 'win32' ? Math.max(0, Math.min(8, Number(maxRetries) || 0)) : 0
+    for (let attempt = 0; ; attempt++) {
+      try {
+        ops.renameSync(temp, filePath)
+        break
+      } catch (error) {
+        if (attempt < retries && RETRYABLE_WIN_RENAME_CODES.has(error?.code)) {
+          sleepSyncMs(retryDelayMs * (attempt + 1))
+          continue
+        }
+        throw error
+      }
+    }
+    try {
+      ops.chmodSync(filePath, mode)
+    } catch (error) {
+      if (!(platform === 'win32' && WIN_IGNORABLE_CHMOD_CODES.has(error?.code))) {
+        throw error
+      }
+    }
+  } catch (error) {
+    try { ops.rmSync(temp, { force: true }) } catch { /* best-effort temp cleanup */ }
+    throw error
+  }
+}
+
+/** Async bounded rename retry helper for Windows antivirus/indexer locks. */
+export async function renameAsyncSafe(src, dest, { platform = process.platform, maxRetries = 4, retryDelayMs = 25, renameFn = null } = {}) {
+  const doRename = renameFn ?? (await import('node:fs/promises')).rename
+  const retries = platform === 'win32' ? Math.max(0, Math.min(8, Number(maxRetries) || 0)) : 0
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await doRename(src, dest)
+      return
+    } catch (error) {
+      if (attempt < retries && RETRYABLE_WIN_RENAME_CODES.has(error?.code)) {
+        await new Promise(r => setTimeout(r, retryDelayMs * (attempt + 1)))
+        continue
+      }
+      throw error
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Environment Doctor (cached 60s per (cwd, platform))
+// ---------------------------------------------------------------------------
+
+function parseGitSemver(str) {
+  if (typeof str !== 'string') return null
+  const match = str.trim().match(/(?:^|\b)(\d+)\.(\d+)(?:\.(\d+))?/)
+  if (!match) return null
+  const major = Number(match[1])
+  const minor = Number(match[2])
+  const patch = match[3] !== undefined ? Number(match[3]) : 0
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) return null
+  return { major, minor, patch, raw: str.trim() }
+}
+
+function isGitVersionAtLeast(ver, min = MIN_GIT_VERSION) {
+  if (!ver) return false
+  if (ver.major !== min.major) return ver.major > min.major
+  if (ver.minor !== min.minor) return ver.minor > min.minor
+  return ver.patch >= min.patch
+}
+
+export function gitInstallHintFor(platform = process.platform) {
+  if (platform === 'win32') return 'winget install --id Git.Git -e --source winget'
+  if (platform === 'darwin') return 'brew install git'
+  return 'sudo apt-get install -y git'
+}
+
+export function ripgrepInstallHintFor(platform = process.platform) {
+  if (platform === 'win32') return 'winget install --id BurntSushi.ripgrep.MSVC -e --source winget'
+  if (platform === 'darwin') return 'brew install ripgrep'
+  return 'sudo apt-get install -y ripgrep'
+}
+
+export function pwshInstallHintFor() {
+  return 'winget install --id Microsoft.PowerShell -e --source winget'
+}
+
+function collectLiveToolNames(ctx) {
+  if (!ctx || typeof ctx !== 'object') return null
+  let tools
+  try {
+    tools = typeof ctx.get === 'function' ? ctx.get('tools') : ctx.tools
+  } catch {
+    tools = ctx.tools
+  }
+  if (!tools || typeof tools !== 'object') return null
+  let raw = null
+  try {
+    if (typeof tools.definitions === 'function') raw = tools.definitions()
+    else if (typeof tools.view === 'function') {
+      const view = tools.view()
+      raw = view?.visible instanceof Map ? [...view.visible.values()] : null
+    } else if (typeof tools.list === 'function') raw = tools.list()
+  } catch {
+    return null
+  }
+  if (!Array.isArray(raw)) return null
+  const names = new Set()
+  for (const item of raw) {
+    if (typeof item === 'string' && item) names.add(item)
+    else if (item && typeof item === 'object' && typeof item.name === 'string' && item.name) names.add(item.name)
+  }
+  return names
+}
+
+function candidateDshAnchors(env = process.env, platform = process.platform) {
+  const pathMod = platform === 'win32' ? win32 : posix
+  const seeds = []
+  const push = v => { if (typeof v === 'string' && v.trim()) seeds.push(v.trim()) }
+  push(readEnvCI(env, 'MISSION_SCHEMA_ANCHOR'))
+  push(readEnvCI(env, 'DSH_INSTALL_DIR'))
+  push(readEnvCI(env, 'DSH_PROFILE_DIR'))
+  push(process.argv?.[1] ? dirname(process.argv[1]) : null)
+  push(process.execPath ? pathMod.join(dirname(process.execPath), 'node_modules', '@deepseek-ai', 'dsh') : null)
+  push(MODULE_DIR)
+  if (platform === 'win32') {
+    const appData = readEnvCI(env, 'APPDATA')
+    const localAppData = readEnvCI(env, 'LOCALAPPDATA')
+    if (appData) push(win32.join(appData, 'npm', 'node_modules', '@deepseek-ai', 'dsh'))
+    if (localAppData) push(win32.join(localAppData, 'pnpm', 'global', '5', 'node_modules', '@deepseek-ai', 'dsh'))
+  } else {
+    push('/usr/lib/node_modules/@deepseek-ai/dsh')
+    push('/usr/local/lib/node_modules/@deepseek-ai/dsh')
+  }
+  return [...new Set(seeds)]
+}
+
+async function probeVscodeRipgrep({ env = process.env, platform = process.platform, execFn = execFileAsync, existsFn = existsSync } = {}) {
+  let rgPath = null
+  let resolveErr = null
+
+  // 1. Try direct ESM import (works under DSH routeLinked).
+  try {
+    const mod = await import('@vscode/ripgrep')
+    if (typeof mod?.rgPath === 'string' && mod.rgPath) rgPath = mod.rgPath
+  } catch (err) {
+    resolveErr = err
+  }
+
+  // 2. Try DSH install anchors (`node_modules/@vscode/ripgrep`).
+  if (!rgPath) {
+    for (const anchor of candidateDshAnchors(env, platform)) {
+      try {
+        const entry = createRequire(join(anchor, 'noop.js')).resolve('@vscode/ripgrep')
+        if (entry) {
+          const mod = await import(pathToFileURL(entry).href)
+          if (typeof mod?.rgPath === 'string' && mod.rgPath) {
+            rgPath = mod.rgPath
+            resolveErr = null
+            break
+          }
+        }
+      } catch {
+        // Also try walking up ancestors of anchor
+        let cursor = anchor
+        for (let depth = 0; depth < 4; depth++) {
+          const pkgEntry = join(cursor, 'node_modules', '@vscode', 'ripgrep', 'lib', 'index.js')
+          if (existsFn(pkgEntry)) {
+            try {
+              const mod = await import(pathToFileURL(pkgEntry).href)
+              if (typeof mod?.rgPath === 'string' && mod.rgPath) {
+                rgPath = mod.rgPath
+                resolveErr = null
+                break
+              }
+            } catch (err) {
+              resolveErr = err
+            }
+          }
+          const parent = dirname(cursor)
+          if (parent === cursor) break
+          cursor = parent
+        }
+        if (rgPath) break
+      }
+    }
+  }
+
+  if (!rgPath) {
+    return { ok: false, rgPath: null, version: null, error: resolveErr?.message || '@vscode/ripgrep not resolved' }
+  }
+  if (!existsFn(rgPath)) {
+    return { ok: false, rgPath, version: null, error: `rgPath missing on disk (${rgPath})` }
+  }
+  try {
+    const { stdout } = await execFn(rgPath, ['--version'], execFilePlatformOptions({ timeout: 4_000, encoding: 'utf8' }, platform))
+    const firstLine = String(stdout ?? '').trim().split(/\r?\n/)[0] || 'ripgrep'
+    return { ok: true, rgPath, version: firstLine, error: null }
+  } catch (err) {
+    return { ok: false, rgPath, version: null, error: err?.message || String(err) }
+  }
+}
+
+async function probeSystemRipgrep({ env = process.env, platform = process.platform, execFn = execFileAsync, existsFn = existsSync } = {}) {
+  const names = platform === 'win32' ? ['rg.exe', 'rg.cmd', 'rg.bat'] : ['rg']
+  const found = findBinaryOnPath(names, { env, platform, existsFn })
+  if (!found) return { ok: false, path: null, version: null }
+  try {
+    const { stdout } = await execFn(found, ['--version'], execFilePlatformOptions({ timeout: 4_000, encoding: 'utf8' }, platform))
+    const firstLine = String(stdout ?? '').trim().split(/\r?\n/)[0] || 'ripgrep'
+    return { ok: true, path: found, version: firstLine }
+  } catch {
+    return { ok: false, path: null, version: null }
+  }
+}
+
+/**
+ * Self-contained lightweight Git workspace state probe for Doctor.
+ * Returns `{ gitState: 'ready'|'unborn_head'|'no_git'|'bare'|'no_git_binary', topLevel, head, gitBinary }`.
+ */
+export async function probeWorkspaceGitState(
+  cwd,
+  { env = process.env, platform = process.platform, existsFn = existsSync, execFn = execFileAsync } = {},
+) {
+  const gitBinary = resolveGitBinary({ env, platform, existsFn })
+  if (!gitBinary) {
+    return { gitState: 'no_git_binary', topLevel: null, head: null, gitBinary: null }
+  }
+  if (typeof cwd !== 'string' || !cwd.trim()) {
+    return { gitState: 'no_git', topLevel: null, head: null, gitBinary }
+  }
+  const gitEnv = buildCleanGitEnv(env, platform)
+  const opts = execFilePlatformOptions({ env: gitEnv, timeout: 5_000, encoding: 'utf8', maxBuffer: 256 * 1024 }, platform)
+  const pArgs = gitPlatformArgs(platform)
+  try {
+    const bareRes = await execFn(gitBinary, [...pArgs, '-C', cwd, 'rev-parse', '--is-bare-repository'], opts)
+    if (String(bareRes?.stdout ?? '').trim() === 'true') {
+      return { gitState: 'bare', topLevel: null, head: null, gitBinary }
+    }
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      return { gitState: 'no_git_binary', topLevel: null, head: null, gitBinary: null }
+    }
+    return { gitState: 'no_git', topLevel: null, head: null, gitBinary }
+  }
+
+  let topLevel = null
+  try {
+    const topRes = await execFn(gitBinary, [...pArgs, '-C', cwd, 'rev-parse', '--show-toplevel'], opts)
+    topLevel = String(topRes?.stdout ?? '').trim() || null
+  } catch {
+    return { gitState: 'no_git', topLevel: null, head: null, gitBinary }
+  }
+  if (!topLevel) return { gitState: 'no_git', topLevel: null, head: null, gitBinary }
+
+  try {
+    const headRes = await execFn(gitBinary, [...pArgs, '-C', topLevel, 'rev-parse', '--verify', 'HEAD'], opts)
+    const sha = String(headRes?.stdout ?? '').trim()
+    if (GIT_SHA_RE.test(sha)) {
+      return { gitState: 'ready', topLevel, head: sha, gitBinary }
+    }
+    return { gitState: 'unborn_head', topLevel, head: null, gitBinary }
+  } catch {
+    return { gitState: 'unborn_head', topLevel, head: null, gitBinary }
+  }
+}
+
+function doctorCacheKey(cwd, platform, hasLiveTools) {
+  const normCwd = cwd ? normalizePathCrossPlatform(cwd, platform) : ''
+  return `${platform}\0${normCwd}\0${hasLiveTools ? '1' : '0'}`
+}
+
+/** Clear cached Environment Doctor snapshots (primarily for unit tests). */
+export function clearEnvironmentDoctorCache() {
+  doctorCache.clear()
+}
+
+/**
+ * Synchronous lookup of the most recent cached Environment Doctor report for
+ * `(cwd, platform)` (within TTL), or `null` if not yet cached.
+ */
+export function getCachedEnvironmentDoctor({ cwd = '', platform = process.platform, now = Date.now } = {}) {
+  for (const flag of [true, false]) {
+    const entry = doctorCache.get(doctorCacheKey(cwd, platform, flag))
+    if (entry && (now() - entry.at) < DOCTOR_CACHE_TTL_MS) return entry.report
+  }
+  return null
+}
+
+/**
+ * Synchronous heuristic used by tool `when` predicates when Doctor hasn't been
+ * warmed yet: checks cached doctor first, then live `ctx.tools` for missing
+ * core FS tools (`read`, `glob`, `grep`).
+ */
+export function quickNeedsFsFallback(ctx, { cwd = '', platform = process.platform, now = Date.now } = {}) {
+  const cached = getCachedEnvironmentDoctor({ cwd, platform, now })
+  if (cached) return Boolean(cached.needsFsFallback)
+  const liveTools = collectLiveToolNames(ctx)
+  if (!liveTools) return false
+  const hasRead = liveTools.has('read') || liveTools.has('read_file') || liveTools.has('view_file')
+  const hasGlob = liveTools.has('glob') || liveTools.has('find_by_name') || liveTools.has('search_files')
+  const hasGrep = liveTools.has('grep') || liveTools.has('grep_search')
+  return !(hasRead && hasGlob && hasGrep)
+}
+
+/**
+ * Run comprehensive cross-platform Environment Doctor checks (cached 60s per
+ * `(cwd, platform)` unless `force: true`).
+ *
+ * Checks:
+ *  (a) `git` — binary resolution + version >= 2.36
+ *  (b) `shell` — live shell tool + `pwsh.exe`/`powershell.exe` on win32 or `bash` on POSIX
+ *  (c) `fs_tools` — `read`, `write`, `edit`, `glob`, `grep` registered in live `ctx.tools`
+ *  (d) `ripgrep` — `@vscode/ripgrep` `rgPath` + `--version` AND system `rg`/`rg.exe` on `PATH`
+ *  (e) `workspace_git` — workspace `gitState` (`ready|unborn_head|no_git|bare|no_git_binary`)
+ *  (f) `longpaths` — (win32 only) `git config --get core.longpaths`
+ */
+export async function runEnvironmentDoctor(
+  ctx = null,
+  {
+    cwd = process.cwd(),
+    platform = process.platform,
+    arch = process.arch,
+    force = false,
+    env = process.env,
+    now = Date.now,
+    probes = null,
+  } = {},
+) {
+  const liveToolNames = probes?.liveToolNames instanceof Set
+    ? probes.liveToolNames
+    : (Array.isArray(probes?.liveToolNames) ? new Set(probes.liveToolNames) : collectLiveToolNames(ctx))
+  const hasLiveTools = liveToolNames !== null
+  const cacheKey = doctorCacheKey(cwd, platform, hasLiveTools)
+
+  if (!force && !probes) {
+    const cached = doctorCache.get(cacheKey)
+    if (cached && (now() - cached.at) < DOCTOR_CACHE_TTL_MS) {
+      return cached.report
+    }
+  }
+
+  const existsFn = probes?.existsFn ?? existsSync
+  const execFn = probes?.execFn ?? execFileAsync
+  const checks = []
+  let needsFsFallback = false
+
+  // (a) Git binary & version >= 2.36
+  const gitBinary = probes?.gitBinary !== undefined
+    ? probes.gitBinary
+    : resolveGitBinary({ env, platform, existsFn })
+  let gitVersionOk = false
+  if (!gitBinary) {
+    checks.push({
+      id: 'git',
+      label: 'Git CLI (>= 2.36)',
+      status: 'error',
+      detail: 'Không tìm thấy lệnh git trên PATH hoặc thư mục cài đặt chuẩn.',
+      installHint: gitInstallHintFor(platform),
+    })
+  } else {
+    try {
+      const { stdout } = await execFn(
+        gitBinary,
+        ['--version'],
+        execFilePlatformOptions({ env: buildCleanGitEnv(env, platform), timeout: 5_000, encoding: 'utf8' }, platform),
+      )
+      const parsed = parseGitSemver(stdout)
+      if (!parsed) {
+        checks.push({
+          id: 'git',
+          label: 'Git CLI (>= 2.36)',
+          status: 'error',
+          detail: `Không đọc được phiên bản Git từ "${String(stdout ?? '').trim()}" (${gitBinary}).`,
+          installHint: gitInstallHintFor(platform),
+        })
+      } else if (!isGitVersionAtLeast(parsed, MIN_GIT_VERSION)) {
+        checks.push({
+          id: 'git',
+          label: 'Git CLI (>= 2.36)',
+          status: 'error',
+          detail: `Git ${parsed.major}.${parsed.minor}.${parsed.patch} quá cũ; Mission Pilot yêu cầu >= ${MIN_GIT_VERSION.major}.${MIN_GIT_VERSION.minor} (${gitBinary}).`,
+          installHint: gitInstallHintFor(platform),
+        })
+      } else {
+        gitVersionOk = true
+        checks.push({
+          id: 'git',
+          label: 'Git CLI (>= 2.36)',
+          status: 'ok',
+          detail: `${parsed.raw} (${gitBinary})`,
+          installHint: null,
+        })
+      }
+    } catch (error) {
+      checks.push({
+        id: 'git',
+        label: 'Git CLI (>= 2.36)',
+        status: 'error',
+        detail: `Không chạy được "${gitBinary} --version": ${error?.message || String(error)}`,
+        installHint: gitInstallHintFor(platform),
+      })
+    }
+  }
+
+  // (b) Shell tool & binary
+  let shellTool = null
+  if (platform === 'win32') {
+    const pwshBin = probes?.pwshBin !== undefined
+      ? probes.pwshBin
+      : findBinaryOnPath(['pwsh.exe'], { env, platform, existsFn })
+    const winPsBin = probes?.powershellBin !== undefined
+      ? probes.powershellBin
+      : findBinaryOnPath(['powershell.exe'], { env, platform, existsFn })
+    const hasPwshTool = liveToolNames ? (liveToolNames.has('pwsh') || liveToolNames.has('pwsh_persistent')) : Boolean(pwshBin || winPsBin)
+    const hasBashTool = liveToolNames ? (liveToolNames.has('bash') || liveToolNames.has('bash_persistent')) : false
+    shellTool = hasPwshTool ? 'pwsh' : (hasBashTool ? 'bash' : null)
+
+    if (hasPwshTool && pwshBin) {
+      checks.push({
+        id: 'shell',
+        label: 'Shell (PowerShell)',
+        status: 'ok',
+        detail: `PowerShell 7 khả dụng (${pwshBin})${liveToolNames ? '; tool pwsh đã đăng ký' : ''}.`,
+        installHint: null,
+      })
+    } else if (hasPwshTool && winPsBin) {
+      checks.push({
+        id: 'shell',
+        label: 'Shell (PowerShell)',
+        status: 'warn',
+        detail: `Chỉ tìm thấy Windows PowerShell 5.1 (${winPsBin}); khuyến nghị cài PowerShell 7 (pwsh.exe) để tương thích UTF-8 và cú pháp hiện đại.`,
+        installHint: pwshInstallHintFor(),
+      })
+    } else if (hasBashTool) {
+      checks.push({
+        id: 'shell',
+        label: 'Shell (PowerShell / Bash)',
+        status: 'warn',
+        detail: 'Đang dùng bash trên Windows (chưa phát hiện pwsh).',
+        installHint: pwshInstallHintFor(),
+      })
+    } else {
+      checks.push({
+        id: 'shell',
+        label: 'Shell (PowerShell)',
+        status: 'error',
+        detail: 'Không phát hiện công cụ shell pwsh/powershell trên Windows.',
+        installHint: pwshInstallHintFor(),
+      })
+    }
+  } else {
+    const bashBin = probes?.bashBin !== undefined
+      ? probes.bashBin
+      : (findBinaryOnPath(['bash'], { env, platform, existsFn }) || (existsFn('/bin/bash') ? '/bin/bash' : null))
+    const hasBashTool = liveToolNames ? (liveToolNames.has('bash') || liveToolNames.has('bash_persistent')) : Boolean(bashBin)
+    const hasPwshTool = liveToolNames ? (liveToolNames.has('pwsh') || liveToolNames.has('pwsh_persistent')) : false
+    shellTool = hasBashTool ? 'bash' : (hasPwshTool ? 'pwsh' : null)
+
+    if (hasBashTool && bashBin) {
+      checks.push({
+        id: 'shell',
+        label: 'Shell (Bash)',
+        status: 'ok',
+        detail: `Bash khả dụng (${bashBin})${liveToolNames ? '; tool bash đã đăng ký' : ''}.`,
+        installHint: null,
+      })
+    } else if (shellTool) {
+      checks.push({
+        id: 'shell',
+        label: 'Shell',
+        status: 'ok',
+        detail: `Shell tool "${shellTool}" đã đăng ký.`,
+        installHint: null,
+      })
+    } else {
+      checks.push({
+        id: 'shell',
+        label: 'Shell (Bash)',
+        status: 'warn',
+        detail: 'Không tìm thấy bash trên PATH hoặc tool shell trong phiên DSH.',
+        installHint: null,
+      })
+    }
+  }
+
+  // (c) FS tools in live host
+  if (liveToolNames) {
+    const requiredCore = ['read', 'write', 'edit', 'glob', 'grep']
+    const presentCore = requiredCore.filter(t => liveToolNames.has(t))
+    const missingRead = ['read', 'glob', 'grep'].filter(t => {
+      if (liveToolNames.has(t)) return false
+      if (t === 'read' && (liveToolNames.has('read_file') || liveToolNames.has('view_file'))) return false
+      if (t === 'glob' && (liveToolNames.has('find_by_name') || liveToolNames.has('search_files'))) return false
+      if (t === 'grep' && liveToolNames.has('grep_search')) return false
+      return true
+    })
+    const missingWrite = ['write', 'edit'].filter(t => !liveToolNames.has(t))
+    if (missingRead.length > 0) {
+      needsFsFallback = true
+      checks.push({
+        id: 'fs_tools',
+        label: 'Host FS Tools (read/write/edit/glob/grep)',
+        status: 'warn',
+        detail: `Thiếu công cụ đọc/tìm tệp của Host: ${missingRead.join(', ')} (đã có: ${presentCore.join(', ') || 'không có'}). Tự động kích hoạt mission_fs_inspect.`,
+        installHint: null,
+      })
+    } else if (missingWrite.length > 0) {
+      checks.push({
+        id: 'fs_tools',
+        label: 'Host FS Tools (read/write/edit/glob/grep)',
+        status: 'warn',
+        detail: `Đủ công cụ đọc (${presentCore.join(', ')}); thiếu công cụ ghi: ${missingWrite.join(', ')}.`,
+        installHint: null,
+      })
+    } else {
+      checks.push({
+        id: 'fs_tools',
+        label: 'Host FS Tools (read/write/edit/glob/grep)',
+        status: 'ok',
+        detail: `Đầy đủ 5 công cụ FS cốt lõi (${presentCore.join(', ')}).`,
+        installHint: null,
+      })
+    }
+  } else {
+    checks.push({
+      id: 'fs_tools',
+      label: 'Host FS Tools (read/write/edit/glob/grep)',
+      status: 'ok',
+      detail: 'Chế độ chẩn đoán CLI (không gắn phiên DSH trực tiếp); công cụ FS sẽ được kiểm tra theo phiên khi chạy.',
+      installHint: null,
+    })
+  }
+
+  // (d) Ripgrep (@vscode/ripgrep + system rg on PATH)
+  const vscodeRg = probes?.vscodeRg !== undefined
+    ? probes.vscodeRg
+    : await probeVscodeRipgrep({ env, platform, execFn, existsFn })
+  const systemRg = probes?.systemRg !== undefined
+    ? probes.systemRg
+    : await probeSystemRipgrep({ env, platform, execFn, existsFn })
+  const systemRgPath = systemRg?.ok && systemRg?.path ? systemRg.path : null
+
+  if (vscodeRg?.ok) {
+    checks.push({
+      id: 'ripgrep',
+      label: 'Ripgrep (@vscode/ripgrep & system rg)',
+      status: 'ok',
+      detail: `@vscode/ripgrep hoạt động (${vscodeRg.version})${systemRgPath ? `; system rg: ${systemRgPath}` : ''}.`,
+      installHint: null,
+    })
+  } else if (systemRgPath) {
+    needsFsFallback = true
+    checks.push({
+      id: 'ripgrep',
+      label: 'Ripgrep (@vscode/ripgrep & system rg)',
+      status: 'warn',
+      detail: `@vscode/ripgrep không chạy được (${vscodeRg?.error || 'missing'}); đã tìm thấy system rg tại ${systemRgPath}. Mission Pilot sẽ tự bật mission_fs_inspect tăng tốc bằng system rg.`,
+      installHint: ripgrepInstallHintFor(platform),
+    })
+  } else {
+    needsFsFallback = true
+    checks.push({
+      id: 'ripgrep',
+      label: 'Ripgrep (@vscode/ripgrep & system rg)',
+      status: 'warn',
+      detail: `Không chạy được @vscode/ripgrep (${vscodeRg?.error || 'missing'}) và không có rg trên PATH. Mission Pilot sẽ tự bật mission_fs_inspect (thuần Node.js, không cần shell/rg).`,
+      installHint: ripgrepInstallHintFor(platform),
+    })
+  }
+
+  // (e) Workspace Git repository state
+  const workspaceGit = probes?.workspaceGit !== undefined
+    ? probes.workspaceGit
+    : (gitBinary
+      ? await probeWorkspaceGitState(cwd, { env, platform, existsFn, execFn })
+      : { gitState: 'no_git_binary', topLevel: null, head: null, gitBinary: null })
+  const gitState = workspaceGit?.gitState || 'no_git'
+
+  if (gitState === 'ready') {
+    checks.push({
+      id: 'workspace_git',
+      label: 'Workspace Git Repository',
+      status: 'ok',
+      detail: `Git repository sẵn sàng (HEAD ${String(workspaceGit.head ?? '').slice(0, 10) || 'ok'}). Hỗ trợ đầy đủ cả readonly và worktree.`,
+      installHint: null,
+    })
+  } else if (gitState === 'unborn_head') {
+    checks.push({
+      id: 'workspace_git',
+      label: 'Workspace Git Repository',
+      status: 'warn',
+      detail: 'Đã có thư mục .git nhưng chưa có commit đầu tiên (unborn HEAD). Task readonly chạy bình thường; task worktree có thể dùng nút 1-click Git Baseline Bootstrap khi duyệt kế hoạch.',
+      installHint: 'git commit --allow-empty -m "chore: initial baseline before mission"',
+    })
+  } else if (gitState === 'no_git') {
+    checks.push({
+      id: 'workspace_git',
+      label: 'Workspace Git Repository',
+      status: 'warn',
+      detail: 'Thư mục làm việc chưa phải Git repository. Task readonly chạy bình thường (tự ẩn mission_git_inspect); task worktree có thể dùng 1-click Git Baseline Bootstrap khi duyệt kế hoạch.',
+      installHint: 'git init && git commit --allow-empty -m "chore: initial baseline before mission"',
+    })
+  } else if (gitState === 'bare') {
+    checks.push({
+      id: 'workspace_git',
+      label: 'Workspace Git Repository',
+      status: 'error',
+      detail: 'Thư mục là Git bare repository (không có working tree); không hỗ trợ worktree.',
+      installHint: null,
+    })
+  } else {
+    checks.push({
+      id: 'workspace_git',
+      label: 'Workspace Git Repository',
+      status: 'error',
+      detail: 'Không thể kiểm tra Git repository vì máy chưa có lệnh git.',
+      installHint: gitInstallHintFor(platform),
+    })
+  }
+
+  // (f) Windows core.longpaths check
+  if (platform === 'win32') {
+    let longPathsEnabled = false
+    if (probes?.longPathsEnabled !== undefined) {
+      longPathsEnabled = Boolean(probes.longPathsEnabled)
+    } else if (gitBinary && gitVersionOk) {
+      try {
+        const { stdout } = await execFn(
+          gitBinary,
+          ['config', '--get', 'core.longpaths'],
+          execFilePlatformOptions({ env: buildCleanGitEnv(env, platform), timeout: 4_000, encoding: 'utf8' }, platform),
+        )
+        longPathsEnabled = String(stdout ?? '').trim().toLowerCase() === 'true'
+      } catch {
+        longPathsEnabled = false
+      }
+    }
+    checks.push({
+      id: 'longpaths',
+      label: 'Windows Git core.longpaths',
+      status: longPathsEnabled ? 'ok' : 'warn',
+      detail: longPathsEnabled
+        ? 'Git core.longpaths=true đã được bật trên hệ thống.'
+        : 'Git core.longpaths chưa bật ở cấu hình global (Mission Pilot tự truyền -c core.longpaths=true cho lệnh Git nội bộ, nhưng khuyến nghị bật global).',
+      installHint: longPathsEnabled ? null : 'git config --global core.longpaths true',
+    })
+  }
+
+  const hasError = checks.some(c => c.status === 'error')
+  const hasWarn = checks.some(c => c.status === 'warn')
+  const report = {
+    platform,
+    arch,
+    checkedAt: new Date(now()).toISOString(),
+    overall: hasError ? 'error' : (hasWarn ? 'warn' : 'ok'),
+    gitState,
+    shellTool,
+    needsFsFallback,
+    systemRgPath,
+    checks,
+  }
+
+  if (!probes) {
+    doctorCache.set(cacheKey, { at: now(), report })
+  }
+  return report
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Node zero-shell FS Inspect helper (`list` | `glob` | `grep` | `read`)
+// ---------------------------------------------------------------------------
+
+/** Convert a simple POSIX glob pattern (`*`, `**`, `?`, `{a,b}`) into a RegExp. */
+export function globToRegExp(pattern, { caseInsensitive = false } = {}) {
+  const clean = String(pattern ?? '').trim().replaceAll('\\', '/')
+  if (!clean) return /^$/
+  // If pattern contains no `/`, match against either full relative path or basename.
+  const hasSlash = clean.includes('/')
+  let src = hasSlash ? '^' : '(?:^|/)'
+  let i = 0
+  while (i < clean.length) {
+    const ch = clean[i]
+    if (ch === '*') {
+      if (clean[i + 1] === '*') {
+        if (clean[i + 2] === '/') {
+          src += '(?:.*/)?'
+          i += 3
+        } else {
+          src += '.*'
+          i += 2
+        }
+      } else {
+        src += '[^/]*'
+        i++
+      }
+    } else if (ch === '?') {
+      src += '[^/]'
+      i++
+    } else if (ch === '{') {
+      const close = clean.indexOf('}', i + 1)
+      if (close > i + 1) {
+        const alts = clean.slice(i + 1, close).split(',').map(part =>
+          part.replace(/[.+^$|()[\]\\]/g, '\\$&').replaceAll('*', '[^/]*').replaceAll('?', '[^/]'))
+        src += `(?:${alts.join('|')})`
+        i = close + 1
+      } else {
+        src += '\\{'
+        i++
+      }
+    } else if ('/.+^$|()[]\\'.includes(ch)) {
+      src += `\\${ch}`
+      i++
+    } else {
+      src += ch
+      i++
+    }
+  }
+  src += '$'
+  return new RegExp(src, caseInsensitive ? 'i' : '')
+}
+
+async function isBinaryFile(filePath) {
+  let handle
+  try {
+    handle = await open(filePath, 'r')
+    const buf = Buffer.alloc(4096)
+    const { bytesRead } = await handle.read(buf, 0, buf.length, 0)
+    for (let i = 0; i < bytesRead; i++) {
+      if (buf[i] === 0) return true
+    }
+    return false
+  } catch {
+    return true
+  } finally {
+    await handle?.close?.().catch(() => {})
+  }
+}
+
+function capOutputBytes(text, maxBytes = MAX_FS_INSPECT_BYTES) {
+  const buf = Buffer.from(String(text ?? ''), 'utf8')
+  if (buf.byteLength <= maxBytes) return { text: String(text ?? ''), truncated: false }
+  const clipped = buf.subarray(0, maxBytes).toString('utf8')
+  return {
+    text: `${clipped}\n... [đã cắt bớt ở giới hạn ${Math.round(maxBytes / 1024)}KB]`,
+    truncated: true,
+  }
+}
+
+async function resolveContainedTarget(targetPath, rootDir, allowedRoots = [], platform = process.platform) {
+  if (typeof rootDir !== 'string' || !rootDir.trim()) {
+    throw new Error('executeFsInspect yêu cầu rootDir hợp lệ.')
+  }
+  const roots = []
+  for (const candidateRoot of [rootDir, ...(Array.isArray(allowedRoots) ? allowedRoots : [])]) {
+    if (typeof candidateRoot !== 'string' || !candidateRoot.trim()) continue
+    const resolved = resolve(candidateRoot)
+    const real = await realpath(resolved).catch(() => resolved)
+    roots.push({ resolved, real })
+  }
+  if (roots.length === 0) throw new Error('Không xác định được thư mục gốc được phép cho mission_fs_inspect.')
+
+  const rawTarget = typeof targetPath === 'string' && targetPath.trim() ? targetPath.trim() : roots[0].real
+  if (rawTarget.includes('\0')) throw new Error('Đường dẫn chứa ký tự null không hợp lệ.')
+  const resolvedTarget = isAbsolute(rawTarget) ? resolve(rawTarget) : resolve(roots[0].real, rawTarget)
+
+  const lexicalAllowed = roots.some(r =>
+    isPathInsideCrossPlatform(resolvedTarget, r.resolved, { allowEqual: true, platform })
+    || isPathInsideCrossPlatform(resolvedTarget, r.real, { allowEqual: true, platform }))
+  if (!lexicalAllowed) {
+    throw new Error(`Đường dẫn "${rawTarget}" nằm ngoài thư mục workspace được phép.`)
+  }
+
+  let st
+  try {
+    st = await lstat(resolvedTarget)
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      throw new Error(`Không tìm thấy đường dẫn "${rawTarget}".`)
+    }
+    throw error
+  }
+  if (st.isSymbolicLink()) {
+    const realTarget = await realpath(resolvedTarget)
+    const realAllowed = roots.some(r => isPathInsideCrossPlatform(realTarget, r.real, { allowEqual: true, platform }))
+    if (!realAllowed) {
+      throw new Error(`Đường dẫn "${rawTarget}" là symlink thoát ra ngoài workspace được phép.`)
+    }
+    const targetStat = await lstat(realTarget)
+    return { realTarget, stat: targetStat, rootReal: roots[0].real, roots }
+  }
+
+  const realTarget = await realpath(resolvedTarget)
+  const realAllowed = roots.some(r => isPathInsideCrossPlatform(realTarget, r.real, { allowEqual: true, platform }))
+  if (!realAllowed) {
+    throw new Error(`Đường dẫn "${rawTarget}" thoát ra ngoài workspace được phép qua symlink.`)
+  }
+  return { realTarget, stat: st, rootReal: roots[0].real, roots }
+}
+
+async function walkFilesPureNode(startDir, rootReal, { maxFiles = 20_000, onFile }) {
+  let visited = 0
+  const stack = [startDir]
+  while (stack.length > 0 && visited < maxFiles) {
+    const dir = stack.pop()
+    let entries
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name))
+    const subdirs = []
+    for (const entry of entries) {
+      if (SKIP_DIRS.has(entry.name)) continue
+      if (entry.isSymbolicLink()) continue
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        subdirs.push(full)
+      } else if (entry.isFile()) {
+        visited++
+        const rel = relative(startDir, full).replaceAll('\\', '/')
+        const stop = await onFile(full, rel)
+        if (stop === true) return
+        if (visited >= maxFiles) return
+      }
+    }
+    // Push in reverse so alphabetical order is preserved on pop.
+    for (let i = subdirs.length - 1; i >= 0; i--) {
+      stack.push(subdirs[i])
+    }
+  }
+}
+
+function compileSearchRegex(rawPattern, caseInsensitive = false) {
+  let pat = String(rawPattern ?? '')
+  let ci = Boolean(caseInsensitive)
+  if (pat.startsWith('(?i)')) {
+    ci = true
+    pat = pat.slice(4)
+  }
+  try {
+    return new RegExp(pat, ci ? 'i' : '')
+  } catch (error) {
+    throw new Error(`Biểu thức tìm kiếm pattern="${rawPattern}" không hợp lệ: ${error?.message || String(error)}`)
+  }
+}
+
+const RG_IGNORE_GLOB_ARGS = Object.freeze([
+  '--glob=!.git',
+  '--glob=!.git/**',
+  '--glob=!**/.git/**',
+  '--glob=!node_modules',
+  '--glob=!node_modules/**',
+  '--glob=!**/node_modules/**',
+])
+
+function hasIgnoredFsSegment(relPath) {
+  const parts = String(relPath ?? '').replaceAll('\\', '/').split('/')
+  return parts.some(seg => SKIP_DIRS.has(seg))
+}
+
+function stripLeadingDotSlash(p) {
+  return String(p ?? '').replace(/^\.[\\/]/, '').replaceAll('\\', '/')
+}
+
+/**
+ * Pure-Node (zero shell!) filesystem inspector supporting `list`, `glob`,
+ * `grep`, and `read`, with optional `systemRgPath` acceleration for `glob`/`grep`
+ * and automatic fallback to pure-Node streaming scan.
+ */
+export async function executeFsInspect({
+  op,
+  targetPath = undefined,
+  rootDir,
+  allowedRoots = [],
+  pattern = undefined,
+  include = undefined,
+  caseInsensitive = false,
+  offset = 1,
+  limit = DEFAULT_FS_READ_LIMIT,
+  maxResults = DEFAULT_FS_MAX_RESULTS,
+  systemRgPath = null,
+  platform = process.platform,
+} = {}) {
+  const cleanOp = String(op ?? '').trim()
+  if (!['list', 'glob', 'grep', 'read'].includes(cleanOp)) {
+    throw new Error(`Thao tác mission_fs_inspect "${cleanOp}" không hợp lệ (hỗ trợ: list, glob, grep, read).`)
+  }
+  const safeMax = Number.isInteger(maxResults) && maxResults >= 1
+    ? Math.min(maxResults, MAX_FS_MAX_RESULTS)
+    : DEFAULT_FS_MAX_RESULTS
+
+  const { realTarget, stat: targetStat, rootReal } = await resolveContainedTarget(targetPath, rootDir, allowedRoots, platform)
+
+  if (cleanOp === 'list') {
+    if (!targetStat.isDirectory()) {
+      throw new Error(`op="list" yêu cầu đường dẫn là thư mục ("${realTarget}" là tệp).`)
+    }
+    const entries = await readdir(realTarget, { withFileTypes: true })
+    entries.sort((a, b) => {
+      if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1
+      return a.name.localeCompare(b.name)
+    })
+    const rows = []
+    let truncated = false
+    for (const entry of entries) {
+      if (rows.length >= safeMax) {
+        truncated = true
+        break
+      }
+      if (entry.isDirectory()) {
+        rows.push(`${entry.name}/`)
+      } else if (entry.isSymbolicLink()) {
+        rows.push(`${entry.name}@`)
+      } else {
+        let sizeStr = ''
+        try {
+          const st = statSync(join(realTarget, entry.name))
+          sizeStr = ` (${st.size} B)`
+        } catch { /* ignore */ }
+        rows.push(`${entry.name}${sizeStr}`)
+      }
+    }
+    const capped = capOutputBytes(rows.join('\n'))
+    return {
+      ok: true,
+      op: 'list',
+      path: realTarget,
+      output: capped.text,
+      matchesCount: rows.length,
+      truncated: truncated || capped.truncated,
+      engine: 'node',
+    }
+  }
+
+  if (cleanOp === 'read') {
+    if (!targetStat.isFile()) {
+      throw new Error(`op="read" yêu cầu đường dẫn là tệp thường ("${realTarget}" không phải tệp).`)
+    }
+    if (await isBinaryFile(realTarget)) {
+      return {
+        ok: true,
+        op: 'read',
+        path: realTarget,
+        output: `[Tệp nhị phân (${targetStat.size} bytes) — bỏ qua nội dung văn bản]`,
+        matchesCount: 0,
+        totalLines: 0,
+        truncated: false,
+        engine: 'node',
+      }
+    }
+    const raw = await readFile(realTarget, 'utf8')
+    const lines = raw.split(/\r?\n/)
+    const totalLines = lines.length
+    const startLine = Number.isInteger(offset) && offset >= 1 ? offset : 1
+    const maxLines = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, MAX_FS_READ_LIMIT) : DEFAULT_FS_READ_LIMIT
+    const slice = lines.slice(startLine - 1, startLine - 1 + maxLines)
+    const numbered = slice.map((line, idx) => `${startLine + idx}: ${line}`).join('\n')
+    const capped = capOutputBytes(numbered)
+    const lineTruncated = (startLine - 1 + slice.length) < totalLines
+    return {
+      ok: true,
+      op: 'read',
+      path: realTarget,
+      output: capped.text,
+      matchesCount: slice.length,
+      totalLines,
+      truncated: lineTruncated || capped.truncated,
+      engine: 'node',
+    }
+  }
+
+  if (cleanOp === 'glob') {
+    const cleanPattern = typeof pattern === 'string' && pattern.trim() ? pattern.trim() : '**/*'
+    if (!targetStat.isDirectory()) {
+      throw new Error(`op="glob" yêu cầu đường dẫn là thư mục ("${realTarget}" là tệp).`)
+    }
+
+    // Optional system `rg --files` acceleration with automatic pure-Node fallback.
+    if (typeof systemRgPath === 'string' && systemRgPath.trim()) {
+      try {
+        const rgArgs = [
+          '--no-config',
+          '--files',
+          `--glob=${cleanPattern}`,
+          ...RG_IGNORE_GLOB_ARGS,
+          '--',
+          '.',
+        ]
+        const { stdout } = await execFileAsync(
+          systemRgPath,
+          rgArgs,
+          execFilePlatformOptions({ cwd: realTarget, timeout: 10_000, maxBuffer: 2 * 1024 * 1024, encoding: 'utf8' }, platform),
+        )
+        const relLines = String(stdout ?? '')
+          .split(/\r?\n/)
+          .map(s => stripLeadingDotSlash(s.trim()))
+          .filter(rel => rel && !hasIgnoredFsSegment(rel))
+          .sort()
+        const truncatedByCount = relLines.length > safeMax
+        const chosen = relLines.slice(0, safeMax)
+        const capped = capOutputBytes(chosen.join('\n'))
+        return {
+          ok: true,
+          op: 'glob',
+          path: realTarget,
+          output: capped.text,
+          matchesCount: chosen.length,
+          truncated: truncatedByCount || capped.truncated,
+          engine: 'rg',
+        }
+      } catch (error) {
+        // Exit code 1 means zero matches in ripgrep; other errors fall back to pure-Node.
+        if (error?.code === 1) {
+          return {
+            ok: true,
+            op: 'glob',
+            path: realTarget,
+            output: '',
+            matchesCount: 0,
+            truncated: false,
+            engine: 'rg',
+          }
+        }
+      }
+    }
+
+    const matcher = globToRegExp(cleanPattern, { caseInsensitive: platform === 'win32' })
+    const matches = []
+    let truncatedByCount = false
+    await walkFilesPureNode(realTarget, rootReal, {
+      onFile: (_full, rel) => {
+        if (!matcher.test(rel)) return false
+        if (matches.length >= safeMax) {
+          truncatedByCount = true
+          return true
+        }
+        matches.push(rel)
+        return false
+      },
+    })
+    const capped = capOutputBytes(matches.join('\n'))
+    return {
+      ok: true,
+      op: 'glob',
+      path: realTarget,
+      output: capped.text,
+      matchesCount: matches.length,
+      truncated: truncatedByCount || capped.truncated,
+      engine: 'node',
+    }
+  }
+
+  // op === 'grep'
+  const cleanPattern = typeof pattern === 'string' ? pattern : ''
+  if (!cleanPattern.trim()) {
+    throw new Error('op="grep" yêu cầu tham số pattern không rỗng.')
+  }
+  const regex = compileSearchRegex(cleanPattern, caseInsensitive)
+  const cleanInclude = typeof include === 'string' && include.trim() ? include.trim() : null
+
+  // Optional system `rg` acceleration with automatic pure-Node fallback.
+  if (typeof systemRgPath === 'string' && systemRgPath.trim()) {
+    try {
+      const effectiveCi = Boolean(caseInsensitive) || cleanPattern.startsWith('(?i)')
+      const rgPattern = cleanPattern.startsWith('(?i)') ? cleanPattern.slice(4) : cleanPattern
+      const rgCwd = targetStat.isDirectory() ? realTarget : dirname(realTarget)
+      const rgTarget = targetStat.isDirectory() ? '.' : basename(realTarget)
+      const rgArgs = [
+        '--no-config',
+        '--line-number',
+        '--no-heading',
+        '--color=never',
+        '--with-filename',
+        ...(effectiveCi ? ['-i'] : []),
+        ...(cleanInclude ? [`--glob=${cleanInclude}`] : []),
+        ...RG_IGNORE_GLOB_ARGS,
+        '--',
+        rgPattern,
+        rgTarget,
+      ]
+      const { stdout } = await execFileAsync(
+        systemRgPath,
+        rgArgs,
+        execFilePlatformOptions({ cwd: rgCwd, timeout: 10_000, maxBuffer: 2 * 1024 * 1024, encoding: 'utf8' }, platform),
+      )
+      const lines = String(stdout ?? '')
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map(line => {
+          const match = /^(.+?):(\d+):(.*)$/.exec(line)
+          if (!match) return { line, filePart: '' }
+          const filePart = stripLeadingDotSlash(match[1])
+          return { line: `${filePart}:${match[2]}:${match[3]}`, filePart }
+        })
+        .filter(({ filePart }) => !filePart || !hasIgnoredFsSegment(filePart))
+        .map(({ line }) => line)
+      const truncatedByCount = lines.length > safeMax
+      const chosen = lines.slice(0, safeMax)
+      const capped = capOutputBytes(chosen.join('\n'))
+      return {
+        ok: true,
+        op: 'grep',
+        path: realTarget,
+        output: capped.text,
+        matchesCount: chosen.length,
+        truncated: truncatedByCount || capped.truncated,
+        engine: 'rg',
+      }
+    } catch (error) {
+      if (error?.code === 1) {
+        return {
+          ok: true,
+          op: 'grep',
+          path: realTarget,
+          output: '',
+          matchesCount: 0,
+          truncated: false,
+          engine: 'rg',
+        }
+      }
+      // Any other error (e.g., EPERM, invalid rg build) falls through to pure-Node.
+    }
+  }
+
+  const includeRe = cleanInclude ? globToRegExp(cleanInclude, { caseInsensitive: platform === 'win32' }) : null
+  const hits = []
+  let truncatedByCount = false
+  let byteCount = 0
+
+  const scanFile = async (fullPath, relLabel) => {
+    if (includeRe && !includeRe.test(relLabel)) return false
+    if (await isBinaryFile(fullPath)) return false
+    let text
+    try {
+      const st = statSync(fullPath)
+      if (st.size > 4 * 1024 * 1024) return false
+      text = await readFile(fullPath, 'utf8')
+    } catch {
+      return false
+    }
+    const lines = text.split(/\r?\n/)
+    for (let idx = 0; idx < lines.length; idx++) {
+      const line = lines[idx]
+      if (!regex.test(line)) continue
+      if (hits.length >= safeMax || byteCount >= MAX_FS_INSPECT_BYTES + 2048) {
+        truncatedByCount = true
+        return true
+      }
+      const formatted = `${relLabel}:${idx + 1}:${line.length > 400 ? `${line.slice(0, 400)}…` : line}`
+      hits.push(formatted)
+      byteCount += Buffer.byteLength(formatted, 'utf8') + 1
+    }
+    return false
+  }
+
+  if (targetStat.isFile()) {
+    await scanFile(realTarget, relative(rootReal, realTarget).replaceAll('\\', '/') || realTarget)
+  } else {
+    await walkFilesPureNode(realTarget, rootReal, { onFile: scanFile })
+  }
+
+  const capped = capOutputBytes(hits.join('\n'))
+  return {
+    ok: true,
+    op: 'grep',
+    path: realTarget,
+    output: capped.text,
+    matchesCount: hits.length,
+    truncated: truncatedByCount || capped.truncated,
+    engine: 'node',
+  }
+}
+
+export function formatEnvironmentDoctorText(report, { fsInspectFallback = 'auto', workspaceProfile = null } = {}) {
+  if (!report || typeof report !== 'object') return 'Environment Doctor không khả dụng.'
+  const iconOf = status => (status === 'ok' ? '✅' : (status === 'warn' ? '⚠️' : '❌'))
+  const fsActive = fsInspectFallback === 'always'
+    ? true
+    : (fsInspectFallback === 'off' ? false : Boolean(report.needsFsFallback))
+  const lines = [
+    `Mission Pilot Environment Doctor (${report.platform}/${report.arch}) — Trạng thái chung: ${iconOf(report.overall)} ${String(report.overall).toUpperCase()}`,
+    `• Git state: ${report.gitState} | Shell: ${report.shellTool ?? 'không rõ'} | mission_fs_inspect fallback: ${fsActive ? 'ACTIVE' : 'off'} (mode=${fsInspectFallback})`,
+    ...(workspaceProfile
+      ? [`• Workspace Profile: ${workspaceProfile.hasWorkspaceProfile ? `Custom (${workspaceProfile.workspaceName})` : `Inheriting Global Defaults (${workspaceProfile.workspaceName})`}`]
+      : []),
+    '',
+    'Chi tiết kiểm tra:',
+  ]
+  for (const check of Array.isArray(report.checks) ? report.checks : []) {
+    lines.push(`${iconOf(check.status)} ${check.label}: ${check.detail}`)
+    if (check.installHint) {
+      lines.push(`   ↳ Gợi ý cài đặt/sửa: ${check.installHint}`)
+    }
+  }
+  return lines.join('\n')
+}

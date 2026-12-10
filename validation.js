@@ -684,12 +684,13 @@ export function createValidatorRunner(svc) {
         }
       }
 
-      const cfg = safeConfigSnapshot()
+      const cfg = safeConfigSnapshot(agent)
       await ensureTeamsEnabled(agent, signal, { autoEnableTeams: cfg.autoEnableTeams })
       if (!usable(agent, plan, signal) || plan.generation !== startGen) {
         throw new Error('Mission đã đóng hoặc tạm dừng trước khi khởi chạy Validator.')
       }
-      live = await validateLiveConfig(ctx, config, agent, signal)
+      const effectiveCfg = typeof svc.effectiveConfigFor === 'function' ? svc.effectiveConfigFor(agent) : config
+      live = await validateLiveConfig(ctx, effectiveCfg, agent, signal)
       if (!usable(agent, plan, signal) || plan.generation !== startGen) {
         throw new Error('Mission đã đóng hoặc tạm dừng trước khi khởi chạy Validator.')
       }
@@ -752,6 +753,7 @@ export function createValidatorRunner(svc) {
               headSha: integrationCheck.integrationHead,
               worktreePath: plan.integration.worktreePath,
               source: 'integration',
+              gitState: 'ready',
             }
           }
         } else if (Object.keys(plan.worktrees ?? {}).length > 0) {
@@ -779,8 +781,11 @@ export function createValidatorRunner(svc) {
           headSha: repoAtValidation.isGitRepo && !repoAtValidation.isBare ? repoAtValidation.head : null,
           worktreePath: rootCwd,
           source: 'lead',
+          gitState: repoAtValidation.gitState ?? (repoAtValidation.isGitRepo && !repoAtValidation.isBare && repoAtValidation.head ? 'ready' : 'no_git'),
         }
       }
+      const isGitReady = validationTarget.source === 'integration' || validationTarget.gitState === 'ready'
+      const fsInspectActive = Boolean(svc.isFsInspectActiveFor?.(agent))
       const integrationPromptContext = validationTarget.source === 'integration'
         ? {
           branch: plan.integration.branch,
@@ -907,6 +912,8 @@ export function createValidatorRunner(svc) {
           fileExcerpt: !inlineReport && fileContent ? clipText(fileContent, 6_000) : '',
           unmergedWorktrees,
           integration: integrationPromptContext,
+          isGitReady,
+          fsInspectActive,
         },
         focusAreas,
       )
@@ -928,23 +935,56 @@ export function createValidatorRunner(svc) {
             'Return `assertion_results` = [{ id, status: "pass" | "fail" | "blocked", evidence }] with concrete observed evidence for every required assertion. Missing/duplicate/unknown IDs or empty evidence are rejected (fail-closed).',
           ].join('\n')
           : '\nThis mission/milestone declares no assertions for this validator; return `assertion_results: []` and still record concrete verification evidence in summary.'
-        const kindBlock = kind === 'scrutiny'
-          ? [
-            '',
-            'SCRUTINY VALIDATOR (read-only code/diff audit):',
-            '- You are the code-quality and contract-coverage reviewer. Inspect diffs, scope compliance, regressions, tests and the approved validation contract.',
-            '- You may read the mission artifacts directory and the integrated worktree using `read`, `glob`, `grep` (only `{ pattern, path?, include? }`), and `mission_git_inspect` (for `git status`/`log`/`diff`/`show`/`changed_files`). Shell (`bash`) and file mutations are blocked.',
-            '- Report optional durable `knowledge_notes` (architectural notes, pitfalls, conventions, verification tips) for knowledge.md.',
-          ].join('\n')
-          : [
-            '',
-            'USER TESTING VALIDATOR (black-box behavioral verification):',
-            `- Verify behavior like a real user inside the isolated integration worktree${integrationWorktree ? ` \`${integrationWorktree}\`` : ' (no integration worktree exists; strict read-only fallback applies)'}.`,
-            '- You may run bounded read-only verification commands (`bash`/`pwsh` only; `git commit/push/reset/checkout/clean`, file writes and remote commands are blocked).',
-            '- Never edit tracked source files. Host verifies `git status --porcelain` afterwards and fails the round if tracked files changed.',
-            '- Evidence must be concrete observed behavior (command + output, UI state, status codes), not a restatement of the claim.',
-            '- Report optional durable `knowledge_notes` for knowledge.md.',
-          ].join('\n')
+        const fsToolsLabel = fsInspectActive
+          ? '`mission_fs_inspect`, `read`, `glob`, `grep`'
+          : '`read`, `glob`, `grep` (only `{ pattern, path?, include? }`)'
+        const shellLabel = process.platform === 'win32' ? '`pwsh`' : '`bash`'
+        let kindBlock
+        if (kind === 'scrutiny') {
+          kindBlock = (integrationWorktree || isGitReady)
+            ? [
+              '',
+              'SCRUTINY VALIDATOR (read-only code/diff audit):',
+              '- You are the code-quality and contract-coverage reviewer. Inspect diffs, scope compliance, regressions, tests and the approved validation contract.',
+              `- You may read the mission artifacts directory and the integrated worktree using ${fsToolsLabel}, and \`mission_git_inspect\` (for \`git status\`/\`log\`/\`diff\`/\`show\`/\`changed_files\`). Shell (${shellLabel}) and file mutations are blocked.`,
+              '- Report optional durable `knowledge_notes` (architectural notes, pitfalls, conventions, verification tips) for knowledge.md.',
+            ].join('\n')
+            : [
+              '',
+              'SCRUTINY VALIDATOR (read-only workspace audit):',
+              '- You are the quality and contract-coverage reviewer. Inspect workspace files directly, verify scope compliance, regressions, and the approved validation contract.',
+              `- This workspace is not a Git repository; inspect files directly using ${fsToolsLabel} and read the mission artifacts directory. Shell and file mutations are blocked.`,
+              '- Report optional durable `knowledge_notes` (architectural notes, pitfalls, conventions, verification tips) for knowledge.md.',
+            ].join('\n')
+        } else {
+          kindBlock = integrationWorktree
+            ? [
+              '',
+              'USER TESTING VALIDATOR (black-box behavioral verification):',
+              `- Verify behavior like a real user inside the isolated integration worktree \`${integrationWorktree}\`.`,
+              `- You may run bounded read-only verification commands (${shellLabel} only; \`git commit/push/reset/checkout/clean\`, file writes and remote commands are blocked).`,
+              '- Never edit tracked source files. Host verifies `git status --porcelain` afterwards and fails the round if tracked files changed.',
+              '- Evidence must be concrete observed behavior (command + output, UI state, status codes), not a restatement of the claim.',
+              '- Report optional durable `knowledge_notes` for knowledge.md.',
+            ].join('\n')
+            : (isGitReady
+              ? [
+                '',
+                'USER TESTING VALIDATOR (read-only behavioral verification):',
+                '- Strict read-only verification applies directly on the workspace directory (no isolated writable test worktree is active).',
+                `- Verify deliverables and evidence using ${fsToolsLabel} and \`mission_git_inspect\`. Shell commands and file mutations are blocked.`,
+                '- Evidence must be concrete observed file contents and criteria checks, not a restatement of claims.',
+                '- Report optional durable `knowledge_notes` for knowledge.md.',
+              ].join('\n')
+              : [
+                '',
+                'USER TESTING VALIDATOR (read-only workspace verification):',
+                '- This workspace is not a Git repository; strict read-only verification applies directly on the workspace directory.',
+                `- Verify deliverables and evidence directly using ${fsToolsLabel} and the mission artifacts directory. Shell commands and file mutations are blocked.`,
+                '- Evidence must be concrete observed file contents and criteria checks, not a restatement of claims.',
+                '- Report optional durable `knowledge_notes` for knowledge.md.',
+              ].join('\n'))
+        }
         const artifactBlock = artifactsDir
           ? `\nMISSION ARTIFACTS: \`${artifactsDir}\` (plan.md, validation-contract.md, tasks.json, knowledge.md, reports/). Read them directly.`
           : ''
@@ -1299,6 +1339,7 @@ export function createValidatorRunner(svc) {
           route,
           cwd: kindCwd,
           integrationWorktree: userTestingIsolated ? integrationWorktree : null,
+          isGitReady,
           targetHeadSha: validationTarget.headSha ?? null,
           targetHeadSource: validationTarget.source,
           milestoneId: targetMilestoneId,
@@ -1336,6 +1377,8 @@ export function createValidatorRunner(svc) {
           role: kind === 'user_testing' ? 'validator_user_testing' : 'validator_scrutiny',
           plan,
           task: null,
+          isGitReady,
+          fsInspectActive,
           toolIsolation: live.toolIsolation ?? 'strict',
           skills: [],
           personaSlug: null,

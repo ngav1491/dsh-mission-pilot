@@ -20,6 +20,7 @@ window.__ModuleLoader__.load({
     const ARTIFACT_PROTOCOL = 'mission-pilot'
     const ARTIFACT_ROUTE = '/api/mission-pilot/artifact'
     const LIVE_ACTIVITY_ROUTE = '/api/mission-pilot/live-activity'
+    const WORKSPACE_CONFIG_ROUTE = '/api/mission-pilot/workspace-config'
     const ARTIFACT_KINDS = ['plan', 'plan_version', 'contract', 'tasks', 'knowledge', 'report']
     const PLAN_VERSION_NAME_RE = /^plan-v\d{1,4}\.md$/
     const SUBAGENT_CHAT_PREFIX = 'dsh-resource://subagentchat/session/'
@@ -44,6 +45,7 @@ window.__ModuleLoader__.load({
       capabilityCurator: 'auto',
       repoMirrorMode: 'on-approve',
       repoMirrorMaxKeep: 10,
+      fsInspectFallback: 'auto',
     })
 
     const MIN_TIMEOUT_MS = 60_000
@@ -59,6 +61,27 @@ window.__ModuleLoader__.load({
     const TOOL_ISOLATION_MODES = Object.freeze(['strict', 'workers-only', 'off'])
     const CAPABILITY_CURATOR_MODES = Object.freeze(['auto', 'always', 'inline'])
     const REPO_MIRROR_MODES = Object.freeze(['on-approve', 'on-seal', 'off'])
+    const FS_INSPECT_FALLBACK_MODES = Object.freeze(['auto', 'always', 'off'])
+    const PROJECT_OVERRIDE_KEYS = Object.freeze([
+      'lead',
+      'worker',
+      'workerPool',
+      'workerPoolMode',
+      'validator',
+      'validatorMode',
+      'scrutinyValidator',
+      'userTestingValidator',
+      'maxWorkers',
+      'maxValidationRounds',
+      'validationBudgetScope',
+      'enforceSessionModelPolicy',
+      'toolIsolation',
+      'leadAutoApproveSensitive',
+      'capabilityCurator',
+      'repoMirrorMode',
+      'repoMirrorMaxKeep',
+      'fsInspectFallback',
+    ])
     const MIN_REPO_MIRROR_MAX_KEEP = 1
     const MAX_REPO_MIRROR_MAX_KEEP = 50
     const MAX_POOL_TIERS = 16
@@ -72,6 +95,7 @@ window.__ModuleLoader__.load({
       'form.unavailable': 'Mission configuration is not available from the Host. Verify the Mission Pilot plugin is enabled in this profile.',
       'form.empty': 'No configuration available to display.',
       'form.footer': 'After saving, run /mission to view status, or /mission <objective> in WebUI chat to start.',
+      'form.projectHint': 'These settings are Global Defaults across all workspaces. To configure per-project model overrides or inspect Environment Doctor, open the Models tab in the Right Sidebar Mission Board.',
       'catalog.loading': 'Loading model catalog from DSH…',
       'catalog.error': 'Unable to load the model catalog.',
       'catalog.errorWithCache': 'Unable to refresh the model catalog; showing last loaded providers.',
@@ -142,6 +166,7 @@ window.__ModuleLoader__.load({
       'error.unsupportedPoolEffort': 'Worker Pool priority #{priority}: reasoning effort "{effort}" is not supported by {provider}/{model}. Reset Reasoning to default before saving.',
       'advanced.toggle': 'Advanced',
       'advanced.hint': 'Runtime timeouts, shutdown grace period, Agent Teams automation, capability isolation, repo mirror, and persisted state retention.',
+      'advanced.projectHint': 'Capability isolation, curator, repo mirror, and FS inspect fallback overrides for this project (timeouts and state retention live in Global Default).',
       'advanced.workerTimeoutMs.label': 'Worker timeout (ms)',
       'advanced.workerTimeoutMs.hint': 'Per-Worker timeout in milliseconds (60,000–7,200,000; default 1,200,000 = 20m; 0 disables).',
       'advanced.validatorTimeoutMs.label': 'Validator timeout (ms)',
@@ -173,6 +198,11 @@ window.__ModuleLoader__.load({
       'advanced.repoMirrorMode.off': 'Off — do not mirror into repo',
       'advanced.repoMirrorMaxKeep.label': 'Repo mirror retention',
       'advanced.repoMirrorMaxKeep.hint': 'Maximum mirrored Mission folders kept under <repo>/.mission/ before pruning oldest (1–50; default 10).',
+      'advanced.fsInspectFallback.label': 'FS inspect fallback',
+      'advanced.fsInspectFallback.hint': 'Controls admission of the pure-Node mission_fs_inspect fallback tool when bash/pwsh or Git is unavailable (default auto).',
+      'advanced.fsInspectFallback.auto': 'Auto — admit only when shell/Git needs fallback (default)',
+      'advanced.fsInspectFallback.always': 'Always — always admit mission_fs_inspect',
+      'advanced.fsInspectFallback.off': 'Off — never admit mission_fs_inspect',
       'budget.title': 'Validation budget',
       'budget.maxRounds.label': 'Rounds per budget unit',
       'budget.maxRounds.hint': 'Maximum validation rounds for each budget unit (1–12, default 3). A dual round still counts as one attempt.',
@@ -212,6 +242,7 @@ window.__ModuleLoader__.load({
       'actions.saving': 'Saving…',
       'actions.applyAgain': 'Apply again',
       'actions.reset': 'Reset',
+      'actions.retry': 'Retry',
       'status.dirty': 'Unsaved changes',
       'status.externalChanged': 'Configuration changed externally; saving will check for conflicts',
       'status.synced': 'In sync',
@@ -251,6 +282,8 @@ window.__ModuleLoader__.load({
       'dock.rescueConfirm': 'Confirm rescue',
       'dock.board': 'Board',
       'dock.plan': 'Plan',
+      'dock.models': 'Models',
+      'dock.modelsAria': 'Configure Mission models & environment',
       'dock.blocked': 'Blocked: {reason}',
       'dock.pendingReapproval': 'Plan re-approval required',
       'dock.dismiss': 'Dismiss completed Mission summary',
@@ -271,6 +304,7 @@ window.__ModuleLoader__.load({
       'board.viewBoard': 'Board',
       'board.viewPlan': 'Plan',
       'board.viewPlanVersion': 'Plan v{version}',
+      'board.viewModels': 'Models',
       'board.openPlanSplit': 'Open plan in split pane',
       'board.finalSummaryHeading': 'Final summary',
       'board.blockedBanner': 'Mission blocked: {reason}',
@@ -508,6 +542,8 @@ window.__ModuleLoader__.load({
       'cmd.status.detail': 'Show live phase, tasks, workers, and validation rounds (/mission status)',
       'cmd.models.label': 'Mission models',
       'cmd.models.detail': 'Inspect Lead / Worker / Validator routes and preflight status (/mission models)',
+      'cmd.doctor.label': 'Environment doctor',
+      'cmd.doctor.detail': 'Check Git, shell, platform, and FS fallback readiness (/mission doctor)',
       'cmd.board.label': 'Mission board',
       'cmd.board.detail': 'Open the Mission Board sidebar or show Agent Teams tasks (/mission board)',
       'cmd.history.label': 'Mission history',
@@ -527,6 +563,39 @@ window.__ModuleLoader__.load({
       'cmd.clear.ack': 'I understand this clears the current Mission state',
       'cmd.clear.cancel': 'Cancel',
       'cmd.clear.confirm': 'Clear Mission',
+      'models.scopeAria': 'Configuration scope',
+      'models.scopeProject': 'This Project ({name})',
+      'models.scopeProjectGeneric': 'This Project',
+      'models.scopeGlobal': 'Global Default',
+      'models.loading': 'Loading project configuration…',
+      'models.projectUnavailableFallback': 'Per-project configuration is unavailable in this environment; showing Global Default settings.',
+      'models.statusCustom': 'Custom project config',
+      'models.statusInheriting': 'Inheriting global defaults',
+      'models.effectiveStripHeading': 'Effective routes',
+      'models.activeMissionNote': 'A Mission is currently active — updated routes will apply to subsequent dispatch and validation waves.',
+      'models.saveProject': 'Save for This Project',
+      'models.resetGlobal': 'Reset to Global Defaults',
+      'models.savedProject': 'Saved per-project configuration for this workspace.',
+      'models.resetProjectDone': 'Reset complete — this project now inherits Global Defaults.',
+      'models.updatedAt': 'Updated {time}',
+      'doctor.title': 'Environment Doctor',
+      'doctor.recheck': 'Re-check',
+      'doctor.rechecking': 'Checking…',
+      'doctor.overall.ok': 'Healthy',
+      'doctor.overall.warn': 'Warnings',
+      'doctor.overall.error': 'Action required',
+      'doctor.gitState': 'Git: {state}',
+      'doctor.shellTool': 'Shell: {tool}',
+      'doctor.shellNone': 'none',
+      'doctor.fsFallbackActive': 'FS fallback active',
+      'doctor.fsFallbackStandby': 'FS fallback standby',
+      'doctor.checkedAt': 'Checked {time}',
+      'doctor.installHint': 'Fix command',
+      'doctor.noChecks': 'No environment checks reported.',
+      'doctor.bannerError': 'Environment issue detected — check Git/shell setup before running write tasks.',
+      'doctor.bannerWarn': 'Environment warning — review Git/shell status or enable FS fallback in Models.',
+      'doctor.bannerAction': 'Open Models',
+      'doctor.bannerDismiss': 'Dismiss environment alert',
     })
 
     const DICT_VI = Object.freeze({
@@ -536,6 +605,7 @@ window.__ModuleLoader__.load({
       'form.unavailable': 'Cấu hình Mission chưa được Host cung cấp. Kiểm tra plugin Mission Pilot đang bật trong hồ sơ này.',
       'form.empty': 'Chưa có cấu hình để hiển thị.',
       'form.footer': 'Sau khi lưu, gõ /mission để xem trạng thái, hoặc /mission <mục tiêu> trên khung chat WebUI để bắt đầu.',
+      'form.projectHint': 'Các thiết lập này là Mặc định toàn cục cho mọi workspace. Để cấu hình ghi đè model riêng theo từng dự án hoặc xem Chẩn đoán môi trường, hãy mở tab Model trong Bảng Mission ở thanh bên phải.',
       'catalog.loading': 'Đang tải danh sách model từ DSH…',
       'catalog.error': 'Không tải được danh sách model.',
       'catalog.errorWithCache': 'Không làm mới được danh sách model; đang hiển thị danh sách đã tải trước đó.',
@@ -606,6 +676,7 @@ window.__ModuleLoader__.load({
       'error.unsupportedPoolEffort': 'Worker Pool ưu tiên #{priority}: mức suy luận "{effort}" không được model {provider}/{model} hỗ trợ. Hãy đặt lại Reasoning về mặc định trước khi lưu.',
       'advanced.toggle': 'Nâng cao',
       'advanced.hint': 'Thời gian chờ tối đa, dừng êm, tự động bật Agent Teams, cô lập năng lực, bản sao .mission/ và thời hạn lưu trạng thái.',
+      'advanced.projectHint': 'Ghi đè cô lập công cụ, curator, bản sao .mission/ và dự phòng FS cho dự án này (timeout và thời hạn lưu trạng thái nằm ở Mặc định toàn cục).',
       'advanced.workerTimeoutMs.label': 'Timeout Worker (ms)',
       'advanced.workerTimeoutMs.hint': 'Thời gian chờ tối đa mỗi lượt Worker (60.000–7.200.000 ms; mặc định 1.200.000 = 20 phút; 0 để tắt).',
       'advanced.validatorTimeoutMs.label': 'Timeout Validator (ms)',
@@ -637,6 +708,11 @@ window.__ModuleLoader__.load({
       'advanced.repoMirrorMode.off': 'Tắt — không ghi vào repo',
       'advanced.repoMirrorMaxKeep.label': 'Số Mission giữ trong .mission/',
       'advanced.repoMirrorMaxKeep.hint': 'Số thư mục Mission tối đa giữ lại trong <repo>/.mission/ trước khi tự dọn cũ nhất (1–50; mặc định 10).',
+      'advanced.fsInspectFallback.label': 'Dự phòng kiểm tra tệp (FS)',
+      'advanced.fsInspectFallback.hint': 'Điều khiển việc nạp công cụ dự phòng thuần Node mission_fs_inspect khi thiếu bash/pwsh hoặc Git (mặc định auto).',
+      'advanced.fsInspectFallback.auto': 'Tự động — chỉ nạp khi thiếu shell/Git (mặc định)',
+      'advanced.fsInspectFallback.always': 'Luôn bật — luôn nạp mission_fs_inspect',
+      'advanced.fsInspectFallback.off': 'Tắt — không nạp mission_fs_inspect',
       'budget.title': 'Ngân sách kiểm định',
       'budget.maxRounds.label': 'Số vòng mỗi đơn vị ngân sách',
       'budget.maxRounds.hint': 'Số vòng kiểm định tối đa cho mỗi đơn vị ngân sách (1–12, mặc định 3). Một vòng dual vẫn chỉ tính một lượt.',
@@ -676,6 +752,7 @@ window.__ModuleLoader__.load({
       'actions.saving': 'Đang lưu…',
       'actions.applyAgain': 'Áp dụng lại',
       'actions.reset': 'Hoàn tác',
+      'actions.retry': 'Thử lại',
       'status.dirty': 'Có thay đổi chưa lưu',
       'status.externalChanged': 'Cấu hình đã thay đổi ở nơi khác; khi lưu sẽ kiểm tra xung đột',
       'status.synced': 'Đã đồng bộ',
@@ -715,6 +792,8 @@ window.__ModuleLoader__.load({
       'dock.rescueConfirm': 'Xác nhận cứu hộ',
       'dock.board': 'Bảng',
       'dock.plan': 'Kế hoạch',
+      'dock.models': 'Model',
+      'dock.modelsAria': 'Cấu hình model Mission & môi trường',
       'dock.blocked': 'Đang bị chặn: {reason}',
       'dock.pendingReapproval': 'Cần duyệt lại kế hoạch',
       'dock.dismiss': 'Đóng tóm tắt Mission đã hoàn tất',
@@ -735,6 +814,7 @@ window.__ModuleLoader__.load({
       'board.viewBoard': 'Bảng',
       'board.viewPlan': 'Kế hoạch',
       'board.viewPlanVersion': 'Kế hoạch v{version}',
+      'board.viewModels': 'Model',
       'board.openPlanSplit': 'Mở kế hoạch ở khung riêng',
       'board.finalSummaryHeading': 'Tổng kết Mission',
       'board.blockedBanner': 'Mission đang bị chặn: {reason}',
@@ -972,6 +1052,8 @@ window.__ModuleLoader__.load({
       'cmd.status.detail': 'Xem giai đoạn, tiến độ task, worker và số vòng kiểm định (/mission status)',
       'cmd.models.label': 'Cấu hình model Mission',
       'cmd.models.detail': 'Kiểm tra route Lead / Worker / Validator và preflight (/mission models)',
+      'cmd.doctor.label': 'Chẩn đoán môi trường',
+      'cmd.doctor.detail': 'Kiểm tra trạng thái Git, shell, nền tảng và dự phòng FS (/mission doctor)',
       'cmd.board.label': 'Bảng Mission',
       'cmd.board.detail': 'Mở bảng Mission ở thanh bên hoặc xem Shared Tasks (/mission board)',
       'cmd.history.label': 'Lịch sử Mission',
@@ -991,6 +1073,39 @@ window.__ModuleLoader__.load({
       'cmd.clear.ack': 'Tôi hiểu thao tác này sẽ xóa trạng thái Mission hiện tại',
       'cmd.clear.cancel': 'Hủy',
       'cmd.clear.confirm': 'Xóa Mission',
+      'models.scopeAria': 'Phạm vi cấu hình',
+      'models.scopeProject': 'Dự án này ({name})',
+      'models.scopeProjectGeneric': 'Dự án này',
+      'models.scopeGlobal': 'Mặc định toàn cục',
+      'models.loading': 'Đang tải cấu hình dự án…',
+      'models.projectUnavailableFallback': 'Cấu hình riêng theo dự án không khả dụng trong môi trường này; đang hiển thị Mặc định toàn cục.',
+      'models.statusCustom': 'Cấu hình riêng của dự án',
+      'models.statusInheriting': 'Đang kế thừa mặc định toàn cục',
+      'models.effectiveStripHeading': 'Route đang có hiệu lực',
+      'models.activeMissionNote': 'Mission đang hoạt động — các route mới lưu sẽ áp dụng cho những lượt cấp việc và kiểm định tiếp theo.',
+      'models.saveProject': 'Lưu cho dự án này',
+      'models.resetGlobal': 'Đặt lại về mặc định toàn cục',
+      'models.savedProject': 'Đã lưu cấu hình riêng cho dự án này.',
+      'models.resetProjectDone': 'Đã đặt lại — dự án này hiện kế thừa Mặc định toàn cục.',
+      'models.updatedAt': 'Cập nhật {time}',
+      'doctor.title': 'Chẩn đoán môi trường',
+      'doctor.recheck': 'Kiểm tra lại',
+      'doctor.rechecking': 'Đang kiểm tra…',
+      'doctor.overall.ok': 'Ổn định',
+      'doctor.overall.warn': 'Có cảnh báo',
+      'doctor.overall.error': 'Cần xử lý',
+      'doctor.gitState': 'Git: {state}',
+      'doctor.shellTool': 'Shell: {tool}',
+      'doctor.shellNone': 'không có',
+      'doctor.fsFallbackActive': 'Dự phòng FS đang bật',
+      'doctor.fsFallbackStandby': 'Dự phòng FS chờ sẵn',
+      'doctor.checkedAt': 'Kiểm tra lúc {time}',
+      'doctor.installHint': 'Lệnh cài đặt / sửa',
+      'doctor.noChecks': 'Chưa có mục kiểm tra môi trường nào.',
+      'doctor.bannerError': 'Phát hiện lỗi môi trường — kiểm tra cấu hình Git/shell trước khi chạy task ghi tệp.',
+      'doctor.bannerWarn': 'Cảnh báo môi trường — xem trạng thái Git/shell hoặc dự phòng FS trong tab Model.',
+      'doctor.bannerAction': 'Mở tab Model',
+      'doctor.bannerDismiss': 'Đóng cảnh báo môi trường',
     })
 
     const DICTS = Object.freeze({ en: DICT_EN, vi: DICT_VI })
@@ -1207,10 +1322,12 @@ window.__ModuleLoader__.load({
 
     const S = {
       wrap: { display: 'flex', flexDirection: 'column', gap: '18px', maxWidth: '760px', color: 'var(--dsw-alias-label-primary)' },
+      wrapCompact: { display: 'flex', flexDirection: 'column', gap: '12px', minWidth: 0, color: 'var(--dsw-alias-label-primary)' },
       note: { color: 'var(--dsw-alias-label-secondary)', fontSize: '12px', lineHeight: '18px', margin: 0 },
       section: { display: 'flex', flexDirection: 'column', gap: '8px', padding: '14px', border: '1px solid var(--dsw-alias-border-l1)', borderRadius: '10px', background: 'var(--dsw-alias-bg-layer-1)' },
       title: { fontSize: '13px', fontWeight: 600, margin: 0, color: 'var(--dsw-alias-label-primary)' },
       grid: { display: 'grid', gridTemplateColumns: '140px minmax(0, 1fr)', gap: '8px', alignItems: 'center' },
+      gridCompact: { display: 'grid', gridTemplateColumns: '112px minmax(0, 1fr)', gap: '6px', alignItems: 'center' },
       label: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' },
       select: { width: '100%', boxSizing: 'border-box', padding: '6px 8px', fontSize: '12px', color: 'var(--dsw-alias-label-primary)', background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: '6px' },
       input: { width: '100%', boxSizing: 'border-box', padding: '6px 8px', fontSize: '12px', color: 'var(--dsw-alias-label-primary)', background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: '6px' },
@@ -1223,6 +1340,8 @@ window.__ModuleLoader__.load({
       error: { color: 'var(--dsw-alias-state-error-primary)', fontSize: '12px', margin: 0 },
       ok: { color: 'var(--dsw-alias-state-success-primary)', fontSize: '12px', margin: 0 },
       warnNotice: { color: 'var(--dsw-alias-state-warn-label)', background: 'var(--dsw-alias-state-warn-tertiary)', padding: '8px 10px', borderRadius: '6px', fontSize: '12px', margin: 0 },
+      envAlertWarn: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', padding: '8px 10px', borderRadius: '8px', background: 'var(--dsw-alias-state-warn-tertiary)', color: 'var(--dsw-alias-state-warn-label)', fontSize: '12px' },
+      envAlertError: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--dsw-alias-state-error-primary)', background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-state-error-primary)', fontSize: '12px' },
       conflictNotice: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', padding: '8px 10px', borderRadius: '6px', border: '1px solid var(--dsw-alias-state-error-primary)', background: 'var(--dsw-alias-bg-layer-2)' },
       stickyBar: { position: 'sticky', top: '0px', zIndex: 2, display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px 12px', borderRadius: '8px', border: '1px solid var(--dsw-alias-border-l2)', background: 'var(--dsw-alias-bg-layer-1)' },
       row: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' },
@@ -1354,6 +1473,9 @@ window.__ModuleLoader__.load({
         ? value.repoMirrorMode
         : DEFAULTS.repoMirrorMode
       draft.repoMirrorMaxKeep = String(readInt(value, 'repoMirrorMaxKeep', DEFAULTS.repoMirrorMaxKeep))
+      draft.fsInspectFallback = value && FS_INSPECT_FALLBACK_MODES.includes(value.fsInspectFallback)
+        ? value.fsInspectFallback
+        : DEFAULTS.fsInspectFallback
       return draft
     }
 
@@ -1750,7 +1872,64 @@ window.__ModuleLoader__.load({
         ops.push({ op: 'set', path: ['repoMirrorMaxKeep'], value: repoMirrorMaxKeep })
       }
 
+      const fsInspectFallback = FS_INSPECT_FALLBACK_MODES.includes(draft.fsInspectFallback)
+        ? draft.fsInspectFallback
+        : DEFAULTS.fsInspectFallback
+      const baseFsInspectFallback = FS_INSPECT_FALLBACK_MODES.includes(baseDraft?.fsInspectFallback)
+        ? baseDraft.fsInspectFallback
+        : DEFAULTS.fsInspectFallback
+      if (baseDraft
+        ? fsInspectFallback !== baseFsInspectFallback
+        : fsInspectFallback !== DEFAULTS.fsInspectFallback) {
+        ops.push({ op: 'set', path: ['fsInspectFallback'], value: fsInspectFallback })
+      }
+
       return ops
+    }
+
+    const PROJECT_OVERRIDE_SET = new Set(PROJECT_OVERRIDE_KEYS)
+
+    /**
+     * Build minimal per-project overrides object relative to Global Default draft.
+     * Reuses `operations()` so route, pool, range, and boolean validation stay single-sourced,
+     * while restricting output strictly to `PROJECT_OVERRIDE_KEYS` (18 allowed project fields).
+     */
+    function buildWorkspaceOverrides(draft, globalDraft = null, t = createLocalTranslator('en')) {
+      const reference = globalDraft ?? toDraft({})
+      const scopedDraft = {
+        ...draft,
+        workerTimeoutMs: reference.workerTimeoutMs,
+        validatorTimeoutMs: reference.validatorTimeoutMs,
+        reviewTimeoutMs: reference.reviewTimeoutMs,
+        disposeGraceMs: reference.disposeGraceMs,
+        autoEnableTeams: reference.autoEnableTeams,
+        stateTtlDays: reference.stateTtlDays,
+      }
+      const ops = operations(scopedDraft, reference, t)
+      const overrides = {}
+      const roleKeys = new Set([...ROLES, 'scrutinyValidator', 'userTestingValidator'])
+      for (const op of ops) {
+        if (!Array.isArray(op?.path) || op.path.length === 0) continue
+        const key = op.path[0]
+        if (!PROJECT_OVERRIDE_SET.has(key)) continue
+        if (roleKeys.has(key)) {
+          if (op.op === 'unset' && op.path.length === 1) {
+            overrides[key] = {}
+            continue
+          }
+          if (!overrides[key] || typeof overrides[key] !== 'object') overrides[key] = {}
+          if (op.op === 'set' && op.path.length === 2) {
+            overrides[key][op.path[1]] = op.value
+          } else if (op.op === 'unset' && op.path.length === 2) {
+            delete overrides[key][op.path[1]]
+          }
+          continue
+        }
+        if (op.op === 'set' && op.path.length === 1) {
+          overrides[key] = op.value
+        }
+      }
+      return overrides
     }
 
     function useCatalog(ctx) {
@@ -1994,9 +2173,9 @@ window.__ModuleLoader__.load({
         h('p', { style: S.note }, t('policy.grantHint')))
     }
 
-    function Choice({ id, label, hint, value, disabled, onChange, children }) {
+    function Choice({ id, label, hint, value, disabled, onChange, gridStyle, children }) {
       const hintId = hint ? `${id}-hint` : undefined
-      return h('div', { style: S.grid },
+      return h('div', { style: gridStyle || S.grid },
         h('label', { htmlFor: id, style: S.label }, label),
         h('select', {
           id,
@@ -2010,9 +2189,9 @@ window.__ModuleLoader__.load({
         hint ? h('span', { id: hintId, style: { ...S.note, gridColumn: '2' } }, hint) : null)
     }
 
-    function NumberField({ id, label, hint, value, min, max, step, disabled, onChange }) {
+    function NumberField({ id, label, hint, value, min, max, step, disabled, onChange, gridStyle }) {
       const hintId = hint ? `${id}-hint` : undefined
-      return h('div', { style: S.grid },
+      return h('div', { style: gridStyle || S.grid },
         h('label', { htmlFor: id, style: S.label }, label),
         h('input', {
           id,
@@ -2031,9 +2210,9 @@ window.__ModuleLoader__.load({
         hint ? h('span', { id: hintId, style: { ...S.note, gridColumn: '2' } }, hint) : null)
     }
 
-    function CheckboxField({ id, label, hint, checked, disabled, onChange }) {
+    function CheckboxField({ id, label, hint, checked, disabled, onChange, gridStyle }) {
       const hintId = hint ? `${id}-hint` : undefined
-      return h('div', { style: S.grid },
+      return h('div', { style: gridStyle || S.grid },
         h('label', { htmlFor: id, style: S.label }, label),
         h('div', { style: S.checkboxRow },
           h('input', {
@@ -2073,7 +2252,7 @@ window.__ModuleLoader__.load({
       return candidate
     }
 
-    function RoleSection({ role, draft, catalog, disabled, onProvider, onModel, onEffort, note, t }) {
+    function RoleSection({ role, draft, catalog, disabled, onProvider, onModel, onEffort, note, idPrefix = 'mp', gridStyle, t }) {
       const route = draft[role]
       const group = groupOf(catalog.groups, route.provider)
       const model = modelOf(group, route.model)
@@ -2099,11 +2278,12 @@ window.__ModuleLoader__.load({
         h('p', { style: S.note }, t(`role.${role}.hint`)),
         note ? h('p', { style: S.note }, note) : null,
         h(Choice, {
-          id: `mp-${role}-provider`,
+          id: `${idPrefix}-${role}-provider`,
           label: t('field.provider.label'),
           hint: t('field.provider.hint'),
           value: route.provider,
           disabled,
+          gridStyle,
           onChange: value => onProvider(role, value),
         },
           h('option', { value: '' }, role === 'lead'
@@ -2117,11 +2297,12 @@ window.__ModuleLoader__.load({
               storedProviderMissing ? t('field.provider.missing', { id: route.provider }) : route.provider)]
             : []),
         h(Choice, {
-          id: `mp-${role}-model`,
+          id: `${idPrefix}-${role}-model`,
           label: t('field.model.label'),
           hint: t('field.model.hint'),
           value: route.model,
           disabled: disabled || !route.provider,
+          gridStyle,
           onChange: value => onModel(role, value),
         },
           h('option', { value: '' }, t('field.model.placeholder')),
@@ -2131,11 +2312,12 @@ window.__ModuleLoader__.load({
               storedModelMissing ? t('field.model.missing', { id: route.model }) : route.model)]
             : []),
         h(Choice, {
-          id: `mp-${role}-reasoning`,
+          id: `${idPrefix}-${role}-reasoning`,
           label: t('field.reasoning.label'),
           hint: reasoningHint,
           value: route.reasoningEffort,
           disabled: reasoningDisabled,
+          gridStyle,
           onChange: value => onEffort(role, value),
         },
           h('option', { value: '' }, reasoning?.defaultEffort
@@ -2148,7 +2330,529 @@ window.__ModuleLoader__.load({
             : []))
     }
 
-    function MissionForm({ ctx, form: propForm, t: propT }) {
+    function MissionConfigFields({
+      draft,
+      catalog,
+      policy = null,
+      readonly,
+      onStageEdit,
+      advancedOpen,
+      onToggleAdvanced,
+      advancedPanelId,
+      idPrefix = 'mp',
+      compact = false,
+      projectScope = false,
+      showPolicy = true,
+      t,
+    }) {
+      const gridStyle = compact ? S.gridCompact : S.grid
+      const editRole = (role, patch) => {
+        onStageEdit(current => ({ ...current, [role]: { ...current[role], ...patch } }))
+      }
+      const onProvider = (role, provider) => editRole(role, { provider, model: '', reasoningEffort: '' })
+      const onModel = (role, model) => {
+        const group = groupOf(catalog.groups, draft[role].provider)
+        const entry = modelOf(group, model)
+        const supported = entry?.reasoning?.efforts?.some(effort => effort.id === draft[role].reasoningEffort)
+        editRole(role, { model, reasoningEffort: supported ? draft[role].reasoningEffort : '' })
+      }
+      const onEffort = (role, reasoningEffort) => editRole(role, { reasoningEffort })
+
+      const pool = Array.isArray(draft.workerPool) ? draft.workerPool : []
+      const poolActive = pool.length > 0
+      const updatePool = updater => onStageEdit(current => ({
+        ...current,
+        workerPool: updater(Array.isArray(current.workerPool) ? current.workerPool : []),
+      }))
+      const editPoolTier = (index, patch) => updatePool(list =>
+        list.map((tier, i) => (i === index ? { ...tier, ...patch } : tier)))
+      const onPoolProvider = (index, provider) => editPoolTier(index, {
+        provider,
+        model: '',
+        reasoningEffort: '',
+      })
+      const onPoolModel = (index, model) => {
+        const group = groupOf(catalog.groups, draft.workerPool?.[index]?.provider)
+        const entry = modelOf(group, model)
+        const currentEffort = draft.workerPool?.[index]?.reasoningEffort ?? ''
+        const supported = entry?.reasoning?.efforts?.some(effort => effort.id === currentEffort)
+        editPoolTier(index, { model, reasoningEffort: supported ? currentEffort : '' })
+      }
+      const addPoolTier = () => updatePool(list => {
+        if (list.length >= MAX_POOL_TIERS) return list
+        const legacy = draft.worker ?? {}
+        const seedFromLegacy = list.length === 0 && legacy.provider && legacy.model
+        const provider = seedFromLegacy ? legacy.provider : (catalog.groups?.[0]?.id ?? '')
+        const group = groupOf(catalog.groups, provider)
+        const model = seedFromLegacy ? legacy.model : (group?.models?.[0]?.id ?? '')
+        return [...list, {
+          provider,
+          model,
+          reasoningEffort: seedFromLegacy ? (legacy.reasoningEffort ?? '') : '',
+          weight: '1',
+        }]
+      })
+      const movePoolTier = (index, delta) => updatePool(list => {
+        const target = index + delta
+        if (target < 0 || target >= list.length) return list
+        const next = [...list]
+        const [item] = next.splice(index, 1)
+        next.splice(target, 0, item)
+        return next
+      })
+      const removePoolTier = index => updatePool(list => list.filter((_, i) => i !== index))
+
+      const previewWorkers = Math.min(
+        8,
+        Math.max(1, parseStrictInt(draft.maxWorkers) || DEFAULTS.maxWorkers),
+      )
+
+      const catalogMessage = catalog.status === 'loading'
+        ? t('catalog.loading')
+        : catalog.status === 'error'
+          ? (catalog.groups.length > 0 ? t('catalog.errorWithCache') : t('catalog.error'))
+          : catalog.failures.length > 0
+            ? t('catalog.partial', { count: catalog.failures.length })
+            : t('catalog.ready', { count: catalog.groups.length })
+
+      const renderPoolTier = (tier, index) => {
+        const group = groupOf(catalog.groups, tier.provider)
+        const model = modelOf(group, tier.model)
+        const efforts = model?.reasoning?.efforts ?? []
+        const catalogReady = catalog.status === 'ready'
+        const providerUnlisted = tier.provider !== '' && !group
+        const modelUnlisted = tier.model !== '' && !model
+        const effortUnlisted = tier.reasoningEffort !== '' && !efforts.some(effort => effort.id === tier.reasoningEffort)
+        const providerMissing = catalogReady && providerUnlisted
+        const modelMissing = catalogReady && modelUnlisted
+        const effortMissing = catalogReady && effortUnlisted
+        return h('div', { key: `pool-tier-${index}`, style: S.section },
+          h('div', { style: S.row },
+            h('strong', { style: { fontSize: '12px' } }, `#${index + 1}`),
+            h('span', { style: S.note }, t('pool.tier.caption', {
+              priority: index + 1,
+              weight: String(tier.weight ?? '1'),
+            })),
+            h('span', { style: { flex: '1 1 auto' } }),
+            h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.buttonCompact,
+              disabled: readonly || index === 0,
+              'aria-label': t('pool.moveUp', { priority: index + 1 }),
+              onClick: () => movePoolTier(index, -1),
+            }, '↑'),
+            h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.buttonCompact,
+              disabled: readonly || index === pool.length - 1,
+              'aria-label': t('pool.moveDown', { priority: index + 1 }),
+              onClick: () => movePoolTier(index, 1),
+            }, '↓'),
+            h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.buttonCompact,
+              disabled: readonly,
+              'aria-label': t('pool.remove', { priority: index + 1 }),
+              onClick: () => removePoolTier(index),
+            }, '×')),
+          h(Choice, {
+            id: `${idPrefix}-worker-pool-${index}-provider`,
+            label: t('field.provider.label'),
+            hint: t('pool.tier.providerHint'),
+            value: tier.provider,
+            disabled: readonly,
+            gridStyle,
+            onChange: value => onPoolProvider(index, value),
+          },
+            h('option', { value: '' }, '—'),
+            ...(catalog.groups ?? []).map(provider =>
+              h('option', { key: provider.id, value: provider.id }, provider.name || provider.id)),
+            ...(providerUnlisted
+              ? [h('option', { key: `missing-${tier.provider}`, value: tier.provider },
+                providerMissing ? t('field.provider.missing', { id: tier.provider }) : tier.provider)]
+              : [])),
+          h(Choice, {
+            id: `${idPrefix}-worker-pool-${index}-model`,
+            label: t('field.model.label'),
+            hint: t('field.model.hint'),
+            value: tier.model,
+            disabled: readonly || !tier.provider,
+            gridStyle,
+            onChange: value => onPoolModel(index, value),
+          },
+            h('option', { value: '' }, t('field.model.placeholder')),
+            ...(group?.models ?? []).map(entry => h('option', { key: entry.id, value: entry.id }, `${entry.name || entry.id} (${entry.id})`)),
+            ...(modelUnlisted
+              ? [h('option', { key: `missing-${tier.model}`, value: tier.model },
+                modelMissing ? t('field.model.missing', { id: tier.model }) : tier.model)]
+              : [])),
+          h(Choice, {
+            id: `${idPrefix}-worker-pool-${index}-reasoning`,
+            label: t('field.reasoning.label'),
+            hint: effortMissing ? t('field.reasoning.hintReset', { effort: tier.reasoningEffort }) : t('pool.tier.reasoningHint'),
+            value: tier.reasoningEffort,
+            disabled: readonly || (efforts.length === 0 && tier.reasoningEffort === ''),
+            gridStyle,
+            onChange: value => editPoolTier(index, { reasoningEffort: value }),
+          },
+            h('option', { value: '' }, model?.reasoning?.defaultEffort
+              ? t('field.reasoning.defaultNamed', { name: effortLabel(model.reasoning, model.reasoning.defaultEffort) })
+              : t('field.reasoning.default')),
+            ...efforts.map(effort => h('option', { key: effort.id, value: effort.id }, effort.name || effort.id)),
+            ...(effortUnlisted
+              ? [h('option', { key: `missing-${tier.reasoningEffort}`, value: tier.reasoningEffort },
+                effortMissing ? t('field.reasoning.missing', { id: tier.reasoningEffort }) : tier.reasoningEffort)]
+              : [])),
+          h(NumberField, {
+            id: `${idPrefix}-worker-pool-${index}-weight`,
+            label: t('pool.tier.weightLabel'),
+            hint: t('pool.tier.weightHint', { max: MAX_POOL_WEIGHT }),
+            value: tier.weight,
+            min: 0,
+            max: MAX_POOL_WEIGHT,
+            step: 1,
+            disabled: readonly,
+            gridStyle,
+            onChange: value => editPoolTier(index, { weight: value }),
+          }))
+      }
+
+      return h('div', { style: compact ? S.wrapCompact : { display: 'flex', flexDirection: 'column', gap: '18px' } },
+        h('div', { style: S.row },
+          h('span', {
+            style: catalog.status === 'error' ? S.error : S.note,
+            role: catalog.status === 'error' ? 'alert' : 'status',
+            'aria-live': catalog.status === 'error' ? undefined : 'polite',
+          }, catalogMessage),
+          h('button', {
+            type: 'button',
+            className: 'mp-control',
+            style: compact ? S.buttonCompact : S.button,
+            disabled: catalog.status === 'loading',
+            onClick: catalog.reload,
+          }, t('catalog.reload'))),
+        ...ROLES.map(role => h(RoleSection, {
+          key: role,
+          role,
+          draft,
+          catalog,
+          disabled: readonly || (role === 'worker' && poolActive),
+          onProvider,
+          onModel,
+          onEffort,
+          idPrefix,
+          gridStyle,
+          note: role === 'worker' && poolActive
+            ? t('pool.overridesWorker')
+            : effectiveInheritedRouteText(role, draft, t),
+          t,
+        })),
+        h('section', { style: S.section, key: 'validatorMode' },
+          h('p', { style: S.title }, t('validatorMode.title')),
+          h(Choice, {
+            id: `${idPrefix}-validator-mode`,
+            label: t('validatorMode.label'),
+            hint: t('validatorMode.hint'),
+            value: draft.validatorMode,
+            disabled: readonly,
+            gridStyle,
+            onChange: value => onStageEdit(current => ({ ...current, validatorMode: value })),
+          },
+            h('option', { value: 'dual' }, t('validatorMode.dual')),
+            h('option', { value: 'single' }, t('validatorMode.single'))),
+          draft.validatorMode === 'dual'
+            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+              h('p', { style: S.note }, t('validatorMode.overrides')),
+              h(RoleSection, {
+                role: 'scrutinyValidator',
+                draft,
+                catalog,
+                disabled: readonly,
+                onProvider,
+                onModel,
+                onEffort,
+                idPrefix,
+                gridStyle,
+                note: effectiveInheritedRouteText('scrutinyValidator', draft, t),
+                t,
+              }),
+              h(RoleSection, {
+                role: 'userTestingValidator',
+                draft,
+                catalog,
+                disabled: readonly,
+                onProvider,
+                onModel,
+                onEffort,
+                idPrefix,
+                gridStyle,
+                note: effectiveInheritedRouteText('userTestingValidator', draft, t),
+                t,
+              }))
+            : null),
+        h('section', { style: S.section, key: 'workerPool' },
+          h('p', { style: S.title }, t('pool.title')),
+          h('p', { style: S.note }, t('pool.hint')),
+          h(Choice, {
+            id: `${idPrefix}-worker-pool-mode`,
+            label: t('pool.mode.label'),
+            hint: t('pool.mode.hint'),
+            value: draft.workerPoolMode,
+            disabled: readonly,
+            gridStyle,
+            onChange: value => onStageEdit(current => ({ ...current, workerPoolMode: value })),
+          },
+            h('option', { value: 'weighted' }, t('pool.mode.weighted')),
+            h('option', { value: 'priority' }, t('pool.mode.priority'))),
+          pool.length === 0
+            ? h('p', { style: S.note }, t('pool.empty'))
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+              ...pool.map(renderPoolTier)),
+          h('p', { style: S.note, 'aria-live': 'polite' }, t('pool.preview', {
+            count: previewWorkers,
+            allocation: poolPreview(draft, previewWorkers, t),
+          })),
+          h('div', { style: S.row },
+            h('button', {
+              type: 'button',
+              className: 'mp-control',
+              id: `${idPrefix}-worker-pool-add`,
+              style: S.buttonCompact,
+              disabled: readonly || pool.length >= MAX_POOL_TIERS,
+              onClick: addPoolTier,
+            }, t('pool.add')))),
+        ...validatorCollisions(draft, t).map((message, index) => h('p', {
+          key: `validator-collision-${index}`,
+          style: S.warnNotice,
+          role: 'status',
+          'aria-live': 'polite',
+          'data-mission-validator-collision': '',
+        }, message)),
+        h('section', { style: S.section, key: 'maxWorkers' },
+          h('p', { style: S.title }, t('workers.title')),
+          h(Choice, {
+            id: `${idPrefix}-max-workers`,
+            label: t('workers.label'),
+            hint: t('workers.hint'),
+            value: draft.maxWorkers,
+            disabled: readonly,
+            gridStyle,
+            onChange: value => onStageEdit(current => ({ ...current, maxWorkers: value })),
+          }, ...[1, 2, 3, 4, 5, 6, 7, 8].map(count => h('option', { key: count, value: String(count) }, String(count))))),
+        h('section', { style: S.section, key: 'validationBudget' },
+          h('p', { style: S.title }, t('budget.title')),
+          h(NumberField, {
+            id: `${idPrefix}-max-validation-rounds`,
+            label: t('budget.maxRounds.label'),
+            hint: t('budget.maxRounds.hint'),
+            value: draft.maxValidationRounds,
+            min: MIN_VALIDATION_ROUNDS,
+            max: MAX_VALIDATION_ROUNDS,
+            step: 1,
+            disabled: readonly,
+            gridStyle,
+            onChange: value => onStageEdit(current => ({ ...current, maxValidationRounds: value })),
+          }),
+          h(Choice, {
+            id: `${idPrefix}-validation-budget-scope`,
+            label: t('budget.scope.label'),
+            hint: t('budget.scope.hint'),
+            value: draft.validationBudgetScope,
+            disabled: readonly,
+            gridStyle,
+            onChange: value => onStageEdit(current => ({ ...current, validationBudgetScope: value })),
+          },
+            h('option', { value: 'milestone' }, t('budget.scope.milestone')),
+            h('option', { value: 'mission' }, t('budget.scope.mission'))),
+          h('p', { style: S.note, 'aria-live': 'polite' },
+            draft.validationBudgetScope === 'mission'
+              ? t('budget.scope.summaryMission', { max: String(parseStrictInt(draft.maxValidationRounds) || DEFAULTS.maxValidationRounds) })
+              : t('budget.scope.summary', { max: String(parseStrictInt(draft.maxValidationRounds) || DEFAULTS.maxValidationRounds) })),
+          showPolicy && policy
+            ? [
+                h('p', { key: 'policy-title', style: { ...S.title, marginTop: '6px' } }, t('policy.title')),
+                h(PolicyBanner, { key: 'policy-banner', policy, t }),
+              ]
+            : null,
+          h(CheckboxField, {
+            id: `${idPrefix}-enforce-model-policy`,
+            label: t('policy.enforce.label'),
+            hint: `${t('policy.enforce.hint')} ${draft.enforceSessionModelPolicy ? t('policy.enforce.on') : t('policy.enforce.off')}`,
+            checked: draft.enforceSessionModelPolicy,
+            disabled: readonly,
+            gridStyle,
+            onChange: checked => onStageEdit(current => ({ ...current, enforceSessionModelPolicy: checked })),
+          })),
+        h('section', { style: S.section, key: 'advanced' },
+          h('button', {
+            type: 'button',
+            id: `${idPrefix}-advanced-toggle`,
+            className: 'mp-control',
+            style: S.disclosure,
+            'aria-expanded': advancedOpen,
+            'aria-controls': advancedOpen ? advancedPanelId : undefined,
+            onClick: onToggleAdvanced,
+          },
+            h('span', null, t('advanced.toggle')),
+            h('span', { 'aria-hidden': true }, advancedOpen ? '▾' : '▸')),
+          h('p', { style: S.note }, projectScope ? t('advanced.projectHint') : t('advanced.hint')),
+          advancedOpen ? h('div', { id: advancedPanelId, style: { display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '4px' } },
+            !projectScope
+              ? h(NumberField, {
+                id: `${idPrefix}-worker-timeout-ms`,
+                label: t('advanced.workerTimeoutMs.label'),
+                hint: t('advanced.workerTimeoutMs.hint'),
+                value: draft.workerTimeoutMs,
+                min: 0,
+                max: MAX_TIMEOUT_MS,
+                step: 1000,
+                disabled: readonly,
+                gridStyle,
+                onChange: value => onStageEdit(current => ({ ...current, workerTimeoutMs: value })),
+              })
+              : null,
+            !projectScope
+              ? h(NumberField, {
+                id: `${idPrefix}-validator-timeout-ms`,
+                label: t('advanced.validatorTimeoutMs.label'),
+                hint: t('advanced.validatorTimeoutMs.hint'),
+                value: draft.validatorTimeoutMs,
+                min: 0,
+                max: MAX_TIMEOUT_MS,
+                step: 1000,
+                disabled: readonly,
+                gridStyle,
+                onChange: value => onStageEdit(current => ({ ...current, validatorTimeoutMs: value })),
+              })
+              : null,
+            !projectScope
+              ? h(NumberField, {
+                id: `${idPrefix}-review-timeout-ms`,
+                label: t('advanced.reviewTimeoutMs.label'),
+                hint: t('advanced.reviewTimeoutMs.hint'),
+                value: draft.reviewTimeoutMs,
+                min: 0,
+                max: MAX_REVIEW_TIMEOUT_MS,
+                step: 1000,
+                disabled: readonly,
+                gridStyle,
+                onChange: value => onStageEdit(current => ({ ...current, reviewTimeoutMs: value })),
+              })
+              : null,
+            !projectScope
+              ? h(NumberField, {
+                id: `${idPrefix}-dispose-grace-ms`,
+                label: t('advanced.disposeGraceMs.label'),
+                hint: t('advanced.disposeGraceMs.hint'),
+                value: draft.disposeGraceMs,
+                min: MIN_DISPOSE_GRACE_MS,
+                max: MAX_DISPOSE_GRACE_MS,
+                step: 1000,
+                disabled: readonly,
+                gridStyle,
+                onChange: value => onStageEdit(current => ({ ...current, disposeGraceMs: value })),
+              })
+              : null,
+            !projectScope
+              ? h(CheckboxField, {
+                id: `${idPrefix}-auto-enable-teams`,
+                label: t('advanced.autoEnableTeams.label'),
+                hint: t('advanced.autoEnableTeams.hint'),
+                checked: draft.autoEnableTeams,
+                disabled: readonly,
+                gridStyle,
+                onChange: checked => onStageEdit(current => ({ ...current, autoEnableTeams: checked })),
+              })
+              : null,
+            !projectScope
+              ? h(NumberField, {
+                id: `${idPrefix}-state-ttl-days`,
+                label: t('advanced.stateTtlDays.label'),
+                hint: t('advanced.stateTtlDays.hint'),
+                value: draft.stateTtlDays,
+                min: 0,
+                max: MAX_STATE_TTL_DAYS,
+                step: 1,
+                disabled: readonly,
+                gridStyle,
+                onChange: value => onStageEdit(current => ({ ...current, stateTtlDays: value })),
+              })
+              : null,
+            h(Choice, {
+              id: `${idPrefix}-tool-isolation`,
+              label: t('advanced.toolIsolation.label'),
+              hint: t('advanced.toolIsolation.hint'),
+              value: draft.toolIsolation,
+              disabled: readonly,
+              gridStyle,
+              onChange: value => onStageEdit(current => ({ ...current, toolIsolation: value })),
+            },
+              h('option', { value: 'strict' }, t('advanced.toolIsolation.strict')),
+              h('option', { value: 'workers-only' }, t('advanced.toolIsolation.workersOnly')),
+              h('option', { value: 'off' }, t('advanced.toolIsolation.off'))),
+            h(CheckboxField, {
+              id: `${idPrefix}-lead-auto-approve-sensitive`,
+              label: t('advanced.leadAutoApproveSensitive.label'),
+              hint: t('advanced.leadAutoApproveSensitive.hint'),
+              checked: draft.leadAutoApproveSensitive,
+              disabled: readonly,
+              gridStyle,
+              onChange: checked => onStageEdit(current => ({ ...current, leadAutoApproveSensitive: checked })),
+            }),
+            h(Choice, {
+              id: `${idPrefix}-capability-curator`,
+              label: t('advanced.capabilityCurator.label'),
+              hint: t('advanced.capabilityCurator.hint'),
+              value: draft.capabilityCurator,
+              disabled: readonly,
+              gridStyle,
+              onChange: value => onStageEdit(current => ({ ...current, capabilityCurator: value })),
+            },
+              h('option', { value: 'auto' }, t('advanced.capabilityCurator.auto')),
+              h('option', { value: 'always' }, t('advanced.capabilityCurator.always')),
+              h('option', { value: 'inline' }, t('advanced.capabilityCurator.inline'))),
+            h(Choice, {
+              id: `${idPrefix}-repo-mirror-mode`,
+              label: t('advanced.repoMirrorMode.label'),
+              hint: t('advanced.repoMirrorMode.hint'),
+              value: draft.repoMirrorMode,
+              disabled: readonly,
+              gridStyle,
+              onChange: value => onStageEdit(current => ({ ...current, repoMirrorMode: value })),
+            },
+              h('option', { value: 'on-approve' }, t('advanced.repoMirrorMode.onApprove')),
+              h('option', { value: 'on-seal' }, t('advanced.repoMirrorMode.onSeal')),
+              h('option', { value: 'off' }, t('advanced.repoMirrorMode.off'))),
+            h(NumberField, {
+              id: `${idPrefix}-repo-mirror-max-keep`,
+              label: t('advanced.repoMirrorMaxKeep.label'),
+              hint: t('advanced.repoMirrorMaxKeep.hint'),
+              value: draft.repoMirrorMaxKeep,
+              min: MIN_REPO_MIRROR_MAX_KEEP,
+              max: MAX_REPO_MIRROR_MAX_KEEP,
+              step: 1,
+              disabled: readonly,
+              gridStyle,
+              onChange: value => onStageEdit(current => ({ ...current, repoMirrorMaxKeep: value })),
+            }),
+            h(Choice, {
+              id: `${idPrefix}-fs-inspect-fallback`,
+              label: t('advanced.fsInspectFallback.label'),
+              hint: t('advanced.fsInspectFallback.hint'),
+              value: draft.fsInspectFallback,
+              disabled: readonly,
+              gridStyle,
+              onChange: value => onStageEdit(current => ({ ...current, fsInspectFallback: value })),
+            },
+              h('option', { value: 'auto' }, t('advanced.fsInspectFallback.auto')),
+              h('option', { value: 'always' }, t('advanced.fsInspectFallback.always')),
+              h('option', { value: 'off' }, t('advanced.fsInspectFallback.off')))) : null))
+    }
+
+    function MissionForm({ ctx, form: propForm, t: propT, embedded = false }) {
       const t = useMissionT(ctx, propT)
       const form = React.useMemo(() => resolveFormHandle(propForm, ctx), [propForm, ctx])
       const subscribe = React.useCallback(
@@ -2163,7 +2867,8 @@ window.__ModuleLoader__.load({
       const snapshot = React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
       const catalog = useCatalog(ctx)
       const policy = useRoutePolicy(ctx)
-      const advancedPanelId = usePanelId('mp-advanced-panel')
+      const idPrefix = embedded ? 'mp-global' : 'mp'
+      const advancedPanelId = usePanelId(`${idPrefix}-advanced-panel`)
 
       const [draft, setDraft] = React.useState(null)
       const [baseDraft, setBaseDraft] = React.useState(null)
@@ -2224,167 +2929,6 @@ window.__ModuleLoader__.load({
           setDraftRevision(snapshot.revision)
         }
         setDraft(current => updater(current))
-      }
-
-      const editRole = (role, patch) => {
-        stageEdit(current => ({ ...current, [role]: { ...current[role], ...patch } }))
-      }
-      const onProvider = (role, provider) => editRole(role, { provider, model: '', reasoningEffort: '' })
-      const onModel = (role, model) => {
-        const group = groupOf(catalog.groups, draft[role].provider)
-        const entry = modelOf(group, model)
-        const supported = entry?.reasoning?.efforts?.some(effort => effort.id === draft[role].reasoningEffort)
-        editRole(role, { model, reasoningEffort: supported ? draft[role].reasoningEffort : '' })
-      }
-      const onEffort = (role, reasoningEffort) => editRole(role, { reasoningEffort })
-
-      const pool = Array.isArray(draft.workerPool) ? draft.workerPool : []
-      const poolActive = pool.length > 0
-      const updatePool = updater => stageEdit(current => ({
-        ...current,
-        workerPool: updater(Array.isArray(current.workerPool) ? current.workerPool : []),
-      }))
-      const editPoolTier = (index, patch) => updatePool(list =>
-        list.map((tier, i) => (i === index ? { ...tier, ...patch } : tier)))
-      const onPoolProvider = (index, provider) => editPoolTier(index, {
-        provider,
-        model: '',
-        reasoningEffort: '',
-      })
-      const onPoolModel = (index, model) => {
-        const group = groupOf(catalog.groups, draft.workerPool?.[index]?.provider)
-        const entry = modelOf(group, model)
-        const currentEffort = draft.workerPool?.[index]?.reasoningEffort ?? ''
-        const supported = entry?.reasoning?.efforts?.some(effort => effort.id === currentEffort)
-        editPoolTier(index, { model, reasoningEffort: supported ? currentEffort : '' })
-      }
-      const addPoolTier = () => updatePool(list => {
-        if (list.length >= MAX_POOL_TIERS) return list
-        const legacy = draft.worker ?? {}
-        const seedFromLegacy = list.length === 0 && legacy.provider && legacy.model
-        const provider = seedFromLegacy ? legacy.provider : (catalog.groups?.[0]?.id ?? '')
-        const group = groupOf(catalog.groups, provider)
-        const model = seedFromLegacy ? legacy.model : (group?.models?.[0]?.id ?? '')
-        return [...list, {
-          provider,
-          model,
-          reasoningEffort: seedFromLegacy ? (legacy.reasoningEffort ?? '') : '',
-          weight: '1',
-        }]
-      })
-      const movePoolTier = (index, delta) => updatePool(list => {
-        const target = index + delta
-        if (target < 0 || target >= list.length) return list
-        const next = [...list]
-        const [item] = next.splice(index, 1)
-        next.splice(target, 0, item)
-        return next
-      })
-      const removePoolTier = index => updatePool(list => list.filter((_, i) => i !== index))
-
-      const previewWorkers = Math.min(
-        8,
-        Math.max(1, parseStrictInt(draft.maxWorkers) || DEFAULTS.maxWorkers),
-      )
-      const renderPoolTier = (tier, index) => {
-        const group = groupOf(catalog.groups, tier.provider)
-        const model = modelOf(group, tier.model)
-        const efforts = model?.reasoning?.efforts ?? []
-        const catalogReady = catalog.status === 'ready'
-        const providerUnlisted = tier.provider !== '' && !group
-        const modelUnlisted = tier.model !== '' && !model
-        const effortUnlisted = tier.reasoningEffort !== '' && !efforts.some(effort => effort.id === tier.reasoningEffort)
-        const providerMissing = catalogReady && providerUnlisted
-        const modelMissing = catalogReady && modelUnlisted
-        const effortMissing = catalogReady && effortUnlisted
-        return h('div', { key: `pool-tier-${index}`, style: S.section },
-          h('div', { style: S.row },
-            h('strong', { style: { fontSize: '12px' } }, `#${index + 1}`),
-            h('span', { style: S.note }, t('pool.tier.caption', {
-              priority: index + 1,
-              weight: String(tier.weight ?? '1'),
-            })),
-            h('span', { style: { flex: '1 1 auto' } }),
-            h('button', {
-              type: 'button',
-              className: 'mp-control',
-              style: S.buttonCompact,
-              disabled: readonly || index === 0,
-              'aria-label': t('pool.moveUp', { priority: index + 1 }),
-              onClick: () => movePoolTier(index, -1),
-            }, '↑'),
-            h('button', {
-              type: 'button',
-              className: 'mp-control',
-              style: S.buttonCompact,
-              disabled: readonly || index === pool.length - 1,
-              'aria-label': t('pool.moveDown', { priority: index + 1 }),
-              onClick: () => movePoolTier(index, 1),
-            }, '↓'),
-            h('button', {
-              type: 'button',
-              className: 'mp-control',
-              style: S.buttonCompact,
-              disabled: readonly,
-              'aria-label': t('pool.remove', { priority: index + 1 }),
-              onClick: () => removePoolTier(index),
-            }, '×')),
-          h(Choice, {
-            id: `mp-worker-pool-${index}-provider`,
-            label: t('field.provider.label'),
-            hint: t('pool.tier.providerHint'),
-            value: tier.provider,
-            disabled: readonly,
-            onChange: value => onPoolProvider(index, value),
-          },
-            h('option', { value: '' }, '—'),
-            ...(catalog.groups ?? []).map(provider =>
-              h('option', { key: provider.id, value: provider.id }, provider.name || provider.id)),
-            ...(providerUnlisted
-              ? [h('option', { key: `missing-${tier.provider}`, value: tier.provider },
-                providerMissing ? t('field.provider.missing', { id: tier.provider }) : tier.provider)]
-              : [])),
-          h(Choice, {
-            id: `mp-worker-pool-${index}-model`,
-            label: t('field.model.label'),
-            hint: t('field.model.hint'),
-            value: tier.model,
-            disabled: readonly || !tier.provider,
-            onChange: value => onPoolModel(index, value),
-          },
-            h('option', { value: '' }, t('field.model.placeholder')),
-            ...(group?.models ?? []).map(entry => h('option', { key: entry.id, value: entry.id }, `${entry.name || entry.id} (${entry.id})`)),
-            ...(modelUnlisted
-              ? [h('option', { key: `missing-${tier.model}`, value: tier.model },
-                modelMissing ? t('field.model.missing', { id: tier.model }) : tier.model)]
-              : [])),
-          h(Choice, {
-            id: `mp-worker-pool-${index}-reasoning`,
-            label: t('field.reasoning.label'),
-            hint: effortMissing ? t('field.reasoning.hintReset', { effort: tier.reasoningEffort }) : t('pool.tier.reasoningHint'),
-            value: tier.reasoningEffort,
-            disabled: readonly || (efforts.length === 0 && tier.reasoningEffort === ''),
-            onChange: value => editPoolTier(index, { reasoningEffort: value }),
-          },
-            h('option', { value: '' }, model?.reasoning?.defaultEffort
-              ? t('field.reasoning.defaultNamed', { name: effortLabel(model.reasoning, model.reasoning.defaultEffort) })
-              : t('field.reasoning.default')),
-            ...efforts.map(effort => h('option', { key: effort.id, value: effort.id }, effort.name || effort.id)),
-            ...(effortUnlisted
-              ? [h('option', { key: `missing-${tier.reasoningEffort}`, value: tier.reasoningEffort },
-                effortMissing ? t('field.reasoning.missing', { id: tier.reasoningEffort }) : tier.reasoningEffort)]
-              : [])),
-          h(NumberField, {
-            id: `mp-worker-pool-${index}-weight`,
-            label: t('pool.tier.weightLabel'),
-            hint: t('pool.tier.weightHint', { max: MAX_POOL_WEIGHT }),
-            value: tier.weight,
-            min: 0,
-            max: MAX_POOL_WEIGHT,
-            step: 1,
-            disabled: readonly,
-            onChange: value => editPoolTier(index, { weight: value }),
-          }))
       }
 
       const save = async () => {
@@ -2458,14 +3002,6 @@ window.__ModuleLoader__.load({
         setDraftRevision(snapshot.revision)
       }
 
-      const catalogMessage = catalog.status === 'loading'
-        ? t('catalog.loading')
-        : catalog.status === 'error'
-          ? (catalog.groups.length > 0 ? t('catalog.errorWithCache') : t('catalog.error'))
-          : catalog.failures.length > 0
-            ? t('catalog.partial', { count: catalog.failures.length })
-            : t('catalog.ready', { count: catalog.groups.length })
-
       const saveDisabled = readonly || !dirty || catalog.status === 'loading'
       const saveLabel = busy
         ? t('actions.saving')
@@ -2498,8 +3034,11 @@ window.__ModuleLoader__.load({
 
       const showTopBar = dirty || notice?.kind === 'conflict'
 
-      return h('div', { style: S.wrap, 'aria-busy': busy },
+      return h('div', { style: embedded ? S.wrapCompact : S.wrap, 'aria-busy': busy, 'data-mission-global-form': '' },
         h('p', { style: S.note }, t('form.intro')),
+        !embedded
+          ? h('p', { style: { ...S.note, padding: '8px 10px', borderRadius: '6px', background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l1)' }, 'data-mission-project-hint': '' }, t('form.projectHint'))
+          : null,
         showTopBar
           ? h('div', { style: S.stickyBar, 'data-mission-unsaved-bar': '', role: 'region', 'aria-label': t('status.dirty') },
             h('div', { style: S.actions },
@@ -2521,284 +3060,20 @@ window.__ModuleLoader__.load({
               }, t('actions.reset'))),
             renderNotice())
           : null,
-        h('div', { style: S.row },
-          h('span', {
-            style: catalog.status === 'error' ? S.error : S.note,
-            role: catalog.status === 'error' ? 'alert' : 'status',
-            'aria-live': catalog.status === 'error' ? undefined : 'polite',
-          }, catalogMessage),
-          h('button', {
-            type: 'button',
-            className: 'mp-control',
-            style: S.button,
-            disabled: catalog.status === 'loading',
-            onClick: catalog.reload,
-          }, t('catalog.reload'))),
-        ...ROLES.map(role => h(RoleSection, {
-          key: role,
-          role,
+        h(MissionConfigFields, {
           draft,
           catalog,
-          disabled: readonly || (role === 'worker' && poolActive),
-          onProvider,
-          onModel,
-          onEffort,
-          note: role === 'worker' && poolActive
-            ? t('pool.overridesWorker')
-            : effectiveInheritedRouteText(role, draft, t),
+          policy,
+          readonly,
+          onStageEdit: stageEdit,
+          advancedOpen,
+          onToggleAdvanced: () => setAdvancedOpen(open => !open),
+          advancedPanelId,
+          idPrefix,
+          compact: embedded,
+          showPolicy: true,
           t,
-        })),
-        h('section', { style: S.section, key: 'validatorMode' },
-          h('p', { style: S.title }, t('validatorMode.title')),
-          h(Choice, {
-            id: 'mp-validator-mode',
-            label: t('validatorMode.label'),
-            hint: t('validatorMode.hint'),
-            value: draft.validatorMode,
-            disabled: readonly,
-            onChange: value => stageEdit(current => ({ ...current, validatorMode: value })),
-          },
-            h('option', { value: 'dual' }, t('validatorMode.dual')),
-            h('option', { value: 'single' }, t('validatorMode.single'))),
-          draft.validatorMode === 'dual'
-            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
-              h('p', { style: S.note }, t('validatorMode.overrides')),
-              h(RoleSection, {
-                role: 'scrutinyValidator',
-                draft,
-                catalog,
-                disabled: readonly,
-                onProvider,
-                onModel,
-                onEffort,
-                note: effectiveInheritedRouteText('scrutinyValidator', draft, t),
-                t,
-              }),
-              h(RoleSection, {
-                role: 'userTestingValidator',
-                draft,
-                catalog,
-                disabled: readonly,
-                onProvider,
-                onModel,
-                onEffort,
-                note: effectiveInheritedRouteText('userTestingValidator', draft, t),
-                t,
-              }))
-            : null),
-        h('section', { style: S.section, key: 'workerPool' },
-          h('p', { style: S.title }, t('pool.title')),
-          h('p', { style: S.note }, t('pool.hint')),
-          h(Choice, {
-            id: 'mp-worker-pool-mode',
-            label: t('pool.mode.label'),
-            hint: t('pool.mode.hint'),
-            value: draft.workerPoolMode,
-            disabled: readonly,
-            onChange: value => stageEdit(current => ({ ...current, workerPoolMode: value })),
-          },
-            h('option', { value: 'weighted' }, t('pool.mode.weighted')),
-            h('option', { value: 'priority' }, t('pool.mode.priority'))),
-          pool.length === 0
-            ? h('p', { style: S.note }, t('pool.empty'))
-            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
-              ...pool.map(renderPoolTier)),
-          h('p', { style: S.note, 'aria-live': 'polite' }, t('pool.preview', {
-            count: previewWorkers,
-            allocation: poolPreview(draft, previewWorkers, t),
-          })),
-          h('div', { style: S.row },
-            h('button', {
-              type: 'button',
-              className: 'mp-control',
-              id: 'mp-worker-pool-add',
-              style: S.buttonCompact,
-              disabled: readonly || pool.length >= MAX_POOL_TIERS,
-              onClick: addPoolTier,
-            }, t('pool.add')))),
-        ...validatorCollisions(draft, t).map((message, index) => h('p', {
-          key: `validator-collision-${index}`,
-          style: S.warnNotice,
-          role: 'status',
-          'aria-live': 'polite',
-          'data-mission-validator-collision': '',
-        }, message)),
-        h('section', { style: S.section, key: 'maxWorkers' },
-          h('p', { style: S.title }, t('workers.title')),
-          h(Choice, {
-            id: 'mp-max-workers',
-            label: t('workers.label'),
-            hint: t('workers.hint'),
-            value: draft.maxWorkers,
-            disabled: readonly,
-            onChange: value => stageEdit(current => ({ ...current, maxWorkers: value })),
-          }, ...[1, 2, 3, 4, 5, 6, 7, 8].map(count => h('option', { key: count, value: String(count) }, String(count))))),
-        h('section', { style: S.section, key: 'validationBudget' },
-          h('p', { style: S.title }, t('budget.title')),
-          h(NumberField, {
-            id: 'mp-max-validation-rounds',
-            label: t('budget.maxRounds.label'),
-            hint: t('budget.maxRounds.hint'),
-            value: draft.maxValidationRounds,
-            min: MIN_VALIDATION_ROUNDS,
-            max: MAX_VALIDATION_ROUNDS,
-            step: 1,
-            disabled: readonly,
-            onChange: value => stageEdit(current => ({ ...current, maxValidationRounds: value })),
-          }),
-          h(Choice, {
-            id: 'mp-validation-budget-scope',
-            label: t('budget.scope.label'),
-            hint: t('budget.scope.hint'),
-            value: draft.validationBudgetScope,
-            disabled: readonly,
-            onChange: value => stageEdit(current => ({ ...current, validationBudgetScope: value })),
-          },
-            h('option', { value: 'milestone' }, t('budget.scope.milestone')),
-            h('option', { value: 'mission' }, t('budget.scope.mission'))),
-          h('p', { style: S.note, 'aria-live': 'polite' },
-            draft.validationBudgetScope === 'mission'
-              ? t('budget.scope.summaryMission', { max: String(parseStrictInt(draft.maxValidationRounds) || DEFAULTS.maxValidationRounds) })
-              : t('budget.scope.summary', { max: String(parseStrictInt(draft.maxValidationRounds) || DEFAULTS.maxValidationRounds) })),
-          h('p', { style: { ...S.title, marginTop: '6px' } }, t('policy.title')),
-          h(PolicyBanner, { policy, t }),
-          h(CheckboxField, {
-            id: 'mp-enforce-model-policy',
-            label: t('policy.enforce.label'),
-            hint: `${t('policy.enforce.hint')} ${draft.enforceSessionModelPolicy ? t('policy.enforce.on') : t('policy.enforce.off')}`,
-            checked: draft.enforceSessionModelPolicy,
-            disabled: readonly,
-            onChange: checked => stageEdit(current => ({ ...current, enforceSessionModelPolicy: checked })),
-          })),
-        h('section', { style: S.section, key: 'advanced' },
-          h('button', {
-            type: 'button',
-            id: 'mp-advanced-toggle',
-            className: 'mp-control',
-            style: S.disclosure,
-            'aria-expanded': advancedOpen,
-            'aria-controls': advancedOpen ? advancedPanelId : undefined,
-            onClick: () => setAdvancedOpen(open => !open),
-          },
-            h('span', null, t('advanced.toggle')),
-            h('span', { 'aria-hidden': true }, advancedOpen ? '▾' : '▸')),
-          h('p', { style: S.note }, t('advanced.hint')),
-          advancedOpen ? h('div', { id: advancedPanelId, style: { display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '4px' } },
-            h(NumberField, {
-              id: 'mp-worker-timeout-ms',
-              label: t('advanced.workerTimeoutMs.label'),
-              hint: t('advanced.workerTimeoutMs.hint'),
-              value: draft.workerTimeoutMs,
-              min: 0,
-              max: MAX_TIMEOUT_MS,
-              step: 1000,
-              disabled: readonly,
-              onChange: value => stageEdit(current => ({ ...current, workerTimeoutMs: value })),
-            }),
-            h(NumberField, {
-              id: 'mp-validator-timeout-ms',
-              label: t('advanced.validatorTimeoutMs.label'),
-              hint: t('advanced.validatorTimeoutMs.hint'),
-              value: draft.validatorTimeoutMs,
-              min: 0,
-              max: MAX_TIMEOUT_MS,
-              step: 1000,
-              disabled: readonly,
-              onChange: value => stageEdit(current => ({ ...current, validatorTimeoutMs: value })),
-            }),
-            h(NumberField, {
-              id: 'mp-review-timeout-ms',
-              label: t('advanced.reviewTimeoutMs.label'),
-              hint: t('advanced.reviewTimeoutMs.hint'),
-              value: draft.reviewTimeoutMs,
-              min: 0,
-              max: MAX_REVIEW_TIMEOUT_MS,
-              step: 1000,
-              disabled: readonly,
-              onChange: value => stageEdit(current => ({ ...current, reviewTimeoutMs: value })),
-            }),
-            h(NumberField, {
-              id: 'mp-dispose-grace-ms',
-              label: t('advanced.disposeGraceMs.label'),
-              hint: t('advanced.disposeGraceMs.hint'),
-              value: draft.disposeGraceMs,
-              min: MIN_DISPOSE_GRACE_MS,
-              max: MAX_DISPOSE_GRACE_MS,
-              step: 1000,
-              disabled: readonly,
-              onChange: value => stageEdit(current => ({ ...current, disposeGraceMs: value })),
-            }),
-            h(CheckboxField, {
-              id: 'mp-auto-enable-teams',
-              label: t('advanced.autoEnableTeams.label'),
-              hint: t('advanced.autoEnableTeams.hint'),
-              checked: draft.autoEnableTeams,
-              disabled: readonly,
-              onChange: checked => stageEdit(current => ({ ...current, autoEnableTeams: checked })),
-            }),
-            h(NumberField, {
-              id: 'mp-state-ttl-days',
-              label: t('advanced.stateTtlDays.label'),
-              hint: t('advanced.stateTtlDays.hint'),
-              value: draft.stateTtlDays,
-              min: 0,
-              max: MAX_STATE_TTL_DAYS,
-              step: 1,
-              disabled: readonly,
-              onChange: value => stageEdit(current => ({ ...current, stateTtlDays: value })),
-            }),
-            h(Choice, {
-              id: 'mp-tool-isolation',
-              label: t('advanced.toolIsolation.label'),
-              hint: t('advanced.toolIsolation.hint'),
-              value: draft.toolIsolation,
-              disabled: readonly,
-              onChange: value => stageEdit(current => ({ ...current, toolIsolation: value })),
-            },
-              h('option', { value: 'strict' }, t('advanced.toolIsolation.strict')),
-              h('option', { value: 'workers-only' }, t('advanced.toolIsolation.workersOnly')),
-              h('option', { value: 'off' }, t('advanced.toolIsolation.off'))),
-            h(CheckboxField, {
-              id: 'mp-lead-auto-approve-sensitive',
-              label: t('advanced.leadAutoApproveSensitive.label'),
-              hint: t('advanced.leadAutoApproveSensitive.hint'),
-              checked: draft.leadAutoApproveSensitive,
-              disabled: readonly,
-              onChange: checked => stageEdit(current => ({ ...current, leadAutoApproveSensitive: checked })),
-            }),
-            h(Choice, {
-              id: 'mp-capability-curator',
-              label: t('advanced.capabilityCurator.label'),
-              hint: t('advanced.capabilityCurator.hint'),
-              value: draft.capabilityCurator,
-              disabled: readonly,
-              onChange: value => stageEdit(current => ({ ...current, capabilityCurator: value })),
-            },
-              h('option', { value: 'auto' }, t('advanced.capabilityCurator.auto')),
-              h('option', { value: 'always' }, t('advanced.capabilityCurator.always')),
-              h('option', { value: 'inline' }, t('advanced.capabilityCurator.inline'))),
-            h(Choice, {
-              id: 'mp-repo-mirror-mode',
-              label: t('advanced.repoMirrorMode.label'),
-              hint: t('advanced.repoMirrorMode.hint'),
-              value: draft.repoMirrorMode,
-              disabled: readonly,
-              onChange: value => stageEdit(current => ({ ...current, repoMirrorMode: value })),
-            },
-              h('option', { value: 'on-approve' }, t('advanced.repoMirrorMode.onApprove')),
-              h('option', { value: 'on-seal' }, t('advanced.repoMirrorMode.onSeal')),
-              h('option', { value: 'off' }, t('advanced.repoMirrorMode.off'))),
-            h(NumberField, {
-              id: 'mp-repo-mirror-max-keep',
-              label: t('advanced.repoMirrorMaxKeep.label'),
-              hint: t('advanced.repoMirrorMaxKeep.hint'),
-              value: draft.repoMirrorMaxKeep,
-              min: MIN_REPO_MIRROR_MAX_KEEP,
-              max: MAX_REPO_MIRROR_MAX_KEEP,
-              step: 1,
-              disabled: readonly,
-              onChange: value => stageEdit(current => ({ ...current, repoMirrorMaxKeep: value })),
-            })) : null),
+        }),
         h('div', { style: S.actions },
           h('button', {
             type: 'button',
@@ -2816,7 +3091,7 @@ window.__ModuleLoader__.load({
           }, t('actions.reset')),
           h('span', { style: S.note, role: 'status', 'aria-live': 'polite' }, statusText)),
         !showTopBar ? renderNotice() : null,
-        h('p', { style: S.note }, t('form.footer')))
+        !embedded ? h('p', { style: S.note }, t('form.footer')) : null)
     }
 
     function Summary({ ctx, t: propT }) {
@@ -3051,8 +3326,9 @@ window.__ModuleLoader__.load({
       return false
     }
 
-    // Cross-surface navigation intent so MissionDock's Plan button can open
-    // MissionBoardTab directly onto the Plan tab without relying on DSH tab params.
+    // Cross-surface navigation intent so MissionDock's Plan / Models buttons can open
+    // MissionBoardTab directly onto the target view ('board' | 'plan' | 'models')
+    // without relying on DSH tab params.
     let boardViewIntent = { sessionId: null, view: null, seq: 0 }
     const boardViewListeners = new Set()
 
@@ -3507,7 +3783,7 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function MissionDock({ ctx, sessionId, useProjection, missionFace, sessions, onRunCommand, onOpenBoard, onOpenPlan, t: propT }) {
+    function MissionDock({ ctx, sessionId, useProjection, missionFace, sessions, onRunCommand, onOpenBoard, onOpenPlan, onOpenModels, t: propT }) {
       const t = useMissionT(ctx, propT)
       const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
       const [pending, setPending] = React.useState(false)
@@ -3541,22 +3817,33 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const openBoard = () => {
-        rescue.clear()
+      const openBoardPane = fallbackCommand => {
         if (typeof onOpenBoard === 'function') {
-          const maybe = onOpenBoard()
-          if (maybe && typeof maybe.then === 'function') {
-            void maybe.then(res => {
-              if (res && res.ok === false) setActionError(res.message || 'Command failed')
-            }).catch(error => {
-              setActionError(error?.message || String(error))
-            })
+          try {
+            const maybe = onOpenBoard()
+            if (maybe && typeof maybe.then === 'function') {
+              void maybe.then(res => {
+                if (res && res.ok === false) setActionError(res.message || 'Command failed')
+              }).catch(error => {
+                setActionError(error?.message || String(error))
+              })
+            } else if (maybe && maybe.ok === false) {
+              setActionError(maybe.message || 'Command failed')
+            }
+          } catch (error) {
+            setActionError(error?.message || String(error))
           }
           return
         }
         if (!openMissionBoard(ctx, sessionId)) {
-          void run('/mission board')
+          void run(fallbackCommand)
         }
+      }
+
+      const openBoard = () => {
+        rescue.clear()
+        requestMissionBoardView(sessionId, 'board')
+        openBoardPane('/mission board')
       }
 
       const openPlan = () => {
@@ -3579,7 +3866,30 @@ window.__ModuleLoader__.load({
           return
         }
         requestMissionBoardView(sessionId, 'plan')
-        openBoard()
+        openBoardPane('/mission board')
+      }
+
+      const openModels = () => {
+        rescue.clear()
+        if (typeof onOpenModels === 'function') {
+          try {
+            const maybe = onOpenModels()
+            if (maybe && typeof maybe.then === 'function') {
+              void maybe.then(res => {
+                if (res && res.ok === false) setActionError(res.message || 'Command failed')
+              }).catch(error => {
+                setActionError(error?.message || String(error))
+              })
+            } else if (maybe && maybe.ok === false) {
+              setActionError(maybe.message || 'Command failed')
+            }
+          } catch (error) {
+            setActionError(error?.message || String(error))
+          }
+          return
+        }
+        requestMissionBoardView(sessionId, 'models')
+        openBoardPane('/mission models')
       }
 
       const titleText = mission.title || mission.objective || mission.id
@@ -3615,6 +3925,16 @@ window.__ModuleLoader__.load({
                   onClick: openPlan,
                 }, t('dock.plan'))
                 : null,
+              h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: S.dockBtn,
+                disabled: pending,
+                'data-mission-dock-models': '',
+                'aria-label': t('dock.modelsAria'),
+                title: t('dock.modelsAria'),
+                onClick: openModels,
+              }, `⚙ ${t('dock.models')}`),
               h('button', {
                 type: 'button',
                 className: 'mp-control',
@@ -3702,6 +4022,16 @@ window.__ModuleLoader__.load({
                 onClick: openPlan,
               }, t('dock.plan'))
               : null,
+            h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.dockBtn,
+              disabled: pending,
+              'data-mission-dock-models': '',
+              'aria-label': t('dock.modelsAria'),
+              title: t('dock.modelsAria'),
+              onClick: openModels,
+            }, `⚙ ${t('dock.models')}`),
             h('button', {
               type: 'button',
               className: 'mp-control',
@@ -5263,17 +5593,716 @@ window.__ModuleLoader__.load({
               : null)))
     }
 
+    async function fetchWorkspaceConfig(payload, { signal } = {}) {
+      if (!payload || typeof payload !== 'object' || !payload.sessionId || typeof fetch !== 'function') {
+        return { ok: false, unavailable: true, error: { message: 'workspace config unavailable' } }
+      }
+      try {
+        const response = await fetch(WORKSPACE_CONFIG_ROUTE, {
+          method: 'POST',
+          ...(signal ? { signal } : {}),
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+        })
+        if (response.status === 404 || response.status === 405 || response.status === 501) {
+          return { ok: false, unavailable: true, status: response.status, error: { message: String(response.status) } }
+        }
+        let result = null
+        try {
+          result = await response.json()
+        } catch {
+          return { ok: false, unavailable: !response.ok, status: response.status, error: { message: String(response.status || 'invalid response') } }
+        }
+        if (!response.ok || !result?.ok) {
+          return {
+            ok: false,
+            unavailable: response.status === 404,
+            status: response.status,
+            error: { message: extractApiError(result, response.status) },
+          }
+        }
+        const data = (result.value && typeof result.value === 'object'
+          && !('effectiveConfig' in result)
+          && !('globalConfig' in result)
+          && !('environment' in result))
+          ? result.value
+          : result
+        const hasContractFields = Boolean(data && typeof data === 'object' && (
+          'effectiveConfig' in data
+          || 'globalConfig' in data
+          || 'environment' in data
+          || typeof data.workspaceRoot === 'string'
+        ))
+        if (!hasContractFields) {
+          return { ok: false, unavailable: true, status: response.status, error: { message: 'workspace config unavailable' } }
+        }
+        return { ok: true, data }
+      } catch (error) {
+        if (signal?.aborted || error?.name === 'AbortError') {
+          return { ok: false, aborted: true, error: { message: 'aborted' } }
+        }
+        return { ok: false, unavailable: true, error: { message: error?.message || String(error) } }
+      }
+    }
+
+    function useWorkspaceConfig(sessionId) {
+      const [state, setState] = React.useState(() => ({
+        status: sessionId && typeof fetch === 'function' ? 'loading' : 'unavailable',
+        data: null,
+        error: null,
+        doctorError: null,
+        busyAction: null,
+      }))
+      const reqIdRef = React.useRef(0)
+      const mountedRef = React.useRef(true)
+      const activeSessionRef = React.useRef(sessionId)
+      const controllersRef = React.useRef(new Set())
+      activeSessionRef.current = sessionId
+
+      const abortAll = React.useCallback(() => {
+        for (const controller of [...controllersRef.current]) {
+          try { controller?.abort?.() } catch { /* ignore */ }
+        }
+        controllersRef.current.clear()
+      }, [])
+
+      React.useEffect(() => {
+        mountedRef.current = true
+        return () => {
+          mountedRef.current = false
+          abortAll()
+        }
+      }, [abortAll])
+
+      const request = React.useCallback(async (action, extra = {}) => {
+        const targetSession = sessionId
+        if (!targetSession || typeof fetch !== 'function') {
+          if (mountedRef.current && activeSessionRef.current === targetSession) {
+            setState({ status: 'unavailable', data: null, error: null, doctorError: null, busyAction: null })
+          }
+          return { ok: false, unavailable: true, error: { message: 'workspace config unavailable' } }
+        }
+        const reqId = ++reqIdRef.current
+        if (action === 'get') abortAll()
+        const controller = typeof AbortController === 'function' ? new AbortController() : null
+        if (controller) controllersRef.current.add(controller)
+        setState(current => {
+          const sameSessionData = current.data && (!current.data.sessionId || current.data.sessionId === targetSession)
+            ? current.data
+            : null
+          return {
+            ...current,
+            status: sameSessionData ? current.status : 'loading',
+            data: sameSessionData,
+            error: action === 'doctor' ? current.error : null,
+            doctorError: action === 'doctor' ? null : current.doctorError,
+            busyAction: action,
+          }
+        })
+        const res = await fetchWorkspaceConfig({ action, sessionId: targetSession, ...extra }, { signal: controller?.signal })
+        if (controller) controllersRef.current.delete(controller)
+        if (!mountedRef.current || res.aborted || activeSessionRef.current !== targetSession) return res
+        if (reqIdRef.current !== reqId) return res
+        if (res.ok) {
+          setState(current => {
+            const prevSame = current.data && (!current.data.sessionId || current.data.sessionId === targetSession)
+              ? current.data
+              : null
+            const rawMerged = action === 'doctor' && prevSame && !res.data.effectiveConfig
+              ? { ...prevSame, ...res.data }
+              : res.data
+            const merged = { ...rawMerged, sessionId: rawMerged.sessionId || targetSession }
+            return {
+              status: 'ready',
+              data: merged,
+              error: action === 'doctor' ? current.error : null,
+              doctorError: action === 'doctor' ? null : current.doctorError,
+              busyAction: null,
+            }
+          })
+          return res
+        }
+        if (res.unavailable && action === 'get') {
+          setState({ status: 'unavailable', data: null, error: null, doctorError: null, busyAction: null })
+          return res
+        }
+        setState(current => {
+          const prevSame = current.data && (!current.data.sessionId || current.data.sessionId === targetSession)
+            ? current.data
+            : null
+          const errMsg = res.error?.message || 'error'
+          if (action === 'doctor') {
+            return {
+              ...current,
+              status: prevSame ? 'ready' : (res.unavailable ? 'unavailable' : 'error'),
+              data: prevSame,
+              doctorError: errMsg,
+              busyAction: null,
+            }
+          }
+          return {
+            ...current,
+            status: prevSame ? 'ready' : (res.unavailable ? 'unavailable' : 'error'),
+            data: prevSame,
+            error: errMsg,
+            busyAction: null,
+          }
+        })
+        return res
+      }, [sessionId, abortAll])
+
+      React.useEffect(() => {
+        abortAll()
+        reqIdRef.current += 1
+        if (!sessionId || typeof fetch !== 'function') {
+          setState({ status: 'unavailable', data: null, error: null, doctorError: null, busyAction: null })
+          return
+        }
+        setState({ status: 'loading', data: null, error: null, doctorError: null, busyAction: 'get' })
+        void request('get')
+      }, [sessionId, request, abortAll])
+
+      const refresh = React.useCallback(() => request('get'), [request])
+      const saveOverrides = React.useCallback(overrides => request('set', { overrides }), [request])
+      const resetOverrides = React.useCallback(() => request('reset'), [request])
+      const runDoctor = React.useCallback((force = true) => request('doctor', { force: Boolean(force) }), [request])
+
+      return {
+        ...state,
+        refresh,
+        saveOverrides,
+        resetOverrides,
+        runDoctor,
+      }
+    }
+
+    function doctorStatusIcon(status) {
+      if (status === 'ok') return '✅'
+      if (status === 'warn') return '⚠️'
+      return '❌'
+    }
+
+    function doctorStatusPillStyle(status) {
+      if (status === 'ok') return { ...S.pill, ...S.pillSuccess }
+      if (status === 'warn') return { ...S.pill, ...S.pillWarn }
+      return { ...S.pill, ...S.pillError }
+    }
+
+    function doctorGitStatePillStyle(gitState) {
+      if (gitState === 'ready') return { ...S.pill, ...S.pillSuccess }
+      if (gitState === 'no_git_binary') return { ...S.pill, ...S.pillError }
+      return { ...S.pill, ...S.pillWarn }
+    }
+
+    function EnvironmentAlertBanner({ environment, onOpenModels, onDismiss, t }) {
+      if (!environment || typeof environment !== 'object') return null
+      if (environment.overall !== 'error' && environment.overall !== 'warn') return null
+      const isError = environment.overall === 'error'
+      const checks = Array.isArray(environment.checks) ? environment.checks : []
+      const flagged = checks
+        .filter(c => c && (c.status === 'error' || c.status === 'warn'))
+        .map(c => c.label || c.id)
+        .filter(Boolean)
+      const headline = isError ? t('doctor.bannerError') : t('doctor.bannerWarn')
+
+      return h('div', {
+        style: isError ? S.envAlertError : S.envAlertWarn,
+        role: 'alert',
+        'data-mission-env-alert': environment.overall,
+      },
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px', flex: '1 1 180px', minWidth: 0 } },
+          h('span', { style: { fontWeight: 500, overflowWrap: 'anywhere' } }, `${doctorStatusIcon(environment.overall)} ${headline}`),
+          flagged.length > 0
+            ? h('span', { style: { fontSize: '11px', opacity: 0.9, overflowWrap: 'anywhere' } }, flagged.join(' · '))
+            : null),
+        h('div', { style: S.row },
+          typeof onOpenModels === 'function'
+            ? h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.buttonCompact,
+              'data-mission-env-alert-open': '',
+              onClick: onOpenModels,
+            }, t('doctor.bannerAction'))
+            : null,
+          typeof onDismiss === 'function'
+            ? h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.dockToggle,
+              'data-mission-env-alert-dismiss': '',
+              'aria-label': t('doctor.bannerDismiss'),
+              title: t('doctor.bannerDismiss'),
+              onClick: onDismiss,
+            }, '×')
+            : null))
+    }
+
+    function EnvironmentDoctorCard({ environment, busy = false, error = null, onRecheck, localeId = 'en', t }) {
+      const [copiedKey, setCopiedKey] = React.useState(null)
+      const mountedRef = React.useRef(true)
+      const copyTimerRef = React.useRef(null)
+
+      React.useEffect(() => {
+        mountedRef.current = true
+        return () => {
+          mountedRef.current = false
+          if (copyTimerRef.current !== null && clearTimer) clearTimer(copyTimerRef.current)
+        }
+      }, [])
+
+      if (!environment || typeof environment !== 'object') return null
+
+      const overall = environment.overall === 'ok' || environment.overall === 'warn' || environment.overall === 'error'
+        ? environment.overall
+        : 'warn'
+      const checks = Array.isArray(environment.checks) ? environment.checks.filter(c => c && typeof c === 'object') : []
+      const platformText = environment.platform
+        ? `${environment.platform}${environment.arch ? `/${environment.arch}` : ''}`
+        : null
+      const checkedAtText = formatDateTime(environment.checkedAt, localeId)
+      const fsActive = typeof environment.fsFallbackActive === 'boolean'
+        ? environment.fsFallbackActive
+        : environment.needsFsFallback === true
+
+      const handleCopyHint = async (key, hintText) => {
+        if (!hintText) return
+        const ok = await copyToClipboard(hintText)
+        if (!mountedRef.current) return
+        setCopiedKey({ key, status: ok ? 'ok' : 'fail' })
+        if (copyTimerRef.current !== null && clearTimer) clearTimer(copyTimerRef.current)
+        if (setTimer) {
+          copyTimerRef.current = setTimer(() => {
+            copyTimerRef.current = null
+            if (mountedRef.current) setCopiedKey(null)
+          }, 2000)
+        }
+      }
+
+      return h('section', { style: S.section, 'data-mission-env-doctor': overall },
+        h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+          h('div', { style: S.row },
+            h('p', { style: S.title }, t('doctor.title')),
+            h('span', { style: doctorStatusPillStyle(overall), 'data-mission-doctor-overall': overall },
+              `${doctorStatusIcon(overall)} ${t(`doctor.overall.${overall}`)}`)),
+          typeof onRecheck === 'function'
+            ? h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.buttonCompact,
+              disabled: busy,
+              'data-mission-doctor-recheck': '',
+              onClick: onRecheck,
+            }, busy ? t('doctor.rechecking') : t('doctor.recheck'))
+            : null),
+        h('div', { style: S.row },
+          platformText
+            ? h('span', { style: S.pill, 'data-mission-doctor-platform': platformText }, platformText)
+            : null,
+          environment.gitState
+            ? h('span', {
+              style: doctorGitStatePillStyle(environment.gitState),
+              'data-mission-doctor-git-state': environment.gitState,
+            }, t('doctor.gitState', { state: environment.gitState }))
+            : null,
+          'shellTool' in environment
+            ? h('span', {
+              style: environment.shellTool ? S.pill : { ...S.pill, ...S.pillWarn },
+              'data-mission-doctor-shell': environment.shellTool || 'none',
+            }, t('doctor.shellTool', { tool: environment.shellTool || t('doctor.shellNone') }))
+            : null,
+          h('span', {
+            style: fsActive ? { ...S.pill, ...S.pillActive } : S.pill,
+            'data-mission-doctor-fs-fallback': fsActive ? 'active' : 'standby',
+          }, fsActive ? t('doctor.fsFallbackActive') : t('doctor.fsFallbackStandby')),
+          checkedAtText
+            ? h('span', { style: S.note }, t('doctor.checkedAt', { time: checkedAtText }))
+            : null),
+        error ? h('p', { style: S.error, role: 'alert', 'data-mission-doctor-error': '' }, String(error)) : null,
+        checks.length === 0
+          ? h('p', { style: S.note }, t('doctor.noChecks'))
+          : h('ul', { style: S.taskList, 'data-mission-doctor-checks': '' },
+            ...checks.map((check, idx) => {
+              const checkKey = check.id || String(idx)
+              const checkStatus = check.status === 'ok' || check.status === 'warn' || check.status === 'error'
+                ? check.status
+                : 'warn'
+              const hint = typeof check.installHint === 'string' && check.installHint.trim()
+                ? check.installHint.trim()
+                : null
+              const copyState = copiedKey && copiedKey.key === checkKey ? copiedKey.status : null
+              return h('li', {
+                key: checkKey,
+                style: S.taskCard,
+                'data-mission-doctor-check': checkKey,
+                'data-status': checkStatus,
+              },
+                h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                  h('strong', { style: { fontSize: '12px' } }, `${doctorStatusIcon(checkStatus)} ${check.label || checkKey}`),
+                  h('span', { style: doctorStatusPillStyle(checkStatus) }, checkStatus)),
+                check.detail
+                  ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, String(check.detail))
+                  : null,
+                hint
+                  ? h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginTop: '2px' } },
+                    h('code', { style: S.codeChip, 'data-mission-doctor-hint': checkKey }, hint),
+                    h('button', {
+                      type: 'button',
+                      className: 'mp-control',
+                      style: S.buttonCompact,
+                      'data-mission-doctor-copy': checkKey,
+                      'aria-label': `${t('artifact.copy')} ${check.label || checkKey}`,
+                      onClick: () => { void handleCopyHint(checkKey, hint) },
+                    }, copyState === 'ok' ? t('artifact.copied') : copyState === 'fail' ? t('artifact.copyFailed') : t('artifact.copy')))
+                  : null)
+            })))
+    }
+
+    function MissionModelsPanel({ ctx, sessionId, mission = null, form: propForm, workspaceState = null, t: propT }) {
+      const t = useMissionT(ctx, propT)
+      const catalog = useCatalog(ctx)
+      const policy = useRoutePolicy(ctx)
+      const internalWs = useWorkspaceConfig(workspaceState ? null : sessionId)
+      const ws = workspaceState ?? internalWs
+      const advancedPanelId = usePanelId('mp-ws-advanced-panel', sessionId)
+
+      const [scope, setScope] = React.useState('project')
+      const [draftState, setDraftState] = React.useState(() => ({ sessionId: null, draft: null, baseDraft: null }))
+      const [notice, setNotice] = React.useState(null)
+      const [advancedOpen, setAdvancedOpen] = React.useState(false)
+      const [confirmWithoutCatalog, setConfirmWithoutCatalog] = React.useState(false)
+
+      const draftStateRef = React.useRef(draftState)
+      draftStateRef.current = draftState
+
+      // Ignore any stale workspace payload belonging to a different sessionId.
+      const sessionData = ws.data && (!ws.data.sessionId || ws.data.sessionId === sessionId)
+        ? ws.data
+        : null
+
+      // Reset transient form state when switching sessions.
+      React.useEffect(() => {
+        draftStateRef.current = { sessionId: null, draft: null, baseDraft: null }
+        setDraftState({ sessionId: null, draft: null, baseDraft: null })
+        setNotice(null)
+        setConfirmWithoutCatalog(false)
+      }, [sessionId])
+
+      // Hydrate project draft from current session's effectiveConfig when clean or first loaded.
+      const effectiveConfigJson = sessionData?.effectiveConfig ? JSON.stringify(sessionData.effectiveConfig) : null
+      React.useEffect(() => {
+        if (!sessionData?.effectiveConfig) return
+        const serverDraft = toDraft(sessionData.effectiveConfig)
+        const cur = draftStateRef.current
+        const sameSess = cur.sessionId === sessionId
+        const isClean = !sameSess
+          || cur.draft === null
+          || cur.baseDraft === null
+          || sameDraft(cur.draft, cur.baseDraft)
+        if (isClean) {
+          const next = { sessionId, draft: serverDraft, baseDraft: serverDraft }
+          draftStateRef.current = next
+          setDraftState(next)
+          setConfirmWithoutCatalog(false)
+        }
+      }, [effectiveConfigJson, sessionId, Boolean(sessionData)])
+
+      React.useEffect(() => {
+        if (catalog.status === 'ready') setConfirmWithoutCatalog(false)
+      }, [catalog.status])
+
+      const draft = draftState.sessionId === sessionId ? draftState.draft : null
+      const baseDraft = draftState.sessionId === sessionId ? draftState.baseDraft : null
+      const projectUnavailable = ws.status === 'unavailable'
+      const effectiveScope = projectUnavailable ? 'global' : scope
+      const workspaceName = typeof sessionData?.workspaceName === 'string' && sessionData.workspaceName.trim()
+        ? sessionData.workspaceName.trim()
+        : null
+      const projectTabLabel = workspaceName
+        ? t('models.scopeProject', { name: workspaceName })
+        : t('models.scopeProjectGeneric')
+      const environment = sessionData?.environment && typeof sessionData.environment === 'object'
+        ? sessionData.environment
+        : null
+      const envAlertFirst = Boolean(environment && (environment.overall === 'error' || environment.overall === 'warn'))
+      const doctorBusy = ws.busyAction === 'doctor'
+      const projectBusy = ws.busyAction === 'set' || ws.busyAction === 'reset'
+      const localeId = activeLocaleOf(ctx)
+
+      const globalDraft = React.useMemo(
+        () => toDraft(sessionData?.globalConfig ?? {}),
+        [sessionData?.globalConfig],
+      )
+
+      const dirty = Boolean(draft && baseDraft && !sameDraft(draft, baseDraft))
+      const readonly = projectBusy
+
+      const stageEdit = updater => {
+        setNotice(null)
+        setConfirmWithoutCatalog(false)
+        setDraftState(cur => {
+          if (cur.sessionId !== sessionId || !cur.draft) return cur
+          return { ...cur, draft: updater(cur.draft) }
+        })
+      }
+
+      const handleSaveProject = async () => {
+        if (!draft) return
+        setNotice(null)
+        if (catalog.status === 'loading') {
+          setNotice({ kind: 'error', text: t('notice.catalogLoading') })
+          return
+        }
+        if (catalog.status === 'error' && !confirmWithoutCatalog) {
+          setConfirmWithoutCatalog(true)
+          setNotice({ kind: 'warn', text: t('notice.catalogErrorConfirm') })
+          return
+        }
+        if (catalog.status === 'ready') {
+          const effortError = validateDraftEfforts(draft, catalog.groups, t)
+          if (effortError) {
+            setNotice({ kind: 'error', text: effortError })
+            return
+          }
+        }
+        let overrides
+        try {
+          overrides = buildWorkspaceOverrides(draft, globalDraft, t)
+        } catch (error) {
+          setNotice({ kind: 'error', text: error.message })
+          return
+        }
+        setConfirmWithoutCatalog(false)
+        const targetSession = sessionId
+        const res = await ws.saveOverrides(overrides)
+        if (res.ok) {
+          if (res.data?.sessionId && res.data.sessionId !== targetSession) return
+          const nextDraft = res.data?.effectiveConfig ? toDraft(res.data.effectiveConfig) : draft
+          const next = { sessionId: targetSession, draft: nextDraft, baseDraft: nextDraft }
+          draftStateRef.current = next
+          setDraftState(next)
+          setNotice({ kind: 'ok', text: t('models.savedProject') })
+        } else if (!res.aborted) {
+          setNotice({ kind: 'error', text: res.error?.message || 'Failed to save project config' })
+        }
+      }
+
+      const handleResetLocal = () => {
+        if (!baseDraft) return
+        setNotice(null)
+        setConfirmWithoutCatalog(false)
+        setDraftState({ sessionId, draft: baseDraft, baseDraft })
+      }
+
+      const handleResetToGlobal = async () => {
+        setNotice(null)
+        setConfirmWithoutCatalog(false)
+        const targetSession = sessionId
+        const res = await ws.resetOverrides()
+        if (res.ok) {
+          if (res.data?.sessionId && res.data.sessionId !== targetSession) return
+          const nextDraft = res.data?.effectiveConfig
+            ? toDraft(res.data.effectiveConfig)
+            : toDraft(sessionData?.globalConfig ?? {})
+          const next = { sessionId: targetSession, draft: nextDraft, baseDraft: nextDraft }
+          draftStateRef.current = next
+          setDraftState(next)
+          setNotice({ kind: 'ok', text: t('models.resetProjectDone') })
+        } else if (!res.aborted) {
+          setNotice({ kind: 'error', text: res.error?.message || 'Failed to reset project config' })
+        }
+      }
+
+      const handleRecheckDoctor = () => {
+        void ws.runDoctor(true)
+      }
+
+      const doctorCard = environment
+        ? h(EnvironmentDoctorCard, {
+          environment,
+          busy: doctorBusy,
+          error: ws.doctorError || null,
+          onRecheck: handleRecheckDoctor,
+          localeId,
+          t,
+        })
+        : null
+
+      const renderProjectNotice = () => {
+        if (!notice) return null
+        return h('p', {
+          style: notice.kind === 'ok' ? S.ok : notice.kind === 'warn' ? S.warnNotice : S.error,
+          role: notice.kind === 'ok' ? 'status' : 'alert',
+          'aria-live': notice.kind === 'ok' ? 'polite' : undefined,
+          'data-mission-models-notice': notice.kind,
+        }, notice.text)
+      }
+
+      const saveDisabled = readonly || !dirty || catalog.status === 'loading'
+      const saveLabel = projectBusy
+        ? t('actions.saving')
+        : (catalog.status === 'error' && confirmWithoutCatalog ? t('actions.saveAnyway') : t('models.saveProject'))
+      const hasWorkspaceProfile = sessionData?.hasWorkspaceProfile === true
+      const activeMission = Boolean(mission && mission.phase !== 'completed')
+      const updatedTimeText = formatDateTime(sessionData?.updatedAt, localeId)
+
+      const renderEffectiveRouteStrip = currentDraft => {
+        const leadText = formatRouteSummary(currentDraft.lead) || t('role.inherit.session')
+        const poolList = Array.isArray(currentDraft.workerPool) ? currentDraft.workerPool : []
+        const previewWorkers = Math.min(8, Math.max(1, parseStrictInt(currentDraft.maxWorkers) || DEFAULTS.maxWorkers))
+        const workerText = poolList.length > 0
+          ? poolPreview(currentDraft, previewWorkers, t)
+          : (formatRouteSummary(effectiveRoute(currentDraft, 'worker')) || t('role.inherit.session'))
+        const validatorText = formatRouteSummary(effectiveRoute(currentDraft, 'validator')) || t('role.inherit.session')
+        return h('div', { style: S.row, 'data-mission-models-effective-strip': '' },
+          h('span', { style: S.pill }, `${t('planView.routingLead')}: ${leadText}`),
+          h('span', { style: S.pill }, `${poolList.length > 0 ? t('planView.routingWorkerPool') : t('planView.routingWorker')}: ${workerText}`),
+          h('span', { style: S.pill }, `${t('planView.routingValidator')}: ${validatorText} (${currentDraft.validatorMode})`))
+      }
+
+      return h('div', { style: S.boardInner, 'data-mission-models-panel': effectiveScope, 'aria-busy': projectBusy || doctorBusy },
+        h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+          h('div', {
+            style: S.segmented,
+            role: 'tablist',
+            'aria-label': t('models.scopeAria'),
+            'data-mission-models-scope-tabs': '',
+          },
+            h('button', {
+              type: 'button',
+              role: 'tab',
+              className: 'mp-control',
+              disabled: projectUnavailable,
+              'aria-selected': effectiveScope === 'project',
+              'data-mission-models-scope': 'project',
+              style: effectiveScope === 'project' ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
+              onClick: () => {
+                if (scope !== 'project' && !projectUnavailable) void ws.refresh()
+                setScope('project')
+              },
+            }, projectTabLabel),
+            h('button', {
+              type: 'button',
+              role: 'tab',
+              className: 'mp-control',
+              'aria-selected': effectiveScope === 'global',
+              'data-mission-models-scope': 'global',
+              style: effectiveScope === 'global' ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
+              onClick: () => setScope('global'),
+            }, t('models.scopeGlobal')))),
+        projectUnavailable
+          ? h('p', { style: S.note, role: 'status', 'aria-live': 'polite', 'data-mission-models-fallback': '' },
+            t('models.projectUnavailableFallback'))
+          : null,
+        envAlertFirst ? doctorCard : null,
+        effectiveScope === 'global'
+          ? h('div', { 'data-mission-models-global': '' },
+            h(MissionForm, { ctx, form: propForm, t, embedded: true }))
+          : (ws.status === 'loading' && !draft
+            ? h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('models.loading'))
+            : ws.status === 'error' && !draft
+              ? h('div', { style: S.row },
+                h('p', { style: S.error, role: 'alert' }, ws.error || t('form.unavailable')),
+                h('button', {
+                  type: 'button',
+                  className: 'mp-control',
+                  style: S.buttonCompact,
+                  'data-mission-models-retry': '',
+                  onClick: () => { void ws.refresh() },
+                }, t('actions.retry')))
+              : !draft
+                ? h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('form.empty'))
+                : h('div', { style: S.wrapCompact, 'data-mission-models-project': '' },
+                  h('section', { style: S.section, 'data-mission-models-project-header': '' },
+                    h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                      h('strong', { style: { fontSize: '12px' }, title: sessionData?.workspaceRoot || '' }, workspaceName || t('models.scopeProjectGeneric')),
+                      h('span', {
+                        style: hasWorkspaceProfile ? { ...S.pill, ...S.pillActive } : S.pill,
+                        'data-mission-models-profile-status': hasWorkspaceProfile ? 'custom' : 'inheriting',
+                      }, hasWorkspaceProfile ? t('models.statusCustom') : t('models.statusInheriting'))),
+                    updatedTimeText
+                      ? h('span', { style: S.note }, t('models.updatedAt', { time: updatedTimeText }))
+                      : null,
+                    renderEffectiveRouteStrip(draft),
+                    activeMission
+                      ? h('p', { style: S.note, 'data-mission-models-active-mission-note': '' }, t('models.activeMissionNote'))
+                      : null),
+                  dirty
+                    ? h('div', { style: S.stickyBar, 'data-mission-models-unsaved-bar': '', role: 'region', 'aria-label': t('status.dirty') },
+                      h('div', { style: S.actions },
+                        h('span', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('status.dirty')),
+                        h('span', { style: { flex: '1 1 auto' } }),
+                        h('button', {
+                          type: 'button',
+                          className: 'mp-control',
+                          style: { ...S.buttonCompact, ...(!saveDisabled ? S.buttonPrimary : {}) },
+                          disabled: saveDisabled,
+                          onClick: () => { void handleSaveProject() },
+                        }, saveLabel),
+                        h('button', {
+                          type: 'button',
+                          className: 'mp-control',
+                          style: S.buttonCompact,
+                          disabled: readonly || !dirty,
+                          onClick: handleResetLocal,
+                        }, t('actions.reset'))),
+                      renderProjectNotice())
+                    : null,
+                  h(MissionConfigFields, {
+                    draft,
+                    catalog,
+                    policy,
+                    readonly,
+                    onStageEdit: stageEdit,
+                    advancedOpen,
+                    onToggleAdvanced: () => setAdvancedOpen(open => !open),
+                    advancedPanelId,
+                    idPrefix: 'mp-ws',
+                    compact: true,
+                    projectScope: true,
+                    showPolicy: true,
+                    t,
+                  }),
+                  h('div', { style: S.actions },
+                    h('button', {
+                      type: 'button',
+                      className: 'mp-control',
+                      'data-mission-models-save': '',
+                      style: { ...S.button, ...(!saveDisabled ? S.buttonPrimary : {}) },
+                      disabled: saveDisabled,
+                      onClick: () => { void handleSaveProject() },
+                    }, saveLabel),
+                    h('button', {
+                      type: 'button',
+                      className: 'mp-control',
+                      style: S.button,
+                      disabled: readonly || !dirty,
+                      onClick: handleResetLocal,
+                    }, t('actions.reset')),
+                    h('button', {
+                      type: 'button',
+                      className: 'mp-control',
+                      'data-mission-models-reset-global': '',
+                      style: S.button,
+                      disabled: readonly || !hasWorkspaceProfile,
+                      onClick: () => { void handleResetToGlobal() },
+                    }, t('models.resetGlobal'))),
+                  !dirty ? renderProjectNotice() : null)),
+        !envAlertFirst ? doctorCard : null)
+    }
+
     function MissionBoardTab({ ctx, sessionId, onOpenArtifact, onOpenSubagent, useProjection, useTabInfo, missionFace, sessions, onRunCommand, t: propT }) {
       const t = useMissionT(ctx, propT)
       const tabInfo = typeof useTabInfo === 'function' ? useTabInfo() : null
       const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
       const resolvedSessions = sessions ?? readService(ctx, 'sessions')
       const viewIntent = React.useSyncExternalStore(subscribeBoardViewIntent, getBoardViewIntent, getBoardViewIntent)
+      const workspaceState = useWorkspaceConfig(sessionId)
       const [pending, setPending] = React.useState(false)
       const [actionError, setActionError] = React.useState(null)
       const [activeView, setActiveView] = React.useState(() => {
         const hit = consumeMissionBoardView(sessionId)
-        return hit?.view === 'plan' ? 'plan' : 'board'
+        return hit?.view === 'plan' || hit?.view === 'models' ? hit.view : 'board'
       })
       const [taskFilter, setTaskFilter] = React.useState('all')
       const [milestoneFilter, setMilestoneFilter] = React.useState('all')
@@ -5283,6 +6312,7 @@ window.__ModuleLoader__.load({
       const [hoveredTaskId, setHoveredTaskId] = React.useState(null)
       const [hoveredAssertionId, setHoveredAssertionId] = React.useState(null)
       const [showAllHistory, setShowAllHistory] = React.useState(false)
+      const [dismissedEnvKey, setDismissedEnvKey] = React.useState(null)
       const [sectionsOpen, setSectionsOpen] = React.useState(() => ({
         agents: true,
         capabilityGrants: true,
@@ -5312,11 +6342,12 @@ window.__ModuleLoader__.load({
         setHoveredTaskId(null)
         setHoveredAssertionId(null)
         setShowAllHistory(false)
+        setDismissedEnvKey(null)
         const hit = consumeMissionBoardView(sessionId)
-        setActiveView(hit?.view === 'plan' ? 'plan' : 'board')
+        setActiveView(hit?.view === 'plan' || hit?.view === 'models' ? hit.view : 'board')
       }, [missionId, sessionId])
 
-      // Honor cross-surface navigation intents (e.g. clicking Plan on MissionDock) and consume once.
+      // Honor cross-surface navigation intents (e.g. clicking Plan or Models on MissionDock) and consume once.
       React.useEffect(() => {
         if (!sessionId || viewIntent.sessionId !== sessionId || !viewIntent.view) return
         const hit = consumeMissionBoardView(sessionId)
@@ -5324,6 +6355,9 @@ window.__ModuleLoader__.load({
         if (hit.view === 'plan') {
           setSelectedTaskId(null)
           setActiveView('plan')
+        } else if (hit.view === 'models') {
+          setSelectedTaskId(null)
+          setActiveView('models')
         } else if (hit.view === 'board') {
           setActiveView('board')
         }
@@ -5392,12 +6426,40 @@ window.__ModuleLoader__.load({
         return ok
       }
 
+      const wsSessionData = workspaceState.data && (!workspaceState.data.sessionId || workspaceState.data.sessionId === sessionId)
+        ? workspaceState.data
+        : null
+      const environment = wsSessionData?.environment && typeof wsSessionData.environment === 'object'
+        ? wsSessionData.environment
+        : null
+      const envAlertKey = environment
+        ? `${sessionId ?? ''}:${environment.checkedAt ?? ''}:${environment.overall ?? ''}`
+        : null
+      const showEnvAlert = Boolean(
+        environment
+        && (environment.overall === 'error' || environment.overall === 'warn')
+        && dismissedEnvKey !== envAlertKey,
+      )
+
+      const renderEnvAlertBanner = () => (showEnvAlert
+        ? h(EnvironmentAlertBanner, {
+          environment,
+          onOpenModels: () => {
+            setSelectedTaskId(null)
+            setActiveView('models')
+          },
+          onDismiss: () => setDismissedEnvKey(envAlertKey),
+          t,
+        })
+        : null)
+
       const renderQuickActions = () => h('div', { style: S.row },
         h('button', {
           type: 'button',
           className: 'mp-control',
           style: S.buttonCompact,
           disabled: pending,
+          'data-mission-quick-action': 'models',
           onClick: () => {
             rescue.clear()
             void run('/mission models')
@@ -5408,6 +6470,7 @@ window.__ModuleLoader__.load({
           className: 'mp-control',
           style: S.buttonCompact,
           disabled: pending,
+          'data-mission-quick-action': 'worktrees',
           onClick: () => {
             rescue.clear()
             void run('/mission worktrees')
@@ -5418,6 +6481,7 @@ window.__ModuleLoader__.load({
           className: 'mp-control',
           style: S.buttonCompact,
           disabled: pending,
+          'data-mission-quick-action': 'history',
           onClick: () => {
             rescue.clear()
             void run('/mission history')
@@ -5425,15 +6489,39 @@ window.__ModuleLoader__.load({
         }, t('board.quickHistory')))
 
       if (!mission) {
-        return h('div', { style: S.boardShell, 'data-mission-board': 'empty', 'aria-busy': pending },
+        const emptyView = activeView === 'models' ? 'models' : 'board'
+        return h('div', { style: S.boardShell, 'data-mission-board': 'empty', 'data-mission-board-view': emptyView, 'aria-busy': pending },
           h('div', { style: S.boardHeader },
-            h('p', { style: S.title }, t('board.title'))),
+            h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 } },
+              h('p', { style: S.title }, t('board.title')),
+              h('div', { style: S.segmented, role: 'tablist', 'aria-label': t('board.title') },
+                h('button', {
+                  type: 'button',
+                  role: 'tab',
+                  className: 'mp-control',
+                  'aria-selected': emptyView === 'board',
+                  'data-mission-board-view-tab': 'board',
+                  style: emptyView === 'board' ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
+                  onClick: () => setActiveView('board'),
+                }, t('board.viewBoard')),
+                h('button', {
+                  type: 'button',
+                  role: 'tab',
+                  className: 'mp-control',
+                  'aria-selected': emptyView === 'models',
+                  'data-mission-board-view-tab': 'models',
+                  style: emptyView === 'models' ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
+                  onClick: () => setActiveView('models'),
+                }, t('board.viewModels'))))),
           h('div', { style: S.boardScroll, 'data-mission-board-scroll': '' },
-            h('div', { style: S.boardInner },
-              h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('board.empty')),
-              h('p', { style: S.note }, t('board.startGuide')),
-              renderQuickActions(),
-              actionError ? h('p', { style: S.error, role: 'alert' }, actionError) : null)))
+            emptyView === 'models'
+              ? h(MissionModelsPanel, { ctx, sessionId, mission: null, workspaceState, t })
+              : h('div', { style: S.boardInner },
+                renderEnvAlertBanner(),
+                h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('board.empty')),
+                h('p', { style: S.note }, t('board.startGuide')),
+                renderQuickActions(),
+                actionError ? h('p', { style: S.error, role: 'alert' }, actionError) : null)))
       }
 
       const { done, total, tasks } = missionTaskStats(mission)
@@ -5453,7 +6541,9 @@ window.__ModuleLoader__.load({
       const repoMirrorSyncedAt = formatDateTime(repoMirror?.lastSyncedAt, activeLocaleOf(ctx))
       const isCompleted = mission.phase === 'completed'
       const hasApprovedPlan = Boolean(mission.approved || Number(mission.planVersion ?? 0) > 0)
-      const effectiveView = activeView === 'plan' && hasApprovedPlan ? 'plan' : 'board'
+      const effectiveView = activeView === 'models'
+        ? 'models'
+        : (activeView === 'plan' && hasApprovedPlan ? 'plan' : 'board')
       const blockedText = blockedReasonText(mission)
 
       const counts = {
@@ -5625,23 +6715,23 @@ window.__ModuleLoader__.load({
         ? t('board.viewPlanVersion', { version: mission.planVersion })
         : t('board.viewPlan')
 
-      return h('div', { style: S.boardShell, 'data-mission-board': 'active', 'aria-busy': pending },
+      return h('div', { style: S.boardShell, 'data-mission-board': 'active', 'data-mission-board-view': effectiveView, 'aria-busy': pending },
         h('div', { style: S.boardHeader },
           h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 } },
             h('p', { style: { ...S.title, minWidth: 0, overflowWrap: 'anywhere' } }, mission.title || t('board.title')),
             h('div', { style: S.row },
-              hasApprovedPlan
-                ? h('div', { style: S.segmented, role: 'tablist', 'aria-label': t('board.title') },
-                  h('button', {
-                    type: 'button',
-                    role: 'tab',
-                    className: 'mp-control',
-                    'aria-selected': effectiveView === 'board',
-                    'data-mission-board-view-tab': 'board',
-                    style: effectiveView === 'board' ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
-                    onClick: () => setActiveView('board'),
-                  }, t('board.viewBoard')),
-                  h('button', {
+              h('div', { style: S.segmented, role: 'tablist', 'aria-label': t('board.title') },
+                h('button', {
+                  type: 'button',
+                  role: 'tab',
+                  className: 'mp-control',
+                  'aria-selected': effectiveView === 'board',
+                  'data-mission-board-view-tab': 'board',
+                  style: effectiveView === 'board' ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
+                  onClick: () => setActiveView('board'),
+                }, t('board.viewBoard')),
+                hasApprovedPlan
+                  ? h('button', {
                     type: 'button',
                     role: 'tab',
                     className: 'mp-control',
@@ -5652,8 +6742,20 @@ window.__ModuleLoader__.load({
                       setSelectedTaskId(null)
                       setActiveView('plan')
                     },
-                  }, planTabLabel))
-                : null,
+                  }, planTabLabel)
+                  : null,
+                h('button', {
+                  type: 'button',
+                  role: 'tab',
+                  className: 'mp-control',
+                  'aria-selected': effectiveView === 'models',
+                  'data-mission-board-view-tab': 'models',
+                  style: effectiveView === 'models' ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
+                  onClick: () => {
+                    setSelectedTaskId(null)
+                    setActiveView('models')
+                  },
+                }, t('board.viewModels'))),
               hasApprovedPlan
                 ? h('button', {
                   type: 'button',
@@ -5753,21 +6855,24 @@ window.__ModuleLoader__.load({
           actionError ? h('p', { style: S.error, role: 'alert', 'data-mission-board-error': '' }, actionError) : null),
         h('div', { className: 'mp-board-body', style: S.boardBodyRow },
           h('div', { style: S.boardScroll, 'data-mission-board-scroll': '' },
-            effectiveView === 'plan'
-              ? h(FinalizedPlanView, {
-                ctx,
-                sessionId,
-                mission,
-                tabInfo,
-                onOpenArtifact: handleOpenArtifact,
-                onInspectTask: id => {
-                  setActiveView('board')
-                  setSelectedTaskId(id)
-                },
-                t,
-              })
-              : h('div', { style: S.boardInner },
-                isCompleted && mission.finalSummary
+            effectiveView === 'models'
+              ? h(MissionModelsPanel, { ctx, sessionId, mission, workspaceState, t })
+              : effectiveView === 'plan'
+                ? h(FinalizedPlanView, {
+                  ctx,
+                  sessionId,
+                  mission,
+                  tabInfo,
+                  onOpenArtifact: handleOpenArtifact,
+                  onInspectTask: id => {
+                    setActiveView('board')
+                    setSelectedTaskId(id)
+                  },
+                  t,
+                })
+                : h('div', { style: S.boardInner },
+                  renderEnvAlertBanner(),
+                  isCompleted && mission.finalSummary
                   ? h('section', { style: S.section, 'data-mission-final-summary': '' },
                     h('p', { style: S.title }, t('board.finalSummaryHeading')),
                     renderMarkdownBlock({ text: mission.finalSummary, raw: false, t, preStyle: { margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: '12px', fontFamily: 'inherit', lineHeight: '1.6' } }))
@@ -6258,7 +7363,7 @@ window.__ModuleLoader__.load({
       return h('span', null, t('board.tabTitle', { done, total }))
     }
 
-    function MissionHeaderAction({ ctx, sessionId, useProjection, missionFace, sessions, onOpenBoard, t: propT }) {
+    function MissionHeaderAction({ ctx, sessionId, useProjection, missionFace, sessions, onOpenBoard, onOpenModels, t: propT }) {
       const t = useMissionT(ctx, propT)
       const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
       if (!mission) return null
@@ -6266,24 +7371,46 @@ window.__ModuleLoader__.load({
       const phase = missionPhaseText(mission, t)
       const handleClick = () => {
         if (typeof onOpenBoard === 'function') {
+          requestMissionBoardView(sessionId, 'board')
           onOpenBoard()
           return
         }
+        requestMissionBoardView(sessionId, 'board')
         if (!openMissionBoard(ctx, sessionId)) {
           void executeMissionCommand(ctx, sessionId, '/mission board')
         }
       }
-      return h('button', {
-        type: 'button',
-        className: 'mp-control',
-        style: S.headerBtn,
-        'data-mission-header-action': '',
-        'aria-label': t('board.headerAria', { phase }),
-        title: mission.title || mission.objective || phase,
-        onClick: handleClick,
-      },
-        h('span', { style: { ...S.dot, background: statusDotColor(mission) }, 'aria-hidden': true }),
-        h('span', null, t('board.headerLabel', { done, total })))
+      const handleModelsClick = () => {
+        if (typeof onOpenModels === 'function') {
+          onOpenModels()
+          return
+        }
+        requestMissionBoardView(sessionId, 'models')
+        if (!openMissionBoard(ctx, sessionId)) {
+          void executeMissionCommand(ctx, sessionId, '/mission models')
+        }
+      }
+      return h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
+        h('button', {
+          type: 'button',
+          className: 'mp-control',
+          style: S.headerBtn,
+          'data-mission-header-action': '',
+          'aria-label': t('board.headerAria', { phase }),
+          title: mission.title || mission.objective || phase,
+          onClick: handleClick,
+        },
+          h('span', { style: { ...S.dot, background: statusDotColor(mission) }, 'aria-hidden': true }),
+          h('span', null, t('board.headerLabel', { done, total }))),
+        h('button', {
+          type: 'button',
+          className: 'mp-control',
+          style: S.headerBtn,
+          'data-mission-header-models': '',
+          'aria-label': t('dock.modelsAria'),
+          title: t('dock.modelsAria'),
+          onClick: handleModelsClick,
+        }, '⚙'))
     }
 
     function extractSummaryMission(sessionsSnapshot, sessionId) {
@@ -6336,6 +7463,7 @@ window.__ModuleLoader__.load({
       return [
         { id: 'status', label: t('cmd.status.label'), detail: t('cmd.status.detail'), group: inspectGroup },
         { id: 'models', label: t('cmd.models.label'), detail: t('cmd.models.detail'), group: inspectGroup },
+        { id: 'doctor', label: t('cmd.doctor.label'), detail: t('cmd.doctor.detail'), group: inspectGroup },
         { id: 'board', label: t('cmd.board.label'), detail: t('cmd.board.detail'), group: inspectGroup },
         { id: 'history', label: t('cmd.history.label'), detail: t('cmd.history.detail'), group: inspectGroup },
         { id: 'worktrees', label: t('cmd.worktrees.label'), detail: t('cmd.worktrees.detail'), group: inspectGroup },
@@ -6442,6 +7570,7 @@ window.__ModuleLoader__.load({
             sessions: sessionsOf(),
             onRunCommand: line => executeMissionCommand(ctx, sessionId, line),
             onOpenBoard: () => {
+              requestMissionBoardView(sessionId, 'board')
               if (!openMissionBoard(ctx, sessionId)) {
                 return executeMissionCommand(ctx, sessionId, '/mission board')
               }
@@ -6451,6 +7580,13 @@ window.__ModuleLoader__.load({
               requestMissionBoardView(sessionId, 'plan')
               if (!openMissionBoard(ctx, sessionId)) {
                 return executeMissionCommand(ctx, sessionId, '/mission board')
+              }
+              return { ok: true }
+            },
+            onOpenModels: () => {
+              requestMissionBoardView(sessionId, 'models')
+              if (!openMissionBoard(ctx, sessionId)) {
+                return executeMissionCommand(ctx, sessionId, '/mission models')
               }
               return { ok: true }
             },
@@ -6572,6 +7708,7 @@ window.__ModuleLoader__.load({
             missionFace: missionFaceOf(sessionId),
             sessions: sessionsOf(),
             onOpenBoard: () => {
+              requestMissionBoardView(sessionId, 'board')
               if (!openMissionBoard(ctx, sessionId)) {
                 return executeMissionCommand(ctx, sessionId, '/mission board')
               }
@@ -6581,6 +7718,13 @@ window.__ModuleLoader__.load({
               requestMissionBoardView(sessionId, 'plan')
               if (!openMissionBoard(ctx, sessionId)) {
                 return executeMissionCommand(ctx, sessionId, '/mission board')
+              }
+              return { ok: true }
+            },
+            onOpenModels: () => {
+              requestMissionBoardView(sessionId, 'models')
+              if (!openMissionBoard(ctx, sessionId)) {
+                return executeMissionCommand(ctx, sessionId, '/mission models')
               }
               return { ok: true }
             },
@@ -6621,6 +7765,7 @@ window.__ModuleLoader__.load({
         ARTIFACT_TAB_KIND,
         ARTIFACT_PROTOCOL,
         LIVE_ACTIVITY_ROUTE,
+        WORKSPACE_CONFIG_ROUTE,
         missionArtifactAddress,
         parseMissionArtifactAddress,
         buildArtifactFetchBody,
@@ -6637,6 +7782,11 @@ window.__ModuleLoader__.load({
         buildClientPlanMarkdownFallback,
         ActiveAgentsStrip,
         TaskDetailDrawer,
+        fetchWorkspaceConfig,
+        useWorkspaceConfig,
+        EnvironmentAlertBanner,
+        EnvironmentDoctorCard,
+        MissionModelsPanel,
         useLiveActivity,
         useChildSessionUsage,
         mergeActiveJobs,
@@ -6659,6 +7809,8 @@ window.__ModuleLoader__.load({
         TOOL_ISOLATION_MODES,
         CAPABILITY_CURATOR_MODES,
         REPO_MIRROR_MODES,
+        FS_INSPECT_FALLBACK_MODES,
+        PROJECT_OVERRIDE_KEYS,
         ROLES,
         S,
         FOCUS_CSS,
@@ -6667,6 +7819,7 @@ window.__ModuleLoader__.load({
         toDraft,
         sameDraft,
         operations,
+        buildWorkspaceOverrides,
         validateDraftEfforts,
         computePoolAllocation,
         poolPreview,
@@ -6675,6 +7828,7 @@ window.__ModuleLoader__.load({
         useRoutePolicy,
         PolicyBanner,
         RoleSection,
+        MissionConfigFields,
         MissionForm,
         Summary,
         MissionDock,

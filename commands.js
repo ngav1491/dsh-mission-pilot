@@ -8,8 +8,9 @@ import {
   resolveDisplayNames,
   validateLiveConfig,
 } from './models.js'
-import { cleanupMissionWorktrees } from './worktree.js'
+import { cleanupMissionWorktrees, inspectGitRepo } from './worktree.js'
 import { INTEGRATION_TASK_STATUS } from './integration.js'
+import { formatEnvironmentDoctorText, runEnvironmentDoctor } from './platform.js'
 import { hydratePlan } from './state.js'
 import {
   listMissionHistory,
@@ -39,6 +40,7 @@ const HELP = `Mission — điều phối tự động trên DSH WebUI (Lead · W
 /mission plan [--deep] <mục tiêu> — dạng tường minh để khởi tạo Mission mới (dùng khi mục tiêu bắt đầu bằng từ khóa lệnh)
 /mission — xem nhanh trạng thái Mission hiện tại, tiến độ các Task và cấu hình 3 vai trò model
 /mission models — kiểm tra chi tiết cấu hình model Lead / Worker / Validator và giới hạn maxWorkers
+/mission doctor — kiểm tra chẩn đoán môi trường (Git, Shell, Host FS tools, ripgrep, longpaths) và gợi ý cài đặt
 /mission board — xem bảng Shared tasks của Agent Teams
 /mission history [limit] — xem các Mission gần đây từ missions-index.json (mặc định 20, tối đa 100)
 /mission pause | resume — tạm dừng hoặc mở lại việc cấp phát Worker/Validator mới
@@ -125,25 +127,32 @@ export function createCommands(svc) {
   }
 
   async function renderModelsReport(agent, signal) {
-    const cfg = inspectConfig(config)
+    const effectiveCfg = typeof svc.effectiveConfigFor === 'function' ? svc.effectiveConfigFor(agent) : config
+    const cfg = inspectConfig(effectiveCfg)
+    const wsProfile = svc.getWorkspaceProfileFor?.(agent) ?? null
     let live, preflightError
     try {
-      live = await validateLiveConfig(ctx, config, agent, signal)
+      live = await validateLiveConfig(ctx, effectiveCfg, agent, signal)
     } catch (error) {
       preflightError = error?.message
     }
     const display = live
       ? await resolveDisplayNames(ctx, [live.lead, live.worker, live.validator])
       : new Map()
-    const lines = ROLES.map(role => {
-      if (live) {
-        const inheritedTag = live.inherited[role]
-          ? (role === 'lead' ? ' [kế thừa phiên hiện tại]' : ' [kế thừa Lead]')
-          : ''
-        return `${role}: ${formatRoute(live[role], display)}${inheritedTag}`
-      }
-      return `${role}: ${Object.keys(cfg[role]).length ? formatRoute(cfg[role]) : 'kế thừa mặc định'}`
-    })
+    const lines = [
+      ...(wsProfile?.hasWorkspaceProfile
+        ? [`Phạm vi cấu hình: Dự án hiện tại (${wsProfile.workspaceName}) — đang ghi đè Global Defaults (${Object.keys(wsProfile.overrides ?? {}).join(', ')})`]
+        : []),
+      ...ROLES.map(role => {
+        if (live) {
+          const inheritedTag = live.inherited[role]
+            ? (role === 'lead' ? ' [kế thừa phiên hiện tại]' : ' [kế thừa Lead]')
+            : ''
+          return `${role}: ${formatRoute(live[role], display)}${inheritedTag}`
+        }
+        return `${role}: ${Object.keys(cfg[role]).length ? formatRoute(cfg[role]) : 'kế thừa mặc định'}`
+      }),
+    ]
     if (cfg.workerPool.length > 0 || live?.workerPoolConfigured) {
       const pool = live?.workerPoolConfigured ? live.workerPool : cfg.workerPool
       const mode = live?.workerPoolConfigured ? live.workerPoolMode : cfg.workerPoolMode
@@ -179,7 +188,7 @@ export function createCommands(svc) {
       `maxWorkers: ${cfg.maxWorkers} (Lead tự chọn 1–${cfg.maxWorkers} worker song song theo độ phức tạp)`,
       `Ngân sách kiểm định: ${budgetScope === 'mission' ? 'toàn Mission' : 'theo từng milestone'} · tối đa ${budgetMax} lượt/đơn vị (ERROR/timeout vẫn tính lượt)`,
       `autoEnableTeams: ${cfg.autoEnableTeams} | workerTimeoutMs: ${cfg.workerTimeoutMs} | validatorTimeoutMs: ${cfg.validatorTimeoutMs} | disposeGraceMs: ${cfg.disposeGraceMs} | stateTtlDays: ${cfg.stateTtlDays}`,
-      `toolIsolation: ${cfg.toolIsolation} | capabilityCurator: ${cfg.capabilityCurator} | leadAutoApproveSensitive: ${cfg.leadAutoApproveSensitive} | repoMirrorMode: ${cfg.repoMirrorMode} (maxKeep=${cfg.repoMirrorMaxKeep})`,
+      `toolIsolation: ${cfg.toolIsolation} | capabilityCurator: ${cfg.capabilityCurator} | leadAutoApproveSensitive: ${cfg.leadAutoApproveSensitive} | repoMirrorMode: ${cfg.repoMirrorMode} (maxKeep=${cfg.repoMirrorMaxKeep}) | fsInspectFallback: ${cfg.fsInspectFallback}`,
       live
         ? 'Preflight: SẴN SÀNG (cả 3 vai trò đều hợp lệ trên DSH runtime).'
         : `Preflight: LỖI — ${preflightError ?? 'kiểm tra cấu hình model/effort trong Plugins → Mission pilot.'}`,
@@ -209,7 +218,7 @@ export function createCommands(svc) {
       })()
       : null
 
-    const cfg = safeConfigSnapshot()
+    const cfg = safeConfigSnapshot(agent)
     const { runningWorkers, runningValidators, stoppingUnconfirmed } = jobCountsOf(plan)
     const roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? 0
     const attemptsRun = plan.attemptsRun ?? roundsUsed
@@ -423,11 +432,12 @@ export function createCommands(svc) {
     svc.planningInFlight.add(sessionId)
     try {
       maybeRunLazyGc()
-      const cfg = safeConfigSnapshot()
+      const cfg = safeConfigSnapshot(inv.agent)
+      const effectiveCfg = typeof svc.effectiveConfigFor === 'function' ? svc.effectiveConfigFor(inv.agent) : config
       let routesInfo
       try {
         await ensureTeamsEnabled(inv.agent, inv.signal, { autoEnableTeams: cfg.autoEnableTeams })
-        routesInfo = await ensureMissionRoutes(ctx, config, inv.agent, inv.signal)
+        routesInfo = await ensureMissionRoutes(ctx, effectiveCfg, inv.agent, inv.signal)
       } catch (error) {
         return err(`Không thể khởi tạo Mission: ${error?.message || String(error)}`)
       }
@@ -436,7 +446,21 @@ export function createCommands(svc) {
         return err('Phiên Lead đã đóng hoặc lệnh đã hủy trong lúc khởi tạo Mission.')
       }
 
-      const fingerprint = buildRepoFingerprint(cwdOf(inv.agent))
+      const rootCwd = cwdOf(inv.agent)
+      const [repoInfo, doctorInfo] = await Promise.all([
+        rootCwd ? inspectGitRepo(rootCwd).catch(() => null) : Promise.resolve(null),
+        runEnvironmentDoctor(ctx, { cwd: rootCwd || process.cwd() }).catch(() => null),
+      ])
+      const gitState = repoInfo?.gitState ?? doctorInfo?.gitState ?? 'no_git'
+      const fsFallbackActive = cfg.fsInspectFallback === 'always'
+        || (cfg.fsInspectFallback === 'auto' && Boolean(doctorInfo?.needsFsFallback))
+      const fingerprint = buildRepoFingerprint(rootCwd, {
+        platform: process.platform,
+        gitState,
+        fsFallbackActive,
+      })
+      const planMaxRounds = svc.explicitMaxValidationRounds ?? cfg.maxValidationRounds ?? defaultMaxValidationRounds
+      const planBudgetScope = cfg.validationBudgetScope === 'mission' ? 'mission' : 'milestone'
       let plan
       let createdErr = null
       await withPlanLock(sessionId, async () => {
@@ -484,10 +508,10 @@ export function createCommands(svc) {
           validationAttempts: 0,
           roundsUsed: 0,
           attemptsRun: 0,
-          maxValidationRounds: defaultMaxValidationRounds,
+          maxValidationRounds: planMaxRounds,
           validationBudget: {
-            scope: svc.defaultValidationBudgetScope === 'mission' ? 'mission' : 'milestone',
-            maxRounds: defaultMaxValidationRounds,
+            scope: planBudgetScope,
+            maxRounds: planMaxRounds,
             buckets: {},
             updatedAt: now(),
           },
@@ -687,11 +711,11 @@ export function createCommands(svc) {
         '--- Cấu hình Model Mission ---',
         models.text,
         '',
-        'Lệnh nhanh: `/mission <mục tiêu>` | `/mission pause` | `/mission resume` | `/mission history` | `/mission rescue` | `/mission clear` | `/mission worktrees` | `/mission gc`',
+        'Lệnh nhanh: `/mission <mục tiêu>` | `/mission doctor` | `/mission models` | `/mission pause` | `/mission resume` | `/mission history` | `/mission rescue` | `/mission clear` | `/mission worktrees` | `/mission gc`',
       ].join('\n'))
     }
 
-    const COMMAND_HEAD_RE = /^(help|models|status|board|history|pause|resume|clear|rescue|worktrees|gc|start|confirm|plan)(?:\s|$)/u
+    const COMMAND_HEAD_RE = /^(help|models|doctor|status|board|history|pause|resume|clear|rescue|worktrees|gc|start|confirm|plan)(?:\s|$)/u
     const isCancelCmd = line === 'cancel' || line === 'cancel --force'
     const isDeepObjective = /^--deep(?:\s|$)/u.test(line)
     const isCreateInput = isDeepObjective || /^plan\s/u.test(line) || (!COMMAND_HEAD_RE.test(line) && !isCancelCmd)
@@ -703,6 +727,18 @@ export function createCommands(svc) {
       const models = await renderModelsReport(agent, signal)
       if (isClosed() || signal.aborted) return err('Lệnh đã hủy.')
       return ok(models.text)
+    }
+
+    if (line === 'doctor' || line === 'doctor --refresh') {
+      const rootCwd = cwdOf(agent) || process.cwd()
+      const report = await runEnvironmentDoctor(ctx, { cwd: rootCwd, force: true })
+      if (isClosed() || signal.aborted) return err('Lệnh đã hủy.')
+      const cfg = safeConfigSnapshot(agent)
+      const wsProfile = svc.getWorkspaceProfileFor?.(agent) ?? null
+      return ok(formatEnvironmentDoctorText(report, {
+        fsInspectFallback: cfg.fsInspectFallback,
+        workspaceProfile: wsProfile,
+      }))
     }
 
     if (line === 'status') return ok(renderStatusReport(plan, agent))
@@ -735,7 +771,7 @@ export function createCommands(svc) {
 
     if (line === 'gc' || line === 'gc --prune-kept') {
       const pruneKept = line === 'gc --prune-kept'
-      const cfg = safeConfigSnapshot()
+      const cfg = safeConfigSnapshot(agent)
       const gcRes = store.pruneExpiredState({ stateTtlDays: cfg.stateTtlDays, now })
       const lines = [
         `Đã chạy dọn rác trạng thái (TTL ${cfg.stateTtlDays} ngày): xóa ${gcRes.prunedSessions.length} phiên cũ, ${gcRes.prunedReports.length} bản chụp báo cáo, ${gcRes.prunedTempFiles.length} tệp tạm.`,

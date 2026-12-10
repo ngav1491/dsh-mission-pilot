@@ -25,6 +25,13 @@ import {
   summarizeWorktreeState,
   validateWorktree,
 } from './worktree.js'
+import {
+  execFilePlatformOptions,
+  gitPlatformArgs,
+  resolveGitBinary,
+  samePathCrossPlatform,
+  stripWinExtendedPrefix,
+} from './platform.js'
 
 const run = promisify(execFile)
 
@@ -60,13 +67,15 @@ function safeSlug(input, maxLen = 28) {
 }
 
 async function runGit(cwd, args, { timeout = 30_000, allowFailure = false } = {}) {
+  const gitBin = resolveGitBinary() ?? 'git'
+  const pArgs = gitPlatformArgs()
   try {
-    const { stdout } = await run('git', ['-C', cwd, ...args], {
+    const { stdout } = await run(gitBin, [...pArgs, '-C', cwd, ...args], execFilePlatformOptions({
       env: buildGitEnv(),
       timeout,
       maxBuffer: MAX_GIT_BUFFER,
       encoding: 'utf8',
-    })
+    }))
     return { ok: true, stdout: stdout.replace(/\r?\n$/, ''), stderr: '' }
   } catch (error) {
     if (error?.code === 'ENOENT') throw new Error('Không tìm thấy lệnh git trên máy chủ DSH.')
@@ -454,7 +463,7 @@ export async function ensureIntegrationWorktree(rootCwd, { worktreeRoot, session
  * writable task worktrees (a Worker running `pnpm install` through a symlink
  * would mutate the Lead checkout).
  */
-export async function ensureIntegrationNodeModules(repoRoot, integrationWorktree) {
+export async function ensureIntegrationNodeModules(repoRoot, integrationWorktree, { platform = process.platform, symlinkFn = symlink } = {}) {
   if (!repoRoot || !integrationWorktree) return { linked: false, reason: 'missing-path' }
   const source = join(repoRoot, 'node_modules')
   const target = join(integrationWorktree, 'node_modules')
@@ -469,29 +478,43 @@ export async function ensureIntegrationNodeModules(repoRoot, integrationWorktree
   if (!ignored.ok) return { linked: false, reason: 'not-gitignored' }
   try {
     const realSource = await realpath(source)
-    await symlink(realSource, target, 'dir')
-    return { linked: true, target, source: realSource }
+    // Use unprivileged `'junction'` on Windows so non-Admin users without Developer Mode succeed.
+    const linkType = platform === 'win32' ? 'junction' : 'dir'
+    await symlinkFn(realSource, target, linkType)
+    return { linked: true, target, source: realSource, type: linkType }
   } catch {
     return { linked: false, reason: 'symlink-failed' }
   }
 }
 
 /**
- * Remove a host-created `<integrationWorktree>/node_modules` symlink before
- * checking cleanliness or removing the worktree. Never touches real directories.
+ * Remove a host-created `<integrationWorktree>/node_modules` symlink/junction
+ * before checking cleanliness or removing the worktree. Never touches real directories.
  */
-export async function removeIntegrationNodeModules(repoRoot, integrationWorktree) {
+export async function removeIntegrationNodeModules(repoRoot, integrationWorktree, { platform = process.platform } = {}) {
   if (!integrationWorktree) return false
   const target = join(integrationWorktree, 'node_modules')
   try {
     const info = await lstat(target)
     if (!info.isSymbolicLink()) return false
     if (repoRoot) {
-      const linkDest = await readlink(target)
-      const expected = await realpath(join(repoRoot, 'node_modules')).catch(() => join(repoRoot, 'node_modules'))
-      if (linkDest !== expected && linkDest !== join(repoRoot, 'node_modules')) return false
+      const rawLinkDest = await readlink(target)
+      const cleanDest = stripWinExtendedPrefix(rawLinkDest)
+      const rawExpected = join(repoRoot, 'node_modules')
+      const expected = await realpath(rawExpected).catch(() => rawExpected)
+      const matches = samePathCrossPlatform(cleanDest, expected, platform)
+        || samePathCrossPlatform(cleanDest, rawExpected, platform)
+      if (!matches) return false
     }
-    await unlink(target)
+    try {
+      await unlink(target)
+    } catch (unlinkErr) {
+      if (platform === 'win32' && (unlinkErr?.code === 'EPERM' || unlinkErr?.code === 'EISDIR')) {
+        await rmdir(target)
+      } else {
+        throw unlinkErr
+      }
+    }
     return true
   } catch {
     return false

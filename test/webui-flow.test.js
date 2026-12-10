@@ -284,6 +284,7 @@ test('End-to-end WebUI Mission flow: PlanReviewPanel contract, dynamic limit, re
         'mission_catalog_search',
         'mission_complete',
         'mission_dispatch',
+        'mission_fs_inspect',
         'mission_git_inspect',
         'mission_grant_capabilities',
         'mission_inspect_artifact',

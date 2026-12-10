@@ -65,6 +65,9 @@
         ? value.repoMirrorMode
         : DEFAULTS.repoMirrorMode
       draft.repoMirrorMaxKeep = String(readInt(value, 'repoMirrorMaxKeep', DEFAULTS.repoMirrorMaxKeep))
+      draft.fsInspectFallback = value && FS_INSPECT_FALLBACK_MODES.includes(value.fsInspectFallback)
+        ? value.fsInspectFallback
+        : DEFAULTS.fsInspectFallback
       return draft
     }
 
@@ -461,7 +464,64 @@
         ops.push({ op: 'set', path: ['repoMirrorMaxKeep'], value: repoMirrorMaxKeep })
       }
 
+      const fsInspectFallback = FS_INSPECT_FALLBACK_MODES.includes(draft.fsInspectFallback)
+        ? draft.fsInspectFallback
+        : DEFAULTS.fsInspectFallback
+      const baseFsInspectFallback = FS_INSPECT_FALLBACK_MODES.includes(baseDraft?.fsInspectFallback)
+        ? baseDraft.fsInspectFallback
+        : DEFAULTS.fsInspectFallback
+      if (baseDraft
+        ? fsInspectFallback !== baseFsInspectFallback
+        : fsInspectFallback !== DEFAULTS.fsInspectFallback) {
+        ops.push({ op: 'set', path: ['fsInspectFallback'], value: fsInspectFallback })
+      }
+
       return ops
+    }
+
+    const PROJECT_OVERRIDE_SET = new Set(PROJECT_OVERRIDE_KEYS)
+
+    /**
+     * Build minimal per-project overrides object relative to Global Default draft.
+     * Reuses `operations()` so route, pool, range, and boolean validation stay single-sourced,
+     * while restricting output strictly to `PROJECT_OVERRIDE_KEYS` (18 allowed project fields).
+     */
+    function buildWorkspaceOverrides(draft, globalDraft = null, t = createLocalTranslator('en')) {
+      const reference = globalDraft ?? toDraft({})
+      const scopedDraft = {
+        ...draft,
+        workerTimeoutMs: reference.workerTimeoutMs,
+        validatorTimeoutMs: reference.validatorTimeoutMs,
+        reviewTimeoutMs: reference.reviewTimeoutMs,
+        disposeGraceMs: reference.disposeGraceMs,
+        autoEnableTeams: reference.autoEnableTeams,
+        stateTtlDays: reference.stateTtlDays,
+      }
+      const ops = operations(scopedDraft, reference, t)
+      const overrides = {}
+      const roleKeys = new Set([...ROLES, 'scrutinyValidator', 'userTestingValidator'])
+      for (const op of ops) {
+        if (!Array.isArray(op?.path) || op.path.length === 0) continue
+        const key = op.path[0]
+        if (!PROJECT_OVERRIDE_SET.has(key)) continue
+        if (roleKeys.has(key)) {
+          if (op.op === 'unset' && op.path.length === 1) {
+            overrides[key] = {}
+            continue
+          }
+          if (!overrides[key] || typeof overrides[key] !== 'object') overrides[key] = {}
+          if (op.op === 'set' && op.path.length === 2) {
+            overrides[key][op.path[1]] = op.value
+          } else if (op.op === 'unset' && op.path.length === 2) {
+            delete overrides[key][op.path[1]]
+          }
+          continue
+        }
+        if (op.op === 'set' && op.path.length === 1) {
+          overrides[key] = op.value
+        }
+      }
+      return overrides
     }
 
     function useCatalog(ctx) {
@@ -705,9 +765,9 @@
         h('p', { style: S.note }, t('policy.grantHint')))
     }
 
-    function Choice({ id, label, hint, value, disabled, onChange, children }) {
+    function Choice({ id, label, hint, value, disabled, onChange, gridStyle, children }) {
       const hintId = hint ? `${id}-hint` : undefined
-      return h('div', { style: S.grid },
+      return h('div', { style: gridStyle || S.grid },
         h('label', { htmlFor: id, style: S.label }, label),
         h('select', {
           id,
@@ -721,9 +781,9 @@
         hint ? h('span', { id: hintId, style: { ...S.note, gridColumn: '2' } }, hint) : null)
     }
 
-    function NumberField({ id, label, hint, value, min, max, step, disabled, onChange }) {
+    function NumberField({ id, label, hint, value, min, max, step, disabled, onChange, gridStyle }) {
       const hintId = hint ? `${id}-hint` : undefined
-      return h('div', { style: S.grid },
+      return h('div', { style: gridStyle || S.grid },
         h('label', { htmlFor: id, style: S.label }, label),
         h('input', {
           id,
@@ -742,9 +802,9 @@
         hint ? h('span', { id: hintId, style: { ...S.note, gridColumn: '2' } }, hint) : null)
     }
 
-    function CheckboxField({ id, label, hint, checked, disabled, onChange }) {
+    function CheckboxField({ id, label, hint, checked, disabled, onChange, gridStyle }) {
       const hintId = hint ? `${id}-hint` : undefined
-      return h('div', { style: S.grid },
+      return h('div', { style: gridStyle || S.grid },
         h('label', { htmlFor: id, style: S.label }, label),
         h('div', { style: S.checkboxRow },
           h('input', {
@@ -784,7 +844,7 @@
       return candidate
     }
 
-    function RoleSection({ role, draft, catalog, disabled, onProvider, onModel, onEffort, note, t }) {
+    function RoleSection({ role, draft, catalog, disabled, onProvider, onModel, onEffort, note, idPrefix = 'mp', gridStyle, t }) {
       const route = draft[role]
       const group = groupOf(catalog.groups, route.provider)
       const model = modelOf(group, route.model)
@@ -810,11 +870,12 @@
         h('p', { style: S.note }, t(`role.${role}.hint`)),
         note ? h('p', { style: S.note }, note) : null,
         h(Choice, {
-          id: `mp-${role}-provider`,
+          id: `${idPrefix}-${role}-provider`,
           label: t('field.provider.label'),
           hint: t('field.provider.hint'),
           value: route.provider,
           disabled,
+          gridStyle,
           onChange: value => onProvider(role, value),
         },
           h('option', { value: '' }, role === 'lead'
@@ -828,11 +889,12 @@
               storedProviderMissing ? t('field.provider.missing', { id: route.provider }) : route.provider)]
             : []),
         h(Choice, {
-          id: `mp-${role}-model`,
+          id: `${idPrefix}-${role}-model`,
           label: t('field.model.label'),
           hint: t('field.model.hint'),
           value: route.model,
           disabled: disabled || !route.provider,
+          gridStyle,
           onChange: value => onModel(role, value),
         },
           h('option', { value: '' }, t('field.model.placeholder')),
@@ -842,11 +904,12 @@
               storedModelMissing ? t('field.model.missing', { id: route.model }) : route.model)]
             : []),
         h(Choice, {
-          id: `mp-${role}-reasoning`,
+          id: `${idPrefix}-${role}-reasoning`,
           label: t('field.reasoning.label'),
           hint: reasoningHint,
           value: route.reasoningEffort,
           disabled: reasoningDisabled,
+          gridStyle,
           onChange: value => onEffort(role, value),
         },
           h('option', { value: '' }, reasoning?.defaultEffort

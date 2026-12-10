@@ -11,15 +11,47 @@
 // It never installs or downloads anything.
 import { createRequire } from 'node:module'
 import { existsSync, realpathSync } from 'node:fs'
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, posix, resolve, sep, win32 } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const MODULE = '@deepseek-ai/schemastery'
 const DEFAULT_MODULE_DIR = dirname(fileURLToPath(import.meta.url))
-export const DEFAULT_FALLBACK_PATHS = Object.freeze([
-  '/usr/lib/node_modules/@deepseek-ai/dsh',
-  '/usr/local/lib/node_modules/@deepseek-ai/dsh',
-])
+/**
+ * Build default global DSH install fallback directories for the current/target
+ * platform, including Windows npm/pnpm global prefixes and `execPath` sibling.
+ */
+export function buildDefaultFallbackPaths({
+  env = process.env,
+  execPath = process.execPath,
+  platform = process.platform,
+} = {}) {
+  const pathMod = platform === 'win32' ? win32 : posix
+  const paths = []
+  if (platform === 'win32') {
+    const appData = env?.APPDATA || env?.appdata
+    const localAppData = env?.LOCALAPPDATA || env?.localappdata
+    if (typeof appData === 'string' && appData.trim()) {
+      paths.push(win32.join(appData.trim(), 'npm', 'node_modules', '@deepseek-ai', 'dsh'))
+    }
+    if (typeof localAppData === 'string' && localAppData.trim()) {
+      paths.push(win32.join(localAppData.trim(), 'pnpm', 'global', '5', 'node_modules', '@deepseek-ai', 'dsh'))
+    }
+    if (typeof execPath === 'string' && execPath.trim()) {
+      paths.push(win32.join(win32.dirname(execPath.trim()), 'node_modules', '@deepseek-ai', 'dsh'))
+    }
+  } else {
+    paths.push(
+      '/usr/lib/node_modules/@deepseek-ai/dsh',
+      '/usr/local/lib/node_modules/@deepseek-ai/dsh',
+    )
+    if (typeof execPath === 'string' && execPath.trim()) {
+      paths.push(pathMod.join(pathMod.dirname(execPath.trim()), 'node_modules', '@deepseek-ai', 'dsh'))
+    }
+  }
+  return [...new Set(paths)]
+}
+
+export const DEFAULT_FALLBACK_PATHS = Object.freeze(buildDefaultFallbackPaths())
 
 const require = createRequire(import.meta.url)
 const hostImports = new Map()
@@ -118,7 +150,11 @@ export function schemaAnchors(input) {
     : (process.env ?? {})
   const fallbackPaths = Object.hasOwn(opts, 'fallbackPaths')
     ? (Array.isArray(opts.fallbackPaths) ? opts.fallbackPaths : [])
-    : DEFAULT_FALLBACK_PATHS
+    : buildDefaultFallbackPaths({
+      env,
+      execPath: Object.hasOwn(opts, 'execPath') ? opts.execPath : process.execPath,
+      platform: Object.hasOwn(opts, 'platform') ? opts.platform : process.platform,
+    })
 
   const seeds = []
   const add = (value, { realpath = false } = {}) => {

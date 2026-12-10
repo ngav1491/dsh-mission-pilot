@@ -1,4 +1,4 @@
-    function MissionDock({ ctx, sessionId, useProjection, missionFace, sessions, onRunCommand, onOpenBoard, onOpenPlan, t: propT }) {
+    function MissionDock({ ctx, sessionId, useProjection, missionFace, sessions, onRunCommand, onOpenBoard, onOpenPlan, onOpenModels, t: propT }) {
       const t = useMissionT(ctx, propT)
       const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
       const [pending, setPending] = React.useState(false)
@@ -32,22 +32,33 @@
         }
       }
 
-      const openBoard = () => {
-        rescue.clear()
+      const openBoardPane = fallbackCommand => {
         if (typeof onOpenBoard === 'function') {
-          const maybe = onOpenBoard()
-          if (maybe && typeof maybe.then === 'function') {
-            void maybe.then(res => {
-              if (res && res.ok === false) setActionError(res.message || 'Command failed')
-            }).catch(error => {
-              setActionError(error?.message || String(error))
-            })
+          try {
+            const maybe = onOpenBoard()
+            if (maybe && typeof maybe.then === 'function') {
+              void maybe.then(res => {
+                if (res && res.ok === false) setActionError(res.message || 'Command failed')
+              }).catch(error => {
+                setActionError(error?.message || String(error))
+              })
+            } else if (maybe && maybe.ok === false) {
+              setActionError(maybe.message || 'Command failed')
+            }
+          } catch (error) {
+            setActionError(error?.message || String(error))
           }
           return
         }
         if (!openMissionBoard(ctx, sessionId)) {
-          void run('/mission board')
+          void run(fallbackCommand)
         }
+      }
+
+      const openBoard = () => {
+        rescue.clear()
+        requestMissionBoardView(sessionId, 'board')
+        openBoardPane('/mission board')
       }
 
       const openPlan = () => {
@@ -70,7 +81,30 @@
           return
         }
         requestMissionBoardView(sessionId, 'plan')
-        openBoard()
+        openBoardPane('/mission board')
+      }
+
+      const openModels = () => {
+        rescue.clear()
+        if (typeof onOpenModels === 'function') {
+          try {
+            const maybe = onOpenModels()
+            if (maybe && typeof maybe.then === 'function') {
+              void maybe.then(res => {
+                if (res && res.ok === false) setActionError(res.message || 'Command failed')
+              }).catch(error => {
+                setActionError(error?.message || String(error))
+              })
+            } else if (maybe && maybe.ok === false) {
+              setActionError(maybe.message || 'Command failed')
+            }
+          } catch (error) {
+            setActionError(error?.message || String(error))
+          }
+          return
+        }
+        requestMissionBoardView(sessionId, 'models')
+        openBoardPane('/mission models')
       }
 
       const titleText = mission.title || mission.objective || mission.id
@@ -106,6 +140,16 @@
                   onClick: openPlan,
                 }, t('dock.plan'))
                 : null,
+              h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: S.dockBtn,
+                disabled: pending,
+                'data-mission-dock-models': '',
+                'aria-label': t('dock.modelsAria'),
+                title: t('dock.modelsAria'),
+                onClick: openModels,
+              }, `⚙ ${t('dock.models')}`),
               h('button', {
                 type: 'button',
                 className: 'mp-control',
@@ -193,6 +237,16 @@
                 onClick: openPlan,
               }, t('dock.plan'))
               : null,
+            h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.dockBtn,
+              disabled: pending,
+              'data-mission-dock-models': '',
+              'aria-label': t('dock.modelsAria'),
+              title: t('dock.modelsAria'),
+              onClick: openModels,
+            }, `⚙ ${t('dock.models')}`),
             h('button', {
               type: 'button',
               className: 'mp-control',

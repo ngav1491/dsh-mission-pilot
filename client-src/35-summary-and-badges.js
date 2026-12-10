@@ -230,8 +230,9 @@
       return false
     }
 
-    // Cross-surface navigation intent so MissionDock's Plan button can open
-    // MissionBoardTab directly onto the Plan tab without relying on DSH tab params.
+    // Cross-surface navigation intent so MissionDock's Plan / Models buttons can open
+    // MissionBoardTab directly onto the target view ('board' | 'plan' | 'models')
+    // without relying on DSH tab params.
     let boardViewIntent = { sessionId: null, view: null, seq: 0 }
     const boardViewListeners = new Set()
 

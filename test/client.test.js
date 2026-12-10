@@ -1396,7 +1396,7 @@ test('WebUI slots, MissionDock, MissionBoardTab, commandUi.decorate, session bad
   // while buildCommandOptions remains intact for reference.
   assert.equal(decoratedCommand, null)
   const opts = mod.__internals.buildCommandOptions(ctx)
-  assert.deepEqual(plain(opts.map(o => o.id)), ['status', 'models', 'board', 'history', 'worktrees', 'pause', 'resume', 'rescue', 'clear'])
+  assert.deepEqual(plain(opts.map(o => o.id)), ['status', 'models', 'doctor', 'board', 'history', 'worktrees', 'pause', 'resume', 'rescue', 'clear'])
   const clearOpt = opts.find(o => o.id === 'clear')
   assert.ok(clearOpt.confirmation && clearOpt.confirmation.title && clearOpt.confirmation.confirmLabel)
 
@@ -2326,7 +2326,7 @@ test('Validation budget scope pills, per-milestone attempts/maxAttempts + budget
   assert.equal(emptyBoard.tree.props['data-mission-board'], 'empty')
   assert.ok(textOf(emptyBoard.tree).includes('Start:'))
   for (const [label, cmd] of [['Models', '/mission models'], ['Worktrees', '/mission worktrees'], ['History', '/mission history']]) {
-    const btn = findAll(emptyBoard.tree, n => n.type === 'button' && textOf(n) === label)[0]
+    const btn = findAll(emptyBoard.tree, n => n.type === 'button' && n.props?.role !== 'tab' && textOf(n) === label)[0]
     assert.ok(btn, `empty board must render ${label} quick action`)
     await btn.props.onClick()
     assert.equal(ctxEn.executedCommands.at(-1).line, cmd)
@@ -3167,6 +3167,9 @@ test('Active Agents strip polls live-activity only while active, merges tool tel
   const { mod } = loadClient(React, {
     Date: fakeDate,
     fetch: async (url, init) => {
+      if (url !== '/api/mission-pilot/live-activity') {
+        return { ok: false, status: 404, json: async () => ({ ok: false }) }
+      }
       livePolls.push({ url, body: JSON.parse(init.body) })
       return {
         ok: true,
@@ -3998,4 +4001,879 @@ test('0.4.2 MissionBoardTab, ActiveAgentsStrip, and TaskDetailDrawer render pers
   assert.ok(viBoardText.includes('Cấp quyền năng lực (1)'))
   assert.ok(viBoardText.includes('Lỗi bản sao'))
   board.unmount()
+})
+
+test('0.4.3 fsInspectFallback setting: DEFAULTS, toDraft, operations, buildWorkspaceOverrides, and MissionForm (EN/VI + projectHint)', async () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const {
+    DEFAULTS,
+    FS_INSPECT_FALLBACK_MODES,
+    toDraft,
+    operations,
+    buildWorkspaceOverrides,
+    MissionForm,
+    DICT_EN,
+    DICT_VI,
+  } = mod.__internals
+
+  assert.equal(DEFAULTS.fsInspectFallback, 'auto')
+  assert.deepEqual(plain(FS_INSPECT_FALLBACK_MODES), ['auto', 'always', 'off'])
+
+  const base = toDraft({})
+  assert.equal(base.fsInspectFallback, 'auto')
+  assert.deepEqual(plain(operations(base, base)), [])
+
+  // Minimal diff mutation and invalid enum fallback.
+  assert.deepEqual(plain(operations({ ...base, fsInspectFallback: 'always' }, base)), [
+    { op: 'set', path: ['fsInspectFallback'], value: 'always' },
+  ])
+  assert.deepEqual(plain(operations({ ...base, fsInspectFallback: 'off' }, base)), [
+    { op: 'set', path: ['fsInspectFallback'], value: 'off' },
+  ])
+  assert.deepEqual(plain(operations({ ...base, fsInspectFallback: 'invalid-mode' }, base)), [])
+
+  // buildWorkspaceOverrides emits minimal diff against globalDraft, including explicit {} when clearing a global role.
+  const globalDraft = toDraft({
+    lead: { provider: 'deepseek', model: 'deepseek-reasoner' },
+    worker: { provider: 'codex', model: 'gpt-6' },
+    maxWorkers: 2,
+    fsInspectFallback: 'auto',
+  })
+  const projectDraft = {
+    ...globalDraft,
+    worker: { provider: '', model: '', reasoningEffort: '' },
+    maxWorkers: '4',
+    fsInspectFallback: 'always',
+  }
+  assert.deepEqual(plain(buildWorkspaceOverrides(projectDraft, globalDraft)), {
+    worker: {},
+    maxWorkers: 4,
+    fsInspectFallback: 'always',
+  })
+  assert.deepEqual(plain(buildWorkspaceOverrides(globalDraft, globalDraft)), {})
+
+  // Interactive MissionForm under plugins.row.config shows projectHint + Advanced fsInspectFallback (EN + VI + a11y + Save).
+  const form = createMockForm({ maxWorkers: 2 }, 1)
+  const ctx = createMockCtx({
+    form,
+    localeActive: 'en',
+    catalogFn: async () => ({ ok: true, value: { groups: SAMPLE_GROUPS, failures: [] } }),
+  })
+  const view = mount(MissionForm, { ctx })
+  await flush()
+  view.rerender()
+
+  const hintNode = findAll(view.tree, n => n.props?.['data-mission-project-hint'] !== undefined)[0]
+  assert.ok(hintNode, 'Global MissionForm must show hint pointing to Right Sidebar Models tab')
+  assert.ok(textOf(hintNode).includes('Models'))
+
+  findAll(view.tree, n => n.type === 'button' && n.props.id === 'mp-advanced-toggle')[0].props.onClick()
+  view.rerender()
+
+  const fsCtrl = findAll(view.tree, n => n.props?.id === 'mp-fs-inspect-fallback')[0]
+  assert.ok(fsCtrl, 'Advanced section must render #mp-fs-inspect-fallback')
+  const allIds = new Set(findAll(view.tree, n => typeof n.props?.id === 'string').map(n => n.props.id))
+  assert.ok(fsCtrl.props['aria-describedby'] && allIds.has(fsCtrl.props['aria-describedby']))
+  assert.ok(textOf(view.tree).includes(DICT_EN['advanced.fsInspectFallback.label']))
+
+  // Switch to VI and verify localized labels.
+  ctx.locale.setActive('vi')
+  view.rerender()
+  assert.ok(textOf(view.tree).includes(DICT_VI['advanced.fsInspectFallback.label']))
+  assert.ok(textOf(view.tree).includes(DICT_VI['form.projectHint']))
+
+  // Edit fsInspectFallback and save.
+  ctx.locale.setActive('en')
+  view.rerender()
+  findAll(view.tree, n => n.props?.id === 'mp-fs-inspect-fallback')[0].props.onChange({ target: { value: 'always' } })
+  view.rerender()
+  const saveBtn = findAll(view.tree, n => n.type === 'button' && textOf(n).includes('Save configuration'))[0]
+  await saveBtn.props.onClick()
+  view.rerender()
+  assert.equal(form.mutateCalls.length, 1)
+  assert.deepEqual(plain(form.mutateCalls[0].ops), [
+    { op: 'set', path: ['fsInspectFallback'], value: 'always' },
+  ])
+  view.unmount()
+
+  // Embedded MissionForm inside Sidebar omits the redundant projectHint note and uses mp-global prefix.
+  const embeddedView = mount(MissionForm, { ctx, embedded: true })
+  await flush()
+  embeddedView.rerender()
+  assert.equal(findAll(embeddedView.tree, n => n.props?.['data-mission-project-hint'] !== undefined).length, 0)
+  assert.ok(findAll(embeddedView.tree, n => n.props?.id === 'mp-global-lead-provider').length === 1)
+  embeddedView.unmount()
+})
+
+test('0.4.3 3-tab MissionBoardTab ([Board|Models] empty & planning, [Board|Plan|Models] approved), scrollport invariant, and Dock/Header Models shortcuts', async () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React, {
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        sessionId: 's-tabs',
+        workspaceRoot: '/mnt/data/demo-repo',
+        workspaceName: 'demo-repo',
+        hasWorkspaceProfile: false,
+        updatedAt: null,
+        globalConfig: { maxWorkers: 2, validatorMode: 'dual', fsInspectFallback: 'auto' },
+        workspaceOverrides: {},
+        effectiveConfig: { maxWorkers: 2, validatorMode: 'dual', fsInspectFallback: 'auto' },
+        environment: {
+          platform: 'linux',
+          arch: 'x64',
+          checkedAt: '2026-12-10T10:00:00.000Z',
+          overall: 'ok',
+          gitState: 'ready',
+          shellTool: 'bash',
+          fsFallbackActive: false,
+          checks: [{ id: 'git', label: 'Git', status: 'ok', detail: 'git 2.45.0', installHint: null }],
+        },
+      }),
+    }),
+    AbortController,
+  })
+  const { MissionBoardTab, MissionDock, MissionHeaderAction, requestMissionBoardView } = mod.__internals
+
+  const ctx = createMockCtx({
+    form: createMockForm({ maxWorkers: 2 }, 1),
+    localeActive: 'en',
+    catalogFn: async () => ({ ok: true, value: { groups: SAMPLE_GROUPS, failures: [] } }),
+  })
+
+  // 1. Empty pre-mission screen renders [ Board | Models ] with data-mission-board="empty" and bounded scrollport.
+  const emptyFace = createObservable(null)
+  const emptyBoard = mount(MissionBoardTab, { ctx, sessionId: 's-tabs', missionFace: emptyFace })
+  await flush()
+  emptyBoard.rerender()
+
+  assert.equal(emptyBoard.tree.props['data-mission-board'], 'empty')
+  assert.equal(emptyBoard.tree.props['data-mission-board-view'], 'board')
+  assert.equal(emptyBoard.tree.props.style.height, '100%')
+  assert.equal(emptyBoard.tree.props.style.overflow, 'hidden')
+  const emptyTabs = findAll(emptyBoard.tree, n => n.type === 'button' && n.props?.role === 'tab')
+  assert.deepEqual(emptyTabs.map(n => n.props['data-mission-board-view-tab']), ['board', 'models'])
+  assert.equal(findAll(emptyBoard.tree, n => n.props?.['data-mission-env-alert'] !== undefined).length, 0, 'ok environment must not show alert banner')
+
+  // Switching to Models on empty pre-mission screen keeps boardShell + boardScroll and mounts MissionModelsPanel.
+  emptyTabs.find(n => n.props['data-mission-board-view-tab'] === 'models').props.onClick()
+  emptyBoard.rerender()
+  assert.equal(emptyBoard.tree.props['data-mission-board'], 'empty')
+  assert.equal(emptyBoard.tree.props['data-mission-board-view'], 'models')
+  const emptyScroll = findAll(emptyBoard.tree, n => n.props?.['data-mission-board-scroll'] !== undefined)[0]
+  assert.equal(emptyScroll.props.style.overflowY, 'auto')
+  assert.equal(emptyScroll.props.style.overscrollBehavior, 'contain')
+  assert.equal(findAll(emptyBoard.tree, n => n.props?.['data-mission-models-panel'] === 'project').length, 1)
+  assert.ok(textOf(emptyBoard.tree).includes('This Project (demo-repo)'))
+  emptyBoard.unmount()
+
+  // 2. Planning phase (unapproved) shows [ Board | Models ] (no Plan tab yet).
+  const missionFace = createObservable({
+    id: 'm-tabs',
+    title: 'Tabs test',
+    objective: 'Verify 3-tab navigation',
+    phase: 'planning',
+    paused: false,
+    approved: false,
+    planVersion: 0,
+    maxWorkers: 2,
+    runningWorkers: 0,
+    runningValidators: 0,
+    stoppingUnconfirmed: 0,
+    roundsUsed: 0,
+    attemptsRun: 0,
+    maxValidationRounds: 3,
+    tasks: [],
+  })
+  const activeBoard = mount(MissionBoardTab, { ctx, sessionId: 's-tabs', missionFace })
+  await flush()
+  activeBoard.rerender()
+  const planningTabs = findAll(activeBoard.tree, n => n.type === 'button' && n.props?.['data-mission-board-view-tab'] !== undefined)
+  assert.deepEqual(planningTabs.map(n => n.props['data-mission-board-view-tab']), ['board', 'models'])
+
+  // 3. Approved mission shows [ Board | Plan v2 | Models ] and bounded scrollport on Models view.
+  missionFace.set({
+    ...missionFace.getSnapshot(),
+    phase: 'executing',
+    approved: true,
+    planVersion: 2,
+    tasks: [{ id: 't1', subject: 'Task one', status: 'in_progress', mode: 'worktree', milestoneId: 'M1' }],
+  })
+  activeBoard.rerender()
+  const approvedTabs = findAll(activeBoard.tree, n => n.type === 'button' && n.props?.['data-mission-board-view-tab'] !== undefined)
+  assert.deepEqual(approvedTabs.map(n => n.props['data-mission-board-view-tab']), ['board', 'plan', 'models'])
+  assert.equal(textOf(approvedTabs[1]), 'Plan v2')
+
+  // Open TaskDetailDrawer, then switch to Models -> drawer closes and Models panel renders inside boardScroll.
+  findAll(activeBoard.tree, n => n.props?.['data-mission-task-card'] === 't1')[0].props.onClick()
+  activeBoard.rerender()
+  assert.equal(findAll(activeBoard.tree, n => n.props?.['data-mission-task-drawer'] === 't1').length, 1)
+  findAll(activeBoard.tree, n => n.props?.['data-mission-board-view-tab'] === 'models')[0].props.onClick()
+  activeBoard.rerender()
+  assert.equal(findAll(activeBoard.tree, n => n.props?.['data-mission-task-drawer'] !== undefined).length, 0)
+  assert.equal(activeBoard.tree.props['data-mission-board-view'], 'models')
+  assert.equal(activeBoard.tree.props.style.height, '100%')
+  assert.equal(findAll(activeBoard.tree, n => n.props?.['data-mission-board-scroll'] !== undefined)[0].props.style.overflowY, 'auto')
+  assert.ok(findAll(activeBoard.tree, n => n.props?.['data-mission-models-active-mission-note'] !== undefined).length === 1)
+  activeBoard.unmount()
+
+  // 4. MissionDock ⚙ Models button & MissionHeaderAction ⚙ button set 'models' intent and open MissionBoardTab directly on Models.
+  const dock = mount(MissionDock, { ctx, sessionId: 's-dock-m', missionFace })
+  const dockModelsBtn = findAll(dock.tree, n => n.type === 'button' && n.props?.['data-mission-dock-models'] !== undefined)[0]
+  assert.ok(dockModelsBtn, 'MissionDock must render ⚙ Models button')
+  assert.ok(textOf(dockModelsBtn).includes('⚙'))
+  assert.ok(textOf(dockModelsBtn).includes('Models'))
+  dockModelsBtn.props.onClick()
+  assert.equal(ctx.openedTabs.at(-1).kind, 'missionBoard')
+  dock.unmount()
+
+  // Mounting MissionBoardTab consumes 'models' intent once.
+  const openedBoard = mount(MissionBoardTab, { ctx, sessionId: 's-dock-m', missionFace })
+  await flush()
+  openedBoard.rerender()
+  assert.equal(openedBoard.tree.props['data-mission-board-view'], 'models')
+  // Live requestMissionBoardView('board') switches an already-mounted board back to Board.
+  requestMissionBoardView('s-dock-m', 'board')
+  openedBoard.rerender()
+  assert.equal(openedBoard.tree.props['data-mission-board-view'], 'board')
+  openedBoard.unmount()
+
+  // MissionDock onOpenModels surfaces async { ok: false } errors cleanly.
+  const errDock = mount(MissionDock, {
+    ctx,
+    sessionId: 's-dock-err',
+    missionFace,
+    onOpenModels: async () => ({ ok: false, message: 'models pane unavailable' }),
+  })
+  findAll(errDock.tree, n => n.type === 'button' && n.props?.['data-mission-dock-models'] !== undefined)[0].props.onClick()
+  await flush()
+  errDock.rerender()
+  assert.ok(textOf(findAll(errDock.tree, n => n.props?.['data-mission-dock-error'] !== undefined)[0]).includes('models pane unavailable'))
+  errDock.unmount()
+
+  // MissionHeaderAction renders quick ⚙ Models button alongside Mission 0/1.
+  const header = mount(MissionHeaderAction, { ctx, sessionId: 's-hdr-m', missionFace })
+  const hdrModelsBtn = findAll(header.tree, n => n.type === 'button' && n.props?.['data-mission-header-models'] !== undefined)[0]
+  assert.ok(hdrModelsBtn, 'MissionHeaderAction must render ⚙ Models shortcut')
+  hdrModelsBtn.props.onClick()
+  assert.equal(ctx.openedTabs.at(-1).kind, 'missionBoard')
+  header.unmount()
+  const hdrBoard = mount(MissionBoardTab, { ctx, sessionId: 's-hdr-m', missionFace: createObservable(null) })
+  await flush()
+  hdrBoard.rerender()
+  assert.equal(hdrBoard.tree.props['data-mission-board-view'], 'models')
+  hdrBoard.unmount()
+})
+
+test('0.4.3 MissionModelsPanel: Project vs Global scope, workspace-config get/set/reset/doctor, Reset to Global, and graceful 404 fallback', async () => {
+  const { React, mount } = createReactHarness()
+  const requests = []
+  let serverState = {
+    ok: true,
+    sessionId: 's-ws',
+    workspaceRoot: 'C:\\Users\\dev\\my-app',
+    workspaceName: 'my-app',
+    hasWorkspaceProfile: false,
+    updatedAt: null,
+    globalConfig: {
+      lead: { provider: 'deepseek', model: 'deepseek-reasoner' },
+      worker: {},
+      workerPool: [],
+      workerPoolMode: 'weighted',
+      validator: {},
+      validatorMode: 'dual',
+      maxWorkers: 2,
+      maxValidationRounds: 3,
+      validationBudgetScope: 'milestone',
+      fsInspectFallback: 'auto',
+    },
+    workspaceOverrides: {},
+    effectiveConfig: {
+      lead: { provider: 'deepseek', model: 'deepseek-reasoner' },
+      worker: {},
+      workerPool: [],
+      workerPoolMode: 'weighted',
+      validator: {},
+      validatorMode: 'dual',
+      maxWorkers: 2,
+      maxValidationRounds: 3,
+      validationBudgetScope: 'milestone',
+      fsInspectFallback: 'auto',
+    },
+    environment: {
+      platform: 'win32',
+      arch: 'x64',
+      checkedAt: '2026-12-10T10:10:00.000Z',
+      overall: 'ok',
+      gitState: 'ready',
+      shellTool: 'pwsh',
+      fsFallbackActive: false,
+      checks: [
+        { id: 'git', label: 'Git', status: 'ok', detail: 'git 2.47.0.windows.1', installHint: null },
+        { id: 'shell', label: 'PowerShell', status: 'ok', detail: 'pwsh 7.4', installHint: null },
+      ],
+    },
+  }
+
+  const { mod } = loadClient(React, {
+    fetch: async (url, init) => {
+      const body = JSON.parse(init.body)
+      requests.push({ url, body })
+      if (url === '/api/mission-pilot/route-policy') {
+        return { ok: false, status: 404, json: async () => ({ ok: false }) }
+      }
+      if (url === '/api/mission-pilot/workspace-config') {
+        if (body.action === 'set') {
+          const overrides = body.overrides || {}
+          serverState = {
+            ...serverState,
+            hasWorkspaceProfile: Object.keys(overrides).length > 0,
+            updatedAt: '2026-12-10T10:15:00.000Z',
+            workspaceOverrides: overrides,
+            effectiveConfig: { ...serverState.globalConfig, ...overrides },
+          }
+        } else if (body.action === 'reset') {
+          serverState = {
+            ...serverState,
+            hasWorkspaceProfile: false,
+            updatedAt: null,
+            workspaceOverrides: {},
+            effectiveConfig: { ...serverState.globalConfig },
+          }
+        } else if (body.action === 'doctor') {
+          serverState = {
+            ...serverState,
+            environment: {
+              ...serverState.environment,
+              checkedAt: '2026-12-10T10:20:00.000Z',
+            },
+          }
+        }
+        return { ok: true, status: 200, json: async () => serverState }
+      }
+      return { ok: false, status: 404, json: async () => ({ ok: false }) }
+    },
+    AbortController,
+  })
+  const { MissionModelsPanel } = mod.__internals
+
+  const globalForm = createMockForm({
+    lead: { provider: 'deepseek', model: 'deepseek-reasoner' },
+    maxWorkers: 2,
+  }, 1)
+  const ctx = createMockCtx({
+    form: globalForm,
+    localeActive: 'en',
+    catalogFn: async () => ({ ok: true, value: { groups: SAMPLE_GROUPS, failures: [] } }),
+  })
+
+  const panel = mount(MissionModelsPanel, { ctx, sessionId: 's-ws' })
+  await flush()
+  panel.rerender()
+
+  // 1. Initial load fetches workspace-config { action: 'get', sessionId: 's-ws' } and defaults to This Project scope.
+  const wsRequests = () => requests.filter(r => r.url === '/api/mission-pilot/workspace-config')
+  assert.deepEqual(plain(wsRequests()[0].body), { action: 'get', sessionId: 's-ws' })
+  assert.equal(panel.tree.props['data-mission-models-panel'], 'project')
+  assert.equal(findAll(panel.tree, n => n.props?.['data-mission-models-profile-status'] === 'inheriting').length, 1)
+  assert.ok(textOf(panel.tree).includes('Inheriting global defaults'))
+  assert.ok(textOf(findAll(panel.tree, n => n.props?.['data-mission-models-effective-strip'] !== undefined)[0]).includes('deepseek/deepseek-reasoner'))
+
+  // Reset to Global Defaults button is disabled while inheriting.
+  const resetGlobalBtn0 = findAll(panel.tree, n => n.props?.['data-mission-models-reset-global'] !== undefined)[0]
+  assert.equal(resetGlobalBtn0.props.disabled, true)
+
+  // 2. Edit maxWorkers and Advanced fsInspectFallback in This Project -> Save sends minimal overrides via action:'set'.
+  findAll(panel.tree, n => n.props?.id === 'mp-ws-max-workers')[0].props.onChange({ target: { value: '4' } })
+  panel.rerender()
+  findAll(panel.tree, n => n.props?.id === 'mp-ws-advanced-toggle')[0].props.onClick()
+  panel.rerender()
+  findAll(panel.tree, n => n.props?.id === 'mp-ws-fs-inspect-fallback')[0].props.onChange({ target: { value: 'always' } })
+  panel.rerender()
+
+  const saveProjectBtn = findAll(panel.tree, n => n.props?.['data-mission-models-save'] !== undefined)[0]
+  assert.equal(saveProjectBtn.props.disabled, false)
+  await saveProjectBtn.props.onClick()
+  await flush()
+  panel.rerender()
+
+  assert.deepEqual(plain(wsRequests().at(-1).body), {
+    action: 'set',
+    sessionId: 's-ws',
+    overrides: { maxWorkers: 4, fsInspectFallback: 'always' },
+  })
+  assert.equal(findAll(panel.tree, n => n.props?.['data-mission-models-profile-status'] === 'custom').length, 1)
+  assert.ok(textOf(panel.tree).includes('Custom project config'))
+  assert.ok(textOf(panel.tree).includes('Saved per-project configuration'))
+
+  // 3. Reset to Global Defaults is now enabled and calls { action: 'reset', sessionId: 's-ws' }.
+  const resetGlobalBtn = findAll(panel.tree, n => n.props?.['data-mission-models-reset-global'] !== undefined)[0]
+  assert.equal(resetGlobalBtn.props.disabled, false)
+  await resetGlobalBtn.props.onClick()
+  await flush()
+  panel.rerender()
+
+  assert.deepEqual(plain(wsRequests().at(-1).body), { action: 'reset', sessionId: 's-ws' })
+  assert.equal(findAll(panel.tree, n => n.props?.['data-mission-models-profile-status'] === 'inheriting').length, 1)
+  assert.equal(findAll(panel.tree, n => n.props?.id === 'mp-ws-max-workers')[0].props.value, '2')
+
+  // 4. Switch to Global Default scope -> renders embedded MissionForm and mutates globalForm directly.
+  findAll(panel.tree, n => n.props?.['data-mission-models-scope'] === 'global')[0].props.onClick()
+  panel.rerender()
+  await flush()
+  panel.rerender()
+  assert.equal(panel.tree.props['data-mission-models-panel'], 'global')
+  assert.equal(findAll(panel.tree, n => n.props?.['data-mission-global-form'] !== undefined).length, 1)
+  findAll(panel.tree, n => n.props?.id === 'mp-global-max-workers')[0].props.onChange({ target: { value: '5' } })
+  panel.rerender()
+  await findAll(panel.tree, n => n.type === 'button' && textOf(n).includes('Save configuration'))[0].props.onClick()
+  panel.rerender()
+  assert.equal(globalForm.mutateCalls.length, 1)
+  assert.deepEqual(plain(globalForm.mutateCalls[0].ops), [{ op: 'set', path: ['maxWorkers'], value: 5 }])
+
+  // Switching back to This Project triggers a fresh 'get'.
+  findAll(panel.tree, n => n.props?.['data-mission-models-scope'] === 'project')[0].props.onClick()
+  await flush()
+  panel.rerender()
+  assert.equal(wsRequests().at(-1).body.action, 'get')
+  panel.unmount()
+
+  // 5. Graceful degradation: when /api/mission-pilot/workspace-config returns 404 or network error, fall back to Global Default without crashing.
+  const { mod: modFallback } = loadClient(React, {
+    fetch: async () => ({ ok: false, status: 404, json: async () => ({ ok: false }) }),
+    AbortController,
+  })
+  const fallbackPanel = mount(modFallback.__internals.MissionModelsPanel, { ctx, sessionId: 's-404' })
+  await flush()
+  fallbackPanel.rerender()
+  assert.equal(fallbackPanel.tree.props['data-mission-models-panel'], 'global')
+  assert.equal(findAll(fallbackPanel.tree, n => n.props?.['data-mission-models-fallback'] !== undefined).length, 1)
+  assert.equal(findAll(fallbackPanel.tree, n => n.props?.['data-mission-global-form'] !== undefined).length, 1)
+  fallbackPanel.unmount()
+
+  const { mod: modNetErr } = loadClient(React, {
+    fetch: async () => { throw new TypeError('network down') },
+    AbortController,
+  })
+  const netErrPanel = mount(modNetErr.__internals.MissionModelsPanel, { ctx, sessionId: 's-net' })
+  await flush()
+  netErrPanel.rerender()
+  assert.equal(netErrPanel.tree.props['data-mission-models-panel'], 'global')
+  assert.equal(findAll(netErrPanel.tree, n => n.props?.['data-mission-global-form'] !== undefined).length, 1)
+  netErrPanel.unmount()
+})
+
+test('0.4.3 Environment Doctor Card & Board Alert Banner: platform/gitState/fsFallback, installHint Copy, Re-check, click-through, dismiss, and 100% EN/VI parity', async () => {
+  const { React, mount } = createReactHarness()
+  const copied = []
+  const doctorCalls = []
+  let doctorRunCount = 0
+
+  const makePayload = (overall, gitState, checkedAt) => ({
+    ok: true,
+    sessionId: 's-doc',
+    workspaceRoot: 'C:\\Projects\\app',
+    workspaceName: 'app',
+    hasWorkspaceProfile: false,
+    updatedAt: null,
+    globalConfig: { maxWorkers: 2, fsInspectFallback: 'auto' },
+    workspaceOverrides: {},
+    effectiveConfig: { maxWorkers: 2, fsInspectFallback: 'auto' },
+    environment: {
+      platform: 'win32',
+      arch: 'x64',
+      checkedAt,
+      overall,
+      gitState,
+      shellTool: overall === 'error' ? null : 'pwsh',
+      fsFallbackActive: overall !== 'ok',
+      checks: [
+        {
+          id: 'git',
+          label: 'Git binary',
+          status: overall === 'ok' ? 'ok' : 'error',
+          detail: overall === 'ok' ? 'git 2.47.0 detected' : 'git executable not found in PATH',
+          installHint: overall === 'ok' ? null : 'winget install --id Git.Git -e',
+        },
+        {
+          id: 'rg',
+          label: 'Ripgrep',
+          status: overall === 'ok' ? 'ok' : 'warn',
+          detail: overall === 'ok' ? 'rg 14.1.0 detected' : 'rg missing; pure-Node mission_fs_inspect active',
+          installHint: overall === 'ok' ? null : 'winget install BurntSushi.ripgrep.MSVC',
+        },
+      ],
+    },
+  })
+
+  const { mod } = loadClient(React, {
+    navigator: { clipboard: { writeText: async text => { copied.push(text) } } },
+    fetch: async (url, init) => {
+      if (url !== '/api/mission-pilot/workspace-config') {
+        return { ok: false, status: 404, json: async () => ({ ok: false }) }
+      }
+      const body = JSON.parse(init.body)
+      doctorCalls.push(body)
+      if (body.action === 'doctor') {
+        doctorRunCount += 1
+        return {
+          ok: true,
+          status: 200,
+          json: async () => makePayload('ok', 'ready', `2026-12-10T11:0${doctorRunCount}:00.000Z`),
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => makePayload('error', 'no_git_binary', '2026-12-10T11:00:00.000Z'),
+      }
+    },
+    AbortController,
+  })
+  const { MissionBoardTab, DICT_EN, DICT_VI } = mod.__internals
+
+  // 100% EN/VI i18n parity check after all 0.4.3 additions.
+  assert.deepEqual(Object.keys(DICT_EN).sort(), Object.keys(DICT_VI).sort())
+
+  const ctx = createMockCtx({
+    form: createMockForm({ maxWorkers: 2 }, 1),
+    localeActive: 'en',
+    catalogFn: async () => ({ ok: true, value: { groups: SAMPLE_GROUPS, failures: [] } }),
+  })
+  const board = mount(MissionBoardTab, { ctx, sessionId: 's-doc', missionFace: createObservable(null) })
+  await flush()
+  board.rerender()
+
+  // 1. Compact Environment Alert Banner appears at top of Board when overall is 'error'.
+  const alertBanner = findAll(board.tree, n => n.props?.['data-mission-env-alert'] === 'error')[0]
+  assert.ok(alertBanner, 'Board must display EnvironmentAlertBanner when environment.overall === error')
+  assert.ok(textOf(alertBanner).includes('Git binary'))
+  assert.ok(textOf(alertBanner).includes('Ripgrep'))
+
+  // Click-through 'Open Models' switches MissionBoardTab directly to the Models view.
+  findAll(alertBanner, n => n.props?.['data-mission-env-alert-open'] !== undefined)[0].props.onClick()
+  board.rerender()
+  assert.equal(board.tree.props['data-mission-board-view'], 'models')
+
+  // 2. Environment Doctor Card displays platform/arch, gitState, shellTool, fsFallbackActive, check rows, and Copy installHint buttons.
+  const doctorCard = findAll(board.tree, n => n.props?.['data-mission-env-doctor'] === 'error')[0]
+  assert.ok(doctorCard, 'Models tab must render EnvironmentDoctorCard')
+  assert.equal(textOf(findAll(doctorCard, n => n.props?.['data-mission-doctor-platform'] !== undefined)[0]), 'win32/x64')
+  assert.ok(textOf(findAll(doctorCard, n => n.props?.['data-mission-doctor-git-state'] === 'no_git_binary')[0]).includes('no_git_binary'))
+  assert.equal(findAll(doctorCard, n => n.props?.['data-mission-doctor-fs-fallback'] === 'active').length, 1)
+  const docText = textOf(doctorCard)
+  assert.ok(docText.includes('❌ Git binary'))
+  assert.ok(docText.includes('⚠️ Ripgrep'))
+  assert.ok(docText.includes('winget install --id Git.Git -e'))
+  assert.ok(docText.includes('winget install BurntSushi.ripgrep.MSVC'))
+
+  // One-click Copy button copies installHint to clipboard and shows Copied feedback.
+  const copyGitBtn = findAll(doctorCard, n => n.props?.['data-mission-doctor-copy'] === 'git')[0]
+  copyGitBtn.props.onClick()
+  await flush()
+  board.rerender()
+  assert.equal(copied.at(-1), 'winget install --id Git.Git -e')
+  assert.equal(textOf(findAll(board.tree, n => n.props?.['data-mission-doctor-copy'] === 'git')[0]), 'Copied')
+
+  // 3. Re-check button sends { action: 'doctor', sessionId: 's-doc', force: true } and updates state to healthy.
+  const recheckBtn = findAll(board.tree, n => n.props?.['data-mission-doctor-recheck'] !== undefined)[0]
+  await recheckBtn.props.onClick()
+  await flush()
+  board.rerender()
+  assert.deepEqual(plain(doctorCalls.at(-1)), { action: 'doctor', sessionId: 's-doc', force: true })
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-env-doctor'] === 'ok').length, 1)
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-doctor-fs-fallback'] === 'standby').length, 1)
+  assert.ok(textOf(board.tree).includes('✅ Git binary'))
+
+  // Switch back to Board -> healthy environment no longer shows the alert banner.
+  findAll(board.tree, n => n.props?.['data-mission-board-view-tab'] === 'board')[0].props.onClick()
+  board.rerender()
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-env-alert'] !== undefined).length, 0)
+
+  // 4. Verify dismissible warning banner + Vietnamese localization.
+  ctx.locale.setActive('vi')
+  const warnBoard = mount(MissionBoardTab, { ctx, sessionId: 's-doc', missionFace: createObservable(null) })
+  await flush()
+  warnBoard.rerender()
+  const viAlert = findAll(warnBoard.tree, n => n.props?.['data-mission-env-alert'] === 'error')[0]
+  assert.ok(viAlert)
+  assert.ok(textOf(viAlert).includes('Mở tab Model'))
+  findAll(viAlert, n => n.props?.['data-mission-env-alert-dismiss'] !== undefined)[0].props.onClick()
+  warnBoard.rerender()
+  assert.equal(findAll(warnBoard.tree, n => n.props?.['data-mission-env-alert'] !== undefined).length, 0)
+
+  // Switch to Models in VI and confirm Vietnamese Doctor & Models labels.
+  findAll(warnBoard.tree, n => n.props?.['data-mission-board-view-tab'] === 'models')[0].props.onClick()
+  warnBoard.rerender()
+  const viModelsText = textOf(warnBoard.tree)
+  assert.ok(viModelsText.includes('Chẩn đoán môi trường'))
+  assert.ok(viModelsText.includes('Kiểm tra lại'))
+  assert.ok(viModelsText.includes('Dự án này (app)'))
+  assert.ok(viModelsText.includes('Mặc định toàn cục'))
+  assert.ok(viModelsText.includes('Dự phòng FS đang bật'))
+
+  warnBoard.unmount()
+  board.unmount()
+})
+
+test('0.4.3 Phase 1 verifier fixes: 18-key project allowlist, cross-session race isolation, Board/Models shortcuts, and doctorError/Retry/needsFsFallback', async () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const {
+    PROJECT_OVERRIDE_KEYS,
+    toDraft,
+    buildWorkspaceOverrides,
+    EnvironmentDoctorCard,
+    createLocalTranslator,
+  } = mod.__internals
+
+  // 1. PROJECT_OVERRIDE_KEYS matches the exact 18 backend-allowed workspace override keys, and buildWorkspaceOverrides never emits the 6 global-only keys.
+  assert.equal(PROJECT_OVERRIDE_KEYS.length, 18)
+  const baseGlobal = toDraft({
+    workerTimeoutMs: 1_200_000,
+    validatorTimeoutMs: 600_000,
+    reviewTimeoutMs: 1_800_000,
+    disposeGraceMs: 15_000,
+    autoEnableTeams: true,
+    stateTtlDays: 14,
+    maxWorkers: 2,
+    toolIsolation: 'strict',
+  })
+  const dirtyDraft = {
+    ...baseGlobal,
+    workerTimeoutMs: '120000',
+    validatorTimeoutMs: '120000',
+    reviewTimeoutMs: '120000',
+    disposeGraceMs: '10000',
+    autoEnableTeams: false,
+    stateTtlDays: '30',
+    maxWorkers: '6',
+    toolIsolation: 'workers-only',
+  }
+  const overrides = buildWorkspaceOverrides(dirtyDraft, baseGlobal)
+  assert.deepEqual(plain(overrides), { maxWorkers: 6, toolIsolation: 'workers-only' })
+  for (const forbidden of ['workerTimeoutMs', 'validatorTimeoutMs', 'reviewTimeoutMs', 'disposeGraceMs', 'autoEnableTeams', 'stateTtlDays']) {
+    assert.equal(Object.hasOwn(overrides, forbidden), false, `global-only key ${forbidden} must never be emitted in project overrides`)
+  }
+
+  // 2. EnvironmentDoctorCard falls back to environment.needsFsFallback when fsFallbackActive is omitted.
+  const tEn = createLocalTranslator('en')
+  const docNeedsFs = mount(EnvironmentDoctorCard, {
+    environment: {
+      platform: 'win32',
+      arch: 'x64',
+      overall: 'warn',
+      gitState: 'ready',
+      shellTool: 'pwsh',
+      needsFsFallback: true,
+      checks: [],
+    },
+    t: tEn,
+  })
+  assert.equal(findAll(docNeedsFs.tree, n => n.props?.['data-mission-doctor-fs-fallback'] === 'active').length, 1)
+  docNeedsFs.unmount()
+
+  // 3. Cross-session stale data & in-flight race isolation + hidden global-only fields in Project scope + scoped doctorError + Retry on error.
+  let resolveSlowSetA = null
+  let failGetBOnce = true
+  let failSaveB = false
+  let failDoctorB = false
+  const abortedSignals = []
+
+  const payloadFor = (sid, name, workers, overall = 'ok') => ({
+    ok: true,
+    sessionId: sid,
+    workspaceRoot: `/repos/${name}`,
+    workspaceName: name,
+    hasWorkspaceProfile: false,
+    updatedAt: null,
+    globalConfig: { maxWorkers: 2, fsInspectFallback: 'auto', toolIsolation: 'strict' },
+    workspaceOverrides: {},
+    effectiveConfig: { maxWorkers: workers, fsInspectFallback: 'auto', toolIsolation: 'strict' },
+    environment: {
+      platform: 'linux',
+      arch: 'x64',
+      checkedAt: `2026-12-10T12:00:00.000Z`,
+      overall,
+      gitState: 'ready',
+      shellTool: 'bash',
+      fsFallbackActive: false,
+      checks: [{ id: 'git', label: 'Git', status: 'ok', detail: 'ok', installHint: null }],
+    },
+  })
+
+  const { mod: raceMod } = loadClient(React, {
+    fetch: async (url, init) => {
+      if (url !== '/api/mission-pilot/workspace-config') {
+        return { ok: false, status: 404, json: async () => ({ ok: false }) }
+      }
+      if (init?.signal) {
+        init.signal.addEventListener('abort', () => { abortedSignals.push(JSON.parse(init.body)) })
+      }
+      const body = JSON.parse(init.body)
+      if (body.sessionId === 'sess-A' && body.action === 'set') {
+        return await new Promise(resolve => {
+          resolveSlowSetA = () => resolve({
+            ok: true,
+            status: 200,
+            json: async () => payloadFor('sess-A', 'repo-A', 7),
+          })
+        })
+      }
+      if (body.sessionId === 'sess-A') {
+        return { ok: true, status: 200, json: async () => payloadFor('sess-A', 'repo-A', 3) }
+      }
+      if (body.sessionId === 'sess-B' && body.action === 'get' && failGetBOnce) {
+        failGetBOnce = false
+        return { ok: false, status: 500, json: async () => ({ ok: false, error: 'temporary backend error' }) }
+      }
+      if (body.sessionId === 'sess-B' && body.action === 'set' && failSaveB) {
+        return { ok: false, status: 400, json: async () => ({ ok: false, error: 'save rejected' }) }
+      }
+      if (body.sessionId === 'sess-B' && body.action === 'doctor' && failDoctorB) {
+        return { ok: false, status: 500, json: async () => ({ ok: false, error: 'doctor probe failed' }) }
+      }
+      return { ok: true, status: 200, json: async () => payloadFor('sess-B', 'repo-B', 5) }
+    },
+    AbortController,
+  })
+  const { MissionModelsPanel, MissionBoardTab, MissionDock, MissionHeaderAction } = raceMod.__internals
+
+  const ctx = createMockCtx({
+    form: createMockForm({ maxWorkers: 2 }, 1),
+    localeActive: 'en',
+    catalogFn: async () => ({ ok: true, value: { groups: SAMPLE_GROUPS, failures: [] } }),
+  })
+
+  const panel = mount(MissionModelsPanel, { ctx, sessionId: 'sess-A' })
+  await flush()
+  panel.rerender()
+  assert.ok(textOf(panel.tree).includes('This Project (repo-A)'))
+
+  // Open Advanced in Project scope: 6 project-overridable fields exist, 6 global-only fields are hidden.
+  findAll(panel.tree, n => n.props?.id === 'mp-ws-advanced-toggle')[0].props.onClick()
+  panel.rerender()
+  for (const hiddenId of [
+    'mp-ws-worker-timeout-ms',
+    'mp-ws-validator-timeout-ms',
+    'mp-ws-review-timeout-ms',
+    'mp-ws-dispose-grace-ms',
+    'mp-ws-auto-enable-teams',
+    'mp-ws-state-ttl-days',
+  ]) {
+    assert.equal(findAll(panel.tree, n => n.props?.id === hiddenId).length, 0, `Project scope must hide global-only #${hiddenId}`)
+  }
+  for (const visibleId of [
+    'mp-ws-tool-isolation',
+    'mp-ws-lead-auto-approve-sensitive',
+    'mp-ws-capability-curator',
+    'mp-ws-repo-mirror-mode',
+    'mp-ws-repo-mirror-max-keep',
+    'mp-ws-fs-inspect-fallback',
+  ]) {
+    assert.equal(findAll(panel.tree, n => n.props?.id === visibleId).length, 1, `Project scope must show #${visibleId}`)
+  }
+
+  // Trigger slow in-flight 'set' on sess-A, then switch sessionId to sess-B before sess-A resolves.
+  findAll(panel.tree, n => n.props?.id === 'mp-ws-max-workers')[0].props.onChange({ target: { value: '7' } })
+  panel.rerender()
+  const savePromiseA = findAll(panel.tree, n => n.props?.['data-mission-models-save'] !== undefined)[0].props.onClick()
+  panel.rerender({ ctx, sessionId: 'sess-B' })
+  // Immediately after switching to sess-B, sess-A's repo-A data must NOT appear and in-flight A request must be aborted.
+  assert.equal(textOf(panel.tree).includes('repo-A'), false, 'switching session must not render previous session workspace')
+  assert.ok(abortedSignals.some(b => b.sessionId === 'sess-A' && b.action === 'set'), 'in-flight set from previous session must be aborted')
+
+  // First get for sess-B returns 500 -> shows error + Retry button (NOT stale repo-A data).
+  await flush()
+  panel.rerender({ ctx, sessionId: 'sess-B' })
+  assert.equal(textOf(panel.tree).includes('repo-A'), false)
+  assert.ok(textOf(panel.tree).includes('temporary backend error'))
+  const retryBtn = findAll(panel.tree, n => n.props?.['data-mission-models-retry'] !== undefined)[0]
+  assert.ok(retryBtn, 'error state without draft must render Retry button')
+
+  // Even if slow sess-A promise resolves now, it must NOT overwrite sess-B!
+  resolveSlowSetA?.()
+  await savePromiseA
+  await flush()
+  panel.rerender({ ctx, sessionId: 'sess-B' })
+  assert.equal(textOf(panel.tree).includes('repo-A'), false)
+
+  // Clicking Retry loads sess-B cleanly.
+  retryBtn.props.onClick()
+  await flush()
+  panel.rerender({ ctx, sessionId: 'sess-B' })
+  assert.ok(textOf(panel.tree).includes('This Project (repo-B)'))
+  assert.equal(findAll(panel.tree, n => n.props?.id === 'mp-ws-max-workers')[0].props.value, '5')
+
+  // Failed Save shows notice ONLY in Models panel, NEVER bleeding into EnvironmentDoctorCard.
+  failSaveB = true
+  findAll(panel.tree, n => n.props?.id === 'mp-ws-max-workers')[0].props.onChange({ target: { value: '6' } })
+  panel.rerender({ ctx, sessionId: 'sess-B' })
+  await findAll(panel.tree, n => n.props?.['data-mission-models-save'] !== undefined)[0].props.onClick()
+  await flush()
+  panel.rerender({ ctx, sessionId: 'sess-B' })
+  assert.ok(textOf(findAll(panel.tree, n => n.props?.['data-mission-models-notice'] === 'error')[0]).includes('save rejected'))
+  assert.equal(findAll(panel.tree, n => n.props?.['data-mission-doctor-error'] !== undefined).length, 0, 'save error must not bleed into EnvironmentDoctorCard')
+
+  // Failed Re-check surfaces doctorError inside EnvironmentDoctorCard cleanly.
+  failDoctorB = true
+  findAll(panel.tree, n => n.props?.['data-mission-doctor-recheck'] !== undefined)[0].props.onClick()
+  await flush()
+  panel.rerender({ ctx, sessionId: 'sess-B' })
+  assert.ok(textOf(findAll(panel.tree, n => n.props?.['data-mission-doctor-error'] !== undefined)[0]).includes('doctor probe failed'))
+  panel.unmount()
+
+  // 4. Clicking Board on MissionDock or main pill on MissionHeaderAction switches an already-open MissionBoardTab from Models back to Board;
+  //    MissionDock Models button falls back to `/mission models` when sidebarRight cannot open.
+  const activeFace = createObservable({
+    id: 'm-nav',
+    title: 'Nav check',
+    phase: 'executing',
+    paused: false,
+    approved: true,
+    planVersion: 1,
+    maxWorkers: 2,
+    runningWorkers: 0,
+    runningValidators: 0,
+    stoppingUnconfirmed: 0,
+    roundsUsed: 0,
+    attemptsRun: 0,
+    maxValidationRounds: 3,
+    tasks: [],
+  })
+  const navBoard = mount(MissionBoardTab, { ctx, sessionId: 'sess-B', missionFace: activeFace })
+  await flush()
+  navBoard.rerender()
+  findAll(navBoard.tree, n => n.props?.['data-mission-board-view-tab'] === 'models')[0].props.onClick()
+  navBoard.rerender()
+  assert.equal(navBoard.tree.props['data-mission-board-view'], 'models')
+
+  const navDock = mount(MissionDock, { ctx, sessionId: 'sess-B', missionFace: activeFace })
+  findAll(navDock.tree, n => n.type === 'button' && textOf(n) === 'Board')[0].props.onClick()
+  navBoard.rerender()
+  assert.equal(navBoard.tree.props['data-mission-board-view'], 'board', 'MissionDock Board click must switch open tab from Models back to Board')
+
+  // Switch to Plan, then click main MissionHeaderAction pill -> switches back to Board.
+  findAll(navBoard.tree, n => n.props?.['data-mission-board-view-tab'] === 'plan')[0].props.onClick()
+  navBoard.rerender()
+  assert.equal(navBoard.tree.props['data-mission-board-view'], 'plan')
+  const navHdr = mount(MissionHeaderAction, { ctx, sessionId: 'sess-B', missionFace: activeFace })
+  findAll(navHdr.tree, n => n.props?.['data-mission-header-action'] !== undefined)[0].props.onClick()
+  navBoard.rerender()
+  assert.equal(navBoard.tree.props['data-mission-board-view'], 'board', 'MissionHeaderAction main pill must switch open tab back to Board')
+  navHdr.unmount()
+  navDock.unmount()
+  navBoard.unmount()
+
+  // MissionDock Models fallback runs `/mission models` (not `/mission board`) when sidebarRight is unavailable.
+  const noSidebarCtx = createMockCtx({ localeActive: 'en' })
+  noSidebarCtx.sidebarRight = null
+  const fallbackDock = mount(MissionDock, { ctx: noSidebarCtx, sessionId: 'sess-fb', missionFace: activeFace })
+  findAll(fallbackDock.tree, n => n.props?.['data-mission-dock-models'] !== undefined)[0].props.onClick()
+  await flush()
+  assert.equal(noSidebarCtx.executedCommands.at(-1).line, '/mission models')
+  fallbackDock.unmount()
 })

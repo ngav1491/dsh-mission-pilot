@@ -37,15 +37,37 @@ export {
 } from './capabilities.js'
 export { searchCapabilitiesCatalog, runPlanningResearch } from './curator.js'
 export { syncRepoMirror, ensureGitInfoExclude, pruneRepoMirrorDirs } from './repo-mirror.js'
+export {
+  stripWinExtendedPrefix,
+  normalizePathCrossPlatform,
+  samePathCrossPlatform,
+  isPathInsideCrossPlatform,
+  resolveGitBinary,
+  gitPlatformArgs,
+  execFilePlatformOptions,
+  atomicWriteSyncSafe,
+  runEnvironmentDoctor,
+  executeFsInspect,
+} from './platform.js'
+export {
+  ALLOWED_WORKSPACE_OVERRIDE_KEYS,
+  WORKSPACE_PROFILES_FILE,
+  createWorkspaceConfigStore,
+  mergeWorkspaceConfig,
+  validateWorkspaceOverrides,
+  workspaceProfileKey,
+} from './workspace-config.js'
+export { bootstrapGitBaseline } from './worktree.js'
 
 export const name = 'mission-pilot'
 export const inject = ['commands']
 
-// Read-only, allowlisted artifact & live-activity routes for the WebUI.
+// Read-only, allowlisted artifact, live-activity, route-policy & workspace-config routes for the WebUI.
 // No caller-supplied host path is ever accepted (P0-4).
 export const ARTIFACT_ROUTE = '/api/mission-pilot/artifact'
 export const LIVE_ACTIVITY_ROUTE = '/api/mission-pilot/live-activity'
 export const ROUTE_POLICY_ROUTE = '/api/mission-pilot/route-policy'
+export const WORKSPACE_CONFIG_ROUTE = '/api/mission-pilot/workspace-config'
 
 function parseMissionProjectionView(value) {
   if (value === null) return null
@@ -147,7 +169,7 @@ export function apply(ctx, config) {
   ctx.effect(() => ctx.commands.register({
     name: 'mission',
     description: 'Khởi chạy và điều phối Mission tự động trên WebUI (Lead · Worker · Validator)',
-    input: { hint: '[--deep <mục tiêu> | <mục tiêu> | plan | pause | resume | history | rescue | clear | cancel | worktrees | gc | models | board]', attachments: true },
+    input: { hint: '[--deep <mục tiêu> | <mục tiêu> | plan | doctor | models | board | pause | resume | history | rescue | clear | cancel | worktrees | gc]', attachments: true },
     handler: control.handler,
   }), 'mission command')
 
@@ -262,6 +284,44 @@ export function apply(ctx, config) {
         })
       },
     }), 'mission-pilot: live activity route')
+
+    // Per-project Workspace Model Config + Environment Doctor route.
+    // Workspace root is strictly derived server-side from `sessionId` (never from client body).
+    connectionCtx.effect(() => connectionCtx.connection.fetch.register({
+      path: WORKSPACE_CONFIG_ROUTE,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async request => {
+        let body
+        try {
+          body = await request.json()
+        } catch {
+          return Response.json({
+            ok: false,
+            error: { code: 'mission-workspace-config/bad-request', message: 'body must be JSON' },
+          }, { status: 400, headers: { 'cache-control': 'no-store' } })
+        }
+        const sessionId = typeof body?.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : null
+        if (!sessionId) {
+          return Response.json({
+            ok: false,
+            error: { code: 'mission-workspace-config/bad-request', message: 'sessionId is required' },
+          }, { status: 400, headers: { 'cache-control': 'no-store' } })
+        }
+        const known = knownSessions()
+        if (known && !Object.hasOwn(known, sessionId)) {
+          return Response.json({
+            ok: false,
+            error: { code: 'mission-workspace-config/session', message: 'workspace-config session is not active' },
+          }, { status: 403, headers: { 'cache-control': 'no-store' } })
+        }
+        const result = await control.handleWorkspaceConfig(body, connectionCtx)
+        return Response.json(result.body, {
+          status: result.status,
+          headers: { 'cache-control': 'no-store' },
+        })
+      },
+    }), 'mission-pilot: workspace config route')
   })
 
   // Read-only route-policy probe for the settings form: tells the WebUI which

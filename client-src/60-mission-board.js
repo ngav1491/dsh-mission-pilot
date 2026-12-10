@@ -4,11 +4,12 @@
       const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
       const resolvedSessions = sessions ?? readService(ctx, 'sessions')
       const viewIntent = React.useSyncExternalStore(subscribeBoardViewIntent, getBoardViewIntent, getBoardViewIntent)
+      const workspaceState = useWorkspaceConfig(sessionId)
       const [pending, setPending] = React.useState(false)
       const [actionError, setActionError] = React.useState(null)
       const [activeView, setActiveView] = React.useState(() => {
         const hit = consumeMissionBoardView(sessionId)
-        return hit?.view === 'plan' ? 'plan' : 'board'
+        return hit?.view === 'plan' || hit?.view === 'models' ? hit.view : 'board'
       })
       const [taskFilter, setTaskFilter] = React.useState('all')
       const [milestoneFilter, setMilestoneFilter] = React.useState('all')
@@ -18,6 +19,7 @@
       const [hoveredTaskId, setHoveredTaskId] = React.useState(null)
       const [hoveredAssertionId, setHoveredAssertionId] = React.useState(null)
       const [showAllHistory, setShowAllHistory] = React.useState(false)
+      const [dismissedEnvKey, setDismissedEnvKey] = React.useState(null)
       const [sectionsOpen, setSectionsOpen] = React.useState(() => ({
         agents: true,
         capabilityGrants: true,
@@ -47,11 +49,12 @@
         setHoveredTaskId(null)
         setHoveredAssertionId(null)
         setShowAllHistory(false)
+        setDismissedEnvKey(null)
         const hit = consumeMissionBoardView(sessionId)
-        setActiveView(hit?.view === 'plan' ? 'plan' : 'board')
+        setActiveView(hit?.view === 'plan' || hit?.view === 'models' ? hit.view : 'board')
       }, [missionId, sessionId])
 
-      // Honor cross-surface navigation intents (e.g. clicking Plan on MissionDock) and consume once.
+      // Honor cross-surface navigation intents (e.g. clicking Plan or Models on MissionDock) and consume once.
       React.useEffect(() => {
         if (!sessionId || viewIntent.sessionId !== sessionId || !viewIntent.view) return
         const hit = consumeMissionBoardView(sessionId)
@@ -59,6 +62,9 @@
         if (hit.view === 'plan') {
           setSelectedTaskId(null)
           setActiveView('plan')
+        } else if (hit.view === 'models') {
+          setSelectedTaskId(null)
+          setActiveView('models')
         } else if (hit.view === 'board') {
           setActiveView('board')
         }
@@ -127,12 +133,40 @@
         return ok
       }
 
+      const wsSessionData = workspaceState.data && (!workspaceState.data.sessionId || workspaceState.data.sessionId === sessionId)
+        ? workspaceState.data
+        : null
+      const environment = wsSessionData?.environment && typeof wsSessionData.environment === 'object'
+        ? wsSessionData.environment
+        : null
+      const envAlertKey = environment
+        ? `${sessionId ?? ''}:${environment.checkedAt ?? ''}:${environment.overall ?? ''}`
+        : null
+      const showEnvAlert = Boolean(
+        environment
+        && (environment.overall === 'error' || environment.overall === 'warn')
+        && dismissedEnvKey !== envAlertKey,
+      )
+
+      const renderEnvAlertBanner = () => (showEnvAlert
+        ? h(EnvironmentAlertBanner, {
+          environment,
+          onOpenModels: () => {
+            setSelectedTaskId(null)
+            setActiveView('models')
+          },
+          onDismiss: () => setDismissedEnvKey(envAlertKey),
+          t,
+        })
+        : null)
+
       const renderQuickActions = () => h('div', { style: S.row },
         h('button', {
           type: 'button',
           className: 'mp-control',
           style: S.buttonCompact,
           disabled: pending,
+          'data-mission-quick-action': 'models',
           onClick: () => {
             rescue.clear()
             void run('/mission models')
@@ -143,6 +177,7 @@
           className: 'mp-control',
           style: S.buttonCompact,
           disabled: pending,
+          'data-mission-quick-action': 'worktrees',
           onClick: () => {
             rescue.clear()
             void run('/mission worktrees')
@@ -153,6 +188,7 @@
           className: 'mp-control',
           style: S.buttonCompact,
           disabled: pending,
+          'data-mission-quick-action': 'history',
           onClick: () => {
             rescue.clear()
             void run('/mission history')
@@ -160,15 +196,39 @@
         }, t('board.quickHistory')))
 
       if (!mission) {
-        return h('div', { style: S.boardShell, 'data-mission-board': 'empty', 'aria-busy': pending },
+        const emptyView = activeView === 'models' ? 'models' : 'board'
+        return h('div', { style: S.boardShell, 'data-mission-board': 'empty', 'data-mission-board-view': emptyView, 'aria-busy': pending },
           h('div', { style: S.boardHeader },
-            h('p', { style: S.title }, t('board.title'))),
+            h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 } },
+              h('p', { style: S.title }, t('board.title')),
+              h('div', { style: S.segmented, role: 'tablist', 'aria-label': t('board.title') },
+                h('button', {
+                  type: 'button',
+                  role: 'tab',
+                  className: 'mp-control',
+                  'aria-selected': emptyView === 'board',
+                  'data-mission-board-view-tab': 'board',
+                  style: emptyView === 'board' ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
+                  onClick: () => setActiveView('board'),
+                }, t('board.viewBoard')),
+                h('button', {
+                  type: 'button',
+                  role: 'tab',
+                  className: 'mp-control',
+                  'aria-selected': emptyView === 'models',
+                  'data-mission-board-view-tab': 'models',
+                  style: emptyView === 'models' ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
+                  onClick: () => setActiveView('models'),
+                }, t('board.viewModels'))))),
           h('div', { style: S.boardScroll, 'data-mission-board-scroll': '' },
-            h('div', { style: S.boardInner },
-              h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('board.empty')),
-              h('p', { style: S.note }, t('board.startGuide')),
-              renderQuickActions(),
-              actionError ? h('p', { style: S.error, role: 'alert' }, actionError) : null)))
+            emptyView === 'models'
+              ? h(MissionModelsPanel, { ctx, sessionId, mission: null, workspaceState, t })
+              : h('div', { style: S.boardInner },
+                renderEnvAlertBanner(),
+                h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('board.empty')),
+                h('p', { style: S.note }, t('board.startGuide')),
+                renderQuickActions(),
+                actionError ? h('p', { style: S.error, role: 'alert' }, actionError) : null)))
       }
 
       const { done, total, tasks } = missionTaskStats(mission)
@@ -188,7 +248,9 @@
       const repoMirrorSyncedAt = formatDateTime(repoMirror?.lastSyncedAt, activeLocaleOf(ctx))
       const isCompleted = mission.phase === 'completed'
       const hasApprovedPlan = Boolean(mission.approved || Number(mission.planVersion ?? 0) > 0)
-      const effectiveView = activeView === 'plan' && hasApprovedPlan ? 'plan' : 'board'
+      const effectiveView = activeView === 'models'
+        ? 'models'
+        : (activeView === 'plan' && hasApprovedPlan ? 'plan' : 'board')
       const blockedText = blockedReasonText(mission)
 
       const counts = {
@@ -360,23 +422,23 @@
         ? t('board.viewPlanVersion', { version: mission.planVersion })
         : t('board.viewPlan')
 
-      return h('div', { style: S.boardShell, 'data-mission-board': 'active', 'aria-busy': pending },
+      return h('div', { style: S.boardShell, 'data-mission-board': 'active', 'data-mission-board-view': effectiveView, 'aria-busy': pending },
         h('div', { style: S.boardHeader },
           h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 } },
             h('p', { style: { ...S.title, minWidth: 0, overflowWrap: 'anywhere' } }, mission.title || t('board.title')),
             h('div', { style: S.row },
-              hasApprovedPlan
-                ? h('div', { style: S.segmented, role: 'tablist', 'aria-label': t('board.title') },
-                  h('button', {
-                    type: 'button',
-                    role: 'tab',
-                    className: 'mp-control',
-                    'aria-selected': effectiveView === 'board',
-                    'data-mission-board-view-tab': 'board',
-                    style: effectiveView === 'board' ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
-                    onClick: () => setActiveView('board'),
-                  }, t('board.viewBoard')),
-                  h('button', {
+              h('div', { style: S.segmented, role: 'tablist', 'aria-label': t('board.title') },
+                h('button', {
+                  type: 'button',
+                  role: 'tab',
+                  className: 'mp-control',
+                  'aria-selected': effectiveView === 'board',
+                  'data-mission-board-view-tab': 'board',
+                  style: effectiveView === 'board' ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
+                  onClick: () => setActiveView('board'),
+                }, t('board.viewBoard')),
+                hasApprovedPlan
+                  ? h('button', {
                     type: 'button',
                     role: 'tab',
                     className: 'mp-control',
@@ -387,8 +449,20 @@
                       setSelectedTaskId(null)
                       setActiveView('plan')
                     },
-                  }, planTabLabel))
-                : null,
+                  }, planTabLabel)
+                  : null,
+                h('button', {
+                  type: 'button',
+                  role: 'tab',
+                  className: 'mp-control',
+                  'aria-selected': effectiveView === 'models',
+                  'data-mission-board-view-tab': 'models',
+                  style: effectiveView === 'models' ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
+                  onClick: () => {
+                    setSelectedTaskId(null)
+                    setActiveView('models')
+                  },
+                }, t('board.viewModels'))),
               hasApprovedPlan
                 ? h('button', {
                   type: 'button',
@@ -488,21 +562,24 @@
           actionError ? h('p', { style: S.error, role: 'alert', 'data-mission-board-error': '' }, actionError) : null),
         h('div', { className: 'mp-board-body', style: S.boardBodyRow },
           h('div', { style: S.boardScroll, 'data-mission-board-scroll': '' },
-            effectiveView === 'plan'
-              ? h(FinalizedPlanView, {
-                ctx,
-                sessionId,
-                mission,
-                tabInfo,
-                onOpenArtifact: handleOpenArtifact,
-                onInspectTask: id => {
-                  setActiveView('board')
-                  setSelectedTaskId(id)
-                },
-                t,
-              })
-              : h('div', { style: S.boardInner },
-                isCompleted && mission.finalSummary
+            effectiveView === 'models'
+              ? h(MissionModelsPanel, { ctx, sessionId, mission, workspaceState, t })
+              : effectiveView === 'plan'
+                ? h(FinalizedPlanView, {
+                  ctx,
+                  sessionId,
+                  mission,
+                  tabInfo,
+                  onOpenArtifact: handleOpenArtifact,
+                  onInspectTask: id => {
+                    setActiveView('board')
+                    setSelectedTaskId(id)
+                  },
+                  t,
+                })
+                : h('div', { style: S.boardInner },
+                  renderEnvAlertBanner(),
+                  isCompleted && mission.finalSummary
                   ? h('section', { style: S.section, 'data-mission-final-summary': '' },
                     h('p', { style: S.title }, t('board.finalSummaryHeading')),
                     renderMarkdownBlock({ text: mission.finalSummary, raw: false, t, preStyle: { margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: '12px', fontFamily: 'inherit', lineHeight: '1.6' } }))

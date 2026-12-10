@@ -121,6 +121,23 @@ import {
   searchCapabilitiesCatalog,
 } from './curator.js'
 import { syncRepoMirror } from './repo-mirror.js'
+import {
+  execFilePlatformOptions,
+  executeFsInspect,
+  getCachedEnvironmentDoctor,
+  gitInstallHintFor,
+  gitPlatformArgs,
+  quickNeedsFsFallback,
+  resolveGitBinary,
+  runEnvironmentDoctor,
+} from './platform.js'
+import {
+  canonicalizeWorkspaceRoot,
+  createWorkspaceConfigStore,
+  mergeWorkspaceConfig,
+  workspaceDisplayName,
+} from './workspace-config.js'
+import { buildMissionPolicy } from './tools.js'
 
 const GRANT_QUESTION_ID = 'mission-grant-sensitive'
 const GRANT_APPROVE_LABEL = 'Cho phép mở rộng năng lực nhạy cảm'
@@ -159,6 +176,8 @@ function summarizeToolTarget(toolName, args) {
   let raw = null
   if (toolName === 'mission_git_inspect') {
     raw = [args.op, args.target, args.path].filter(Boolean).join(' ')
+  } else if (toolName === 'mission_fs_inspect') {
+    raw = [args.op, args.path, args.pattern].filter(Boolean).join(' ')
   } else if (toolName === 'mission_inspect_artifact') {
     raw = [args.kind, args.name].filter(Boolean).join(':')
   } else if (toolName === 'grep') {
@@ -237,9 +256,12 @@ export function createController(
       return undefined
     }
   })()
-  const defaultMaxValidationRounds = Number.isInteger(maxValidationRounds) && maxValidationRounds >= 1
+  const explicitMaxValidationRounds = Number.isInteger(maxValidationRounds) && maxValidationRounds >= 1
     ? maxValidationRounds
-    : (configuredMaxRounds ?? DEFAULT_MAX_VALIDATION_ROUNDS)
+    : null
+  const defaultMaxValidationRounds = explicitMaxValidationRounds
+    ?? configuredMaxRounds
+    ?? DEFAULT_MAX_VALIDATION_ROUNDS
   const defaultValidationBudgetScope = (() => {
     try {
       return inspectConfigLocal(config)?.validationBudgetScope === 'mission' ? 'mission' : 'milestone'
@@ -254,6 +276,7 @@ export function createController(
     ? stateDir
     : (typeof ctx?.effect === 'function' ? defaultStorageRoot(ctx) : null)
   const store = createMissionStore(resolvedStateDir, { logger: ctx?.logger, now })
+  const workspaceConfigStore = createWorkspaceConfigStore(store.stateDir, { now, logger: ctx?.logger })
   const artifactsBySession = new Map()
   const historyWrites = new Set()
 
@@ -319,11 +342,14 @@ export function createController(
     return next
   }
 
-  function safeConfigSnapshot() {
+  function globalConfigSnapshot() {
     try {
       return inspectConfigLocal(config)
     } catch {
       return {
+        lead: {},
+        worker: {},
+        validator: {},
         workerPool: [],
         workerPoolMode: 'weighted',
         maxWorkers: 2,
@@ -344,8 +370,111 @@ export function createController(
         capabilityCurator: 'auto',
         repoMirrorMode: 'on-approve',
         repoMirrorMaxKeep: 10,
+        fsInspectFallback: 'auto',
       }
     }
+  }
+
+  function resolveCwdForTarget(agentOrCwd) {
+    if (typeof agentOrCwd === 'string' && agentOrCwd.trim()) {
+      return agentOrCwd.trim()
+    }
+    if (!agentOrCwd || typeof agentOrCwd !== 'object') return null
+    const tracked = findMissionChild(agentOrCwd)
+    if (tracked) {
+      const childPlan = findPlanForTrackedChild(tracked)
+      const rootFromSession = resolveRootCwdForSession(tracked.sessionId, childPlan)
+      if (rootFromSession) return rootFromSession
+      const rootFromHost = resolveSessionWorkspaceRoot(tracked.sessionId)
+      if (rootFromHost) return rootFromHost
+      if (typeof tracked.cwd === 'string' && tracked.cwd.trim()) return tracked.cwd.trim()
+    }
+    const direct = cwdOf(agentOrCwd)
+    if (typeof direct === 'string' && direct.trim()) return direct.trim()
+    const sid = agentOrCwd.session?.id ?? null
+    if (sid) return resolveRootCwdForSession(sid)
+    return null
+  }
+
+  function getWorkspaceProfileFor(agentOrCwd) {
+    const cwd = resolveCwdForTarget(agentOrCwd)
+    if (!cwd) return null
+    return workspaceConfigStore.getProfile(cwd)
+  }
+
+  function safeConfigSnapshot(agentOrCwd = null) {
+    const base = globalConfigSnapshot()
+    if (!agentOrCwd) return base
+    const cwd = resolveCwdForTarget(agentOrCwd)
+    if (!cwd) return base
+    const profile = workspaceConfigStore.getProfile(cwd)
+    if (!profile.hasWorkspaceProfile) return base
+    try {
+      return mergeWorkspaceConfig(base, profile.overrides)
+    } catch {
+      return base
+    }
+  }
+
+  function effectiveConfigFor(agentOrCwd = null) {
+    if (!agentOrCwd) return config
+    const cwd = resolveCwdForTarget(agentOrCwd)
+    if (!cwd) return config
+    const profile = workspaceConfigStore.getProfile(cwd)
+    if (!profile.hasWorkspaceProfile) return config
+    return mergeWorkspaceConfig(config, profile.overrides)
+  }
+
+  function isFsInspectActiveFor(agentOrCwd = null) {
+    const cfg = safeConfigSnapshot(agentOrCwd)
+    if (cfg.fsInspectFallback === 'off') return false
+    if (cfg.fsInspectFallback === 'always') return true
+    const cwd = resolveCwdForTarget(agentOrCwd) || ''
+    return quickNeedsFsFallback(ctx, { cwd })
+  }
+
+  function shouldAdmitFsInspect(agent) {
+    if (!agent) return false
+    const isLead = isMissionLead(agent)
+    const isChild = !isLead && Boolean(findMissionChild(agent))
+    if (!isLead && !isChild) return false
+    return isFsInspectActiveFor(agent)
+  }
+
+  function isGitReadyForAgent(agent) {
+    if (!agent) return true
+    if (isMissionLead(agent)) {
+      const plan = getPlan(agent)
+      if (typeof plan?.repoFingerprint?.gitState === 'string') {
+        return plan.repoFingerprint.gitState === 'ready'
+      }
+      const cached = getCachedEnvironmentDoctor({ cwd: cwdOf(agent) || '' })
+      if (cached?.gitState) return cached.gitState === 'ready'
+      return true
+    }
+    const tracked = findMissionChild(agent)
+    if (tracked && typeof tracked.isGitReady === 'boolean') return tracked.isGitReady
+    const childPlan = findPlanForTrackedChild(tracked)
+    if (childPlan?.integration?.worktreePath) return true
+    if (typeof childPlan?.repoFingerprint?.gitState === 'string') {
+      return childPlan.repoFingerprint.gitState === 'ready'
+    }
+    return true
+  }
+
+  function renderMissionPolicy(agent) {
+    const plan = getPlan(agent)
+    const cwd = cwdOf(agent) || ''
+    const cachedDoctor = getCachedEnvironmentDoctor({ cwd })
+    const gitState = plan?.repoFingerprint?.gitState ?? cachedDoctor?.gitState ?? 'ready'
+    const shellTool = cachedDoctor?.shellTool ?? (process.platform === 'win32' ? 'pwsh' : 'bash')
+    const fsFallbackActive = isFsInspectActiveFor(agent)
+    return buildMissionPolicy({
+      platform: process.platform,
+      shellTool,
+      gitState,
+      fsFallbackActive,
+    })
   }
 
   function disposeLeadIsolation(agent) {
@@ -361,11 +490,16 @@ export function createController(
     if (!agent) return
     // Always lift any prior restriction before re-applying (DSH tools.restrict calls intersect).
     disposeLeadIsolation(agent)
-    const cfg = safeConfigSnapshot()
+    const cfg = safeConfigSnapshot(agent)
     if (cfg.toolIsolation !== 'strict') return
     const rootCwd = cwdOf(agent)
     const catalog = await discoverCapabilitiesCatalog(ctx, rootCwd, undefined, { scope: agent }).catch(() => null)
-    const allowTools = buildRoleAllowlist(role, { plan, catalog })
+    const allowTools = buildRoleAllowlist(role, {
+      plan,
+      catalog,
+      isGitReady: isGitReadyForAgent(agent),
+      fsInspectActive: isFsInspectActiveFor(agent),
+    })
     const dispose = await applyAgentIsolation(agent, {
       toolIsolation: cfg.toolIsolation,
       allowTools,
@@ -412,6 +546,8 @@ export function createController(
           plan: profile.plan ?? null,
           task: profile.task ?? null,
           catalog,
+          isGitReady: profile.isGitReady ?? true,
+          fsInspectActive: profile.fsInspectActive ?? false,
         })
         effectiveProfile = { ...profile, allowTools }
       }
@@ -428,7 +564,7 @@ export function createController(
 
   async function syncRepoMirrorForPlan(agent, plan) {
     if (!agent || !plan) return null
-    const cfg = safeConfigSnapshot()
+    const cfg = safeConfigSnapshot(agent)
     const repoRoot = cwdOf(agent)
     const artifactsDir = plan.artifactsDir ?? artifactsFor(agent?.session?.id)?.dir ?? null
     const res = await syncRepoMirror({
@@ -574,11 +710,11 @@ export function createController(
     return plan
   }
 
-  function viewFor(plan) {
+  function viewFor(plan, agent = null) {
     if (!plan) return null
     return buildMissionWireView(plan, {
-      maxWorkers: safeConfigSnapshot().maxWorkers,
-      maxValidationRounds: defaultMaxValidationRounds,
+      maxWorkers: safeConfigSnapshot(agent).maxWorkers,
+      maxValidationRounds: plan.maxValidationRounds ?? defaultMaxValidationRounds,
       keptWorktreesCount: store.listKeptWorktrees().length,
       now,
     })
@@ -587,7 +723,7 @@ export function createController(
   function publishProjection(agent, plan) {
     const sessionId = agent?.session?.id
     if (!sessionId) return
-    const view = plan ? viewFor(plan) : null
+    const view = plan ? viewFor(plan, agent) : null
     latestViews.set(sessionId, view)
     try {
       if (sessionHost?.Session && agent.session instanceof sessionHost.Session
@@ -700,6 +836,7 @@ export function createController(
       milestoneId: job.milestoneId ?? existing?.milestoneId ?? null,
       personaSlug: job.personaSlug ?? existing?.personaSlug ?? null,
       personaName: job.personaName ?? existing?.personaName ?? null,
+      isGitReady: typeof job.isGitReady === 'boolean' ? job.isGitReady : (existing?.isGitReady ?? true),
       isCapabilityCurator: Boolean(job.isCapabilityCurator ?? existing?.isCapabilityCurator),
       extraAllowedTools: Array.isArray(job.extraAllowedTools)
         ? [...job.extraAllowedTools]
@@ -2244,7 +2381,12 @@ export function createController(
   function renderPromptContext(agent) {
     const plan = getPlan(agent)
     if (!plan || plan.phase === 'completed') return ''
-    const { maxWorkers } = safeConfigSnapshot()
+    const { maxWorkers } = safeConfigSnapshot(agent)
+    const cwd = cwdOf(agent) || ''
+    const cachedDoctor = getCachedEnvironmentDoctor({ cwd })
+    const platform = process.platform
+    const gitState = plan.repoFingerprint?.gitState ?? cachedDoctor?.gitState ?? 'ready'
+    const fsFallbackActive = isFsInspectActiveFor(agent)
     const { runningWorkers, runningValidators, stoppingUnconfirmed } = jobCountsOf(plan)
     const running = [...plan.jobs].map(j => `${j.name} (${j.role}${j.taskId ? ` · ${j.taskId}` : ''}${j.state === 'stopping-unconfirmed' ? ' · stopping-unconfirmed' : ''})`)
 
@@ -2366,9 +2508,13 @@ export function createController(
         + `${plan.capabilities.skills?.length ? `; skills=[${plan.capabilities.skills.join(', ')}]` : ''}`
         + `${plan.capabilityGrants?.length ? `; grants=${plan.capabilityGrants.length}` : ''}`
       : null
+    const envLine = (platform === 'win32' || gitState !== 'ready' || fsFallbackActive)
+      ? `Môi trường: platform=${platform}, shell=${cachedDoctor?.shellTool ?? (platform === 'win32' ? 'pwsh' : 'bash')}, gitState=${gitState}${fsFallbackActive ? ', fsFallback=mission_fs_inspect' : ''}`
+      : null
     return [
-      `<mission-state id="${plan.id}" phase="${plan.phase}" paused="${plan.paused}" maxWorkers="${maxWorkers}" runningJobs="${plan.jobs.size}" runningWorkers="${runningWorkers}" runningValidators="${runningValidators}" stoppingUnconfirmed="${stoppingUnconfirmed}" roundsUsed="${roundsUsed}" attemptsRun="${attemptsRun}" maxValidationRounds="${maxRounds}" validationBudgetScope="${budgetScope}" budgetUsed="${Math.max(budgetView.attempts, budgetView.rounds)}" budgetMax="${budgetView.max}" budgetExhausted="${budgetView.exhausted}">`,
+      `<mission-state id="${plan.id}" phase="${plan.phase}" paused="${plan.paused}" platform="${platform}" gitState="${gitState}" fsFallbackActive="${fsFallbackActive}" maxWorkers="${maxWorkers}" runningJobs="${plan.jobs.size}" runningWorkers="${runningWorkers}" runningValidators="${runningValidators}" stoppingUnconfirmed="${stoppingUnconfirmed}" roundsUsed="${roundsUsed}" attemptsRun="${attemptsRun}" maxValidationRounds="${maxRounds}" validationBudgetScope="${budgetScope}" budgetUsed="${Math.max(budgetView.attempts, budgetView.rounds)}" budgetMax="${budgetView.max}" budgetExhausted="${budgetView.exhausted}">`,
       `Mục tiêu: ${objectiveLine}`,
+      envLine,
       fingerprintLine,
       capabilitiesLine,
       `Đang chạy (${runningWorkers} worker / trần ${maxWorkers}, ${runningValidators} validator${stoppingUnconfirmed ? `, ${stoppingUnconfirmed} stopping-unconfirmed` : ''}): ${running.length ? running.join(', ') : 'không có'}`,
@@ -2840,7 +2986,7 @@ export function createController(
       startGen = plan.generation
       // Validate fix-task `tool_groups` BEFORE mutating plan.tasks: block
       // Hard-Denylist, `core-dev` on readonly tasks, and unapproved Sensitive Groups.
-      const fixCfg = safeConfigSnapshot()
+      const fixCfg = safeConfigSnapshot(agent)
       const approvedMissionGroups = new Set([
         ...(Array.isArray(plan.capabilities?.toolGroups) ? plan.capabilities.toolGroups : []),
         ...(Array.isArray(plan.capabilityGrants)
@@ -2909,7 +3055,7 @@ export function createController(
     })
     // Best-effort Agent Teams Shared Task Board sync for newly appended fix tasks.
     try {
-      const teams = await ensureTeamsEnabled(agent, undefined, { autoEnableTeams: safeConfigSnapshot().autoEnableTeams })
+      const teams = await ensureTeamsEnabled(agent, undefined, { autoEnableTeams: safeConfigSnapshot(agent).autoEnableTeams })
       if (typeof teams?.createTask === 'function') {
         const idMap = new Map((plan.tasks ?? []).filter(t => t.teamTaskId).map(t => [t.id, t.teamTaskId]))
         for (const t of added) {
@@ -3486,6 +3632,30 @@ export function createController(
       throw new Error(`Không xác định được thư mục Git hợp lệ cho target "${target}".`)
     }
 
+    // Non-Git / unborn-HEAD / missing-Git awareness: return clean structured JSON
+    // instead of throwing raw `fatal: not a git repository` errors.
+    const repoCheck = await inspectGitRepo(targetCwd)
+    if (repoCheck.gitState !== 'ready') {
+      const hint = repoCheck.gitState === 'no_git_binary'
+        ? `Chưa cài đặt Git trên hệ thống (${gitInstallHintFor()}). Dùng công cụ đọc tệp trực tiếp thay vì mission_git_inspect.`
+        : (repoCheck.gitState === 'unborn_head'
+          ? 'Repository Git chưa có commit gốc (HEAD chưa tồn tại). Không gọi lại mission_git_inspect; hãy đọc tệp trực tiếp bằng read/glob/grep (hoặc mission_fs_inspect).'
+          : (repoCheck.gitState === 'bare'
+            ? 'Thư mục này là Git bare repository không có working tree.'
+            : 'Thư mục này không phải Git repository. Không gọi lại mission_git_inspect; hãy dùng read, glob, grep (hoặc mission_fs_inspect nếu được bật) để kiểm tra tệp trực tiếp.'))
+      return {
+        ok: false,
+        gitAvailable: false,
+        gitState: repoCheck.gitState,
+        hint,
+        op,
+        target,
+        cwd: targetCwd,
+        output: '',
+        truncated: false,
+      }
+    }
+
     let argv
     if (op === 'status') {
       argv = ['status', '--short', '--branch', ...(safePath ? ['--', safePath] : [])]
@@ -3512,11 +3682,13 @@ export function createController(
     }
 
     try {
-      const { stdout, stderr } = await execFileAsync('git', ['-C', targetCwd, ...argv], {
+      const gitBin = repoCheck.gitBinary || resolveGitBinary() || 'git'
+      const pArgs = gitPlatformArgs()
+      const { stdout, stderr } = await execFileAsync(gitBin, [...pArgs, '-C', targetCwd, ...argv], execFilePlatformOptions({
         env: buildGitEnv(),
         timeout: 15_000,
         maxBuffer: 512 * 1024,
-      })
+      }))
       let output = String(stdout ?? '')
       if (!output.trim() && typeof stderr === 'string' && stderr.trim()) {
         output = stderr.trim()
@@ -3528,6 +3700,8 @@ export function createController(
       }
       return {
         ok: true,
+        gitAvailable: true,
+        gitState: 'ready',
         op,
         target,
         cwd: targetCwd,
@@ -3537,6 +3711,183 @@ export function createController(
     } catch (error) {
       const detail = String(error?.stderr || error?.message || error).trim()
       throw new Error(`mission_git_inspect (${op}, target=${target}) thất bại: ${clipText(detail, 400)}`)
+    }
+  }
+
+  async function fsInspect(agent, args = {}) {
+    const isLead = isMissionLead(agent)
+    const tracked = isLead ? null : findMissionChild(agent)
+    if (!isLead && !tracked) {
+      throw new Error('Chỉ phiên Lead hoặc tác vụ con đang hoạt động trong Mission mới được dùng mission_fs_inspect.')
+    }
+    const plan = isLead ? getPlan(agent) : findPlanForTrackedChild(tracked)
+    const rootDir = isLead
+      ? cwdOf(agent)
+      : (tracked.cwd || tracked.integrationWorktree || tracked.worktreeTop || resolveRootCwdForSession(tracked.sessionId, plan))
+    if (!rootDir || !existsSync(rootDir)) {
+      throw new Error('Không xác định được thư mục workspace hợp lệ cho mission_fs_inspect.')
+    }
+    const allowedRoots = isLead
+      ? [
+        rootDir,
+        plan?.artifactsDir,
+        plan?.integration?.worktreePath,
+        store.reportsDir,
+      ].filter(p => typeof p === 'string' && p.trim())
+      : resolveDynamicChildRoots(tracked, args)
+    const doctorCwd = resolveCwdForTarget(agent) || rootDir
+    const cachedDoctor = getCachedEnvironmentDoctor({ cwd: doctorCwd }) || getCachedEnvironmentDoctor({ cwd: rootDir })
+    const res = await executeFsInspect({
+      op: args?.op,
+      targetPath: args?.path,
+      rootDir,
+      allowedRoots,
+      pattern: args?.pattern,
+      include: args?.include,
+      caseInsensitive: Boolean(args?.case_insensitive),
+      offset: args?.offset,
+      limit: args?.limit,
+      maxResults: args?.max_results,
+      systemRgPath: cachedDoctor?.systemRgPath ?? null,
+    })
+    return {
+      ok: true,
+      op: res.op,
+      path: res.path,
+      output: res.output,
+      matches_count: res.matchesCount,
+      truncated: res.truncated,
+      engine: res.engine,
+      ...(res.totalLines !== undefined ? { total_lines: res.totalLines } : {}),
+    }
+  }
+
+  function resolveSessionWorkspaceRoot(sessionId, routeCtx = null) {
+    if (typeof sessionId !== 'string' || !sessionId) return null
+    const agentsSvc = routeCtx?.agents ?? ctx.get('agents')
+    const sessionsSvc = routeCtx?.sessions ?? ctx.get('sessions')
+    const wdSvc = routeCtx?.workingDirectory ?? ctx.get('workingDirectory')
+
+    const liveAgent = typeof agentsSvc?.get === 'function' ? agentsSvc.get(sessionId) : null
+    if (liveAgent) {
+      const fromAgent = wdSvc?.get?.(liveAgent.session) ?? cwdOf(liveAgent)
+      if (typeof fromAgent === 'string' && fromAgent.trim()) return fromAgent.trim()
+    }
+    const liveSession = typeof sessionsSvc?.get === 'function' ? sessionsSvc.get(sessionId) : null
+    if (liveSession) {
+      const fromSession = wdSvc?.get?.(liveSession) ?? liveSession.cwd ?? liveSession.workingDirectory
+      if (typeof fromSession === 'string' && fromSession.trim()) return fromSession.trim()
+    }
+    const snapById = sessionsSvc?.list?.getSnapshot?.()?.byId
+    const entry = snapById && Object.hasOwn(snapById, sessionId) ? snapById[sessionId] : null
+    if (entry && typeof entry === 'object') {
+      const fromSnap = entry.cwd ?? entry.workingDirectory ?? entry.workspaceRoot ?? entry.directory
+      if (typeof fromSnap === 'string' && fromSnap.trim()) return fromSnap.trim()
+    }
+    return resolveRootCwdForSession(sessionId)
+  }
+
+  async function handleWorkspaceConfig(body, routeCtx = null) {
+    if (!isPlainObject(body)) {
+      return {
+        status: 400,
+        body: { ok: false, error: { code: 'mission-workspace-config/bad-request', message: 'body must be a JSON object' } },
+      }
+    }
+    const action = typeof body.action === 'string' ? body.action.trim() : ''
+    if (!['get', 'set', 'reset', 'doctor'].includes(action)) {
+      return {
+        status: 400,
+        body: {
+          ok: false,
+          error: { code: 'mission-workspace-config/bad-request', message: 'action must be one of: get, set, reset, doctor' },
+        },
+      }
+    }
+    const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : null
+    if (!sessionId) {
+      return {
+        status: 400,
+        body: { ok: false, error: { code: 'mission-workspace-config/bad-request', message: 'sessionId is required' } },
+      }
+    }
+    // Security boundary: NEVER accept a client-supplied host path; derive strictly from sessionId.
+    const rawRoot = resolveSessionWorkspaceRoot(sessionId, routeCtx)
+    const workspaceRoot = rawRoot ? canonicalizeWorkspaceRoot(rawRoot) : null
+    if (!workspaceRoot) {
+      return {
+        status: 404,
+        body: {
+          ok: false,
+          error: { code: 'mission-workspace-config/no-workspace', message: 'workspace root is unavailable for this session' },
+        },
+      }
+    }
+
+    let profile
+    try {
+      if (action === 'set') {
+        if (!isPlainObject(body.overrides)) {
+          return {
+            status: 400,
+            body: {
+              ok: false,
+              error: { code: 'mission-workspace-config/invalid', message: 'overrides must be a plain object' },
+            },
+          }
+        }
+        profile = workspaceConfigStore.setProfile(workspaceRoot, body.overrides)
+      } else if (action === 'reset') {
+        profile = workspaceConfigStore.resetProfile(workspaceRoot)
+      } else {
+        profile = workspaceConfigStore.getProfile(workspaceRoot)
+      }
+    } catch (error) {
+      return {
+        status: 400,
+        body: {
+          ok: false,
+          error: { code: 'mission-workspace-config/invalid', message: error?.message || String(error) },
+        },
+      }
+    }
+
+    const globalConfig = globalConfigSnapshot()
+    const workspaceOverrides = profile.overrides ?? {}
+    const effectiveConfig = profile.hasWorkspaceProfile
+      ? mergeWorkspaceConfig(globalConfig, workspaceOverrides)
+      : globalConfig
+    const forceDoctor = action === 'doctor' ? body.force !== false : Boolean(body.force)
+    const doctor = await runEnvironmentDoctor(ctx, { cwd: workspaceRoot, force: forceDoctor })
+    const fsFallbackActive = effectiveConfig.fsInspectFallback === 'always'
+      ? true
+      : (effectiveConfig.fsInspectFallback === 'off' ? false : Boolean(doctor.needsFsFallback))
+
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        sessionId,
+        workspaceRoot,
+        workspaceName: workspaceDisplayName(workspaceRoot),
+        hasWorkspaceProfile: Boolean(profile.hasWorkspaceProfile),
+        updatedAt: profile.updatedAt ?? null,
+        globalConfig,
+        workspaceOverrides,
+        effectiveConfig,
+        environment: {
+          platform: doctor.platform,
+          arch: doctor.arch,
+          checkedAt: doctor.checkedAt,
+          overall: doctor.overall,
+          gitState: doctor.gitState,
+          shellTool: doctor.shellTool,
+          fsFallbackActive,
+          needsFsFallback: doctor.needsFsFallback,
+          systemRgPath: doctor.systemRgPath,
+          checks: doctor.checks,
+        },
+      },
     }
   }
 
@@ -3703,7 +4054,7 @@ export function createController(
     const newlySensitiveGroups = addToolGroups.filter(g => isSensitiveGroup(g) && !alreadyApprovedGroups.has(g))
     const newlySensitiveTools = addTools.filter(t => isSensitiveTool(t) && !alreadyApprovedTools.has(t))
     const needsUserApproval = (newlySensitiveGroups.length > 0 || newlySensitiveTools.length > 0)
-      && safeConfigSnapshot().leadAutoApproveSensitive !== true
+      && safeConfigSnapshot(agent).leadAutoApproveSensitive !== true
 
     let grantedBy = 'lead'
     if (needsUserApproval) {
@@ -3797,7 +4148,7 @@ export function createController(
       if (closed || !rootIsLive(agent) || !isCurrentPlan(agent, plan) || plan.phase === 'completed') {
         throw new Error('Trạng thái Mission đã thay đổi trước khi áp dụng cấp năng lực.')
       }
-      const cfg = safeConfigSnapshot()
+      const cfg = safeConfigSnapshot(agent)
       if (!isPlainObject(plan.capabilities)) {
         plan.capabilities = {
           mode: cfg.toolIsolation ?? 'strict',
@@ -3897,6 +4248,8 @@ export function createController(
     config,
     now,
     store,
+    workspaceConfigStore,
+    explicitMaxValidationRounds,
     defaultMaxValidationRounds,
     defaultValidationBudgetScope,
     planningResearchTimeoutMs,
@@ -3917,6 +4270,11 @@ export function createController(
     getPlan,
     persist,
     safeConfigSnapshot,
+    effectiveConfigFor,
+    getWorkspaceProfileFor,
+    isFsInspectActiveFor,
+    shouldAdmitFsInspect,
+    isGitReadyForAgent,
     usable,
     isCurrentPlan,
     resolveWorktreeRoot,
@@ -3986,6 +4344,10 @@ export function createController(
     isMissionLead,
     isMissionReadonlyChild,
     isCapabilityCuratorChild,
+    isGitReadyForAgent,
+    shouldAdmitFsInspect,
+    isFsInspectActiveFor,
+    renderMissionPolicy,
     checkToolGuard,
     onToolResult,
     onAgentCreated,
@@ -3999,11 +4361,16 @@ export function createController(
     addFixTasks,
     completeMission,
     gitInspect,
+    fsInspect,
     inspectArtifact,
     searchCatalog,
     runPlanningResearch,
     grantCapabilities,
     getLiveActivity,
+    handleWorkspaceConfig,
+    workspaceConfigStore,
+    safeConfigSnapshot,
+    effectiveConfigFor,
     onGoalChanged,
     onSubagentEnd,
     onAgentDisposed,

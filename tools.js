@@ -14,6 +14,7 @@ export const MISSION_VALIDATE = 'mission_validate'
 export const MISSION_COMPLETE = 'mission_complete'
 export const MISSION_ADD_FIX_TASKS = 'mission_add_fix_tasks'
 export const MISSION_GIT_INSPECT = 'mission_git_inspect'
+export const MISSION_FS_INSPECT = 'mission_fs_inspect'
 export const MISSION_INSPECT_ARTIFACT = 'mission_inspect_artifact'
 export const MISSION_CATALOG_SEARCH = 'mission_catalog_search'
 export const MISSION_PLANNING_RESEARCH = 'mission_planning_research'
@@ -69,6 +70,30 @@ Quy trình điều phối bắt buộc trên WebUI:
 4. ĐỒNG BỘ THANH GOAL, SHARED TASKS & BẢO VỆ RUNTIME:
    - Thanh Goal và bảng Shared Tasks được Mission Pilot tự động đồng bộ từ \`plan.tasks\` và đóng khi gọi \`mission_complete\`: TUYỆT ĐỐI KHÔNG gọi \`create_goal\`, \`update_goal\`, \`team_task_create\` hoặc \`team_task_update\` thủ công trong khi Mission đang mở.
    - TUYỆT ĐỐI KHÔNG sửa/xóa tệp runtime storage (\`$DSH_HOME/storages/mission-pilot\`), gương một chiều \`<repo>/.mission/\`, plugin/bundle cài đặt của DSH (\`dsh-mission-pilot\`) hay khởi động lại \`dsh-web.service\` (guard sẽ chặn tự động).`
+
+/**
+ * Adapt `MISSION_POLICY` dynamically to the live OS (`pwsh` vs `bash`), Git state
+ * (non-Git / unborn HEAD), and whether `mission_fs_inspect` fallback is active.
+ */
+export function buildMissionPolicy({
+  platform = process.platform,
+  shellTool = null,
+  gitState = 'ready',
+  fsFallbackActive = false,
+} = {}) {
+  const extras = []
+  if (platform === 'win32' || shellTool === 'pwsh') {
+    extras.push('- Môi trường Windows / PowerShell (`pwsh`): dùng cú pháp PowerShell hợp lệ (tránh lặp lại `bash` nếu chỉ có `pwsh`, và dùng đường dẫn tương thích Windows).')
+  }
+  if (fsFallbackActive) {
+    extras.push('- Công cụ dự phòng `mission_fs_inspect` đang BẬT (thuần Node.js, không cần shell/ripgrep): ưu tiên dùng `mission_fs_inspect` (`list`, `glob`, `grep`, `read`) khi `read`/`glob`/`grep` của Host gặp lỗi hoặc thiếu.')
+  }
+  if (gitState && gitState !== 'ready') {
+    extras.push(`- Trạng thái Git workspace hiện tại: \`${gitState}\` (chưa sẵn sàng cho worktree). Các task phân tích/chỉ đọc vẫn chạy bình thường với \`mode="readonly"\` (không gọi \`mission_git_inspect\`); nếu kế hoạch cần task \`mode="worktree"\`, \`mission_propose_plan\` sẽ mở hộp thoại 1-click Git Baseline Bootstrap cho người dùng xác nhận.`)
+  }
+  if (extras.length === 0) return MISSION_POLICY
+  return `${MISSION_POLICY}\n\n5. LƯU Ý MÔI TRƯỜNG HIỆN TẠI:\n${extras.join('\n')}`
+}
 
 /** Hard ceiling for the plan text carried by the tool-call transcript card. */
 const MAX_CALL_PLAN_CHARS = 24_000
@@ -181,7 +206,9 @@ export function registerMissionTools(toolCtx, control) {
     name: 'mission:policy',
     order: 9800,
     interpolate: false,
-    text: context => (context?.agent && control.isMissionLead(context.agent) ? MISSION_POLICY : ''),
+    text: context => (context?.agent && control.isMissionLead(context.agent)
+      ? (typeof control.renderMissionPolicy === 'function' ? control.renderMissionPolicy(context.agent) : MISSION_POLICY)
+      : ''),
   })
 
   const disposeContext = toolCtx.systemPrompt.context({
@@ -819,6 +846,9 @@ export function registerMissionTools(toolCtx, control) {
         additionalProperties: false,
         properties: {
           ok: { type: 'boolean', required: true },
+          gitAvailable: { type: 'boolean' },
+          gitState: { type: 'string' },
+          hint: { type: 'string' },
           op: { type: 'string', required: true },
           target: { type: 'string', required: true },
           cwd: { type: 'string', required: true },
@@ -828,7 +858,9 @@ export function registerMissionTools(toolCtx, control) {
       },
       render: (_args, value) => [{
         type: 'text',
-        text: value.output || '(không có dữ liệu)',
+        text: (!value.ok && value.hint)
+          ? value.hint
+          : (value.output || '(không có dữ liệu)'),
       }],
     },
     presentCall: args => ({
@@ -1168,8 +1200,93 @@ export function registerMissionTools(toolCtx, control) {
     },
   })
 
-  const whenLeadOrReadonlyChild = ({ agent }) =>
-    control.isMissionLead(agent) || Boolean(control.isMissionReadonlyChild?.(agent))
+  const fsInspectTool = defineTool({
+    name: MISSION_FS_INSPECT,
+    description: 'Kiểm tra và đọc tệp chỉ đọc thuần Node.js (không cần shell hay ripgrep): hỗ trợ list, glob, grep, read trong phạm vi workspace được phép (tự bỏ qua .git/node_modules và tệp nhị phân, giới hạn 32 KB).',
+    parameters: {
+      op: {
+        type: 'string',
+        required: true,
+        enum: ['list', 'glob', 'grep', 'read'],
+        description: 'Thao tác đọc/tìm tệp cần thực hiện.',
+      },
+      path: {
+        type: 'string',
+        description: 'Tùy chọn: đường dẫn tệp hoặc thư mục (tương đối theo workspace hoặc tuyệt đối trong phạm vi được phép).',
+      },
+      pattern: {
+        type: 'string',
+        description: 'Mẫu glob (cho op="glob", ví dụ "**/*.js") hoặc regex (cho op="grep").',
+      },
+      include: {
+        type: 'string',
+        description: 'Tùy chọn (cho op="grep"): bộ lọc glob dương cho tên tệp (ví dụ "*.{js,ts}").',
+      },
+      case_insensitive: {
+        type: 'boolean',
+        description: 'Tùy chọn (cho op="grep"): không phân biệt chữ hoa/thường.',
+      },
+      offset: {
+        type: 'integer',
+        description: 'Tùy chọn (cho op="read"): dòng bắt đầu (1-indexed).',
+      },
+      limit: {
+        type: 'integer',
+        description: 'Tùy chọn (cho op="read"): số dòng tối đa muốn đọc (mặc định 200, tối đa 1000).',
+      },
+      max_results: {
+        type: 'integer',
+        description: 'Tùy chọn (cho list/glob/grep): số kết quả tối đa (1–500, mặc định 100).',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', required: true },
+          op: { type: 'string', required: true },
+          path: { type: 'string', required: true },
+          output: { type: 'string', required: true },
+          matches_count: { type: 'integer', required: true },
+          truncated: { type: 'boolean', required: true },
+          engine: { type: 'string' },
+          total_lines: { type: 'integer' },
+        },
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: value.output || '(không có kết quả)',
+      }],
+    },
+    presentCall: args => ({
+      card: 'generic',
+      title: `FS inspect: ${args?.op ?? 'list'}${args?.path ? ` (${args.path})` : ''}${args?.pattern ? ` [${args.pattern}]` : ''}`,
+      kind: 'read',
+    }),
+    presentResult: (_args, result) => ({
+      card: 'generic',
+      title: result?.isError ? 'Lỗi đọc/tìm tệp' : 'Kết quả đọc/tìm tệp',
+      content: Array.isArray(result?.content) ? result.content : [],
+    }),
+    async execute(args, exec) {
+      if (!exec.agent) throw new Error('mission_fs_inspect yêu cầu phiên Agent hợp lệ.')
+      if (typeof control.fsInspect !== 'function') {
+        throw new Error('Controller chưa hỗ trợ mission_fs_inspect.')
+      }
+      return control.fsInspect(exec.agent, args)
+    },
+  })
+
+  const whenGitInspect = ({ agent }) => {
+    if (control.isMissionLead(agent)) return true
+    if (!control.isMissionReadonlyChild?.(agent)) return false
+    return typeof control.isGitReadyForAgent === 'function'
+      ? control.isGitReadyForAgent(agent)
+      : true
+  }
+
+  const whenFsInspect = ({ agent }) => Boolean(control.shouldAdmitFsInspect?.(agent))
 
   const whenLeadOrCurator = ({ agent }) =>
     control.isMissionLead(agent) || Boolean(control.isCapabilityCuratorChild?.(agent))
@@ -1183,7 +1300,8 @@ export function registerMissionTools(toolCtx, control) {
     toolCtx.tools.register(validateTool, { when: whenLead }),
     toolCtx.tools.register(fixTasksTool, { when: whenLead }),
     toolCtx.tools.register(completeTool, { when: whenLead }),
-    toolCtx.tools.register(gitInspectTool, { when: whenLeadOrReadonlyChild }),
+    toolCtx.tools.register(gitInspectTool, { when: whenGitInspect }),
+    toolCtx.tools.register(fsInspectTool, { when: whenFsInspect }),
     toolCtx.tools.register(inspectArtifactTool, { when: whenLead }),
     toolCtx.tools.register(catalogSearchTool, { when: whenLeadOrCurator }),
     toolCtx.tools.register(planningResearchTool, { when: whenLead }),

@@ -1,4 +1,4 @@
-# Mission Pilot Architecture (`0.4.2`)
+# Mission Pilot Architecture (`0.4.3`)
 
 Canonical architecture reference for `@local/dsh-mission-pilot`. Read this document together with [WORKFLOWS.md](WORKFLOWS.md), [FEATURE-REGISTRY.md](FEATURE-REGISTRY.md), [GLOSSARY.md](../GLOSSARY.md), and [docs/adr/](adr/) **before** proposing or implementing any change.
 
@@ -14,7 +14,7 @@ flowchart TB
     Settings["MissionForm (plugins.row.config)"]
     Dock["MissionDock (conversation.input.dock)"]
     Header["MissionHeaderAction + MissionSessionBadge"]
-    Board["MissionBoardTab (Board / Plan / ActiveAgents / Drawer)"]
+    Board["MissionBoardTab (Board / Plan / Models / ActiveAgents / Drawer)"]
     ArtifactTab["MissionArtifactTab (dsh-resource://mission-pilot/...)"]
     SubagentChat["Native Subagent Chat Tab (dsh-resource://subagentchat/...)"]
   end
@@ -24,22 +24,25 @@ flowchart TB
     LiveAPI["Ephemeral Live Telemetry\nPOST /api/mission-pilot/live-activity\n(in-memory ring buffer, zero JSONL bloat)"]
     ArtAPI["Read-Only Artifact Route\nPOST /api/mission-pilot/artifact\n(allowlisted, symlink-free)"]
     PolicyAPI["Route Policy Probe\nPOST /api/mission-pilot/route-policy"]
+    WsAPI["Workspace Config & Doctor\nPOST /api/mission-pilot/workspace-config\n(per-project overrides + diagnostics)"]
     PlanCard["Native PlanReviewPanel\n(userQuestions intent='plan-review')"]
   end
 
   subgraph Host["DSH Host Plugin (@local/dsh-mission-pilot — Node)"]
-    Index["index.js\nCordis entry · routes · projection"]
+    Index["index.js\nCordis entry · 4 routes · projection"]
     Controller["controller.js\nPer-session state · locks · job lifecycle · seal"]
-    Commands["commands.js\n/mission parser & handlers"]
-    PlanReview["plan-review.js\nProposal validation · Plan Card · approval"]
-    Tools["tools.js\n11 Lead tools · MISSION_POLICY · prompts"]
-    Guard["guard.js\nMonotonic tools.guard policies & path containment"]
+    Commands["commands.js\n/mission parser & handlers (incl. doctor)"]
+    PlanReview["plan-review.js\nProposal validation · Git bootstrap · Plan Card"]
+    Tools["tools.js\n12 Lead tools · MISSION_POLICY · prompts"]
+    Guard["guard.js\nMonotonic tools.guard · pwsh/bash · containment"]
+    Platform["platform.js\nCross-platform Win/POSIX · Doctor · FS inspect"]
+    WsConfig["workspace-config.js\nPer-project Workspace → Global profiles"]
     Caps["capabilities.js\nCatalog · Repo Fingerprint · tools.restrict · Isolation · Grants"]
     Curator["curator.js\nCatalog search · parallel planning research (Option B seam)"]
     WorkerRunner["worker-runner.js\nWorker Pool dispatch · failover · settlement"]
-    Validation["validation.js\nDual Scrutiny → User Testing · assertion gate"]
-    Integration["integration.js\nHost serial merge · net-diff write_scopes"]
-    Worktree["worktree.js\nLinked Git worktrees · locks · ignored-file policy"]
+    Validation["validation.js\nDual Scrutiny → User Testing · non-Git adaptation"]
+    Integration["integration.js\nHost serial merge · junctions · write_scopes"]
+    Worktree["worktree.js\nLinked Git worktrees · gitState · bootstrap"]
     Contract["contract.js\nMilestones · assertions · planHash · ADR-0001 budgets"]
     Projection["projection.js\nWire view · Goal UI sync · Agent Teams sync"]
     Artifacts["artifacts.js\nDurable Mission dir (plan.md, tasks.json, reports/)"]
@@ -57,25 +60,27 @@ flowchart TB
   end
 
   subgraph Storage["Storage Layers"]
-    DshHome["SOURCE OF TRUTH\n$DSH_HOME/storages/mission-pilot/\n• sessions/<key>.json (v4)\n• sessions/<key>/mission/*\n• worktrees/<mission>/*\n• missions-index.json (100)"]
+    DshHome["SOURCE OF TRUTH\n$DSH_HOME/storages/mission-pilot/\n• sessions/<key>.json (v4)\n• sessions/<key>/mission/*\n• worktrees/<mission>/*\n• missions-index.json (100)\n• workspace-profiles.json (2-tier overrides)"]
     RepoMirror["ONE-WAY READ-ONLY MIRROR\n<repo>/.mission/<missionId>/*\n+ LATEST.md\n(ignored via .git/info/exclude)"]
   end
 
   Settings <--> PolicyAPI
   Dock & Header & Board <--> Proj
   Board --> LiveAPI
+  Board <--> WsAPI
   Board --> ArtifactTab
   Board --> SubagentChat
   ArtifactTab --> ArtAPI
   PlanReview <--> PlanCard
 
-  Index --> Controller & Tools & Projection & Artifacts
-  Controller --> Commands & PlanReview & WorkerRunner & Validation & Integration & Worktree & Contract & Caps & Curator & Mirror & State
-  Tools --> Guard & Caps & Curator & Controller
+  Index --> Controller & Tools & Projection & Artifacts & WsConfig & Platform
+  Controller --> Commands & PlanReview & WorkerRunner & Validation & Integration & Worktree & Contract & Caps & Curator & Mirror & Platform & WsConfig & State
+  Tools --> Guard & Caps & Curator & Platform & Controller
+  Guard & Worktree & Integration & Caps --> Platform
   Caps --> DshTools & DshPrompt & DshAgency & DshSkills
   Curator --> Caps & DshSub
   WorkerRunner & Validation --> Caps & Guard & Worktree & DshSub
-  Controller & Artifacts --> DshHome
+  Controller & Artifacts & WsConfig --> DshHome
   Artifacts --> Mirror --> RepoMirror
   Host <--> DshGoalTeams
 ```
@@ -88,28 +93,30 @@ Every production `.js` file at the repository root is registered in `package.jso
 
 | Module | Single Responsibility | Pure / Side-Effecting | Key Consumers |
 |---|---|---|---|
-| `index.js` | Cordis plugin entry (`apply`, `inject`, `Config`, `missionProjectionDefinition`, re-exports), registers `/mission` command, session projection, and HTTP routes (`/artifact`, `/live-activity`, `/route-policy`). | Side-effecting (wiring) | DSH Host loader |
-| `controller.js` | Per-session Mission controller factory: state map, per-session locks, atomic persistence, job lifecycle, soft `steer()` + hard deadlines, single-shot terminal settlement, wake coalescing (`agent.inbox.remove`), live in-memory activity ring buffer, integration orchestration, seal & cleanup. | Side-effecting (orchestrator) | `index.js`, `tools.js`, `commands.js` |
-| `guard.js` | **Runtime security & containment boundary** (monotonic `tools.guard` hooks): `checkReadonlyTool`, `checkUserTestingTool` (`inspectUserTestingShellCommand`), `checkPlanningTool`, `checkGoalTool`, `checkMissionLeadTool`, `checkRuntimeProtectedTool`, `assertReportPathContained`, `.mission/` write protection. | Pure / sync fs `lstat`/`realpath` | `tools.js`, `controller.js`, `worker-runner.js`, `validation.js` |
-| `capabilities.js` | **Visibility, curation & provisioning layer (0.4.2)**: `buildRepoFingerprint` (0-token root scan), `discoverCapabilitiesCatalog` (live tools + skills + 332 Agency personas with token estimates), tool-group classification (`mnemon-core` vs `mnemon-read`, dynamic MCP/plugin groups), Hard-Denylist, Sensitive Groups, `applyAgentIsolation` (`tools.restrict` intersection + `system-prompt/assemble` filter + `suppressRuntimeContext` + sanitized/capped skill & Agency persona injection), runtime grant resolution & audit records. | Host-service adapter + pure helpers | `controller.js`, `curator.js`, `worker-runner.js`, `validation.js`, `plan-review.js` |
+| `index.js` | Cordis plugin entry (`apply`, `inject`, `Config`, `missionProjectionDefinition`, re-exports), registers `/mission` command, session projection, and 4 HTTP routes (`/artifact`, `/live-activity`, `/route-policy`, `/workspace-config`). | Side-effecting (wiring) | DSH Host loader |
+| `controller.js` | Per-session Mission controller factory: state map, 2-tier Workspace → Global `safeConfigSnapshot(agentOrCwd)` / `effectiveConfigFor(agentOrCwd)`, per-session locks, atomic persistence, job lifecycle, soft `steer()` + hard deadlines, single-shot terminal settlement, wake coalescing (`agent.inbox.remove`), live in-memory activity ring buffer, conditional `shouldAdmitFsInspect(agent)`, non-Git-safe `gitInspect`, integration orchestration, seal & cleanup. | Side-effecting (orchestrator) | `index.js`, `tools.js`, `commands.js` |
+| `platform.js` *(0.4.3)* | **Cross-platform OS foundation, Environment Doctor & pure-Node FS inspect**: parameterized by `platform = process.platform` (`stripWinExtendedPrefix`, `normalizePathCrossPlatform`, `samePathCrossPlatform`, `isPathInsideCrossPlatform`, `resolveGitBinary`, `gitPlatformArgs`, `execFilePlatformOptions`, `atomicWriteSyncSafe`, `renameAsyncSafe`), 60s-cached `runEnvironmentDoctor(ctx, { cwd, platform, force })` (also exposed via `scripts/doctor.mjs` / `npm run doctor`), and zero-shell `executeFsInspect` (`list`, `glob`, `grep`, `read`, optional `rg --no-config` acceleration, 32 KB cap). | Pure helpers + OS/fs probes | `guard.js`, `capabilities.js`, `worktree.js`, `integration.js`, `artifacts.js`, `state.js`, `repo-mirror.js`, `workspace-config.js`, `controller.js`, `tools.js`, `commands.js`, `index.js` |
+| `workspace-config.js` *(0.4.3)* | **Per-project Workspace Model & Settings profile store**: persists sparse per-workspace overrides atomically under `$DSH_HOME/storages/mission-pilot/workspace-profiles.json` (`createWorkspaceConfigStore`, keyed by `normalizePathCrossPlatform(canonicalWorkspaceRoot)`), validates `ALLOWED_WORKSPACE_OVERRIDE_KEYS` (18 keys) via `models.js`, and exports `mergeWorkspaceConfig(globalConfig, overrides)` for 2-tier inheritance (ADR-0004). | Pure merge + atomic `$DSH_HOME` fs | `controller.js`, `index.js` |
+| `guard.js` | **Runtime security & containment boundary** (monotonic `tools.guard` hooks): cross-platform `isPathInsideCrossPlatform` containment, PowerShell (`pwsh`) + POSIX (`bash`) `inspectUserTestingShellCommand` (`$null`/`NUL`, backtick escapes, `@'...'@` here-strings, `.exe`/`.cmd` stripping, Windows mutating cmdlets, `Set-Location`/`$env:DSH_HOME`), `checkReadonlyTool`, `checkUserTestingTool`, `checkPlanningTool`, `checkGoalTool`, `checkMissionLeadTool`, `checkRuntimeProtectedTool`, `assertReportPathContained`, `mission_fs_inspect` path containment, `.mission/` write protection. | Pure / sync fs `lstat`/`realpath` | `tools.js`, `controller.js`, `worker-runner.js`, `validation.js` |
+| `capabilities.js` | **Visibility, curation & provisioning layer (0.4.2 / 0.4.3)**: `buildRepoFingerprint` (0-token root scan + `platform`/`gitState`/`fsFallbackActive`), `discoverCapabilitiesCatalog`, expanded `CORE_READ_TOOLS` host aliases + `pwsh` shell support, non-Git `mission_git_inspect` exclusion (`!isGitReady`), zero-read-tool anti-blinding guard in `applyAgentIsolation`, tool-group classification, Hard-Denylist, Sensitive Groups, `tools.restrict` intersection + `system-prompt/assemble` filter + scoped skill & Agency persona injection, runtime grant resolution & audit records. | Host-service adapter + pure helpers | `controller.js`, `curator.js`, `worker-runner.js`, `validation.js`, `plan-review.js` |
 | `curator.js` | **Self-contained planning curation engine (0.4.2, Option B seam)**: `mission_catalog_search` ranking/filtering across Agency personas, skills, and tool groups (~400-token compact results); `mission_planning_research` parallel read-only subagent orchestration (`capability_curator`, `codebase_scout`, `web_researcher`) with role-isolated profiles and Worker Pool failover. | Host-service adapter (`subagents`) | `controller.js`, `tools.js` |
-| `repo-mirror.js` | **One-way `<repo>/.mission/` mirror (0.4.2)**: best-effort non-blocking mirroring of `plan.md`, `plan-v<N>.md`, `tasks.json`, `validation-contract.md`, `knowledge.md`, `summary.md`, `reports/*.md`, and `LATEST.md`; idempotent `<git-common-dir>/info/exclude` registration; oldest-dir pruning (`repoMirrorMaxKeep`). | Side-effecting (best-effort fs) | `controller.js`, `artifacts.js` |
-| `tools.js` | Defines all 11 model-facing Mission tools via `defineTool`, registers `mission:policy` (`order: 9800`) and `mission:state` (`order: 650`, `required: true`) prompt hooks, and attaches monotonic `tools.guard` delegates. | Host-service adapter (`tools`, `systemPrompt`) | `index.js` |
-| `worker-runner.js` | Worker Pool tier assignment, route failover (provider/model errors only), isolated Git worktree provisioning, integration-HEAD lineage, pre-allocated `childId` isolation hook wiring, `reset_worktree`, deadlines, and single-shot result settlement. | Side-effecting | `controller.js` |
-| `validation.js` | Validator mode (`dual` / `single`), Scrutiny → User Testing sequential chain (`validatingStarting` lock held across handoff), `VALIDATOR_OUTPUT_SCHEMA`, strict verdict + assertion parsing, User Testing post-run `git status --porcelain` integrity check & worktree restore, ADR-0001 budget booking. | Side-effecting | `controller.js` |
-| `integration.js` | Host-side serial merge into `mission/<slug>/integration` linked worktree (`--ff-only` / `--no-ff`, command-scoped `-c user.*` fallback, conflict abort), plan-time `write_scopes` overlap check, post-worker **net-diff** `write_scopes` check (`git diff -M -C base..head`), `ensureIntegrationNodeModules` symlink (read-only integration worktree only), `inspectUserTestingMutations`. | Side-effecting (`execFile('git')`) | `controller.js`, `validation.js`, `worktree.js` |
-| `worktree.js` | Git ≥ 2.36 version check, `buildGitEnv`, linked worktree create/reset/inspect/cleanup, PID-aware lockfiles, `DISPOSABLE_IGNORED_DIRS` (incl. `.mission`) vs `unknownIgnored` classification, canonical path containment. | Side-effecting (`execFile('git')`) | `worker-runner.js`, `integration.js`, `commands.js`, `controller.js` |
+| `repo-mirror.js` | **One-way `<repo>/.mission/` mirror (0.4.2)**: best-effort non-blocking mirroring via `atomicWriteSyncSafe`, `resolveGitBinary`, `gitPlatformArgs`, and `execFilePlatformOptions`; idempotent `<git-common-dir>/info/exclude` registration; oldest-dir pruning (`repoMirrorMaxKeep`). | Side-effecting (best-effort fs) | `controller.js`, `artifacts.js` |
+| `tools.js` | Defines all 12 model-facing Mission tools via `defineTool` (including conditional `mission_fs_inspect` with `when`), registers OS- & environment-aware `mission:policy` (`order: 9800`) and `mission:state` (`order: 650`, `required: true`) prompt hooks, and attaches monotonic `tools.guard` delegates. | Host-service adapter (`tools`, `systemPrompt`) | `index.js` |
+| `worker-runner.js` | Worker Pool tier assignment (using Workspace → Global merged config), route failover (provider/model errors only), isolated Git worktree provisioning, integration-HEAD lineage, pre-allocated `childId` isolation hook wiring (`isGitReady`), `reset_worktree`, deadlines, and single-shot result settlement. | Side-effecting | `controller.js` |
+| `validation.js` | Validator mode (`dual` / `single`), Scrutiny → User Testing sequential chain (`validatingStarting` lock held across handoff), non-Git prompt adaptation (omits git/integration guidance & hides `mission_git_inspect` when `!integration && !isGitReady`), `VALIDATOR_OUTPUT_SCHEMA`, strict verdict + assertion parsing, User Testing post-run `git status --porcelain` integrity check & worktree restore, ADR-0001 budget booking. | Side-effecting | `controller.js` |
+| `integration.js` | Host-side serial merge into `mission/<slug>/integration` linked worktree (`--ff-only` / `--no-ff`, `-c core.longpaths=true`, `windowsHide`, command-scoped `-c user.*` fallback, conflict abort), plan-time & post-worker **net-diff** `write_scopes` checks, `ensureIntegrationNodeModules` (`'junction'` on `win32`, `'dir'` on POSIX, cleaned via `samePathCrossPlatform` + `stripWinExtendedPrefix`), `inspectUserTestingMutations`. | Side-effecting (`execFile(gitBin)`) | `controller.js`, `validation.js`, `worktree.js` |
+| `worktree.js` | Git ≥ 2.36 version check (`resolveGitBinary`, `gitPlatformArgs`, `execFilePlatformOptions`), `inspectGitRepo` explicit `gitState` (`ready\|unborn_head\|no_git\|bare\|no_git_binary`), safe `bootstrapGitBaseline` (`git init` + `--allow-empty` commit, never `git add -A`), linked worktree create/reset/inspect/cleanup, PID-aware lockfiles, `DISPOSABLE_IGNORED_DIRS` vs `unknownIgnored`, canonical path containment. | Side-effecting (`execFile(gitBin)`) | `worker-runner.js`, `integration.js`, `plan-review.js`, `commands.js`, `controller.js`, `platform.js` |
 | `contract.js` | Pure domain model for milestones, validation contract assertions, canonical `planHash` (SHA-256), milestone DAG validation, `appendFixTasks` (`supersedes_task_ids`, 32-task cap), cumulative final acceptance, and ADR-0001 per-bucket validation budgets (`__final__`, `__mission__`, `<milestoneId>`). | **100% pure** | `plan-review.js`, `projection.js`, `validation.js`, `artifacts.js`, `controller.js` |
-| `plan-review.js` | Plan proposal validation (milestones, contract, write scopes, design options, risks, capabilities, personas), plan-review markdown rendering, bounded `userQuestions.ask()` + `reviewTimeoutMs` + orphaned `inFlightReview` self-heal, durable approval binding, best-effort Teams sync, Goal re-approval revocation. | Side-effecting | `controller.js` |
-| `artifacts.js` | Durable Mission directory under `$DSH_HOME/storages/mission-pilot/sessions/<key>/mission/` (`0o700` dir, atomic `0o600` files): `plan.md`, `plan-v<N>.md`, `validation-contract.md`, `tasks.json`, `knowledge.md` (64 KB FIFO cap), `reports/*`; allowlisted `resolveArtifactPath` / `readArtifact` (`lstat` + `realpath`, 256 KB cap). | Side-effecting (fs) | `controller.js`, `index.js`, `validation.js`, `worker-runner.js` |
+| `plan-review.js` | Plan proposal validation, 1-click confirmed Git Baseline Bootstrap (`userQuestions.ask()` `mission-git-bootstrap` on `no_git`/`unborn_head` when `worktree` tasks are proposed), OS- & non-Git-adapted Worker/Validator prompts, plan-review markdown rendering, bounded Plan Review Card + orphaned `inFlightReview` self-heal, durable approval binding, best-effort Teams sync, Goal re-approval revocation. | Side-effecting | `controller.js` |
+| `artifacts.js` | Durable Mission directory under `$DSH_HOME/storages/mission-pilot/sessions/<key>/mission/` (`0o700` dir, `atomicWriteSyncSafe` `0o600` files): `plan.md`, `plan-v<N>.md`, `validation-contract.md`, `tasks.json`, `knowledge.md` (64 KB FIFO cap), `reports/*`; allowlisted `resolveArtifactPath` / `readArtifact` (`lstat` + `realpath` + `isPathInsideCrossPlatform`, 256 KB cap). | Side-effecting (fs) | `controller.js`, `index.js`, `validation.js`, `worker-runner.js` |
 | `projection.js` | Builds the WebUI wire view (`buildMissionWireView`) for `plugin:mission-pilot/state`, manages native Goal UI synchronization (`createGoalSync`, `syncGoalDisarm`) and Agent Teams Shared Tasks synchronization (`createTeamSync`). | Pure projection + Host sync | `index.js`, `controller.js`, `plan-review.js` |
-| `state.js` | Per-session durable JSON store (`SCHEMA_VERSION = 4`), v3 → v4 migration, atomic write + PID lockfile fallback, immutable candidate report snapshots, TTL GC, `kept-worktrees.json` tracking. | Side-effecting (fs) | `controller.js`, `commands.js`, `history.js`, `artifacts.js` |
-| `commands.js` | `/mission` command parser and subcommand handlers (`plan [--deep]`, `--deep`, `status`, `models`, `board`, `history`, `pause`, `resume [<id>]`, `worktrees`, `rescue`, `gc [--prune-kept]`, `clear [--force]` / `cancel [--force]`, retired `start`/`confirm` rejections). | Side-effecting | `controller.js` |
+| `state.js` | Per-session durable JSON store (`SCHEMA_VERSION = 4`), v3 → v4 migration, `atomicWriteSyncSafe` + PID lockfile fallback, immutable candidate report snapshots, TTL GC, `kept-worktrees.json` tracking. | Side-effecting (fs) | `controller.js`, `commands.js`, `history.js`, `artifacts.js` |
+| `commands.js` | `/mission` command parser and subcommand handlers (`plan [--deep]`, `--deep`, `status`, `models`, `doctor`, `board`, `history`, `pause`, `resume [<id>]`, `worktrees`, `rescue`, `gc [--prune-kept]`, `clear [--force]` / `cancel [--force]`, retired `start`/`confirm` rejections). | Side-effecting | `controller.js` |
 | `dispatch.js` | Low-level child activation name validation (`VALID_NAME`), directory/worktree validation, live route preflight, and `subagents.startActivation` retry wrapper (`MAX_DISPATCH_PROMPT_CHARS = 64_000`). | Side-effecting | `worker-runner.js`, `validation.js`, `curator.js` |
-| `models.js` | Schemastery `Config` schema (all settings), `inspectConfig`, `normalizeConfig`, live `llm.resolveCallConfig` preflight, session `subagent/model-selection-policy` reading & remediation hints, validator self-review collision warnings. | Pure + Host LLM/policy query | `index.js`, `controller.js`, `commands.js`, `plan-review.js`, `dispatch.js` |
+| `models.js` | Schemastery `Config` schema (all 24 settings, incl. `fsInspectFallback`), `inspectConfig`, `normalizeConfig`, live `llm.resolveCallConfig` preflight, session `subagent/model-selection-policy` reading & remediation hints, validator self-review collision warnings. | Pure + Host LLM/policy query | `index.js`, `controller.js`, `workspace-config.js`, `commands.js`, `plan-review.js`, `dispatch.js` |
 | `pool.js` | Dependency-free Worker Pool scheduler (`weighted` Largest Remainder + priority tie-break, `priority` quota fill, `weight: 0` pause, `degraded` failover). Mirrors cleanly in `client-src/`. | **100% pure** | `models.js`, `worker-runner.js`, `util.js` |
 | `history.js` | Bounded (100 entries) atomic `missions-index.json` receipt store for `/mission history` and `/mission resume <missionId>`. | Side-effecting (fs) | `controller.js`, `commands.js` |
-| `schema.js` | Locates Schemastery and DSH host packages (`@deepseek-ai/dsh-tools`, `@deepseek-ai/dsh-llm`, `@deepseek-ai/dsh-atomic-write`, etc.) from the running DSH installation without installing anything. | Host module resolver | `models.js`, `tools.js`, `state.js`, `util.js` |
+| `schema.js` | Locates Schemastery and DSH host packages (`@deepseek-ai/dsh-tools`, `@deepseek-ai/dsh-llm`, `@deepseek-ai/dsh-atomic-write`, etc.) across POSIX and Windows global fallback paths (`%APPDATA%\npm`, `%LOCALAPPDATA%\pnpm`, `process.execPath` sibling) without installing anything. | Host module resolver | `models.js`, `tools.js`, `state.js`, `util.js` |
 | `util.js` | Shared pure helpers: `token`, `clipText`, `printable`, `formatDuration`, `phaseLabel`, `createMissionMessage`, pool label formatting. | **100% pure** | All server modules |
 
 ---
@@ -120,17 +127,18 @@ Every production `.js` file at the repository root is registered in `package.jso
 
 | Fragment | Responsibility |
 |---|---|
-| `client-src/00-runtime-and-i18n.js` | Lazy `require('@deepseek-ai/dsh-client-ui-primitives')`, plugin constants, `DEFAULTS`, limits, and full `DICT_EN` / `DICT_VI` localization dictionaries (100% key parity enforced by `test/client.test.js`). |
+| `client-src/00-runtime-and-i18n.js` | Lazy `require('@deepseek-ai/dsh-client-ui-primitives')`, plugin constants, `DEFAULTS` (24 keys incl. `fsInspectFallback`), `PROJECT_OVERRIDE_KEYS` (exact 18-key mirror of `ALLOWED_WORKSPACE_OVERRIDE_KEYS`), limits, and full `DICT_EN` / `DICT_VI` localization dictionaries (100% key parity enforced by `test/client.test.js`). |
 | `client-src/10-i18n-helpers-and-styles.js` | Locale normalization/interpolation, projection subscription hook (`useMissionProjection`), unique DOM ID helper, injected `FOCUS_CSS` (`.mp-control`, `.mp-drawer`, container queries `@container (min-width: 720px)`, `.mp-markdown`), and shared style dictionary `S` using validated DSH `design-platform.css` tokens (`--dsw-*`, `--dsh-*`). |
-| `client-src/20-shared-helpers.js` | Config form draft normalization (`toDraft`, `sameDraft`, `operations`, `validateDraftEfforts`), mirrored `computePoolAllocation` / `poolPreview`, `useCatalog` (live `remote.session.modelCatalog()`), `useRoutePolicy` (`POST /api/mission-pilot/route-policy`), command execution (`executeMissionCommand`), board/artifact/subagent navigation helpers. |
-| `client-src/30-config-form.js` | `MissionForm`, `RoleSection`, `PolicyBanner`, Worker Pool editor, Validation Budget section, and collapsible **Advanced** pane (timeouts, retention, teams, and 0.4.2 capability isolation / curator / repo mirror controls). |
+| `client-src/20-shared-helpers.js` | Config form draft normalization (`toDraft`, `sameDraft`, `operations`, `buildWorkspaceOverrides`, `validateDraftEfforts`), mirrored `computePoolAllocation` / `poolPreview`, `useCatalog` (live `remote.session.modelCatalog()`), `useRoutePolicy` (`POST /api/mission-pilot/route-policy`), command execution (`executeMissionCommand`), board/artifact/subagent navigation helpers (`requestMissionBoardView` supporting `'board'`, `'plan'`, `'models'`). |
+| `client-src/30-config-form.js` | `MissionForm` (Global Defaults with pointer to Right Sidebar `Models` tab), shared `MissionConfigFields` (reused by both `MissionForm` and Sidebar `MissionModelsPanel` with zero duplicated form logic), `RoleSection`, `PolicyBanner`, Worker Pool editor, Validation Budget section, and collapsible **Advanced** pane (incl. `fsInspectFallback`). |
 | `client-src/35-summary-and-badges.js` | Plugin row `Summary`, phase/status badges, `ElapsedTime` 1s ticker, `MarkdownText` wrapper (with raw fallback), artifact address encoding/fetching, `subagentChatAddress` / `openSubagentChat`, task filtering/duration/secondary-line helpers, token usage formatting (host-reported only). |
-| `client-src/40-mission-dock.js` | `MissionDock` (`conversation.input.dock`, `order: 15`): live phase/progress/workers/budget strip, live durations, confirm-guarded Rescue, Pause/Resume, Plan/Board shortcuts, dismissible completed-mission summary. |
+| `client-src/40-mission-dock.js` | `MissionDock` (`conversation.input.dock`, `order: 15`): live phase/progress/workers/budget strip, live durations, confirm-guarded Rescue, Pause/Resume, Plan/Board/`⚙ Models` shortcuts, dismissible completed-mission summary. |
 | `client-src/50-artifact-tab.js` | `MissionArtifactTab` & `MissionArtifactTabTitle` (`dsh-resource://mission-pilot/...`): read-only viewer for `plan`, `plan_version`, `contract`, `tasks` (pretty-printed JSON), `knowledge`, and `report` with Refresh, Raw/Rendered toggle, Copy, and `updatedAt`. |
-| `client-src/55-plan-and-agents.js` | `useLiveActivity` (polls `POST /api/mission-pilot/live-activity` only while jobs are active), `useChildSessionUsage`, `mergeActiveJobs`, `FinalizedPlanView` (Structured + Markdown views, Plan Version switcher, Capabilities & Isolation card, Design Options, Risks, Task Personas/Skills), `ActiveAgentsStrip` (live tool badge, guard denials, subagent chat deep-link), and `TaskDetailDrawer` (persona, skills, tool groups, run history, write scopes, reports). |
-| `client-src/60-mission-board.js` | `MissionBoardTab` & `MissionBoardTabTitle`: right-sidebar shell (`Board` / `Plan` segmented toggle), search (incl. persona slug/name), milestone & status filters, collapsible sections (Active Agents, Milestones, Validation Contract, Tasks, Validation & History, Capability Grants Audit, Artifacts, Integration, Kept Worktrees), and responsive `TaskDetailDrawer`. |
-| `client-src/70-header-and-session.js` | `MissionHeaderAction` (`conversation.session.header.actions`, `order: 25`) and `MissionSessionBadge` (`sidebar.session.row.leading`, `order: 15` dot indicator). |
-| `client-src/80-apply-and-internals.js` | Client `inject` declaration, `apply(ctx)` slot/tab/resource/locale registrations with reverse-order disposal, and `__internals` export table for `test/client.test.js`. |
+| `client-src/55-plan-and-agents.js` | `useLiveActivity` (polls `POST /api/mission-pilot/live-activity` only while jobs are active), `useChildSessionUsage`, `mergeActiveJobs`, `FinalizedPlanView`, `ActiveAgentsStrip`, and `TaskDetailDrawer`. |
+| `client-src/58-models-and-doctor.js` *(0.4.3)* | `fetchWorkspaceConfig`, `useWorkspaceConfig` (`POST /api/mission-pilot/workspace-config` with graceful 404/network fallback), `MissionModelsPanel` (`This Project (<workspaceName>)` vs `Global Default` scope switcher, minimal-diff save, Reset to Global Defaults, active-mission wave notice), `EnvironmentDoctorCard` (OS/arch, `gitState`, `shellTool`, `fsFallbackActive`, Copy `installHint`, Re-check with `force: true`), and dismissible `EnvironmentAlertBanner`. |
+| `client-src/60-mission-board.js` | `MissionBoardTab` & `MissionBoardTabTitle`: right-sidebar shell with 3-way segmented toggle (`[ Board \| Plan \| Models ]` when a plan exists; `[ Board \| Models ]` during `planning` & empty pre-mission state preserving `data-mission-board="empty"`), `EnvironmentAlertBanner` on `Board` (only on `warn`/`error`), search (incl. persona slug/name), milestone & status filters, collapsible sections, responsive `TaskDetailDrawer`, and bounded `boardShell` + `boardScroll` across all views. |
+| `client-src/70-header-and-session.js` | `MissionHeaderAction` (`conversation.session.header.actions`, `order: 25`, incl. quick `⚙` Models shortcut) and `MissionSessionBadge` (`sidebar.session.row.leading`, `order: 15` dot indicator). |
+| `client-src/80-apply-and-internals.js` | Client `inject` declaration, `apply(ctx)` slot/tab/resource/locale registrations (incl. `doctor` in `buildCommandOptions`) with reverse-order disposal, and `__internals` export table for `test/client.test.js`. |
 
 ---
 
@@ -189,6 +197,7 @@ flowchart LR
     Snap["$DSH_HOME/storages/mission-pilot/\nsessions/<key>.json (Schema v4, 0o600)"]
     Dir["$DSH_HOME/storages/mission-pilot/\nsessions/<key>/mission/\nplan.md · plan-vN.md · tasks.json\nvalidation-contract.md · knowledge.md · reports/*"]
     Idx["missions-index.json\n(bounded 100 receipts)"]
+    WsProf["workspace-profiles.json\n(per-project config overrides)"]
     ProjEv["session.v4.jsonl\nplugin:mission-pilot/state\n(published on phase/task/grant transitions ONLY)"]
   end
 
@@ -202,6 +211,8 @@ flowchart LR
   end
 
   Controller["controller.js"] --> Snap & Dir & Idx & ProjEv
+  WsCfg["workspace-config.js"] --> WsProf
+  Controller -- "safeConfigSnapshot(agentOrCwd)" --> WsCfg
   Controller -- "sync in checkToolGuard\n+ tools/result" --> Ring --> LiveRoute
   Dir -- "one-way best-effort copy\n(on-approve / on-seal only)" --> DotMission
 ```
@@ -217,6 +228,16 @@ flowchart LR
   - Controlled by `repoMirrorMode` (`on-approve` default | `on-seal` | `off`) and bounded by `repoMirrorMaxKeep` (default `10`, clamped `1..50`).
   - Hidden from `git status` via `<git-common-dir>/info/exclude` (never mutates tracked `.gitignore`), listed in `DISPOSABLE_IGNORED_DIRS`, and write-protected against Workers/Validators by `guard.js`.
   - If `<repo>` is read-only or unavailable, mirror errors are logged and surfaced in `mission.repoMirror.error` without ever blocking execution, validation, or seal.
+
+### 5.3 2-Tier Workspace → Global Configuration Resolution (`0.4.3` · ADR-0004)
+- **Global Defaults**: Stored in DSH Plugin Settings (`Plugins → Mission pilot → Configure`) and normalized via `models.js` (`Config`, `inspectConfig`, `normalizeConfig`).
+- **Workspace Profiles**: Stored sparsely in `$DSH_HOME/storages/mission-pilot/workspace-profiles.json` (`{ version: 1, profiles: { [canonicalKey]: { workspaceRoot, updatedAt, overrides } } }`) via `workspace-config.js` using `atomicWriteSyncSafe`, keyed by `normalizePathCrossPlatform(canonicalRoot)`. Never written inside `<repo>` (Rule R5).
+- **Runtime resolution**: `controller.js` `safeConfigSnapshot(agentOrCwd)` / `effectiveConfigFor(agentOrCwd)` merges `mergeWorkspaceConfig(globalConfig, workspaceOverrides)` for the active session's workspace root so project-specific Lead/Worker Pool/Validator routes and settings apply immediately to `plan-review.js`, `worker-runner.js`, `validation.js`, `commands.js`, and `capabilities.js` without mutating Global Defaults or leaking across projects.
+- **Route security**: `POST /api/mission-pilot/workspace-config` (`action: 'get' | 'set' | 'reset' | 'doctor'`) is gated by `knownSessions()`, derives `workspaceRoot` exclusively from the Host's session state for `sessionId` (never accepts client paths), and validates all overrides against `models.js`.
+
+### 5.4 Cross-Platform Foundation, Environment Doctor & Zero-Overhead Fallback (`0.4.3` · ADR-0004)
+- **Windows / POSIX parity (`platform.js`)**: All path containment (`guard.js`, `artifacts.js`, `integration.js`, `workspace-config.js`) uses `isPathInsideCrossPlatform` / `samePathCrossPlatform` / `stripWinExtendedPrefix`; Git calls use `resolveGitBinary()`, `gitPlatformArgs()` (`-c core.longpaths=true` on `win32`), and `execFilePlatformOptions()` (`windowsHide: true` on `win32`); integration `node_modules` links use unprivileged `'junction'` on `win32`; durable files use `atomicWriteSyncSafe` with bounded Windows rename retry.
+- **Environment Doctor & `mission_fs_inspect`**: `runEnvironmentDoctor(ctx, { cwd, platform, force })` (60s cache; also runnable via `/mission doctor` and `npm run doctor`) probes Git ≥ 2.36, shell (`pwsh`/`bash`), live FS tools, `@vscode/ripgrep` + system `rg`, workspace `gitState`, and Windows `longpaths`. When `fsInspectFallback === 'auto'` (default), `mission_fs_inspect` is conditionally admitted (`when: control.shouldAdmitFsInspect(agent)`) **only** when `needsFsFallback === true` — adding zero prompt token overhead on healthy hosts.
 
 ---
 
@@ -241,6 +262,6 @@ flowchart LR
 ```
 
 **Seam invariants (MUST be preserved by all future PRs):**
-1. Neither `capabilities.js` nor `curator.js` may import `controller.js`, `plan-review.js`, `worktree.js`, `integration.js`, `repo-mirror.js`, or `projection.js`.
+1. Neither `capabilities.js` nor `curator.js` may import `controller.js`, `plan-review.js`, `worktree.js`, `integration.js`, `repo-mirror.js`, or `projection.js` *(importing pure/fs `platform.js` is clean and allowed)*.
 2. All Mission-specific state mutations (recording `plan.capabilities`, appending `plan.capabilityGrants[]`, triggering `userQuestions.ask()` on Sensitive Groups, publishing projections) stay in `controller.js` / `plan-review.js`; `capabilities.js` and `curator.js` return pure descriptors/recommendations and composable `disposer()` functions.
 3. Extraction to Option B will only require moving `capabilities.js` + `curator.js` into `@local/dsh-capability-curator`, registering a `capabilityCurator` Cordis service, and making Mission Pilot delegate to `ctx.get('capabilityCurator')` with its built-in fallback.

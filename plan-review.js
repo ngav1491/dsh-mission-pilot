@@ -18,7 +18,8 @@ import {
   isHardDeniedTool,
   lookupAgencyExpert,
 } from './capabilities.js'
-import { inspectGitRepo } from './worktree.js'
+import { bootstrapGitBaseline, inspectGitRepo } from './worktree.js'
+import { gitInstallHintFor } from './platform.js'
 import { currentValidationBudgetTarget, validationBudgetState } from './contract.js'
 import { formatRoute, resolveDisplayNames, validateLiveConfig } from './models.js'
 import { MAX_DISPATCH_PROMPT_CHARS } from './dispatch.js'
@@ -31,6 +32,9 @@ import {
 const APPROVE_LABEL = 'Duyệt & Chạy Mission'
 const REVISE_LABEL = 'Chỉnh sửa kế hoạch'
 const REVIEW_QUESTION_ID = 'mission-plan-review'
+const GIT_BOOTSTRAP_QUESTION_ID = 'mission-git-bootstrap'
+const GIT_BOOTSTRAP_CONFIRM_LABEL = 'Khởi tạo Git baseline (git init + commit gốc trống) & tiếp tục'
+const GIT_BOOTSTRAP_CANCEL_LABEL = 'Hủy — không khởi tạo Git'
 // Extra slack on top of `reviewTimeoutMs` before a still-set `inFlightReview`
 // flag is treated as orphaned (the wait itself is aborted at the timeout).
 const REVIEW_STALE_GRACE_MS = 60_000
@@ -171,19 +175,39 @@ export function buildPlanReviewMarkdown({
   return lines.join('\n')
 }
 
-export function buildWorkerPrompt(plan, task, wtInfo, retryNotes) {
+export function buildWorkerPrompt(
+  plan,
+  task,
+  wtInfo,
+  retryNotes,
+  { platform = process.platform, isGitReady = true, fsInspectActive = false } = {},
+) {
+  const shellLabel = platform === 'win32' ? '`pwsh`/PowerShell' : '`bash`/shell'
+  const readToolsList = [
+    ...(fsInspectActive ? ['`mission_fs_inspect`'] : []),
+    '`read`',
+    '`glob`',
+    '`grep`',
+    ...(isGitReady ? ['`mission_git_inspect`'] : []),
+    '`working_directory` không đối số',
+  ].join(', ')
   const modeGuidance = task.mode === 'readonly'
     ? [
       'CHẾ ĐỘ CHỈ ĐỌC (READ-ONLY WORKER):',
-      '- Chỉ đọc mã nguồn, tài liệu, cấu hình bằng các công cụ đọc được phép (`read`, `glob`, `grep`, `mission_git_inspect`, `working_directory` không đối số).',
-      '- TUYỆT ĐỐI KHÔNG tạo, sửa hoặc xóa tệp dự án và KHÔNG gọi `bash`/shell (hệ thống chặn tự động các công cụ sửa tệp và shell).',
-      '- Lưu ý `grep` chỉ nhận `{ pattern, path?, include? }` (dùng `(?i)` để không phân biệt hoa/thường; `include` là một glob dương duy nhất).',
+      `- Chỉ đọc mã nguồn, tài liệu, cấu hình bằng các công cụ đọc được phép (${readToolsList}).`,
+      ...(!isGitReady ? ['- Thư mục làm việc hiện không phải Git repository; kiểm tra tệp trực tiếp và không gọi công cụ Git.'] : []),
+      `- TUYỆT ĐỐI KHÔNG tạo, sửa hoặc xóa tệp dự án và KHÔNG gọi ${shellLabel} (hệ thống chặn tự động các công cụ sửa tệp và shell).`,
+      ...(fsInspectActive
+        ? ['- Ưu tiên `mission_fs_inspect` (`list`, `glob`, `grep`, `read`) nếu công cụ `read`/`glob`/`grep` của Host không khả dụng.']
+        : ['- Lưu ý `grep` chỉ nhận `{ pattern, path?, include? }` (dùng `(?i)` để không phân biệt hoa/thường; `include` là một glob dương duy nhất).']),
       '- Mọi nhận định phải kèm dẫn chứng cụ thể (đường dẫn tệp, dòng mã, kết quả kiểm tra thực tế).',
     ].join('\n')
     : [
       'CHẾ ĐỘ WORKTREE CÔ LẬP (ISOLATED GIT WORKTREE WORKER):',
       `- Bạn đang làm việc trên worktree cô lập tại "${wtInfo?.cwd}" (nhánh Git: "${wtInfo?.branch}").`,
       `- Phạm vi tệp được giao sửa đổi: ${task.writeScopes.length ? task.writeScopes.join(', ') : 'theo yêu cầu của task'}.`,
+      ...(platform === 'win32' ? ['- Môi trường Windows: dùng PowerShell (`pwsh`) và cú pháp đường dẫn tương thích Windows.'] : []),
+      ...(fsInspectActive ? ['- Có thể dùng `mission_fs_inspect` (`list`, `glob`, `grep`, `read`) nếu công cụ tìm/đọc mặc định không khả dụng.'] : []),
       '- Chỉ thực hiện đúng phạm vi của task này; không sửa lan sang phần việc của task khác, không merge sang nhánh chính.',
       '- Sau khi hoàn tất và chạy kiểm thử liên quan, hãy commit gọn gàng trên nhánh hiện tại (nếu có sửa tệp) và báo cáo rõ commit SHA, danh sách tệp đã đổi, kết quả kiểm thử và rủi ro còn lại.',
     ].join('\n')
@@ -207,7 +231,16 @@ export function buildWorkerPrompt(plan, task, wtInfo, retryNotes) {
 
 export function buildValidatorPrompt(
   plan,
-  { inlineReport = '', snapshotPath = null, sourceReportPath = '', fileExcerpt = '', unmergedWorktrees = [], integration = null },
+  {
+    inlineReport = '',
+    snapshotPath = null,
+    sourceReportPath = '',
+    fileExcerpt = '',
+    unmergedWorktrees = [],
+    integration = null,
+    isGitReady = true,
+    fsInspectActive = false,
+  },
   focusAreas,
 ) {
   const MAX_TASK_DESC_CHARS = 1_200
@@ -260,13 +293,20 @@ export function buildValidatorPrompt(
     ].join('\n')
     : ''
 
+  const directReadTools = fsInspectActive
+    ? '`mission_fs_inspect`, `read`, `glob`, `grep`'
+    : '`read`, `glob`, `grep`'
+  const rule3 = (integration || isGitReady)
+    ? '3. Tự mình đối chiếu trực tiếp mã nguồn, git diff/log, test hoặc bằng chứng thực tế trong workspace đối với từng tiêu chí nghiệm thu — không tin mù quáng vào lời tóm tắt của Worker/Lead.'
+    : `3. Tự mình đối chiếu trực tiếp các tệp và bằng chứng thực tế trong workspace bằng ${directReadTools} (thư mục này không phải Git repository; KHÔNG gọi lệnh kiểm tra Git) đối với từng tiêu chí nghiệm thu — không tin mù quáng vào lời tóm tắt của Worker/Lead.`
+
   const header = [
     'Bạn là Mission Validator độc lập (cổng kiểm định chất lượng cuối cùng của DSH Mission).',
     '',
     'NGUYÊN TẮC BẮT BUỘC:',
     '1. TUYỆT ĐỐI KHÔNG sửa đổi, tạo mới hay xóa tệp mã nguồn của dự án (công cụ ghi/sửa bị chặn tự động).',
     '2. KHÔNG gửi tin nhắn tiến độ giữa chừng cho Lead (không dùng send_message để báo tạm); chỉ trả MỘT biên bản kiểm định hoàn chỉnh duy nhất khi kết thúc lượt.',
-    '3. Tự mình đối chiếu trực tiếp mã nguồn, git diff/log, test hoặc bằng chứng thực tế trong workspace đối với từng tiêu chí nghiệm thu — không tin mù quáng vào lời tóm tắt của Worker/Lead.',
+    rule3,
     '4. Phân biệt rõ lỗi nghiêm trọng (blocker: sai sự thật/bằng chứng, thiếu tiêu chí cốt lõi, lỗi logic) với lưu ý diễn đạt nhỏ (minor note).',
     '5. Trả kết quả theo đúng JSON Schema có cấu trúc (trường verdict nhận một trong ba giá trị "PASS", "PASS_WITH_NOTES", "RETRY" kèm summary, blockers, notes). Nếu môi trường trả về dạng văn bản thuần, dòng cuối cùng duy nhất của biên bản phải viết từ khóa MISSION_VERDICT theo sau là dấu hai chấm, một khoảng trắng và đúng một mã kết luận ("PASS", "PASS_WITH_NOTES" hoặc "RETRY"), không lặp lại từ khóa đó ở thân bài.',
     '   - PASS: đạt toàn bộ mục tiêu và tiêu chí nghiệm thu có bằng chứng xác thực, không còn lỗi đáng kể.',
@@ -359,7 +399,7 @@ export function createPlanReview(svc) {
   async function proposePlan(agent, args, exec) {
     if (!rootIsLive(agent)) throw new Error('Chỉ phiên Lead gốc mới được đề xuất kế hoạch Mission.')
     const sessionId = agent.session.id
-    const { reviewTimeoutMs } = safeConfigSnapshot()
+    const { reviewTimeoutMs } = safeConfigSnapshot(agent)
     let plan
     let startEpoch
     let startGen
@@ -444,17 +484,101 @@ export function createPlanReview(svc) {
         if (!usable(agent, plan, exec?.signal) || plan.generation !== startGen || plan.epoch !== startEpoch) {
           throw new Error('Phiên Mission đã thay đổi hoặc tạm dừng trong lúc kiểm tra Git repository.')
         }
-        if (!repo.isGitRepo || repo.isBare || !repo.head) {
+        if (repo.gitState === 'no_git_binary') {
           throw new Error(
-            `Kế hoạch có task dùng mode="worktree" nhưng thư mục "${rootCwd}" không phải Git repository đã có commit HEAD. `
-            + 'Nếu chỉ phân tích/đánh giá, hãy chuyển các task sang mode="readonly"; nếu sửa code, hãy khởi tạo Git commit trước.',
+            `Kế hoạch có task dùng mode="worktree" nhưng máy chủ chưa cài đặt lệnh git. `
+            + `Hãy cài đặt Git (>= 2.36) bằng lệnh: \`${gitInstallHintFor()}\`, hoặc chuyển các task sang mode="readonly".`,
           )
+        }
+        if (repo.gitState === 'bare' || repo.isBare) {
+          throw new Error(
+            `Kế hoạch có task dùng mode="worktree" nhưng thư mục "${rootCwd}" là Git bare repository (không có working tree). `
+            + 'Hãy mở Lead tại một checkout có working tree hợp lệ hoặc chuyển các task sang mode="readonly".',
+          )
+        }
+        if (repo.gitState === 'no_git' || repo.gitState === 'unborn_head' || !repo.isGitRepo || !repo.head) {
+          const interaction = ctx.get('userQuestions')
+          if (typeof interaction?.ask !== 'function') {
+            throw new Error(
+              `Kế hoạch có task dùng mode="worktree" nhưng thư mục "${rootCwd}" chưa phải Git repository đã có commit HEAD (${repo.gitState}). `
+              + 'Nếu chỉ phân tích/đánh giá, hãy chuyển các task sang mode="readonly"; nếu sửa code, hãy khởi tạo Git commit trước.',
+            )
+          }
+          const stateExplanation = repo.gitState === 'unborn_head'
+            ? `Thư mục \`${rootCwd}\` đã có \`.git\` nhưng **chưa có commit đầu tiên (unborn HEAD)** nên chưa thể tạo Git worktree cô lập.`
+            : `Thư mục \`${rootCwd}\` **chưa phải Git repository** nên chưa thể tạo Git worktree cô lập cho các task ghi mã.`
+          const bootstrapDetail = [
+            stateExplanation,
+            '',
+            'Nếu anh chọn khởi tạo Git baseline:',
+            '- Chỉ chạy `git init` (nếu cần) và tạo **1 commit gốc trống** (`git commit --allow-empty -m "chore: initial baseline before mission"`).',
+            '- **TUYỆT ĐỐI KHÔNG** chạy `git add -A` — các tệp chưa theo dõi hoặc tệp nhạy cảm trong thư mục vẫn được giữ nguyên vẹn.',
+            '- Sau đó Thẻ Duyệt Kế Hoạch sẽ mở tiếp ngay lập tức.',
+          ].join('\n')
+
+          let bootstrapAnswer
+          try {
+            bootstrapAnswer = await interaction.ask({
+              questions: [{
+                id: GIT_BOOTSTRAP_QUESTION_ID,
+                header: 'Khởi tạo Git Baseline cho Worktree',
+                question: 'Kế hoạch có task sửa tệp (`mode="worktree"`), anh có muốn khởi tạo Git baseline trống để tiếp tục không?',
+                detail: bootstrapDetail,
+                options: [
+                  {
+                    label: GIT_BOOTSTRAP_CONFIRM_LABEL,
+                    description: 'Chạy git init (nếu cần) + 1 commit trống (--allow-empty, không git add tệp nhạy cảm) rồi mở Thẻ Duyệt Kế Hoạch.',
+                  },
+                  {
+                    label: GIT_BOOTSTRAP_CANCEL_LABEL,
+                    description: 'Hủy đề xuất kế hoạch để chuyển task sang mode="readonly" hoặc tự khởi tạo Git thủ công.',
+                  },
+                ],
+              }],
+              agent,
+              signal: exec?.signal,
+            })
+          } catch (cause) {
+            const code = cause && typeof cause === 'object' ? cause.code : undefined
+            if (code === 'ASK_CANCELLED' || code === 'ASK_TIMED_OUT') {
+              throw new Error(
+                `Đã hủy khởi tạo Git baseline (${code}). Kế hoạch có task mode="worktree" yêu cầu Git repository có commit HEAD; `
+                + 'hãy chuyển các task sang mode="readonly" hoặc khởi tạo Git thủ công trước khi gọi lại mission_propose_plan.',
+              )
+            }
+            throw cause
+          }
+
+          if (isClosed() || !rootIsLive(agent) || !isCurrentPlan(agent, plan)
+            || plan.generation !== startGen || plan.epoch !== startEpoch || plan.paused || plan.approved) {
+            throw new Error('Phiên Mission đã thay đổi hoặc tạm dừng trong lúc xác nhận khởi tạo Git baseline.')
+          }
+
+          const bootItem = bootstrapAnswer?.answers?.find(entry => entry?.id === GIT_BOOTSTRAP_QUESTION_ID)
+          const confirmed = bootItem?.selected?.length === 1
+            && bootItem.selected[0] === GIT_BOOTSTRAP_CONFIRM_LABEL
+            && bootItem.custom === undefined
+          if (!confirmed) {
+            throw new Error(
+              `Người dùng không khởi tạo Git baseline cho "${rootCwd}". `
+              + 'Hãy chuyển các task sang mode="readonly" (chỉ đọc) hoặc tự khởi tạo Git thủ công rồi gọi lại mission_propose_plan.',
+            )
+          }
+
+          await bootstrapGitBaseline(rootCwd, { allowInit: repo.gitState === 'no_git' })
+          if (plan.repoFingerprint && typeof plan.repoFingerprint === 'object') {
+            plan.repoFingerprint.gitState = 'ready'
+            if (Array.isArray(plan.repoFingerprint.markers) && !plan.repoFingerprint.markers.includes('.git')) {
+              plan.repoFingerprint.markers = [...plan.repoFingerprint.markers, '.git'].sort()
+            }
+          }
         }
       }
 
       let live
       try {
-        live = await validateLiveConfig(ctx, config, agent, exec?.signal)
+        const effectiveCfg = typeof svc.effectiveConfigFor === 'function' ? svc.effectiveConfigFor(agent) : config
+        live = await validateLiveConfig(ctx, effectiveCfg, agent, exec?.signal)
       } catch (error) {
         throw new Error(
           `Không thể mở Thẻ Duyệt Kế Hoạch vì cấu hình model của Mission không hợp lệ: ${error?.message || String(error)}. `
@@ -766,4 +890,11 @@ export function createPlanReview(svc) {
 }
 
 // Re-exported for tests that construct a plan review card directly.
-export { REVIEW_QUESTION_ID, APPROVE_LABEL, REVISE_LABEL }
+export {
+  REVIEW_QUESTION_ID,
+  APPROVE_LABEL,
+  REVISE_LABEL,
+  GIT_BOOTSTRAP_QUESTION_ID,
+  GIT_BOOTSTRAP_CONFIRM_LABEL,
+  GIT_BOOTSTRAP_CANCEL_LABEL,
+}

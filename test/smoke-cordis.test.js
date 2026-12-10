@@ -156,6 +156,7 @@ test('T-10: real @deepseek-ai/cordis Context smoke test mounts mission-pilot, re
         'mission_catalog_search',
         'mission_complete',
         'mission_dispatch',
+        'mission_fs_inspect',
         'mission_git_inspect',
         'mission_grant_capabilities',
         'mission_inspect_artifact',

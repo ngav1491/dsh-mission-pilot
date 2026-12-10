@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { MAX_DISPATCH_PROMPT_CHARS, makeSubagentName } from './dispatch.js'
 import { writeWorkerReport } from './artifacts.js'
 import { MAX_TASK_RUN_HISTORY } from './state.js'
-import { cleanupMissionWorktrees, summarizeWorktreeState } from './worktree.js'
+import { cleanupMissionWorktrees, inspectGitRepo, summarizeWorktreeState } from './worktree.js'
 import { INTEGRATION_TASK_STATUS, checkTaskScopeDiff } from './integration.js'
 import { DEFAULT_MILESTONE_ID, isMilestoneDispatchable } from './contract.js'
 import { pickNextPoolTier, routeKey } from './pool.js'
@@ -32,8 +32,8 @@ const WORKER_EFFICIENCY_GUIDANCE = [
   '- Xuất báo cáo cuối cùng ngắn gọn, có cấu trúc rõ ràng (kết luận, bằng chứng/đường dẫn tệp, kết quả kiểm tra, rủi ro còn lại).',
 ].join('\n')
 
-function formatWorkerPrompt(plan, task, wtInfo, retryNotes) {
-  const base = buildWorkerPrompt(plan, task, wtInfo, retryNotes)
+function formatWorkerPrompt(plan, task, wtInfo, retryNotes, envOpts = undefined) {
+  const base = buildWorkerPrompt(plan, task, wtInfo, retryNotes, envOpts)
   const suffix = `\n\n${WORKER_EFFICIENCY_GUIDANCE}`
   if (base.length + suffix.length <= MAX_DISPATCH_PROMPT_CHARS) {
     return `${base}${suffix}`
@@ -175,7 +175,7 @@ export function createWorkerRunner(svc) {
         return
       }
 
-      const cfg = safeConfigSnapshot()
+      const cfg = safeConfigSnapshot(agent)
       const activeCount = plan.jobs.size + plan.dispatchingTasks.size
       const availableSlots = Math.max(0, cfg.maxWorkers - activeCount)
       if (availableSlots === 0) {
@@ -229,12 +229,13 @@ export function createWorkerRunner(svc) {
     let live
     let rootCwd
     try {
-      const cfg = safeConfigSnapshot()
+      const cfg = safeConfigSnapshot(agent)
       await ensureTeamsEnabled(agent, signal, { autoEnableTeams: cfg.autoEnableTeams })
       if (!usable(agent, plan, signal) || plan.generation !== startGen) {
         throw new Error('Cổng nhận việc của Mission đã đóng hoặc thay đổi trong lúc bật Agent Teams.')
       }
-      live = await validateLiveConfig(ctx, config, agent, signal)
+      const effectiveCfg = typeof svc.effectiveConfigFor === 'function' ? svc.effectiveConfigFor(agent) : config
+      live = await validateLiveConfig(ctx, effectiveCfg, agent, signal)
       if (!usable(agent, plan, signal) || plan.generation !== startGen) {
         throw new Error('Cổng nhận việc của Mission đã đóng hoặc thay đổi trong lúc kiểm tra cấu hình model.')
       }
@@ -373,9 +374,15 @@ export function createWorkerRunner(svc) {
     }
 
     purgeQueuedMissionWakes?.(agent, plan)
-    const waveCatalog = toStart.some(t => t.mode === 'readonly')
+    const hasReadonlyTask = toStart.some(t => t.mode === 'readonly')
+    const waveCatalog = hasReadonlyTask
       ? await discoverCapabilitiesCatalog(ctx, rootCwd, signal, { scope: agent }).catch(() => null)
       : null
+    const waveGitReady = Boolean(plan.integration?.worktreePath)
+      || (hasReadonlyTask
+        ? (await inspectGitRepo(rootCwd).catch(() => ({ gitState: 'no_git' }))).gitState === 'ready'
+        : true)
+    const fsInspectActive = Boolean(svc.isFsInspectActiveFor?.(agent))
 
     for (const task of toStart) {
       let wtInfo = null
@@ -484,7 +491,12 @@ export function createWorkerRunner(svc) {
         consumeSlot(assignedTier)
 
         const workerName = makeSubagentName('worker', task.id)
-        const prompt = formatWorkerPrompt(plan, task, wtInfo, retryNotes)
+        const taskGitReady = task.mode === 'worktree' ? true : waveGitReady
+        const prompt = formatWorkerPrompt(plan, task, wtInfo, retryNotes, {
+          platform: process.platform,
+          isGitReady: taskGitReady,
+          fsInspectActive,
+        })
         const failoverState = {
           triedKeys: new Set(),
           retries: 0,
@@ -502,12 +514,20 @@ export function createWorkerRunner(svc) {
           ...grantedTaskSkills,
         ])]
         const readonlyExtraAllowedTools = task.mode === 'readonly'
-          ? buildRoleAllowlist('worker_readonly', { plan, task, catalog: waveCatalog })
+          ? buildRoleAllowlist('worker_readonly', {
+            plan,
+            task,
+            catalog: waveCatalog,
+            isGitReady: taskGitReady,
+            fsInspectActive,
+          })
           : []
         const buildWorkerIsolationProfile = () => ({
           role: task.mode === 'readonly' ? 'worker_readonly' : 'worker_worktree',
           plan,
           task,
+          isGitReady: taskGitReady,
+          fsInspectActive,
           toolIsolation: live.toolIsolation ?? 'strict',
           skills: taskSkills,
           personaSlug: task.personaSlug ?? null,
@@ -520,6 +540,7 @@ export function createWorkerRunner(svc) {
           name: workerName,
           role: 'worker',
           mode: task.mode,
+          isGitReady: taskGitReady,
           taskId: task.id,
           milestoneId: task.milestoneId ?? DEFAULT_MILESTONE_ID,
           personaSlug: task.personaSlug ?? null,
@@ -687,6 +708,7 @@ export function createWorkerRunner(svc) {
             name: nextWorkerName,
             role: 'worker',
             mode: task.mode,
+            isGitReady: taskGitReady,
             taskId: task.id,
             milestoneId: task.milestoneId ?? DEFAULT_MILESTONE_ID,
             personaSlug: task.personaSlug ?? null,

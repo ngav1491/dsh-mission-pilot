@@ -16,6 +16,7 @@ import {
 } from './capabilities.js'
 import { MAX_DISPATCH_PROMPT_CHARS, makeSubagentName } from './dispatch.js'
 import { validateLiveConfig } from './models.js'
+import { probeWorkspaceGitState } from './platform.js'
 import { routeKey } from './pool.js'
 import {
   clipText,
@@ -326,9 +327,10 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
   const specs = normalizeResearchAgents(args?.agents)
   requireGuardForReadonly('Planning research subagent')
 
-  const cfg = safeConfigSnapshot()
+  const cfg = safeConfigSnapshot(agent)
   await ensureTeamsEnabled(agent, signal, { autoEnableTeams: cfg.autoEnableTeams })
-  const live = await validateLiveConfig(ctx, config, agent, signal)
+  const effectiveCfg = typeof svc.effectiveConfigFor === 'function' ? svc.effectiveConfigFor(agent) : config
+  const live = await validateLiveConfig(ctx, effectiveCfg, agent, signal)
   const rootCwd = cwdOf(agent)
   if (!isAbsolute(rootCwd ?? '')) {
     throw new Error('Không xác định được thư mục làm việc tuyệt đối của phiên Lead.')
@@ -336,7 +338,14 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
 
   const sessionId = agent.session.id
   const startGen = plan.generation
-  const repoFingerprint = buildRepoFingerprint(rootCwd)
+  const gitProbe = await probeWorkspaceGitState(rootCwd).catch(() => ({ gitState: 'no_git' }))
+  const isGitReady = gitProbe.gitState === 'ready'
+  const fsInspectActive = Boolean(svc.isFsInspectActiveFor?.(agent))
+  const repoFingerprint = buildRepoFingerprint(rootCwd, {
+    platform: process.platform,
+    gitState: gitProbe.gitState,
+    fsFallbackActive: fsInspectActive,
+  })
   const catalog = await discoverCapabilitiesCatalog(ctx, rootCwd, signal, { scope: agent })
   const catalogOverview = [
     `Total installed global tools: ${catalog.totalTools} (~${catalog.totalEstimatedTokens} tok)`,
@@ -370,7 +379,12 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
   const runOne = async (spec, idx) => {
     const runId = `pr-${token()}`
     const reservedChildId = randomUUID()
-    const allowTools = buildRoleAllowlist(`research_${spec.role}`, { plan, catalog })
+    const allowTools = buildRoleAllowlist(`research_${spec.role}`, {
+      plan,
+      catalog,
+      isGitReady,
+      fsInspectActive,
+    })
     const roleLabel = spec.role.replaceAll('_', '-')
     const subagentName = makeSubagentName('worker', `pr-${roleLabel}`)
     const prompt = buildResearchPrompt(spec.role, {
@@ -389,6 +403,11 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
 
     const ctrl = new AbortController()
     const childSignal = signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal
+    const baseRoleTools = (RESEARCH_ROLE_ALLOWLISTS[spec.role] ?? [])
+      .filter(name => (isGitReady || name !== 'mission_git_inspect'))
+    const extraAllowedTools = fsInspectActive
+      ? [...new Set([...baseRoleTools, 'mission_fs_inspect'])]
+      : [...baseRoleTools]
     const job = {
       runId,
       childId: reservedChildId,
@@ -397,6 +416,7 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
       role: 'research',
       researchRole: spec.role,
       mode: 'readonly',
+      isGitReady,
       taskId: null,
       milestoneId: null,
       route: orderedRoutes[0],
@@ -405,7 +425,7 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
       deadlineMs: timeoutMs,
       state: 'running',
       isCapabilityCurator: spec.role === 'capability_curator',
-      extraAllowedTools: [...(RESEARCH_ROLE_ALLOWLISTS[spec.role] ?? [])],
+      extraAllowedTools,
     }
 
     registerPendingChildIsolation?.(reservedChildId, {

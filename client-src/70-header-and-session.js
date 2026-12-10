@@ -1,4 +1,4 @@
-    function MissionHeaderAction({ ctx, sessionId, useProjection, missionFace, sessions, onOpenBoard, t: propT }) {
+    function MissionHeaderAction({ ctx, sessionId, useProjection, missionFace, sessions, onOpenBoard, onOpenModels, t: propT }) {
       const t = useMissionT(ctx, propT)
       const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
       if (!mission) return null
@@ -6,24 +6,46 @@
       const phase = missionPhaseText(mission, t)
       const handleClick = () => {
         if (typeof onOpenBoard === 'function') {
+          requestMissionBoardView(sessionId, 'board')
           onOpenBoard()
           return
         }
+        requestMissionBoardView(sessionId, 'board')
         if (!openMissionBoard(ctx, sessionId)) {
           void executeMissionCommand(ctx, sessionId, '/mission board')
         }
       }
-      return h('button', {
-        type: 'button',
-        className: 'mp-control',
-        style: S.headerBtn,
-        'data-mission-header-action': '',
-        'aria-label': t('board.headerAria', { phase }),
-        title: mission.title || mission.objective || phase,
-        onClick: handleClick,
-      },
-        h('span', { style: { ...S.dot, background: statusDotColor(mission) }, 'aria-hidden': true }),
-        h('span', null, t('board.headerLabel', { done, total })))
+      const handleModelsClick = () => {
+        if (typeof onOpenModels === 'function') {
+          onOpenModels()
+          return
+        }
+        requestMissionBoardView(sessionId, 'models')
+        if (!openMissionBoard(ctx, sessionId)) {
+          void executeMissionCommand(ctx, sessionId, '/mission models')
+        }
+      }
+      return h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
+        h('button', {
+          type: 'button',
+          className: 'mp-control',
+          style: S.headerBtn,
+          'data-mission-header-action': '',
+          'aria-label': t('board.headerAria', { phase }),
+          title: mission.title || mission.objective || phase,
+          onClick: handleClick,
+        },
+          h('span', { style: { ...S.dot, background: statusDotColor(mission) }, 'aria-hidden': true }),
+          h('span', null, t('board.headerLabel', { done, total }))),
+        h('button', {
+          type: 'button',
+          className: 'mp-control',
+          style: S.headerBtn,
+          'data-mission-header-models': '',
+          'aria-label': t('dock.modelsAria'),
+          title: t('dock.modelsAria'),
+          onClick: handleModelsClick,
+        }, '⚙'))
     }
 
     function extractSummaryMission(sessionsSnapshot, sessionId) {
@@ -76,6 +98,7 @@
       return [
         { id: 'status', label: t('cmd.status.label'), detail: t('cmd.status.detail'), group: inspectGroup },
         { id: 'models', label: t('cmd.models.label'), detail: t('cmd.models.detail'), group: inspectGroup },
+        { id: 'doctor', label: t('cmd.doctor.label'), detail: t('cmd.doctor.detail'), group: inspectGroup },
         { id: 'board', label: t('cmd.board.label'), detail: t('cmd.board.detail'), group: inspectGroup },
         { id: 'history', label: t('cmd.history.label'), detail: t('cmd.history.detail'), group: inspectGroup },
         { id: 'worktrees', label: t('cmd.worktrees.label'), detail: t('cmd.worktrees.detail'), group: inspectGroup },

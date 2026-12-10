@@ -41,6 +41,7 @@
             sessions: sessionsOf(),
             onRunCommand: line => executeMissionCommand(ctx, sessionId, line),
             onOpenBoard: () => {
+              requestMissionBoardView(sessionId, 'board')
               if (!openMissionBoard(ctx, sessionId)) {
                 return executeMissionCommand(ctx, sessionId, '/mission board')
               }
@@ -50,6 +51,13 @@
               requestMissionBoardView(sessionId, 'plan')
               if (!openMissionBoard(ctx, sessionId)) {
                 return executeMissionCommand(ctx, sessionId, '/mission board')
+              }
+              return { ok: true }
+            },
+            onOpenModels: () => {
+              requestMissionBoardView(sessionId, 'models')
+              if (!openMissionBoard(ctx, sessionId)) {
+                return executeMissionCommand(ctx, sessionId, '/mission models')
               }
               return { ok: true }
             },
@@ -171,6 +179,7 @@
             missionFace: missionFaceOf(sessionId),
             sessions: sessionsOf(),
             onOpenBoard: () => {
+              requestMissionBoardView(sessionId, 'board')
               if (!openMissionBoard(ctx, sessionId)) {
                 return executeMissionCommand(ctx, sessionId, '/mission board')
               }
@@ -180,6 +189,13 @@
               requestMissionBoardView(sessionId, 'plan')
               if (!openMissionBoard(ctx, sessionId)) {
                 return executeMissionCommand(ctx, sessionId, '/mission board')
+              }
+              return { ok: true }
+            },
+            onOpenModels: () => {
+              requestMissionBoardView(sessionId, 'models')
+              if (!openMissionBoard(ctx, sessionId)) {
+                return executeMissionCommand(ctx, sessionId, '/mission models')
               }
               return { ok: true }
             },
@@ -220,6 +236,7 @@
         ARTIFACT_TAB_KIND,
         ARTIFACT_PROTOCOL,
         LIVE_ACTIVITY_ROUTE,
+        WORKSPACE_CONFIG_ROUTE,
         missionArtifactAddress,
         parseMissionArtifactAddress,
         buildArtifactFetchBody,
@@ -236,6 +253,11 @@
         buildClientPlanMarkdownFallback,
         ActiveAgentsStrip,
         TaskDetailDrawer,
+        fetchWorkspaceConfig,
+        useWorkspaceConfig,
+        EnvironmentAlertBanner,
+        EnvironmentDoctorCard,
+        MissionModelsPanel,
         useLiveActivity,
         useChildSessionUsage,
         mergeActiveJobs,
@@ -258,6 +280,8 @@
         TOOL_ISOLATION_MODES,
         CAPABILITY_CURATOR_MODES,
         REPO_MIRROR_MODES,
+        FS_INSPECT_FALLBACK_MODES,
+        PROJECT_OVERRIDE_KEYS,
         ROLES,
         S,
         FOCUS_CSS,
@@ -266,6 +290,7 @@
         toDraft,
         sameDraft,
         operations,
+        buildWorkspaceOverrides,
         validateDraftEfforts,
         computePoolAllocation,
         poolPreview,
@@ -274,6 +299,7 @@
         useRoutePolicy,
         PolicyBanner,
         RoleSection,
+        MissionConfigFields,
         MissionForm,
         Summary,
         MissionDock,

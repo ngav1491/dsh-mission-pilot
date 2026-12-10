@@ -1,4 +1,4 @@
-# Mission Pilot Workflows (`0.4.2`)
+# Mission Pilot Workflows (`0.4.3`)
 
 End-to-end operational workflows and non-negotiable invariants for `@local/dsh-mission-pilot`. Companion to [ARCHITECTURE.md](ARCHITECTURE.md) and [FEATURE-REGISTRY.md](FEATURE-REGISTRY.md).
 
@@ -10,9 +10,9 @@ Triggered by `/mission <objective>`, `/mission plan [--deep] <objective>`, or `/
 
 ```mermaid
 flowchart TD
-  Start["/mission [--deep] <objective>"] --> Prep["Auto-Prep (commands.js + controller.js)\n• Enable Agent Teams (if autoEnableTeams)\n• Switch Lead model (if lead route configured)\n• Attach synced Goal UI (non-destructive)\n• Build 0-token Repo Fingerprint\n• Apply strict Lead planning isolation"]
+  Start["/mission [--deep] <objective>"] --> Prep["Auto-Prep (commands.js + controller.js)\n• Merge 2-tier Workspace → Global config\n• Enable Agent Teams (if autoEnableTeams)\n• Switch Lead model (if lead route configured)\n• Attach synced Goal UI (non-destructive)\n• Build 0-token Repo Fingerprint (+ platform, gitState, fsFallback)\n• Apply strict Lead planning isolation"]
   Prep --> Triage{"Task Complexity /\n--deep flag /\ncapabilityCurator setting"}
-  Triage -- "Trivial & inline" --> DirectScan["Lead direct read-only scan\n(read, glob, grep, mission_git_inspect,\nmission_catalog_search)"]
+  Triage -- "Trivial & inline" --> DirectScan["Lead direct read-only scan\n(read, glob, grep, mission_git_inspect,\nmission_catalog_search, or mission_fs_inspect if admitted)"]
   Triage -- "Standard / Multi-domain / --deep" --> Research["Parallel mission_planning_research (1..3 readonly subagents)\n• capability_curator (tools/skills/332 Agency personas)\n• codebase_scout (code/git/mnemon)\n• web_researcher (docs/external specs)"]
   Research --> Synthesize["Lead synthesizes compact reports"]
   DirectScan --> ClarifyCheck
@@ -21,7 +21,13 @@ flowchart TD
   ClarifyCheck -- "No" --> Propose
   AskUser --> Propose["mission_propose_plan\n• milestones & validation contract (assertions)\n• design_options & risks\n• capabilities (toolGroups, skills, hiddenGroups)\n• tasks (mode, write_scopes, blocked_by,\n  persona_slug, skills, tool_groups)"]
   Propose --> ValidatePlan["Plan Validation (plan-review.js + contract.js)\n• Milestone DAG & assertion refs\n• Concurrent write_scopes overlap check\n• Live model preflight & pool warnings\n• Hard-Denylist check on requested capabilities"]
-  ValidatePlan --> ReviewCard["Native PlanReviewPanel\n(userQuestions intent='plan-review', reviewTimeoutMs)"]
+  ValidatePlan --> GitGate{"Any worktree task on\nno_git / unborn_head?"}
+  GitGate -- "no_git_binary" --> GitErr["Abort with OS-specific\nGit install hint (winget / pkg)"]
+  GitGate -- "no_git / unborn_head" --> BootAsk["userQuestions.ask (mission-git-bootstrap)\n1-Click Git Baseline Bootstrap?"]
+  BootAsk -- "Cancel" --> BootCancel["Abort proposePlan\n(suggest readonly or manual git init)"]
+  BootAsk -- "Confirm" --> BootRun["bootstrapGitBaseline(rootCwd)\ngit init (if needed) + commit --allow-empty\n(NEVER git add -A)"]
+  BootRun --> ReviewCard
+  GitGate -- "ready / readonly-only" --> ReviewCard["Native PlanReviewPanel\n(userQuestions intent='plan-review', reviewTimeoutMs)"]
   ReviewCard -- "Request changes / Timeout" --> Revise["Stay in phase='planning'\nUser replies in chat → Lead revises"]
   Revise --> Propose
   ReviewCard -- "Approve" --> Approved["Immutable Approval Binding\n• planHash (SHA-256) · approvedAt · planVersion++\n• phase = 'executing'\n• Save plan.md + plan-v<N>.md\n• Best-effort Agent Teams sync\n• Start <repo>/.mission/ mirror (if on-approve)"]
@@ -62,8 +68,9 @@ flowchart TD
 2. **Role-specific isolation profiles**:
    - **Lead**: When `toolIsolation === 'strict'`, restricted to `mission-lead` + `core-read` + `mnemon-core` (when Mnemon enabled) + plan-approved safe groups (plus `ask_user_question`). Restored unconditionally on seal, clear, cancel, or dispose. When `toolIsolation === 'workers-only'`, Lead keeps its global tools while children remain isolated. When `'off'`, `tools.restrict` is skipped (security `tools.guard` STILL runs!).
    - **Worktree Worker**: `core-read` + `core-dev` + `mnemon-read` + task/plan-approved `toolGroups`/`skills` + Agency persona overlay.
-   - **Readonly Worker / Scrutiny Validator**: Strict `READONLY_ALLOWED_TOOLS` subset + `mnemon-read` (never write/shell/delegation tools).
-   - **User Testing Validator**: Read-only tools + bounded `bash`/`pwsh` (`checkUserTestingTool` quote/heredoc-aware scanner + worktree containment).
+   - **Readonly Worker / Scrutiny Validator**: Strict `READONLY_ALLOWED_TOOLS` subset + `mnemon-read` (never write/shell/delegation tools); `mission_git_inspect` is excluded when `!isGitReady`.
+   - **User Testing Validator**: Read-only tools + bounded `bash`/`pwsh` (`checkUserTestingTool` PowerShell/POSIX quote, backtick, here-string & `$null`/`NUL`-aware scanner + cross-platform worktree containment).
+   - **Anti-blinding safety (`capabilities.js`)**: `applyAgentIsolation` never intersects an agent down to zero file-reading tools when the host exposes readable FS tools or `mission_fs_inspect` is active.
 3. **Hard-Denylist (NEVER grantable via plan or `mission_grant_capabilities`)**:
    `subagent`, `spawn_subagent`, `create_agent`, `summon_expert`, `summon_experts`, `summon_expert_team`, `get_expert_team`, `list_expert_teams`, `team_task_create`, `team_task_update`, `create_goal`, `update_goal`, `complete_goal`, `clear_goal`, `disarm_goal`, `undo_*` (plus groups `agency` and `undo`).
 4. **Tier failover boundary**: Provider/model/route rejections mark the pool tier `degraded` for the current Mission and fail over to the next healthy tier. Worktree errors, guard denials, and user aborts NEVER trigger tier failover.
@@ -113,20 +120,48 @@ flowchart TD
    - `mission_dispatch({ task_ids, reset_worktree: true })` resets a failed or `out_of_scope` task's branch back to a clean base before re-running.
    - `mission_add_fix_tasks` supports `supersedes_task_ids` so a fix task in the same milestone can cleanly replace a broken/conflicting/`out_of_scope` task once integrated.
 3. **Soft `steer()` wrap-up & partial timeout reports**: For Workers with `timeoutMs >= 300_000`, Mission sends a soft `childAgent.steer(...)` warning at `max(80% of timeout, timeout - 120s)` instructing the Worker to wrap up and commit cleanly. If the hard timeout still fires, Mission inspects partial commits/dirty files, writes a partial `worker-<taskId>-a<attempt>.md` report, and wakes Lead with actionable progress evidence.
-4. **Dual validation lock & integrity**: `validatingStarting` stays held across the Scrutiny → User Testing handoff so concurrent dispatches cannot slip in. `ensureIntegrationNodeModules` symlinks `node_modules` ONLY into the read-only integration worktree (never into writable task worktrees) and unlinks cleanly on retire. After User Testing, any tracked file mutation fails closed (`RETRY`) and resets the integration worktree.
+4. **Dual validation lock, Windows junctions & non-Git adaptation**: `validatingStarting` stays held across the Scrutiny → User Testing handoff so concurrent dispatches cannot slip in. `ensureIntegrationNodeModules` links `node_modules` ONLY into the read-only integration worktree (using unprivileged `'junction'` on `win32` and `'dir'` on POSIX, unlinked cleanly via `samePathCrossPlatform` + `stripWinExtendedPrefix`). After User Testing in Git mode, any tracked file mutation fails closed (`RETRY`) and resets the integration worktree. When `!integration && !isGitReady`, `mission_git_inspect` is omitted from Validator allowlists and Validator prompts drop all Git/integration instructions in favor of direct workspace verification (`read`/`glob`/`grep` or `mission_fs_inspect`).
 5. **Per-milestone validation budget (ADR-0001)**: Each `mission_validate` reserves 1 write-ahead attempt in the active bucket (`<milestoneId>`, `__final__`, or `__mission__`). `ERROR`/timeout consumes an attempt but not a verdict round. Diagnostic runs (`allow_unmerged: true`) NEVER mint milestone or cumulative receipts and NEVER authorize an ordinary seal.
 6. **Cumulative final acceptance**: Earlier milestone receipts are historical, never waivers for regressions. `mission_complete` verifies every required assertion across all milestones passed on the latest `integrationHead` and current `planHash`.
 
 ---
 
-## 4. Release, Verification & Rollback Workflow
+## 4. Environment Doctor, Non-Git Bootstrap & Per-Project Config Workflows (`0.4.3`)
+
+```mermaid
+flowchart TD
+  subgraph DoctorFlow["Environment Doctor & FS Inspect Fallback (platform.js + tools.js)"]
+    Trigger["/mission doctor · npm run doctor\nSidebar Models Re-check · Auto-probe (60s cache)"] --> Probe["runEnvironmentDoctor(ctx, { cwd, platform, force })\n• git ≥ 2.36 + core.longpaths (win32)\n• shell (pwsh / bash)\n• live fs_tools (read/write/edit/glob/grep)\n• @vscode/ripgrep + system rg\n• workspace_git (gitState)"]
+    Probe --> Health{"overall / needsFsFallback"}
+    Health -- "Healthy (needsFsFallback=false)\n& fsInspectFallback='auto'" --> ZeroTok["mission_fs_inspect HIDDEN\n(0 prompt token overhead)"]
+    Health -- "Degraded (needsFsFallback=true)\nor fsInspectFallback='always'" --> AdmitFS["Admit mission_fs_inspect via when()\nPure-Node list/glob/grep/read (≤32 KB)\nOptional rg --no-config · guard.js containment"]
+    Health -- "warn / error" --> Banner["Surface OS installHint (e.g. winget)\nin /mission doctor, Models card & Board banner"]
+  end
+
+  subgraph WsCfgFlow["2-Tier Workspace → Global Config (workspace-config.js + index.js)"]
+    Sidebar["Right Sidebar [ Board | Plan | Models ]\n(available pre-mission & active)\nScope: This Project vs Global Default"] --> Route["POST /api/mission-pilot/workspace-config\n(knownSessions gate · root derived strictly from sessionId)\naction: get | set | reset | doctor"]
+    Route --> Store["$DSH_HOME/storages/mission-pilot/\nworkspace-profiles.json\n(atomicWriteSyncSafe · zero repo files)"]
+    Store --> Merge["controller.js safeConfigSnapshot(agentOrCwd)\nmergeWorkspaceConfig(globalConfig, workspaceOverrides)"]
+    Merge --> Runtime["Applies immediately to plan-review,\nworker-runner, validation, commands & capabilities\n(Global Plugin Settings untouched)"]
+  end
+```
+
+### Cross-Platform, Non-Git & Workspace Config Invariants
+1. **Zero token tax on healthy hosts**: Under default `fsInspectFallback: 'auto'`, `mission_fs_inspect` is gated by `when: ({ agent }) => control.shouldAdmitFsInspect(agent)` and omitted from tool schemas whenever Environment Doctor reports `needsFsFallback === false`.
+2. **Confirmed empty-baseline Git bootstrap**: `bootstrapGitBaseline(cwd)` runs ONLY after user approval on `userQuestions.ask()` (`mission-git-bootstrap`) and executes `git init` (when `no_git`) followed by `git -c user.name="DSH Mission" -c user.email="mission@local" commit --allow-empty -m "chore: initial baseline before mission"`. It **never** calls `git add -A`.
+3. **Clean non-Git degradation**: Outside a ready Git repository (`no_git`, `unborn_head`, `no_git_binary`), `mission_git_inspect` is hidden from Workers/Validators, Validator prompts instruct direct workspace inspection, and direct calls to `mission_git_inspect` return structured non-error JSON `{ ok: false, gitAvailable: false, gitState, hint }`.
+4. **Workspace isolation without repo pollution**: `POST /api/mission-pilot/workspace-config` never trusts a client-supplied path; it derives `workspaceRoot` from the Host's session record for `sessionId`, keys profiles via `normalizePathCrossPlatform(canonicalRoot)`, and persists exclusively under `$DSH_HOME/storages/mission-pilot/workspace-profiles.json`.
+
+---
+
+## 5. Release, Verification & Rollback Workflow
 
 Standard deployment procedure on the DSH host (`/mnt/data/dsh-mission-pilot` → `/root/.dsh/bundles/` → `dsh-web.service`):
 
 ```mermaid
 flowchart LR
   Code["1. Implement on branch\nfeat/mission-pilot-<ver>\n(baseline tag v<prev>-baseline)"] --> Build["2. Build & Verify Client\nnpm run build:client\nnpm run check:client"]
-  Build --> Test["3. Full Automated Suite\nnpm test (100% PASS)"]
+  Build --> Test["3. Full Automated Suite & Doctor\nnpm test (100% PASS)\nnpm run doctor"]
   Test --> Trial["4. Live Smoke Check\nmission-trial session\n(plan → isolate → dispatch → validate → seal)"]
   Trial --> Bundle["5. Package Versioned Bundle\n/root/.dsh/bundles/dsh-mission-pilot-<ver>\n(keep previous version directory intact!)"]
   Bundle --> Profile["6. Update web Profile\n/root/.dsh/profiles/web/package.json\n→ file:/root/.dsh/bundles/dsh-mission-pilot-<ver>\nnpm install / link check"]
@@ -135,10 +170,10 @@ flowchart LR
 ```
 
 ### Release & Rollback Checklist
-1. **Client sync & tests**:
+1. **Client sync, tests & environment diagnostics**:
    ```bash
    cd /mnt/data/dsh-mission-pilot
-   npm run build:client && npm run check:client && npm test
+   npm run build:client && npm run check:client && npm test && npm run doctor
    ```
 2. **Pre-packaging sanity checks**:
    - Confirm `package.json` `version` matches the target release and every runtime `.js` module is listed in both `exports` and `files`.
@@ -151,4 +186,4 @@ flowchart LR
    - Verify `journalctl -u dsh-web.service -n 50 --no-pager` shows clean mount with no schema/projection/client errors.
 5. **Instant rollback path**:
    - Repoint `@local/dsh-mission-pilot` in `/root/.dsh/profiles/web/package.json` back to `file:/root/.dsh/bundles/dsh-mission-pilot-<prev>`, reinstall the profile dependency, and run `systemctl restart dsh-web.service`.
-   - Because state schema v4 is strictly additive, active sessions created under `0.4.2` remain loadable on `0.4.1` without manual migration.
+   - Because state schema v4 is strictly additive, active sessions created under `0.4.3` remain loadable on `0.4.2` without manual migration.

@@ -16,6 +16,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { setTimeout as delayMs } from 'node:timers/promises'
 import { importHostModule } from './schema.js'
+import { atomicWriteSyncSafe, renameAsyncSafe } from './platform.js'
 
 export const SCHEMA_VERSION = 4
 export const DEFAULT_MAX_VALIDATION_ROUNDS = 3
@@ -68,7 +69,7 @@ async function fallbackWriteFileAtomic(filename, content, options = {}) {
   const temp = `${filename}.${randomBytes(6).toString('hex')}.tmp`
   try {
     await writeFile(temp, content, { mode, flag: 'wx' })
-    await rename(temp, filename)
+    await renameAsyncSafe(temp, filename, { renameFn: rename })
   } catch (error) {
     await rm(temp, { force: true }).catch(() => {})
     throw error
@@ -1857,11 +1858,18 @@ export function createMissionStore(stateDir, options = {}) {
       ? `${filePath}.corrupt.${now()}-${randomBytes(3).toString('hex')}.json`
       : baseCorrupt
     try {
-      renameSync(filePath, target)
+      const raw = readFileSync(filePath, 'utf8')
+      atomicWriteSyncSafe(target, raw, { mode: FILE_MODE, dirMode: DIR_MODE })
+      try { rmSync(filePath, { force: true }) } catch { /* best-effort */ }
       return target
-    } catch (error) {
-      warn(`Mission state: failed to quarantine corrupt state file "${filePath}": ${error?.message || String(error)}`, error)
-      return null
+    } catch {
+      try {
+        renameSync(filePath, target)
+        return target
+      } catch (error) {
+        warn(`Mission state: failed to quarantine corrupt state file "${filePath}": ${error?.message || String(error)}`, error)
+        return null
+      }
     }
   }
 

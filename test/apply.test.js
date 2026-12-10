@@ -11,6 +11,7 @@ const {
   MISSION_ADD_FIX_TASKS,
   MISSION_COMPLETE,
   MISSION_GIT_INSPECT,
+  MISSION_FS_INSPECT,
   MISSION_INSPECT_ARTIFACT,
   MISSION_CATALOG_SEARCH,
   MISSION_PLANNING_RESEARCH,
@@ -168,6 +169,7 @@ test('apply registers /mission, orchestration tools, guard, projection, policy o
     MISSION_ADD_FIX_TASKS,
     MISSION_COMPLETE,
     MISSION_GIT_INSPECT,
+    MISSION_FS_INSPECT,
     MISSION_INSPECT_ARTIFACT,
     MISSION_CATALOG_SEARCH,
     MISSION_PLANNING_RESEARCH,
@@ -211,7 +213,7 @@ test('Cordis ctx.inject defers optional settings and sessionProjections without 
   apply(h.ctx, config)
 
   assert.equal(h.commands.length, 1)
-  assert.equal(h.tools.length, 11)
+  assert.equal(h.tools.length, 12)
   assert.equal(h.configured.length, 0)
   assert.equal(h.projections.length, 0)
 
