@@ -164,6 +164,21 @@ export const missionProjectionDefinition = Object.freeze({
   }),
 })
 
+function safeService(scopeCtx, fallbackCtx, name) {
+  for (const candidate of [scopeCtx, fallbackCtx]) {
+    if (!candidate || typeof candidate !== 'object') continue
+    if (typeof candidate.get === 'function') {
+      try {
+        const value = candidate.get(name)
+        if (value !== undefined) return value
+      } catch { /* ignore uninjected Cordis lookup */ }
+    } else if (candidate[name] !== undefined) {
+      return candidate[name]
+    }
+  }
+  return undefined
+}
+
 export function apply(ctx, config) {
   const control = createController(ctx, config)
   ctx.effect(() => ctx.commands.register({
@@ -310,7 +325,7 @@ export function apply(ctx, config) {
           }, { status: 400, headers: { 'cache-control': 'no-store' } })
         }
         const known = knownSessions()
-        const wsReg = connectionCtx.workspaceRegistry ?? ctx.get('workspaceRegistry')
+        const wsReg = safeService(connectionCtx, ctx, 'workspaceRegistry')
         let hasValidWorkspaceId = false
         if (workspaceId && wsReg) {
           try {
@@ -332,11 +347,19 @@ export function apply(ctx, config) {
             error: { code: 'mission-workspace-config/session', message: 'workspace-config session is not active' },
           }, { status: 403, headers: { 'cache-control': 'no-store' } })
         }
-        const result = await control.handleWorkspaceConfig(body, connectionCtx)
-        return Response.json(result.body, {
-          status: result.status,
-          headers: { 'cache-control': 'no-store' },
-        })
+        try {
+          const result = await control.handleWorkspaceConfig(body, connectionCtx)
+          return Response.json(result.body, {
+            status: result.status,
+            headers: { 'cache-control': 'no-store' },
+          })
+        } catch (error) {
+          ctx.logger?.warn?.(`Mission workspace-config internal error: ${error?.message || String(error)}`)
+          return Response.json({
+            ok: false,
+            error: { code: 'mission-workspace-config/internal', message: error?.message || 'workspace config error' },
+          }, { status: 500, headers: { 'cache-control': 'no-store' } })
+        }
       },
     }), 'mission-pilot: workspace config route')
   })

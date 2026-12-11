@@ -32,15 +32,17 @@
     }
 
     /**
-     * Resolve a Mission API route against `document.baseURI` when deployed under a
-     * non-root subpath / reverse-proxy `<base href>` or cross-origin Electron host,
-     * while preserving canonical `/api/mission-pilot/...` on root deployments and Node tests.
+     * Resolve a Mission API route against `document.baseURI` only when an explicit
+     * `<base href>` element exists for a non-root subpath or when running from a
+     * cross-origin Electron host, while keeping canonical `/api/mission-pilot/...`
+     * on same-origin SPA routes (e.g. `/sessions/<id>`) and Node tests.
      */
     function resolveMissionApiUrl(route) {
       const normalized = typeof route === 'string' ? route : ''
       if (!normalized) return normalized
       if (typeof document !== 'undefined' && typeof document.baseURI === 'string' && document.baseURI) {
         const rel = normalized.replace(/^\/+/, '')
+        const hasBaseTag = typeof document.querySelector === 'function' && Boolean(document.querySelector('base[href]'))
         if (typeof URL === 'function') {
           try {
             const base = new URL(document.baseURI)
@@ -48,11 +50,11 @@
             const differentOrigin = typeof location !== 'undefined'
               && typeof location?.origin === 'string'
               && base.origin !== location.origin
-            if (nonRootBase || differentOrigin) {
+            if ((hasBaseTag && nonRootBase) || differentOrigin) {
               return new URL(rel, base).toString()
             }
           } catch { /* keep canonical root-relative route */ }
-        } else {
+        } else if (hasBaseTag) {
           const match = /^([a-z][a-z0-9+.-]*:\/\/[^/?#]+)(\/[^?#]*)?/i.exec(document.baseURI)
           if (match) {
             const origin = match[1]

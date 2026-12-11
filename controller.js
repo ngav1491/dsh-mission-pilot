@@ -4089,14 +4089,32 @@ export function createController(
     return ids.some(entry => (typeof entry === 'string' ? entry === sid : entry?.id === sid))
   }
 
+  function safeResolveService(routeCtx, name) {
+    if (routeCtx && typeof routeCtx === 'object') {
+      if (typeof routeCtx.get === 'function') {
+        try {
+          const val = routeCtx.get(name)
+          if (val !== undefined) return val
+        } catch { /* ignore uninjected Cordis lookup */ }
+      } else if (routeCtx[name] !== undefined) {
+        return routeCtx[name]
+      }
+    }
+    try {
+      return ctx.get(name)
+    } catch {
+      return undefined
+    }
+  }
+
   function resolveSessionWorkspaceRootSync(sessionId, routeCtx = null, { workspaceId = null } = {}) {
     const sid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null
     const wsId = typeof workspaceId === 'string' && workspaceId.trim() ? workspaceId.trim() : null
     if (!sid && !wsId) return null
-    const agentsSvc = routeCtx?.agents ?? ctx.get('agents')
-    const sessionsSvc = routeCtx?.sessions ?? ctx.get('sessions')
-    const wdSvc = routeCtx?.workingDirectory ?? ctx.get('workingDirectory')
-    const wsReg = routeCtx?.workspaceRegistry ?? ctx.get('workspaceRegistry')
+    const agentsSvc = safeResolveService(routeCtx, 'agents')
+    const sessionsSvc = safeResolveService(routeCtx, 'sessions')
+    const wdSvc = safeResolveService(routeCtx, 'workingDirectory')
+    const wsReg = safeResolveService(routeCtx, 'workspaceRegistry')
 
     if (sid) {
       const liveAgent = typeof agentsSvc?.get === 'function' ? agentsSvc.get(sid) : null
@@ -4177,11 +4195,11 @@ export function createController(
     const wsId = typeof workspaceId === 'string' && workspaceId.trim() ? workspaceId.trim() : null
     if (!sid && !wsId) return null
 
-    const agentsSvc = routeCtx?.agents ?? ctx.get('agents')
-    const sessionsSvc = routeCtx?.sessions ?? ctx.get('sessions')
-    const wdSvc = routeCtx?.workingDirectory ?? ctx.get('workingDirectory')
-    const persistenceSvc = routeCtx?.sessionPersistence ?? ctx.get('sessionPersistence')
-    const wsReg = routeCtx?.workspaceRegistry ?? ctx.get('workspaceRegistry')
+    const agentsSvc = safeResolveService(routeCtx, 'agents')
+    const sessionsSvc = safeResolveService(routeCtx, 'sessions')
+    const wdSvc = safeResolveService(routeCtx, 'workingDirectory')
+    const persistenceSvc = safeResolveService(routeCtx, 'sessionPersistence')
+    const wsReg = safeResolveService(routeCtx, 'workspaceRegistry')
 
     let sessionKnownToHost = false
 

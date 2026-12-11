@@ -1165,15 +1165,17 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Resolve a Mission API route against `document.baseURI` when deployed under a
-     * non-root subpath / reverse-proxy `<base href>` or cross-origin Electron host,
-     * while preserving canonical `/api/mission-pilot/...` on root deployments and Node tests.
+     * Resolve a Mission API route against `document.baseURI` only when an explicit
+     * `<base href>` element exists for a non-root subpath or when running from a
+     * cross-origin Electron host, while keeping canonical `/api/mission-pilot/...`
+     * on same-origin SPA routes (e.g. `/sessions/<id>`) and Node tests.
      */
     function resolveMissionApiUrl(route) {
       const normalized = typeof route === 'string' ? route : ''
       if (!normalized) return normalized
       if (typeof document !== 'undefined' && typeof document.baseURI === 'string' && document.baseURI) {
         const rel = normalized.replace(/^\/+/, '')
+        const hasBaseTag = typeof document.querySelector === 'function' && Boolean(document.querySelector('base[href]'))
         if (typeof URL === 'function') {
           try {
             const base = new URL(document.baseURI)
@@ -1181,11 +1183,11 @@ window.__ModuleLoader__.load({
             const differentOrigin = typeof location !== 'undefined'
               && typeof location?.origin === 'string'
               && base.origin !== location.origin
-            if (nonRootBase || differentOrigin) {
+            if ((hasBaseTag && nonRootBase) || differentOrigin) {
               return new URL(rel, base).toString()
             }
           } catch { /* keep canonical root-relative route */ }
-        } else {
+        } else if (hasBaseTag) {
           const match = /^([a-z][a-z0-9+.-]*:\/\/[^/?#]+)(\/[^?#]*)?/i.exec(document.baseURI)
           if (match) {
             const origin = match[1]
@@ -1982,26 +1984,30 @@ window.__ModuleLoader__.load({
       const ops = operations(scopedDraft, reference, t)
       const overrides = {}
       const roleKeys = new Set([...ROLES, 'scrutinyValidator', 'userTestingValidator'])
+      const touchedRoles = new Set()
       for (const op of ops) {
         if (!Array.isArray(op?.path) || op.path.length === 0) continue
         const key = op.path[0]
         if (!PROJECT_OVERRIDE_SET.has(key)) continue
         if (roleKeys.has(key)) {
-          if (op.op === 'unset' && op.path.length === 1) {
-            overrides[key] = {}
-            continue
-          }
-          if (!overrides[key] || typeof overrides[key] !== 'object') overrides[key] = {}
-          if (op.op === 'set' && op.path.length === 2) {
-            overrides[key][op.path[1]] = op.value
-          } else if (op.op === 'unset' && op.path.length === 2) {
-            delete overrides[key][op.path[1]]
-          }
+          touchedRoles.add(key)
           continue
         }
         if (op.op === 'set' && op.path.length === 1) {
           overrides[key] = op.value
         }
+      }
+      // Backend `validateWorkspaceOverrides` -> `normalizeConfig` requires complete
+      // `{ provider, model, reasoningEffort? }` (or `{}` to inherit Lead/session),
+      // so emit the full route object whenever any field of a role changed.
+      for (const key of touchedRoles) {
+        const route = scopedDraft[key]
+        const provider = typeof route?.provider === 'string' ? route.provider.trim() : ''
+        const model = typeof route?.model === 'string' ? route.model.trim() : ''
+        const reasoningEffort = typeof route?.reasoningEffort === 'string' ? route.reasoningEffort.trim() : ''
+        overrides[key] = provider && model
+          ? { provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) }
+          : {}
       }
       return overrides
     }

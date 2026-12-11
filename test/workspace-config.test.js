@@ -2,10 +2,17 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 process.env.DSH_INSTALL_DIR ||= '/usr/lib/node_modules/@deepseek-ai/dsh'
+
+const r = createRequire(import.meta.url)
+const hostImport = name => import(pathToFileURL(r.resolve(name, { paths: [process.env.DSH_INSTALL_DIR] })))
+const { Context } = await hostImport('@deepseek-ai/cordis')
+const { SessionStore } = await hostImport('@deepseek-ai/dsh-session')
 
 const {
   ALLOWED_WORKSPACE_OVERRIDE_KEYS,
@@ -618,6 +625,87 @@ test('0.4.5 resolveSessionWorkspaceRoot & workspace-config route handle real DSH
       for (const d of effects.reverse()) await d?.()
     }
   } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('0.4.6 real Cordis Context enforces inject boundaries: POST /api/mission-pilot/workspace-config succeeds without "without inject" error', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'mission-ws-real-cordis-'))
+  const root = new Context()
+  try {
+    const projectDir = join(base, 'real-project')
+    const homeDir = join(base, 'dsh-home')
+    mkdirSync(projectDir, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+
+    await root.plugin(SessionStore)
+    const session = root.sessions.create('sess-real-cordis-1', { meta: { cwd: projectDir } })
+
+    // Register real uninjected services on `root` (mirroring DSH Host):
+    // reading them as `connectionCtx.workspaceRegistry` or `routeCtx.workingDirectory`
+    // directly would throw `cannot get property "..." without inject`.
+    root.provide('commands')
+    root.commands = { register: () => () => {} }
+    root.provide('profileContext')
+    root.profileContext = { home: homeDir }
+    root.provide('workspaceRegistry')
+    root.workspaceRegistry = {
+      get: id => (id === 'ws-real-1' ? { id: 'ws-real-1', path: projectDir, sessionIds: [session.id] } : undefined),
+      list: () => [{ id: 'ws-real-1', path: projectDir, sessionIds: [session.id] }],
+    }
+    root.provide('workingDirectory')
+    root.workingDirectory = {
+      defaultDirectory: projectDir,
+      get: s => s?.header?.cwd ?? projectDir,
+    }
+
+    const routes = new Map()
+    root.provide('connection')
+    root.connection = {
+      fetch: {
+        register(def) {
+          routes.set(def.path, def)
+          return () => { routes.delete(def.path) }
+        },
+      },
+    }
+
+    clearEnvironmentDoctorCache()
+    const pluginFiber = root.plugin({ name: 'mission-pilot-test', apply }, { maxWorkers: 2 })
+    await pluginFiber
+
+    const wsRoute = routes.get(WORKSPACE_CONFIG_ROUTE)
+    assert.ok(wsRoute, 'workspace-config route must register under real Cordis Context')
+
+    const callRoute = async body => {
+      const resp = await wsRoute.fetch(new Request(`http://127.0.0.1${WORKSPACE_CONFIG_ROUTE}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      }))
+      return { status: resp.status, data: await resp.json() }
+    }
+
+    const rGet = await callRoute({ action: 'get', sessionId: session.id, workspaceId: 'ws-real-1' })
+    assert.equal(rGet.status, 200)
+    assert.equal(rGet.data.ok, true)
+    assert.equal(rGet.data.workspaceRoot, projectDir)
+
+    const rSet = await callRoute({
+      action: 'set',
+      sessionId: session.id,
+      workspaceId: 'ws-real-1',
+      overrides: {
+        lead: { provider: 'codex', model: 'gpt-6.2-astra', reasoningEffort: 'medium' },
+        planningDepth: 'deep',
+      },
+    })
+    assert.equal(rSet.status, 200)
+    assert.equal(rSet.data.ok, true)
+    assert.equal(rSet.data.effectiveConfig.lead.model, 'gpt-6.2-astra')
+    assert.equal(rSet.data.effectiveConfig.planningDepth, 'deep')
+  } finally {
+    await root.fiber.dispose().catch(() => {})
     rmSync(base, { recursive: true, force: true })
   }
 })

@@ -515,26 +515,30 @@
       const ops = operations(scopedDraft, reference, t)
       const overrides = {}
       const roleKeys = new Set([...ROLES, 'scrutinyValidator', 'userTestingValidator'])
+      const touchedRoles = new Set()
       for (const op of ops) {
         if (!Array.isArray(op?.path) || op.path.length === 0) continue
         const key = op.path[0]
         if (!PROJECT_OVERRIDE_SET.has(key)) continue
         if (roleKeys.has(key)) {
-          if (op.op === 'unset' && op.path.length === 1) {
-            overrides[key] = {}
-            continue
-          }
-          if (!overrides[key] || typeof overrides[key] !== 'object') overrides[key] = {}
-          if (op.op === 'set' && op.path.length === 2) {
-            overrides[key][op.path[1]] = op.value
-          } else if (op.op === 'unset' && op.path.length === 2) {
-            delete overrides[key][op.path[1]]
-          }
+          touchedRoles.add(key)
           continue
         }
         if (op.op === 'set' && op.path.length === 1) {
           overrides[key] = op.value
         }
+      }
+      // Backend `validateWorkspaceOverrides` -> `normalizeConfig` requires complete
+      // `{ provider, model, reasoningEffort? }` (or `{}` to inherit Lead/session),
+      // so emit the full route object whenever any field of a role changed.
+      for (const key of touchedRoles) {
+        const route = scopedDraft[key]
+        const provider = typeof route?.provider === 'string' ? route.provider.trim() : ''
+        const model = typeof route?.model === 'string' ? route.model.trim() : ''
+        const reasoningEffort = typeof route?.reasoningEffort === 'string' ? route.reasoningEffort.trim() : ''
+        overrides[key] = provider && model
+          ? { provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) }
+          : {}
       }
       return overrides
     }

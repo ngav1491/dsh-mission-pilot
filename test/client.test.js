@@ -5092,7 +5092,10 @@ test('0.4.5 Sidebar Project Models fix: no-workspace JSON vs route-404, Retry re
   {
     const { mod } = loadClient(React, {
       URL,
-      document: { baseURI: 'https://proxy.example.com/dsh/' },
+      document: {
+        baseURI: 'https://proxy.example.com/dsh/',
+        querySelector: selector => (selector === 'base[href]' ? { href: 'https://proxy.example.com/dsh/' } : null),
+      },
       fetch: async (url, init) => {
         recordedFetches.push({ url, credentials: init?.credentials, body: JSON.parse(init.body) })
         const body = JSON.parse(init.body)
@@ -5179,20 +5182,33 @@ test('0.4.5 Sidebar Project Models fix: no-workspace JSON vs route-404, Retry re
     assert.equal(recordedFetches.at(-1).credentials, 'same-origin')
   }
 
-  // Root deployment (`document.baseURI === 'http://127.0.0.1:3000/'`) keeps canonical root-relative routes,
+  // Root deployment (`document.baseURI === 'http://127.0.0.1:3000/'`) and same-origin SPA routes
+  // (`/sessions/sess-123` without `<base href>`) keep canonical root-relative `/api/mission-pilot/...` routes,
   // while cross-origin Electron `<base href="http://127.0.0.1:43210/">` resolves against baseURI.
   {
     const { mod } = loadClient(React, {
       URL,
-      document: { baseURI: 'http://127.0.0.1:3000/' },
+      document: { baseURI: 'http://127.0.0.1:3000/', querySelector: () => null },
     })
     assert.equal(mod.__internals.resolveMissionApiUrl('/api/mission-pilot/workspace-config'), '/api/mission-pilot/workspace-config')
   }
   {
     const { mod } = loadClient(React, {
       URL,
+      location: { origin: 'https://dsh.example.com' },
+      document: { baseURI: 'https://dsh.example.com/sessions/sess-123', querySelector: () => null },
+    })
+    assert.equal(
+      mod.__internals.resolveMissionApiUrl('/api/mission-pilot/workspace-config'),
+      '/api/mission-pilot/workspace-config',
+      'same-origin SPA /sessions/<id> without <base href> must NOT rewrite to /sessions/api/...',
+    )
+  }
+  {
+    const { mod } = loadClient(React, {
+      URL,
       location: { origin: 'null' },
-      document: { baseURI: 'http://127.0.0.1:43210/' },
+      document: { baseURI: 'http://127.0.0.1:43210/', querySelector: () => null },
     })
     assert.equal(
       mod.__internals.resolveMissionApiUrl('/api/mission-pilot/workspace-config'),
@@ -5489,4 +5505,59 @@ test('0.4.5 Sidebar Project Models fix: no-workspace JSON vs route-404, Retry re
   boundedPanel.rerender()
   assert.equal(inflightCalls.length, 2, 'must re-probe at most once per workspaceId even when reprobe fails')
   boundedPanel.unmount()
+})
+
+test('0.4.6 buildWorkspaceOverrides always emits complete { provider, model, reasoningEffort? } routes and passes backend validateWorkspaceOverrides', async () => {
+  const { validateWorkspaceOverrides } = await import('../workspace-config.js')
+  const { React } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { toDraft, buildWorkspaceOverrides } = mod.__internals
+
+  const globalDraft = toDraft({
+    lead: { provider: 'codex', model: 'gpt-6.2-astra', reasoningEffort: 'high' },
+    worker: { provider: 'dsh-opencode-go', model: 'hy4-flash', reasoningEffort: 'high' },
+    validator: { provider: 'claude', model: 'claude-opus-5-5', reasoningEffort: 'high' },
+  })
+
+  // (a) Changing only `model` while keeping same `provider` must emit full { provider, model, reasoningEffort }.
+  const sameProviderDiffModel = {
+    ...globalDraft,
+    lead: { provider: 'codex', model: 'gpt-6.2-mini', reasoningEffort: 'high' },
+  }
+  const ovModel = plain(buildWorkspaceOverrides(sameProviderDiffModel, globalDraft))
+  assert.deepEqual(ovModel, {
+    lead: { provider: 'codex', model: 'gpt-6.2-mini', reasoningEffort: 'high' },
+  })
+  assert.deepEqual(validateWorkspaceOverrides(ovModel), ovModel)
+
+  // (b) Changing only `reasoningEffort` must emit full route.
+  const sameModelDiffEffort = {
+    ...globalDraft,
+    worker: { provider: 'dsh-opencode-go', model: 'hy4-flash', reasoningEffort: 'low' },
+  }
+  const ovEffort = plain(buildWorkspaceOverrides(sameModelDiffEffort, globalDraft))
+  assert.deepEqual(ovEffort, {
+    worker: { provider: 'dsh-opencode-go', model: 'hy4-flash', reasoningEffort: 'low' },
+  })
+  assert.deepEqual(validateWorkspaceOverrides(ovEffort), ovEffort)
+
+  // (c) Clearing ONLY `reasoningEffort` must keep `{ provider, model }` (not wipe role to `{}`).
+  const clearEffortOnly = {
+    ...globalDraft,
+    validator: { provider: 'claude', model: 'claude-opus-5-5', reasoningEffort: '' },
+  }
+  const ovClearEffort = plain(buildWorkspaceOverrides(clearEffortOnly, globalDraft))
+  assert.deepEqual(ovClearEffort, {
+    validator: { provider: 'claude', model: 'claude-opus-5-5' },
+  })
+  assert.deepEqual(validateWorkspaceOverrides(ovClearEffort), ovClearEffort)
+
+  // (d) Clearing whole role resets override to `{}` (inherit).
+  const clearRole = {
+    ...globalDraft,
+    validator: { provider: '', model: '', reasoningEffort: '' },
+  }
+  const ovClearRole = plain(buildWorkspaceOverrides(clearRole, globalDraft))
+  assert.deepEqual(ovClearRole, { validator: {} })
+  assert.deepEqual(validateWorkspaceOverrides(ovClearRole), ovClearRole)
 })
