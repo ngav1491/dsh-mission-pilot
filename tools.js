@@ -33,7 +33,7 @@ Quy trình điều phối bắt buộc trên WebUI:
      * Chia mục tiêu thành 1–${MAX_MISSION_TASKS} task rõ ràng, độc lập (ưu tiên 1–8 task gọn, thực chất; tối đa ${MAX_MISSION_TASKS} task):
        - Dùng mode = "readonly" cho mọi task phân tích, đánh giá, rà soát, kiểm tra mà không sửa tệp dự án (có thể bỏ qua mode nếu không có write_scopes, hệ thống sẽ tự mặc định "readonly").
        - Dùng mode = "worktree" cho các task cần tạo/sửa tệp mã nguồn trong Git repository, kèm write_scopes tách biệt và blocked_by (nếu có phụ thuộc thứ tự).
-     * Khai báo thêm \`design_options\` (các phương án đã cân nhắc, đánh dấu \`chosen: true\`), \`risks\` (rủi ro & giảm thiểu), \`capabilities\` (\`tool_groups\`, \`extra_tools\`, \`skills\`, \`reason\`), và gắn \`persona_slug\` (đúng slug thực từ \`mission_catalog_search\`), \`skills\`, \`tool_groups\` cho từng task khi phù hợp.
+     * Khai báo thêm \`design_options\` (mảng phương án thiết kế theo đúng dạng \`[{ title, summary, pros?, cons?, chosen? }]\` — mỗi phần tử BẮT BUỘC có \`title\` và \`summary\`, ví dụ \`[{"title":"Phương án A","summary":"Tóm tắt cách tiếp cận","pros":["..."],"cons":["..."],"chosen":true}]\`), \`risks\` (mảng \`[{ risk, mitigation }]\`), \`capabilities\` (\`tool_groups\`, \`extra_tools\`, \`skills\`, \`reason\`), và gắn \`persona_slug\` (đúng slug thực từ \`mission_catalog_search\`), \`skills\`, \`tool_groups\` cho từng task khi phù hợp.
      * Quy tắc tự điều tiết số Worker song song (Dynamic Scaling): Lead tự quyết định số worker song song từ 1 đến maxWorkers tùy độ phức tạp: 1–2 cho việc nhỏ, 3–4 cho việc vừa, 5–8 chỉ cho việc lớn đa mảng; không chia vụn chỉ để lấp đầy maxWorkers.
      * Gọi công cụ \`mission_propose_plan\` để hiển thị Thẻ Duyệt Kế Hoạch trực tiếp trên giao diện WebUI cho người dùng bấm duyệt. Không yêu cầu người dùng gõ lệnh CLI thủ công.
      * Với Mission vừa/lớn, khai báo thêm \`milestones\` (mỗi milestone có id/title/description) và \`assertions\` (validation contract: id, description, milestone_id, verify_hint, required, verifier = "scrutiny" | "user_testing" | "both"). Mỗi task có thể gắn \`milestone_id\` và \`assertion_ids\` để Validator kiểm chứng đúng hành vi. Mission nhỏ có thể bỏ trống: hệ thống tự tạo milestone mặc định \`M1\` và giữ tương thích hoàn toàn.
@@ -107,6 +107,84 @@ function planTaskMode(task) {
   return Array.isArray(task?.write_scopes) && task.write_scopes.length > 0 ? 'worktree' : 'readonly'
 }
 
+function firstNonEmptyString(...values) {
+  for (const val of values) {
+    if (typeof val === 'string' && val.trim()) return val.trim()
+  }
+  return ''
+}
+
+function deriveDesignOptionTitle(summary, idx) {
+  const clean = String(summary ?? '').replace(/\s+/gu, ' ').trim()
+  if (!clean) return ''
+  const clauseMatch = clean.match(/^([^.!?\n;]{3,80})(?:[.!?\n;]|$)/u)
+  let candidate = (clauseMatch ? clauseMatch[1] : clean.slice(0, 80)).trim()
+  candidate = candidate.replace(/[,:;\-–—]+$/u, '').trim()
+  if (!candidate) return `Option ${idx + 1}`
+  return candidate.length <= 80 ? candidate : `${candidate.slice(0, 79).trimEnd()}…`
+}
+
+/**
+ * Normalize `design_options` input from `mission_propose_plan` before strict
+ * contract validation. Accepts canonical `{ title, summary, pros?, cons?, chosen? }`
+ * as well as common LLM drift aliases (`name`/`label`/`option` -> `title`,
+ * `description` -> `summary`, `recommended`/`selected` -> `chosen`) and derives
+ * a concise `title` from `summary` when only `title` was omitted.
+ *
+ * Malformed or empty entries still fail closed when `strict: true`.
+ */
+export function coerceDesignOptionsInput(raw, { strict = true } = {}) {
+  if (raw === undefined || raw === null) return strict ? undefined : []
+  if (!Array.isArray(raw)) {
+    if (strict) {
+      throw new Error(
+        'design_options phải là một mảng các phương án [{ title, summary, pros?, cons?, chosen? }].',
+      )
+    }
+    return []
+  }
+  const out = []
+  const slice = raw.slice(0, 8)
+  for (let idx = 0; idx < slice.length; idx++) {
+    const item = slice[idx]
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      if (strict) {
+        throw new Error(
+          `design_options[${idx}] phải là object { title, summary, pros?, cons?, chosen? }.`,
+        )
+      }
+      continue
+    }
+    let title = firstNonEmptyString(item.title, item.name, item.label, item.option)
+    const summary = firstNonEmptyString(item.summary, item.description)
+    const chosen = Boolean(item.chosen ?? item.recommended ?? item.selected)
+    const pros = Array.isArray(item.pros) ? item.pros : []
+    const cons = Array.isArray(item.cons) ? item.cons : []
+
+    if (!title && summary) {
+      title = deriveDesignOptionTitle(summary, idx)
+    }
+    if (strict) {
+      if (!title && !summary) {
+        throw new Error(
+          `design_options[${idx}] thiếu cả "title" và "summary". `
+          + 'Mỗi phần tử BẮT BUỘC có dạng { title, summary, pros?, cons?, chosen? } '
+          + '(ví dụ: {"title":"Phương án A","summary":"Tóm tắt cách tiếp cận","pros":["..."],"cons":["..."],"chosen":true}).',
+        )
+      }
+      if (!summary) {
+        throw new Error(
+          `design_options[${idx}] thiếu "summary" (bắt buộc). `
+          + 'Mỗi phần tử phải có dạng { title, summary, pros?, cons?, chosen? }.',
+        )
+      }
+    }
+    if (!title && !summary) continue
+    out.push({ title, summary, pros, cons, chosen })
+  }
+  return out
+}
+
 /**
  * Deterministic markdown for the `mission_propose_plan` tool-call card.
  *
@@ -134,7 +212,7 @@ export function buildPlanCallMarkdown(args) {
     }
     if (parts.length > 0) lines.push(`**Capabilities:** ${parts.join(' · ')}`, '')
   }
-  const designOptions = Array.isArray(args?.design_options) ? args.design_options : []
+  const designOptions = coerceDesignOptionsInput(args?.design_options, { strict: false })
   if (designOptions.length > 0) {
     lines.push('**Design options:**')
     for (const opt of designOptions.slice(0, 8)) {
@@ -268,16 +346,32 @@ export function registerMissionTools(toolCtx, control) {
       },
       design_options: {
         type: 'array',
-        description: 'Tùy chọn: các phương án thiết kế đã cân nhắc [{ title, summary, pros?, cons?, chosen? }].',
+        description: 'Tùy chọn: các phương án thiết kế đã cân nhắc. MỖI phần tử BẮT BUỘC có "title" (tên ngắn gọn) và "summary" (tóm tắt cách tiếp cận); tùy chọn "pros" (string[]), "cons" (string[]), "chosen" (boolean). Ví dụ: [{"title":"Phương án A","summary":"Tóm tắt ngắn gọn","pros":["Ưu điểm 1"],"cons":["Nhược điểm 1"],"chosen":true}].',
+        examples: [[
+          {
+            title: 'Phương án A',
+            summary: 'Tóm tắt cách tiếp cận được chọn.',
+            pros: ['Gọn, dễ kiểm thử'],
+            cons: ['Cần thêm bước cấu hình'],
+            chosen: true,
+          },
+        ]],
         items: {
           type: 'object',
           additionalProperties: false,
           properties: {
-            title: { type: 'string', required: true, description: 'Tên phương án thiết kế.' },
-            summary: { type: 'string', required: true, description: 'Tóm tắt cách tiếp cận của phương án.' },
+            title: { type: 'string', description: 'BẮT BUỘC: tên ngắn gọn của phương án thiết kế (ví dụ: "Phương án A — Cache cục bộ").' },
+            summary: { type: 'string', description: 'BẮT BUỘC: tóm tắt cách tiếp cận của phương án.' },
             pros: { type: 'array', items: { type: 'string' }, description: 'Ưu điểm chính.' },
             cons: { type: 'array', items: { type: 'string' }, description: 'Nhược điểm / đánh đổi.' },
             chosen: { type: 'boolean', description: 'true nếu đây là phương án được chọn.' },
+            id: { type: 'string', description: 'Tùy chọn (không bắt buộc): mã định danh ngắn của phương án.' },
+            name: { type: 'string', description: 'Bí danh tương thích cho "title" (ưu tiên dùng "title").' },
+            label: { type: 'string', description: 'Bí danh tương thích cho "title" (ưu tiên dùng "title").' },
+            option: { type: 'string', description: 'Bí danh tương thích cho "title" (ưu tiên dùng "title").' },
+            description: { type: 'string', description: 'Bí danh tương thích cho "summary" (ưu tiên dùng "summary").' },
+            recommended: { type: 'boolean', description: 'Bí danh tương thích cho "chosen" (ưu tiên dùng "chosen").' },
+            selected: { type: 'boolean', description: 'Bí danh tương thích cho "chosen" (ưu tiên dùng "chosen").' },
           },
         },
       },

@@ -42,6 +42,13 @@ import {
 import { formatRoute, validateLiveConfig } from './models.js'
 import { buildValidatorPrompt } from './plan-review.js'
 import { ensureLegacyMilestones } from './projection.js'
+import {
+  cancellableSleep,
+  classifyTransientUpstreamError,
+  computeTransientRetryDelayMs,
+  extractErrorMessage,
+  resolveTransientRetryConfig,
+} from './worker-runner.js'
 import { clipText, summarize, token } from './util.js'
 
 const MAX_INLINE_REPORT_CHARS = 200_000
@@ -521,6 +528,7 @@ export function createValidatorRunner(svc) {
     untrackMissionChild,
     registerPendingChildIsolation,
     clearPendingChildIsolation,
+    disposeChildIsolation,
     syncRepoMirrorForPlan,
     armJobDeadline,
     finish,
@@ -972,7 +980,7 @@ export function createValidatorRunner(svc) {
                 '',
                 'USER TESTING VALIDATOR (read-only behavioral verification):',
                 '- Strict read-only verification applies directly on the workspace directory (no isolated writable test worktree is active).',
-                `- Verify deliverables and evidence using ${fsToolsLabel} and \`mission_git_inspect\`. Shell commands and file mutations are blocked.`,
+                `- Verify deliverables and evidence using ${fsToolsLabel} and \`mission_git_inspect\`. Shell commands (${shellLabel}) and file mutations are blocked.`,
                 '- Evidence must be concrete observed file contents and criteria checks, not a restatement of claims.',
                 '- Report optional durable `knowledge_notes` for knowledge.md.',
               ].join('\n')
@@ -980,7 +988,7 @@ export function createValidatorRunner(svc) {
                 '',
                 'USER TESTING VALIDATOR (read-only workspace verification):',
                 '- This workspace is not a Git repository; strict read-only verification applies directly on the workspace directory.',
-                `- Verify deliverables and evidence directly using ${fsToolsLabel} and the mission artifacts directory. Shell commands and file mutations are blocked.`,
+                `- Verify deliverables and evidence directly using ${fsToolsLabel} and the mission artifacts directory. Shell commands (${shellLabel}) and file mutations are blocked.`,
                 '- Evidence must be concrete observed file contents and criteria checks, not a restatement of claims.',
                 '- Report optional durable `knowledge_notes` for knowledge.md.',
               ].join('\n'))
@@ -1311,10 +1319,137 @@ export function createValidatorRunner(svc) {
 
       purgeQueuedMissionWakes?.(agent, plan)
 
+      const transientCfg = resolveTransientRetryConfig(svc.transientRetryOptions)
+      const kindTransientRetries = { scrutiny: 0, user_testing: 0 }
+      const kindStartedAt = {}
+      const remainingValidatorDeadlineMs = kind => {
+        if (!Number.isSafeInteger(live.validatorTimeoutMs) || live.validatorTimeoutMs <= 0) return null
+        const started = kindStartedAt[kind]
+        if (!Number.isFinite(started)) return live.validatorTimeoutMs
+        return Math.max(0, (started + live.validatorTimeoutMs) - now())
+      }
+
+      const attemptTransientValidatorRetry = async (kind, failedJob, transientErr) => {
+        const currentRetries = kindTransientRetries[kind] ?? 0
+        if (
+          roundState.finalized
+          || roundState.results[kind]
+          || isClosed()
+          || !usable(agent, plan)
+          || plan.generation !== startGen
+          || failedJob.stopping
+          || failedJob.timedOut
+          || failedJob.ctrl.signal.aborted
+          || currentRetries >= transientCfg.maxRetries
+        ) {
+          return false
+        }
+        const remainingMs = remainingValidatorDeadlineMs(kind)
+        const delayMs = computeTransientRetryDelayMs({
+          attempt: currentRetries + 1,
+          retryAfterMs: transientErr.retryAfterMs,
+          baseDelayMs: transientCfg.baseDelayMs,
+          maxBackoffMs: transientCfg.maxBackoffMs,
+          remainingDeadlineMs: remainingMs,
+        })
+        if (delayMs === null) return false
+
+        const nextRetryAttempt = currentRetries + 1
+        kindTransientRetries[kind] = nextRetryAttempt
+        failedJob.terminalSettled = true
+        if (failedJob.timer) {
+          clearTimeout(failedJob.timer)
+          failedJob.timer = null
+        }
+
+        const backoffJob = {
+          runId: `${runId}-${kind}-backoff-${nextRetryAttempt}`,
+          name: failedJob.name,
+          role: 'validator',
+          mode: 'readonly',
+          validatorKind: kind,
+          taskId: null,
+          route: failedJob.route,
+          cwd: failedJob.cwd,
+          integrationWorktree: failedJob.integrationWorktree,
+          isGitReady: failedJob.isGitReady,
+          targetHeadSha: failedJob.targetHeadSha ?? null,
+          targetHeadSource: failedJob.targetHeadSource,
+          milestoneId: targetMilestoneId,
+          budgetKey,
+          cumulativeRound: Boolean(isCumulativeRound),
+          worktreeTop: null,
+          leaseKey: null,
+          lockAcquired: false,
+          state: 'retrying',
+          retryAttempt: nextRetryAttempt,
+          maxRetryAttempts: transientCfg.maxRetries,
+          lastTransientError: transientErr.summary,
+          childId: null,
+          sessionId,
+          startedAt: now(),
+          deadlineMs: remainingMs ?? live.validatorTimeoutMs,
+          snapshotPath,
+          timer: null,
+          ctrl: new AbortController(),
+          start: null,
+          activation: null,
+          stopping: null,
+          settled: null,
+          finished: false,
+        }
+        roundState.jobs[kind] = backoffJob
+        plan.jobs.add(backoffJob)
+        finish(agent, plan, failedJob, { reason: 'error', text: transientErr.summary }, { terminalState: 'settled' })
+        trackChild(backoffJob)
+        persist(agent, plan)
+
+        ctx.logger?.warn?.(
+          `Mission: Validator @${failedJob.name} (${kind}) gặp lỗi upstream tạm thời (${transientErr.summary}); `
+          + `tự động thử lại (${nextRetryAttempt}/${transientCfg.maxRetries}) sau ${delayMs}ms trong cùng lượt ngân sách kiểm định.`,
+        )
+
+        const backoffSignal = AbortSignal.any([signal, backoffJob.ctrl.signal].filter(Boolean))
+        const slept = await cancellableSleep(delayMs, backoffSignal)
+        backoffJob.terminalSettled = true
+        backoffJob.finished = true
+        untrackChild(backoffJob.runId)
+        plan.jobs.delete(backoffJob)
+
+        if (!slept || roundState.finalized || isClosed() || !usable(agent, plan, backoffSignal) || backoffJob.stopping || plan.generation !== startGen) {
+          if (plan.phase === 'validating') plan.phase = 'executing'
+          plan.validatingStarting = false
+          persist(agent, plan)
+          return true
+        }
+
+        try {
+          await startKind(kind)
+          return true
+        } catch (retryStartError) {
+          const retryTransient = classifyTransientUpstreamError(retryStartError)
+          const errMsg = retryTransient
+            ? `Validator ${kind} gặp lỗi upstream tạm thời sau ${kindTransientRetries[kind]}/${transientCfg.maxRetries} lần thử lại: ${retryTransient.summary}`
+            : (retryStartError?.message ? String(retryStartError.message) : String(retryStartError))
+          await settleKind(kind, {
+            verdict: 'ERROR',
+            summaryText: errMsg,
+            assertionResults: [],
+            blockers: [errMsg || `Validator ${kind} lỗi khi thử lại.`],
+            notes: [],
+            stopReason: 'error',
+            name: failedJob.name,
+          })
+          return true
+        }
+      }
+
       const startKind = async kind => {
         if (!usable(agent, plan, signal) || plan.generation !== startGen) {
           throw new Error('Mission đã đóng hoặc tạm dừng trước khi khởi chạy Validator.')
         }
+        if (kindStartedAt[kind] === undefined) kindStartedAt[kind] = now()
+        const retryIndex = kindTransientRetries[kind] ?? 0
         const route = kind === 'user_testing' ? kindPlan.routes.user_testing : kindPlan.routes.scrutiny
         const kindCwd = validatorCwd
         const userTestingIsolated = kind === 'user_testing' && validationTarget.source === 'integration'
@@ -1329,8 +1464,9 @@ export function createValidatorRunner(svc) {
         // before startActivation resolves, so a late trackReadonlyChild misses
         // guard checks performed during startup (C4).
         const reservedChildId = randomUUID()
+        const effectiveTimeoutMs = remainingValidatorDeadlineMs(kind) ?? live.validatorTimeoutMs
         const job = {
-          runId: `${runId}-${kind}`,
+          runId: retryIndex > 0 ? `${runId}-${kind}-r${retryIndex}` : `${runId}-${kind}`,
           name,
           role: 'validator',
           mode: 'readonly',
@@ -1352,10 +1488,11 @@ export function createValidatorRunner(svc) {
           leaseKey: null,
           lockAcquired: false,
           state: 'running',
+          ...(retryIndex > 0 ? { retryAttempt: retryIndex, maxRetryAttempts: transientCfg.maxRetries } : {}),
           childId: reservedChildId,
           sessionId,
           startedAt: now(),
-          deadlineMs: live.validatorTimeoutMs,
+          deadlineMs: effectiveTimeoutMs,
           snapshotPath,
           timer: null,
           ctrl: new AbortController(),
@@ -1372,13 +1509,13 @@ export function createValidatorRunner(svc) {
         persist(agent, plan)
 
         const startSignal = AbortSignal.any([signal, job.ctrl.signal].filter(Boolean))
-        // Guard & isolation profile must be live before the child loop can run any tool.
-        registerPendingChildIsolation?.(reservedChildId, {
+        const buildValidatorIsolationProfile = () => ({
           role: kind === 'user_testing' ? 'validator_user_testing' : 'validator_scrutiny',
           plan,
           task: null,
           isGitReady,
           fsInspectActive,
+          allowShell: userTestingIsolated,
           toolIsolation: live.toolIsolation ?? 'strict',
           skills: [],
           personaSlug: null,
@@ -1386,26 +1523,60 @@ export function createValidatorRunner(svc) {
           suppressRuntimeContext: true,
           filterPromptSections: true,
         })
+        // Guard & isolation profile must be live before the child loop can run any tool.
+        registerPendingChildIsolation?.(reservedChildId, buildValidatorIsolationProfile())
         trackChild(job)
-        job.start = Promise.resolve().then(() => {
-          startSignal.throwIfAborted()
-          if (!usable(agent, plan, startSignal) || plan.generation !== startGen) {
-            throw new Error('Cổng Mission đã đóng trước khi khởi chạy Validator.')
+        job.start = Promise.resolve().then(async () => {
+          while (true) {
+            startSignal.throwIfAborted()
+            if (!usable(agent, plan, startSignal) || plan.generation !== startGen) {
+              throw new Error('Cổng Mission đã đóng trước khi khởi chạy Validator.')
+            }
+            try {
+              return await dispatch(ctx, { agent }, {
+                role: 'validator',
+                mode: 'readonly',
+                route,
+                prompt,
+                name,
+                label: `Mission · validator · ${kind}`,
+                cwd: kindCwd,
+                delivery: 'caller',
+                outputSchema: VALIDATOR_OUTPUT_SCHEMA,
+                childId: reservedChildId,
+                autoEnableTeams: live.autoEnableTeams,
+                signal: startSignal,
+              })
+            } catch (error) {
+              if (startSignal.aborted) throw error
+              const transientPre = classifyTransientUpstreamError(error)
+              const curRetries = kindTransientRetries[kind] ?? 0
+              if (transientPre && curRetries < transientCfg.maxRetries) {
+                const delayMs = computeTransientRetryDelayMs({
+                  attempt: curRetries + 1,
+                  retryAfterMs: transientPre.retryAfterMs,
+                  baseDelayMs: transientCfg.baseDelayMs,
+                  maxBackoffMs: transientCfg.maxBackoffMs,
+                  remainingDeadlineMs: remainingValidatorDeadlineMs(kind),
+                })
+                if (delayMs !== null) {
+                  kindTransientRetries[kind] = curRetries + 1
+                  ctx.logger?.warn?.(
+                    `Mission: khởi chạy Validator @${name} (${kind}) gặp lỗi upstream tạm thời (${transientPre.summary}); `
+                    + `thử lại (${kindTransientRetries[kind]}/${transientCfg.maxRetries}) sau ${delayMs}ms.`,
+                  )
+                  const slept = await cancellableSleep(delayMs, startSignal)
+                  if (!slept || startSignal.aborted || !usable(agent, plan, startSignal) || plan.generation !== startGen) {
+                    throw new Error('Mission đã đóng hoặc tạm dừng trong lúc chờ thử lại Validator.')
+                  }
+                  disposeChildIsolation?.(reservedChildId)
+                  registerPendingChildIsolation?.(reservedChildId, buildValidatorIsolationProfile())
+                  continue
+                }
+              }
+              throw error
+            }
           }
-          return dispatch(ctx, { agent }, {
-            role: 'validator',
-            mode: 'readonly',
-            route,
-            prompt,
-            name,
-            label: `Mission · validator · ${kind}`,
-            cwd: kindCwd,
-            delivery: 'caller',
-            outputSchema: VALIDATOR_OUTPUT_SCHEMA,
-            childId: reservedChildId,
-            autoEnableTeams: live.autoEnableTeams,
-            signal: startSignal,
-          })
         }).catch(error => {
           clearPendingChildIsolation?.(reservedChildId)
           untrackChild(job.runId)
@@ -1432,7 +1603,10 @@ export function createValidatorRunner(svc) {
           throw new Error('Mission đã tạm dừng/đóng trong lúc khởi tạo Validator.')
         }
 
-        armJobDeadline(agent, plan, job, live.validatorTimeoutMs, live.disposeGraceMs)
+        const deadlineForRun = remainingValidatorDeadlineMs(kind)
+        const armedDeadline = deadlineForRun !== null ? Math.max(1_000, deadlineForRun) : live.validatorTimeoutMs
+        job.deadlineMs = armedDeadline
+        armJobDeadline(agent, plan, job, armedDeadline, live.disposeGraceMs)
         job.onTimeout = () => {
           if (roundState.finalized || roundState.results[kind]?.verdict) return
           void settleKind(kind, {
@@ -1450,11 +1624,16 @@ export function createValidatorRunner(svc) {
         job.settled = activation.result.then(
           async res => {
             if (job.finished || job.terminalSettled) return
+            const capturedChildError = svc.getTrackedChildError?.(job.runId, job.childId) ?? null
             let outcome
             try {
               outcome = extractValidatorOutcome(res)
               outcome.name = job.name
               outcome.stopReason = outcome.sum.reason
+              if (outcome.verdict === 'ERROR' && (!outcome.summaryText || outcome.summaryText.startsWith('Validator dừng sớm')) && capturedChildError) {
+                const capturedMsg = extractErrorMessage(capturedChildError)
+                if (capturedMsg) outcome.summaryText = clipText(capturedMsg, 2_000)
+              }
             } catch (error) {
               outcome = {
                 verdict: 'ERROR',
@@ -1464,6 +1643,22 @@ export function createValidatorRunner(svc) {
                 notes: [],
                 stopReason: 'error',
                 name: job.name,
+              }
+            }
+            if (outcome.verdict === 'ERROR') {
+              const transientErr = classifyTransientUpstreamError([res, outcome.sum, outcome.summaryText, capturedChildError])
+              if (transientErr) {
+                const retried = await attemptTransientValidatorRetry(kind, job, transientErr)
+                if (retried) return
+                const retriesUsed = kindTransientRetries[kind] ?? 0
+                const exhaustedMsg = retriesUsed > 0
+                  ? `Validator ${kind} gặp lỗi upstream tạm thời sau ${retriesUsed}/${transientCfg.maxRetries} lần thử lại: ${transientErr.summary}`
+                  : `Validator ${kind} gặp lỗi upstream tạm thời: ${transientErr.summary}`
+                outcome = {
+                  ...outcome,
+                  summaryText: exhaustedMsg,
+                  blockers: [exhaustedMsg],
+                }
               }
             }
             try {
@@ -1536,7 +1731,27 @@ export function createValidatorRunner(svc) {
           },
           async errReason => {
             if (job.finished || job.terminalSettled) return
-            const msg = errReason?.message ? String(errReason.message) : ''
+            const capturedChildError = svc.getTrackedChildError?.(job.runId, job.childId) ?? null
+            const transientErr = classifyTransientUpstreamError([errReason, capturedChildError])
+            if (transientErr) {
+              const retried = await attemptTransientValidatorRetry(kind, job, transientErr)
+              if (retried) return
+              const retriesUsed = kindTransientRetries[kind] ?? 0
+              const exhaustedMsg = retriesUsed > 0
+                ? `Validator ${kind} gặp lỗi upstream tạm thời sau ${retriesUsed}/${transientCfg.maxRetries} lần thử lại: ${transientErr.summary}`
+                : `Validator ${kind} gặp lỗi upstream tạm thời: ${transientErr.summary}`
+              await settleKind(kind, {
+                verdict: 'ERROR',
+                summaryText: exhaustedMsg,
+                assertionResults: [],
+                blockers: [exhaustedMsg],
+                notes: [],
+                stopReason: 'error',
+                name: job.name,
+              })
+              return
+            }
+            const msg = extractErrorMessage(errReason) || extractErrorMessage(capturedChildError)
             await settleKind(kind, {
               verdict: 'ERROR',
               summaryText: msg,

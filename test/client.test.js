@@ -4877,3 +4877,72 @@ test('0.4.3 Phase 1 verifier fixes: 18-key project allowlist, cross-session race
   assert.equal(noSidebarCtx.executedCommands.at(-1).line, '/mission models')
   fallbackDock.unmount()
 })
+
+test('0.4.4 ActiveAgentsStrip retrying state pill (S.pillWarn), retryAttempt/lastTransientError telemetry, and EN/VI i18n parity', () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { ActiveAgentsStrip, DICT_EN, DICT_VI, S, createLocalTranslator } = mod.__internals
+
+  assert.deepEqual(Object.keys(DICT_EN).sort(), Object.keys(DICT_VI).sort())
+  assert.equal(DICT_EN['agents.state.retrying'], 'Retrying')
+  assert.equal(DICT_VI['agents.state.retrying'], 'Đang thử lại')
+
+  const mission = {
+    id: 'm-retry',
+    phase: 'executing',
+    runningWorkers: 1,
+    runningValidators: 0,
+    tasks: [{ id: 'ego-browse', subject: 'Browse' }],
+    activeJobs: [{
+      runId: 'wk-1',
+      childId: 'child-1',
+      name: 'mw-ego-browse-abc',
+      role: 'worker',
+      taskId: 'ego-browse',
+      state: 'retrying',
+      startedAt: Date.now() - 3_000,
+    }],
+    recentJobs: [],
+  }
+  const liveActivity = {
+    activeJobs: [{
+      runId: 'wk-1',
+      childId: 'child-1',
+      name: 'mw-ego-browse-abc',
+      role: 'worker',
+      taskId: 'ego-browse',
+      state: 'retrying',
+      retryAttempt: 1,
+      maxRetryAttempts: 2,
+      lastTransientError: 'HTTP 524 (origin_response_timeout): proxy read timeout',
+    }],
+    recentGuardDenials: [],
+  }
+
+  const enTree = mount(ActiveAgentsStrip, {
+    mission,
+    liveActivity,
+    open: true,
+    t: createLocalTranslator('en'),
+  })
+  const enText = textOf(enTree.tree)
+  assert.ok(enText.includes('Retrying'))
+  assert.ok(enText.includes('Retry 1/2'))
+  assert.ok(enText.includes('HTTP 524 (origin_response_timeout)'))
+  const warnPills = findAll(enTree.tree, n => n.type === 'span' && textOf(n) === 'Retrying')
+  assert.equal(warnPills.length, 1)
+  assert.equal(warnPills[0].props.style.color, S.pillWarn.color)
+  assert.equal(findAll(enTree.tree, n => n.props?.['data-mission-agent-retry'] === '1/2').length, 1)
+  enTree.unmount()
+
+  const viTree = mount(ActiveAgentsStrip, {
+    mission,
+    liveActivity,
+    open: true,
+    t: createLocalTranslator('vi'),
+  })
+  const viText = textOf(viTree.tree)
+  assert.ok(viText.includes('Đang thử lại'))
+  assert.ok(viText.includes('Thử lại 1/2'))
+  viTree.unmount()
+})

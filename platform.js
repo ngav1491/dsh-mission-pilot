@@ -6,24 +6,30 @@
 // `artifacts.js`, `state.js`, `repo-mirror.js`, `workspace-config.js`, and
 // `scripts/doctor.mjs` can all import it without circular dependencies.
 import { execFile } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  realpath as realpathCb,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { lstat, open, readdir, readFile, realpath } from 'node:fs/promises'
+import { lstat, open, readdir, readFile, realpath as realpathPromise } from 'node:fs/promises'
 import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, win32 } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
+const realpathNativeAsync = typeof realpathCb?.native === 'function'
+  ? promisify(realpathCb.native)
+  : realpathPromise
 const localRequire = createRequire(import.meta.url)
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url))
 
@@ -34,6 +40,13 @@ export const DEFAULT_FS_READ_LIMIT = 200
 export const MAX_FS_READ_LIMIT = 1_000
 export const DEFAULT_FS_MAX_RESULTS = 100
 export const MAX_FS_MAX_RESULTS = 500
+export const DSH_SPILL_ROOT_NAME_RE = /^dsh-spill-[A-Za-z0-9][A-Za-z0-9._-]{1,63}$/
+export const DSH_SPILL_SESSION_DIR_RE = /^session-[0-9a-f]{12}$/
+export const DSH_SPILL_FILENAME_RE = /^[0-9a-f]{12}-[A-Za-z0-9._~-]+$/
+
+const WIN_SHORT_SEGMENT_RE = /^[^\\/]*~\d+(?:\.[^\\/]*)?$/
+const RAW_TRAVERSAL_SEG_RE = /(?:^|[\\/])\.\.(?:$|[\\/])/
+const DSH_SPILL_SENSITIVE_NAME_RE = /^(?:\.env(?:\..*)?|\.git|\.ssh|\.aws|\.gnupg|\.kube|.*credentials.*|.*secrets?.*|id_rsa.*|id_ed25519.*|.*\.pem|.*\.key|.*\.p12|.*\.pfx|.*\.jks)$/iu
 
 const SKIP_DIRS = new Set(['.git', 'node_modules'])
 const RETRYABLE_WIN_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
@@ -173,6 +186,358 @@ export function isPathInsideCrossPlatform(child, parent, { allowEqual = true, pl
     return nc.startsWith(np)
   }
   return nc.startsWith(`${np}/`)
+}
+
+/** True when any path component looks like a Windows 8.3 short name (e.g. `HUNGPV~1`). */
+export function hasWindowsShortPathSegment(p) {
+  if (typeof p !== 'string' || !p) return false
+  return stripWinExtendedPrefix(p).split(/[\\/]/).some(seg => WIN_SHORT_SEGMENT_RE.test(seg))
+}
+
+function joinCrossPlatform(base, segments, platform = process.platform) {
+  if (!Array.isArray(segments) || segments.length === 0) return base
+  const pathMod = platform === 'win32' ? win32 : posix
+  return pathMod.join(base, ...segments)
+}
+
+function dirnameCrossPlatform(p, platform = process.platform) {
+  const pathMod = platform === 'win32' ? win32 : posix
+  return pathMod.dirname(p)
+}
+
+function basenameCrossPlatform(p, platform = process.platform) {
+  const pathMod = platform === 'win32' ? win32 : posix
+  return pathMod.basename(p)
+}
+
+function resolveCrossPlatform(p, platform = process.platform, baseDir = null) {
+  const clean = stripWinExtendedPrefix(String(p ?? '').trim())
+  if (!clean) return ''
+  if (platform === process.platform) {
+    return isAbsolute(clean) || !baseDir ? resolve(clean) : resolve(baseDir, clean)
+  }
+  const pathMod = platform === 'win32' ? win32 : posix
+  if (isAbsoluteCrossPlatform(clean, platform) || !baseDir) {
+    return pathMod.normalize(platform === 'win32' ? clean.replaceAll('/', '\\') : clean.replaceAll('\\', '/'))
+  }
+  const cleanBase = stripWinExtendedPrefix(String(baseDir).trim())
+  return pathMod.resolve(
+    platform === 'win32' ? cleanBase.replaceAll('/', '\\') : cleanBase.replaceAll('\\', '/'),
+    platform === 'win32' ? clean.replaceAll('/', '\\') : clean.replaceAll('\\', '/'),
+  )
+}
+
+/**
+ * Resolve canonical filesystem path using native OS realpath (`fs.realpathSync.native`
+ * on Windows expands 8.3 short names like `HUNGPV~1` via `GetFinalPathNameByHandleW`)
+ * and strip any `\\?\` extended-length prefix. Returns `null` when unavailable.
+ */
+export function canonicalPathSync(p, { realpathFn = null, platform = process.platform } = {}) {
+  if (typeof p !== 'string' || !p.trim()) return null
+  if (typeof realpathFn !== 'function' && platform !== process.platform) return null
+  const fn = typeof realpathFn === 'function'
+    ? realpathFn
+    : (typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync)
+  try {
+    const out = fn(p)
+    return typeof out === 'string' && out ? stripWinExtendedPrefix(out) : null
+  } catch {
+    return null
+  }
+}
+
+/** Async twin of `canonicalPathSync` using `fs.realpath.native`. */
+export async function canonicalPathAsync(p, { realpathFn = null, platform = process.platform } = {}) {
+  if (typeof p !== 'string' || !p.trim()) return null
+  if (typeof realpathFn !== 'function' && platform !== process.platform) return null
+  const fn = typeof realpathFn === 'function' ? realpathFn : realpathNativeAsync
+  try {
+    const out = await fn(p)
+    return typeof out === 'string' && out ? stripWinExtendedPrefix(out) : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Canonicalize the nearest existing ancestor via `canonicalPathSync` and re-attach
+ * any non-existent tail segments so Windows 8.3 short paths and symlink escapes on
+ * not-yet-existing files still canonicalize reliably.
+ */
+export function canonicalPathWithMissingTailSync(target, { realpathFn = null, platform = process.platform } = {}) {
+  if (typeof target !== 'string' || !target.trim()) return null
+  if (typeof realpathFn !== 'function' && platform !== process.platform) return null
+  let cursor = resolveCrossPlatform(target, platform)
+  const tail = []
+  for (let i = 0; i < 64; i++) {
+    const real = canonicalPathSync(cursor, { realpathFn, platform })
+    if (real) {
+      return tail.length > 0 ? joinCrossPlatform(real, tail.reverse(), platform) : real
+    }
+    const parent = platform === process.platform ? dirname(cursor) : dirnameCrossPlatform(cursor, platform)
+    if (!parent || parent === cursor) return null
+    const leaf = platform === process.platform ? relative(parent, cursor) : basenameCrossPlatform(cursor, platform)
+    tail.push(leaf)
+    cursor = parent
+  }
+  return null
+}
+
+/** Async twin of `canonicalPathWithMissingTailSync`. */
+export async function canonicalPathWithMissingTailAsync(target, { realpathFn = null, platform = process.platform } = {}) {
+  if (typeof target !== 'string' || !target.trim()) return null
+  if (typeof realpathFn !== 'function' && platform !== process.platform) return null
+  let cursor = resolveCrossPlatform(target, platform)
+  const tail = []
+  for (let i = 0; i < 64; i++) {
+    const real = await canonicalPathAsync(cursor, { realpathFn, platform })
+    if (real) {
+      return tail.length > 0 ? joinCrossPlatform(real, tail.reverse(), platform) : real
+    }
+    const parent = platform === process.platform ? dirname(cursor) : dirnameCrossPlatform(cursor, platform)
+    if (!parent || parent === cursor) return null
+    const leaf = platform === process.platform ? relative(parent, cursor) : basenameCrossPlatform(cursor, platform)
+    tail.push(leaf)
+    cursor = parent
+  }
+  return null
+}
+
+// ---------------------------------------------------------------------------
+// DSH local spill-file path matcher (read-only scoping, 8.3 & symlink safe)
+// ---------------------------------------------------------------------------
+
+/**
+ * Derive the exact `@deepseek-ai/dsh-spill-local` session subdirectory name:
+ * `session-${sha256(sessionId).slice(0, 12)}`.
+ */
+export function spillSessionSubdir(sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId) return null
+  return `session-${createHash('sha256').update(sessionId).digest('hex').slice(0, 12)}`
+}
+
+function buildSpillBaseEntries(rawPaths, { platform, realpathFn }) {
+  const out = []
+  const seen = new Set()
+  for (const item of rawPaths) {
+    if (typeof item !== 'string' || !item.trim()) continue
+    const declared = resolveCrossPlatform(item, platform)
+    const declaredNorm = normalizePathCrossPlatform(declared, platform)
+    if (!declaredNorm) continue
+    const canonRaw = canonicalPathWithMissingTailSync(declared, { realpathFn, platform })
+    const canonNorm = canonRaw ? normalizePathCrossPlatform(canonRaw, platform) : null
+    const key = `${declaredNorm}\0${canonNorm ?? ''}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({ declared, declaredNorm, canonRaw, canonNorm })
+  }
+  return out
+}
+
+function matchSpillNormalized(normCandidate, { configuredRoots, tempBases }) {
+  for (const sr of configuredRoots) {
+    for (const baseNorm of new Set([sr.canonNorm, sr.declaredNorm].filter(Boolean))) {
+      const prefix = baseNorm.endsWith('/') ? baseNorm : `${baseNorm}/`
+      if (!normCandidate.startsWith(prefix)) continue
+      const segs = normCandidate.slice(prefix.length).split('/').filter(Boolean)
+      if (segs.length !== 2) continue
+      const [sessionDir, fileName] = segs
+      if (!DSH_SPILL_SESSION_DIR_RE.test(sessionDir)) continue
+      if (!fileName || fileName === '.' || fileName === '..' || DSH_SPILL_SENSITIVE_NAME_RE.test(fileName)) continue
+      return { kind: 'configured', spillRootNorm: baseNorm, sessionDir, fileName }
+    }
+  }
+  for (const tb of tempBases) {
+    for (const baseNorm of new Set([tb.canonNorm, tb.declaredNorm].filter(Boolean))) {
+      const prefix = baseNorm.endsWith('/') ? baseNorm : `${baseNorm}/`
+      if (!normCandidate.startsWith(prefix)) continue
+      const segs = normCandidate.slice(prefix.length).split('/').filter(Boolean)
+      if (segs.length !== 3) continue
+      const [spillDirName, sessionDir, fileName] = segs
+      if (!DSH_SPILL_ROOT_NAME_RE.test(spillDirName)) continue
+      if (!DSH_SPILL_SESSION_DIR_RE.test(sessionDir)) continue
+      if (!fileName || fileName === '.' || fileName === '..' || DSH_SPILL_SENSITIVE_NAME_RE.test(fileName)) continue
+      return {
+        kind: 'tmpdir',
+        spillDirName,
+        spillRootNorm: baseNorm.endsWith('/') ? `${baseNorm}${spillDirName}` : `${baseNorm}/${spillDirName}`,
+        sessionDir,
+        fileName,
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * Strictly validate whether `candidatePath` is a legitimate READ-ONLY DSH local
+ * spill file (`<tmpdir>/dsh-spill-<rand>/session-<12hex>/<file>` or
+ * `<spillRoot>/session-<12hex>/<file>`).
+ *
+ * Security invariants:
+ * - Rejects NUL bytes, relative paths, raw `..` traversal, directory-level paths,
+ *   nested subdirs, sensitive filenames, and arbitrary non-spill temp files.
+ * - Resolves Windows 8.3 short paths (`HUNGPV~1`) via `realpathSync.native` so
+ *   short-path vs long-path mismatches never cause false denials or escapes.
+ * - When `allowedSessionIds` is non-empty, ONLY spill files belonging to those
+ *   exact session hashes are allowed (foreign sessions are rejected).
+ * - When `allowedSessionIds` is empty and `allowAnySession === true`, requires
+ *   DSH's exact `<12hex>-<safeName>` filename shape.
+ * - Verifies via `lstat` (on live fs or injected `lstatFn`) that neither the
+ *   default `dsh-spill-*` dir, nor `session-<12hex>`, nor the target file is a
+ *   symlink, that an existing target is a regular file, and that canonical
+ *   `realpath` remains strictly inside the spill session directory.
+ */
+export function matchDshSpillFilePath(
+  candidatePath,
+  {
+    platform = process.platform,
+    tempDir = undefined,
+    tempDirs = [],
+    spillRoot = null,
+    spillRoots = [],
+    allowedSessionIds = null,
+    allowAnySession = false,
+    realpathFn = null,
+    lstatFn = null,
+  } = {},
+) {
+  if (typeof candidatePath !== 'string' || !candidatePath.trim()) {
+    return { matched: false, reason: 'invalid_path' }
+  }
+  if (candidatePath.includes('\0')) {
+    return { matched: false, reason: 'null_byte' }
+  }
+  const cleanRaw = stripWinExtendedPrefix(candidatePath.trim())
+  if (RAW_TRAVERSAL_SEG_RE.test(cleanRaw)) {
+    return { matched: false, reason: 'traversal' }
+  }
+  if (!isAbsoluteCrossPlatform(cleanRaw, platform)) {
+    return { matched: false, reason: 'not_absolute' }
+  }
+
+  const rawTempList = []
+  if (typeof tempDir === 'string' && tempDir.trim()) {
+    rawTempList.push(tempDir.trim())
+  } else {
+    rawTempList.push(tmpdir())
+    if (platform === 'win32' && process.platform === 'win32') {
+      if (typeof process.env.TEMP === 'string' && process.env.TEMP.trim()) rawTempList.push(process.env.TEMP.trim())
+      if (typeof process.env.TMP === 'string' && process.env.TMP.trim()) rawTempList.push(process.env.TMP.trim())
+    }
+  }
+  if (Array.isArray(tempDirs)) {
+    for (const extra of tempDirs) {
+      if (typeof extra === 'string' && extra.trim()) rawTempList.push(extra.trim())
+    }
+  }
+
+  const rawSpillRoots = []
+  if (typeof spillRoot === 'string' && spillRoot.trim()) rawSpillRoots.push(spillRoot.trim())
+  if (Array.isArray(spillRoots)) {
+    for (const extra of spillRoots) {
+      if (typeof extra === 'string' && extra.trim()) rawSpillRoots.push(extra.trim())
+    }
+  }
+
+  const configuredRoots = buildSpillBaseEntries(rawSpillRoots, { platform, realpathFn })
+  const tempBases = buildSpillBaseEntries(rawTempList, { platform, realpathFn })
+
+  const resolvedRaw = resolveCrossPlatform(cleanRaw, platform)
+  const rawNorm = normalizePathCrossPlatform(resolvedRaw, platform)
+  const canInspectReal = typeof realpathFn === 'function' || platform === process.platform
+  const canonCandidate = canInspectReal
+    ? canonicalPathWithMissingTailSync(resolvedRaw, { realpathFn, platform })
+    : null
+  const canonNorm = canonCandidate ? normalizePathCrossPlatform(canonCandidate, platform) : null
+
+  const match = canonNorm
+    ? matchSpillNormalized(canonNorm, { configuredRoots, tempBases })
+    : matchSpillNormalized(rawNorm, { configuredRoots, tempBases })
+  if (!match) {
+    // If raw looked like a spill path but canonical target escaped, label it clearly.
+    if (canonNorm && matchSpillNormalized(rawNorm, { configuredRoots, tempBases })) {
+      return { matched: false, reason: 'symlink_escape' }
+    }
+    return { matched: false, reason: 'outside_spill' }
+  }
+
+  const allowedSubdirs = new Set()
+  if (allowedSessionIds) {
+    for (const id of allowedSessionIds) {
+      if (typeof id !== 'string' || !id) continue
+      if (DSH_SPILL_SESSION_DIR_RE.test(id)) allowedSubdirs.add(id)
+      const hashed = spillSessionSubdir(id)
+      if (hashed) allowedSubdirs.add(hashed)
+    }
+  }
+
+  if (allowedSubdirs.size > 0) {
+    if (!allowedSubdirs.has(match.sessionDir)) {
+      return { matched: false, reason: 'session_mismatch', sessionDir: match.sessionDir }
+    }
+  } else {
+    if (!allowAnySession) {
+      return { matched: false, reason: 'session_required', sessionDir: match.sessionDir }
+    }
+    if (!DSH_SPILL_FILENAME_RE.test(match.fileName)) {
+      return { matched: false, reason: 'invalid_spill_filename', sessionDir: match.sessionDir }
+    }
+  }
+
+  const doLstat = typeof lstatFn === 'function'
+    ? lstatFn
+    : (platform === process.platform ? lstatSync : null)
+  if (doLstat) {
+    const sessionDirPath = platform === process.platform
+      ? dirname(resolvedRaw)
+      : dirnameCrossPlatform(resolvedRaw, platform)
+    const spillRootPath = platform === process.platform
+      ? dirname(sessionDirPath)
+      : dirnameCrossPlatform(sessionDirPath, platform)
+
+    if (match.kind === 'tmpdir') {
+      try {
+        const stRoot = doLstat(spillRootPath)
+        if (stRoot.isSymbolicLink() || !stRoot.isDirectory()) {
+          return { matched: false, reason: 'symlink_or_not_dir' }
+        }
+      } catch (error) {
+        if (error?.code !== 'ENOENT') return { matched: false, reason: 'stat_error' }
+      }
+    }
+
+    try {
+      const stSess = doLstat(sessionDirPath)
+      if (stSess.isSymbolicLink() || !stSess.isDirectory()) {
+        return { matched: false, reason: 'symlink_or_not_dir' }
+      }
+    } catch (error) {
+      if (error?.code !== 'ENOENT') return { matched: false, reason: 'stat_error' }
+    }
+
+    try {
+      const stFile = doLstat(resolvedRaw)
+      if (stFile.isSymbolicLink()) return { matched: false, reason: 'symlink' }
+      if (!stFile.isFile()) return { matched: false, reason: 'not_file' }
+      const realFile = canonicalPathSync(resolvedRaw, { realpathFn, platform })
+      const realSess = canonicalPathSync(sessionDirPath, { realpathFn, platform })
+      if (realFile && realSess && !isPathInsideCrossPlatform(realFile, realSess, { allowEqual: false, platform })) {
+        return { matched: false, reason: 'symlink_escape' }
+      }
+    } catch (error) {
+      if (error?.code !== 'ENOENT') return { matched: false, reason: 'stat_error' }
+    }
+  }
+
+  return {
+    matched: true,
+    kind: match.kind,
+    spillRoot: match.spillRootNorm,
+    sessionDir: match.sessionDir,
+    fileName: match.fileName,
+    realPath: canonCandidate || resolvedRaw,
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1060,33 +1425,117 @@ function capOutputBytes(text, maxBytes = MAX_FS_INSPECT_BYTES) {
   }
 }
 
-async function resolveContainedTarget(targetPath, rootDir, allowedRoots = [], platform = process.platform) {
+async function resolveContainedTarget(
+  targetPath,
+  rootDir,
+  allowedRoots = [],
+  {
+    op = 'read',
+    platform = process.platform,
+    spillRoot = null,
+    spillRoots = [],
+    spillSessionIds = null,
+    allowDshSpillRead = false,
+    tempDir = undefined,
+    realpathFn = null,
+    lstatFn = null,
+  } = {},
+) {
   if (typeof rootDir !== 'string' || !rootDir.trim()) {
     throw new Error('executeFsInspect yêu cầu rootDir hợp lệ.')
   }
   const roots = []
   for (const candidateRoot of [rootDir, ...(Array.isArray(allowedRoots) ? allowedRoots : [])]) {
     if (typeof candidateRoot !== 'string' || !candidateRoot.trim()) continue
-    const resolved = resolve(candidateRoot)
-    const real = await realpath(resolved).catch(() => resolved)
+    const resolved = resolveCrossPlatform(candidateRoot, platform)
+    const real = (await canonicalPathAsync(resolved, { realpathFn, platform })) ?? resolved
     roots.push({ resolved, real })
   }
   if (roots.length === 0) throw new Error('Không xác định được thư mục gốc được phép cho mission_fs_inspect.')
 
   const rawTarget = typeof targetPath === 'string' && targetPath.trim() ? targetPath.trim() : roots[0].real
   if (rawTarget.includes('\0')) throw new Error('Đường dẫn chứa ký tự null không hợp lệ.')
-  const resolvedTarget = isAbsolute(rawTarget) ? resolve(rawTarget) : resolve(roots[0].real, rawTarget)
+  const cleanRawTarget = stripWinExtendedPrefix(rawTarget)
+  const resolvedTarget = isAbsoluteCrossPlatform(cleanRawTarget, platform)
+    ? resolveCrossPlatform(cleanRawTarget, platform)
+    : resolveCrossPlatform(cleanRawTarget, platform, roots[0].real)
 
   const lexicalAllowed = roots.some(r =>
     isPathInsideCrossPlatform(resolvedTarget, r.resolved, { allowEqual: true, platform })
     || isPathInsideCrossPlatform(resolvedTarget, r.real, { allowEqual: true, platform }))
-  if (!lexicalAllowed) {
+
+  let aliasAllowed = false
+  if (!lexicalAllowed && !RAW_TRAVERSAL_SEG_RE.test(cleanRawTarget)) {
+    const canonCandidate = await canonicalPathWithMissingTailAsync(resolvedTarget, { realpathFn, platform })
+    if (canonCandidate && roots.some(r => isPathInsideCrossPlatform(canonCandidate, r.real, { allowEqual: true, platform }))) {
+      let isExtSymlink = false
+      try {
+        const stCheck = typeof lstatFn === 'function' ? await lstatFn(resolvedTarget) : await lstat(resolvedTarget)
+        isExtSymlink = Boolean(stCheck?.isSymbolicLink?.())
+      } catch { /* ENOENT handled below */ }
+      if (!isExtSymlink) aliasAllowed = true
+    }
+  }
+
+  if (!lexicalAllowed && !aliasAllowed) {
+    const canCheckSpill = (op === 'read' || op === 'grep')
+      && (Boolean(spillRoot)
+        || (Array.isArray(spillRoots) && spillRoots.length > 0)
+        || Boolean(spillSessionIds && [...spillSessionIds].length > 0)
+        || Boolean(allowDshSpillRead))
+    if (canCheckSpill) {
+      const spillCheck = matchDshSpillFilePath(cleanRawTarget, {
+        platform,
+        tempDir,
+        spillRoot,
+        spillRoots,
+        allowedSessionIds: spillSessionIds,
+        allowAnySession: Boolean(allowDshSpillRead),
+        realpathFn,
+        lstatFn,
+      })
+      if (spillCheck.matched) {
+        let st
+        try {
+          st = typeof lstatFn === 'function' ? await lstatFn(resolvedTarget) : await lstat(resolvedTarget)
+        } catch (error) {
+          if (error?.code === 'ENOENT') {
+            throw new Error(`Không tìm thấy đường dẫn "${rawTarget}".`)
+          }
+          throw error
+        }
+        if (st.isSymbolicLink()) {
+          throw new Error(`Đường dẫn "${rawTarget}" là symlink thoát ra ngoài workspace được phép.`)
+        }
+        if (!st.isFile()) {
+          throw new Error(`Đường dẫn "${rawTarget}" không phải tệp thường trong thư mục spill được phép.`)
+        }
+        const realTarget = (await canonicalPathAsync(resolvedTarget, { realpathFn, platform })) ?? spillCheck.realPath
+        const recheck = matchDshSpillFilePath(realTarget, {
+          platform,
+          tempDir,
+          spillRoot,
+          spillRoots,
+          allowedSessionIds: spillSessionIds,
+          allowAnySession: Boolean(allowDshSpillRead),
+          realpathFn,
+          lstatFn,
+        })
+        if (!recheck.matched) {
+          throw new Error(`Đường dẫn "${rawTarget}" thoát ra ngoài thư mục spill được phép qua symlink.`)
+        }
+        return { realTarget, stat: st, rootReal: roots[0].real, roots, isSpillFile: true }
+      }
+      if (spillCheck.reason === 'symlink' || spillCheck.reason === 'symlink_escape' || spillCheck.reason === 'symlink_or_not_dir') {
+        throw new Error(`Đường dẫn "${rawTarget}" là symlink thoát ra ngoài thư mục spill được phép.`)
+      }
+    }
     throw new Error(`Đường dẫn "${rawTarget}" nằm ngoài thư mục workspace được phép.`)
   }
 
   let st
   try {
-    st = await lstat(resolvedTarget)
+    st = typeof lstatFn === 'function' ? await lstatFn(resolvedTarget) : await lstat(resolvedTarget)
   } catch (error) {
     if (error?.code === 'ENOENT') {
       throw new Error(`Không tìm thấy đường dẫn "${rawTarget}".`)
@@ -1094,21 +1543,21 @@ async function resolveContainedTarget(targetPath, rootDir, allowedRoots = [], pl
     throw error
   }
   if (st.isSymbolicLink()) {
-    const realTarget = await realpath(resolvedTarget)
+    const realTarget = (await canonicalPathAsync(resolvedTarget, { realpathFn, platform })) ?? await realpathPromise(resolvedTarget)
     const realAllowed = roots.some(r => isPathInsideCrossPlatform(realTarget, r.real, { allowEqual: true, platform }))
     if (!realAllowed) {
       throw new Error(`Đường dẫn "${rawTarget}" là symlink thoát ra ngoài workspace được phép.`)
     }
-    const targetStat = await lstat(realTarget)
-    return { realTarget, stat: targetStat, rootReal: roots[0].real, roots }
+    const targetStat = typeof lstatFn === 'function' ? await lstatFn(realTarget) : await lstat(realTarget)
+    return { realTarget, stat: targetStat, rootReal: roots[0].real, roots, isSpillFile: false }
   }
 
-  const realTarget = await realpath(resolvedTarget)
+  const realTarget = (await canonicalPathAsync(resolvedTarget, { realpathFn, platform })) ?? await realpathPromise(resolvedTarget)
   const realAllowed = roots.some(r => isPathInsideCrossPlatform(realTarget, r.real, { allowEqual: true, platform }))
   if (!realAllowed) {
     throw new Error(`Đường dẫn "${rawTarget}" thoát ra ngoài workspace được phép qua symlink.`)
   }
-  return { realTarget, stat: st, rootReal: roots[0].real, roots }
+  return { realTarget, stat: st, rootReal: roots[0].real, roots, isSpillFile: false }
 }
 
 async function walkFilesPureNode(startDir, rootReal, { maxFiles = 20_000, onFile }) {
@@ -1187,6 +1636,10 @@ export async function executeFsInspect({
   targetPath = undefined,
   rootDir,
   allowedRoots = [],
+  spillRoot = null,
+  spillRoots = [],
+  spillSessionIds = null,
+  allowDshSpillRead = false,
   pattern = undefined,
   include = undefined,
   caseInsensitive = false,
@@ -1195,6 +1648,9 @@ export async function executeFsInspect({
   maxResults = DEFAULT_FS_MAX_RESULTS,
   systemRgPath = null,
   platform = process.platform,
+  tempDir = undefined,
+  realpathFn = null,
+  lstatFn = null,
 } = {}) {
   const cleanOp = String(op ?? '').trim()
   if (!['list', 'glob', 'grep', 'read'].includes(cleanOp)) {
@@ -1204,7 +1660,17 @@ export async function executeFsInspect({
     ? Math.min(maxResults, MAX_FS_MAX_RESULTS)
     : DEFAULT_FS_MAX_RESULTS
 
-  const { realTarget, stat: targetStat, rootReal } = await resolveContainedTarget(targetPath, rootDir, allowedRoots, platform)
+  const { realTarget, stat: targetStat, rootReal, isSpillFile } = await resolveContainedTarget(targetPath, rootDir, allowedRoots, {
+    op: cleanOp,
+    platform,
+    spillRoot,
+    spillRoots,
+    spillSessionIds,
+    allowDshSpillRead,
+    tempDir,
+    realpathFn,
+    lstatFn,
+  })
 
   if (cleanOp === 'list') {
     if (!targetStat.isDirectory()) {
@@ -1469,7 +1935,10 @@ export async function executeFsInspect({
   }
 
   if (targetStat.isFile()) {
-    await scanFile(realTarget, relative(rootReal, realTarget).replaceAll('\\', '/') || realTarget)
+    const label = isSpillFile
+      ? basename(realTarget)
+      : (relative(rootReal, realTarget).replaceAll('\\', '/') || realTarget)
+    await scanFile(realTarget, label)
   } else {
     await walkFilesPureNode(realTarget, rootReal, { onFile: scanFile })
   }

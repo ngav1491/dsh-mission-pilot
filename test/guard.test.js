@@ -397,3 +397,77 @@ test('P2.11: MISSION_POLICY forbids sleep/job_output polling loops, manual team_
   assert.match(MISSION_POLICY, /dsh-mission-pilot/)
   assert.match(MISSION_POLICY, /dsh-web\.service/)
 })
+
+test('guard.js: DSH spill files are read-only scoped per session tree across readonly & user-testing guards', async () => {
+  const { spillSessionSubdir } = await import('../platform.js')
+  const base = mkdtempSync(join(tmpdir(), 'mission-guard-spill-'))
+  try {
+    const repo = join(base, 'repo')
+    const fakeTmp = join(base, 'tmp')
+    const spillRoot = join(fakeTmp, 'dsh-spill-abc123')
+    const leadSid = 'lead-sess-1'
+    const utSid = 'ut-child-1'
+    const ownDir = join(spillRoot, spillSessionSubdir(utSid))
+    const leadDir = join(spillRoot, spillSessionSubdir(leadSid))
+    const foreignDir = join(spillRoot, 'session-deadbeefcafe')
+    const outsideDir = join(base, 'outside')
+
+    mkdirSync(repo, { recursive: true })
+    mkdirSync(ownDir, { recursive: true })
+    mkdirSync(leadDir, { recursive: true })
+    mkdirSync(foreignDir, { recursive: true })
+    mkdirSync(outsideDir, { recursive: true })
+
+    const ownFile = join(ownDir, 'cbf0a3275a7b-web_fetch.txt')
+    const leadFile = join(leadDir, '0b1ac85481b6-web_fetch.txt')
+    const foreignFile = join(foreignDir, '112233445566-web_fetch.txt')
+    const arbitraryTempFile = join(fakeTmp, 'random.txt')
+    const outsideSecret = join(outsideDir, 'secret.txt')
+    writeFileSync(ownFile, 'own spill', 'utf8')
+    writeFileSync(leadFile, 'lead spill', 'utf8')
+    writeFileSync(foreignFile, 'foreign spill', 'utf8')
+    writeFileSync(arbitraryTempFile, 'temp secret', 'utf8')
+    writeFileSync(outsideSecret, 'outside secret', 'utf8')
+
+    const escapeLink = join(ownDir, 'aabbccddeeff-link.txt')
+    symlinkSync(outsideSecret, escapeLink)
+
+    const opts = {
+      allowedRoots: [repo],
+      tempDir: fakeTmp,
+      spillSessionIds: [utSid, leadSid],
+      isGitReady: false,
+      fsInspectActive: true,
+    }
+
+    // Both checkReadonlyTool and checkUserTestingTool (with and without integrationWorktree) allow reading own & Lead spill files
+    for (const fn of [
+      (t, a) => checkReadonlyTool(t, a, opts),
+      (t, a) => checkUserTestingTool(t, a, { ...opts, integrationWorktree: null }),
+      (t, a) => checkUserTestingTool(t, a, { ...opts, integrationWorktree: repo }),
+    ]) {
+      assert.equal(fn('read', { file_path: ownFile }), undefined)
+      assert.equal(fn('read', { file_path: leadFile }), undefined)
+      assert.equal(fn('mission_fs_inspect', { op: 'read', path: ownFile }), undefined)
+      assert.equal(fn('mission_fs_inspect', { op: 'grep', path: leadFile, pattern: 'lead' }), undefined)
+
+      // Foreign session, arbitrary temp file, relative/in-path `..` traversal (even resolving to a valid spill file), symlink escape, directory list/glob -> DENIED
+      assert.ok(fn('read', { file_path: foreignFile }))
+      assert.ok(fn('read', { file_path: arbitraryTempFile }))
+      assert.ok(fn('read', { file_path: `${ownDir}/../../random.txt` }))
+      assert.ok(fn('read', { file_path: `${foreignDir}/../${spillSessionSubdir(utSid)}/cbf0a3275a7b-web_fetch.txt` }))
+      assert.ok(fn('mission_fs_inspect', { op: 'read', path: `../tmp/dsh-spill-abc123/${spillSessionSubdir(utSid)}/cbf0a3275a7b-web_fetch.txt` }))
+      assert.match(fn('read', { file_path: escapeLink })?.reason ?? '', /symlink/)
+      assert.ok(fn('mission_fs_inspect', { op: 'list', path: ownDir }))
+      assert.ok(fn('mission_fs_inspect', { op: 'glob', path: ownDir, pattern: '*' }))
+      assert.ok(fn('glob', { path: ownDir }))
+      assert.ok(fn('working_directory', { cd: ownDir }))
+      // Write/edit/delete NEVER allowed on spill files
+      assert.ok(fn('write', { file_path: ownFile }))
+      assert.ok(fn('edit', { file_path: ownFile }))
+      assert.ok(fn('delete_file', { path: ownFile }))
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})

@@ -454,6 +454,7 @@ window.__ModuleLoader__.load({
       'agents.role.scrutiny': 'Scrutiny',
       'agents.role.userTesting': 'User Testing',
       'agents.state.running': 'running',
+      'agents.state.retrying': 'Retrying',
       'agents.state.stopping': 'stopping',
       'agents.state.completed': 'completed',
       'agents.state.failed': 'failed',
@@ -465,6 +466,8 @@ window.__ModuleLoader__.load({
       'agents.idle': 'Waiting / thinking…',
       'agents.toolStats': '{calls} calls · {errors} err',
       'agents.guardDenials': '{count} guard denied',
+      'agents.retryBadge': 'Retry {attempt}/{max}',
+      'agents.retryNotice': 'Retry {attempt}/{max}: {reason}',
       'agents.recentTools': 'Recent tools',
       'agents.recentGuardDenials': 'Recent guard denials ({count})',
       'agents.survivedHmr': 'resumed',
@@ -964,6 +967,7 @@ window.__ModuleLoader__.load({
       'agents.role.scrutiny': 'Scrutiny',
       'agents.role.userTesting': 'User Testing',
       'agents.state.running': 'đang chạy',
+      'agents.state.retrying': 'Đang thử lại',
       'agents.state.stopping': 'đang dừng',
       'agents.state.completed': 'hoàn tất',
       'agents.state.failed': 'lỗi',
@@ -975,6 +979,8 @@ window.__ModuleLoader__.load({
       'agents.idle': 'Đang chờ / suy luận…',
       'agents.toolStats': '{calls} lượt · {errors} lỗi',
       'agents.guardDenials': '{count} bị chặn guard',
+      'agents.retryBadge': 'Thử lại {attempt}/{max}',
+      'agents.retryNotice': 'Thử lại {attempt}/{max}: {reason}',
       'agents.recentTools': 'Công cụ gần đây',
       'agents.recentGuardDenials': 'Chặn guard gần đây ({count})',
       'agents.survivedHmr': 'phục hồi',
@@ -4486,7 +4492,7 @@ window.__ModuleLoader__.load({
 
     function agentStateStyle(state) {
       if (state === 'running') return { ...S.pill, ...S.pillActive }
-      if (state === 'stopping-unconfirmed' || state === 'stopping') return { ...S.pill, ...S.pillWarn }
+      if (state === 'retrying' || state === 'stopping-unconfirmed' || state === 'stopping') return { ...S.pill, ...S.pillWarn }
       if (state === 'completed') return { ...S.pill, ...S.pillSuccess }
       if (state === 'failed' || state === 'timeout' || state === 'error') return { ...S.pill, ...S.pillError }
       return S.pill
@@ -4494,7 +4500,7 @@ window.__ModuleLoader__.load({
 
     function agentStateDotColor(state) {
       if (state === 'running') return 'var(--dsw-alias-state-business-primary)'
-      if (state === 'stopping-unconfirmed' || state === 'stopping') return 'var(--dsw-alias-state-warn-primary)'
+      if (state === 'retrying' || state === 'stopping-unconfirmed' || state === 'stopping') return 'var(--dsw-alias-state-warn-primary)'
       if (state === 'completed') return 'var(--dsw-alias-state-done-primary)'
       if (state === 'failed' || state === 'timeout' || state === 'error') return 'var(--dsw-alias-state-error-primary)'
       return 'var(--dsw-alias-state-idle-primary)'
@@ -4502,6 +4508,7 @@ window.__ModuleLoader__.load({
 
     function agentStateText(state, t) {
       if (state === 'running') return t('agents.state.running')
+      if (state === 'retrying') return t('agents.state.retrying')
       if (state === 'stopping-unconfirmed' || state === 'stopping') return t('agents.state.stopping')
       if (state === 'completed') return t('agents.state.completed')
       if (state === 'failed' || state === 'error') return t('agents.state.failed')
@@ -5132,7 +5139,11 @@ window.__ModuleLoader__.load({
         const key = job.runId || job.childId || `${job.name || 'agent'}-${idx}`
         const highlighted = Boolean(job.taskId && (job.taskId === hoveredTaskId || job.taskId === selectedTaskId))
         const isRunning = isActiveJob && (job.state === 'running' || !job.state)
+        const isRetrying = isActiveJob && job.state === 'retrying'
         const isStopping = job.state === 'stopping-unconfirmed' || job.state === 'stopping'
+        const retryAttempt = Number.isInteger(job.retryAttempt) && job.retryAttempt > 0 ? job.retryAttempt : 0
+        const maxRetryAttempts = Number.isInteger(job.maxRetryAttempts) && job.maxRetryAttempts > 0 ? job.maxRetryAttempts : retryAttempt
+        const lastTransientError = typeof job.lastTransientError === 'string' && job.lastTransientError.trim() ? job.lastTransientError.trim() : null
         const routeText = formatRouteLabel(job.route)
         const liveTokens = job.childId && typeof tokenTotalFor === 'function' ? formatCompactTokens(tokenTotalFor(job.childId)) : null
         const toolName = job.currentTool?.name ? String(job.currentTool.name) : null
@@ -5187,16 +5198,29 @@ window.__ModuleLoader__.load({
               startedAt: job.startedAt,
               finishedAt: job.finishedAt,
               durationMs: job.durationMs,
-              active: isRunning,
+              active: isRunning || isRetrying,
               style: S.pill,
             }),
             liveTokens ? h('span', { style: S.pill, 'data-mission-agent-tokens': '' }, liveTokens) : null,
             typeof job.toolCallsCount === 'number'
               ? h('span', { style: S.pill }, t('agents.toolStats', { calls: job.toolCallsCount, errors: Number(job.toolErrorsCount ?? 0) }))
               : null,
+            retryAttempt > 0
+              ? h('span', {
+                style: { ...S.pill, ...S.pillWarn },
+                title: lastTransientError || undefined,
+                'data-mission-agent-retry': `${retryAttempt}/${maxRetryAttempts}`,
+              }, t('agents.retryBadge', { attempt: retryAttempt, max: maxRetryAttempts }))
+              : null,
             Number(job.guardDenialsCount ?? 0) > 0
               ? h('span', { style: { ...S.pill, ...S.pillWarn } }, t('agents.guardDenials', { count: job.guardDenialsCount }))
               : null),
+          isRetrying && lastTransientError
+            ? h('p', {
+              style: { ...S.note, overflowWrap: 'anywhere' },
+              'data-mission-agent-retry-note': '',
+            }, t('agents.retryNotice', { attempt: retryAttempt || 1, max: maxRetryAttempts || 1, reason: lastTransientError }))
+            : null,
           isRunning
             ? h('p', { style: { ...S.note, fontFamily: toolName ? 'monospace' : undefined, overflowWrap: 'anywhere' }, 'data-mission-agent-activity': '' },
               toolName ? `${t('agents.currentTool', { name: toolName })}${toolTarget ? ` · ${toolTarget}` : ''}` : t('agents.idle'))

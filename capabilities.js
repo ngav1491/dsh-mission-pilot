@@ -653,6 +653,7 @@ export function buildRoleAllowlist(role, {
   catalog = null,
   isGitReady = true,
   fsInspectActive = false,
+  allowShell = true,
 } = {}) {
   const planGroups = Array.isArray(plan?.capabilities?.toolGroups) ? plan.capabilities.toolGroups : []
   const planExtraTools = Array.isArray(plan?.capabilities?.extraTools) ? plan.capabilities.extraTools : []
@@ -735,11 +736,17 @@ export function buildRoleAllowlist(role, {
       }).allow, { hideGitWhenNotReady: true })
 
     case 'validator_user_testing':
+      // Only expose shell tools when User Testing runs inside an isolated
+      // integration worktree (`allowShell !== false`). On non-Git or
+      // readonly-only workspaces where no integration worktree exists,
+      // `guard.js` enforces strict read-only mode (Rule R10), so hiding shell
+      // tools here prevents the model from calling `pwsh`/`bash` and hitting
+      // `MISSION_READONLY_DENIED`.
       return finalize(expandToolAllowlist({
         groups: ['core-read', 'mnemon-read'],
-        extraTools: ['bash', 'pwsh', 'bash_persistent', 'pwsh_persistent'],
+        extraTools: allowShell === false ? [] : ['bash', 'pwsh', 'bash_persistent', 'pwsh_persistent'],
         catalog,
-        readonly: false,
+        readonly: allowShell === false,
       }).allow, { hideGitWhenNotReady: true })
 
     case 'research_capability_curator':

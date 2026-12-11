@@ -23,6 +23,7 @@ import { gitInstallHintFor } from './platform.js'
 import { currentValidationBudgetTarget, validationBudgetState } from './contract.js'
 import { formatRoute, resolveDisplayNames, validateLiveConfig } from './models.js'
 import { MAX_DISPATCH_PROMPT_CHARS } from './dispatch.js'
+import { coerceDesignOptionsInput } from './tools.js'
 import {
   clipText,
   escapeMarkdownCell,
@@ -447,7 +448,7 @@ export function createPlanReview(svc) {
         milestones: args?.milestones,
         assertions: args?.assertions,
       })
-      const designOptions = normalizeDesignOptions(args?.design_options)
+      const designOptions = normalizeDesignOptions(coerceDesignOptionsInput(args?.design_options, { strict: true }))
       const risks = normalizePlanRisks(args?.risks)
       const requestedCaps = normalizeRequestedCapabilities(args?.capabilities)
 

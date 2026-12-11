@@ -1,10 +1,9 @@
 // Mission controller core: per-root state, session persistence, job lifecycle,
 // integration/lineage, completion/seal, and wiring of the extracted modules.
 import { execFile } from 'node:child_process'
-import { createHash } from 'node:crypto'
 import { existsSync, realpathSync } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { homedir } from 'node:os'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { dispatchRole } from './dispatch.js'
 import {
@@ -87,7 +86,13 @@ import {
   jobCountsOf,
 } from './projection.js'
 import { DEFAULT_REVIEW_TIMEOUT_MS, buildEscalationMarkdown, createPlanReview } from './plan-review.js'
-import { createWorkerRunner } from './worker-runner.js'
+import {
+  cancellableSleep,
+  classifyTransientUpstreamError,
+  computeTransientRetryDelayMs,
+  createWorkerRunner,
+  resolveTransientRetryConfig,
+} from './worker-runner.js'
 import { createCommands } from './commands.js'
 import { recordMissionHistory } from './history.js'
 import {
@@ -199,11 +204,6 @@ function summarizeToolTarget(toolName, args) {
   return singleLine ? clipText(singleLine, 160) : null
 }
 
-function childSpillSubdirName(childId) {
-  if (typeof childId !== 'string' || !childId) return null
-  return `session-${createHash('sha256').update(childId).digest('hex').slice(0, 12)}`
-}
-
 function resolveDshPackageDepRoots() {
   const roots = []
   if (typeof schemaAnchor !== 'string' || !schemaAnchor) return roots
@@ -241,10 +241,12 @@ export function createController(
     maxValidationRounds = undefined,
     wakeBatchMs = DEFAULT_WAKE_BATCH_MS,
     planningResearchTimeoutMs = undefined,
+    transientRetryOptions = undefined,
     now = Date.now,
   } = {},
 ) {
   let closed = false
+  const disposeCtrl = new AbortController()
   let lastGcAt = -Infinity
   // The explicit option (used by tests/embedders) wins; otherwise the Host
   // configuration's `maxValidationRounds` becomes the per-bucket default.
@@ -321,6 +323,9 @@ export function createController(
   const leases = new Map() // Exclusive worktree path -> running job.
   const draining = new Set()
   const missionChildren = new Map() // runId -> unified child tracking + live telemetry entry
+  const missionSessionSpillIds = new Map() // rootSessionId -> Set<string> of Mission-tree session/child IDs
+  const recentChildErrorsByChildId = new Map() // childId -> latest agent/error payload (RAM-only)
+  const activeInStepRetriesBySession = new Map() // sessionId -> Set<AbortController>
   const recentGuardDenialsBySession = new Map() // sessionId -> bounded last 20 guard denials
   const denialStreaksByKey = new Map() // agentKey -> { key, count }
   const denialStreaksByRef = new WeakMap() // fallback for anonymous agent mocks
@@ -524,10 +529,182 @@ export function createController(
   function disposeChildIsolation(childId) {
     if (typeof childId !== 'string' || !childId) return
     pendingChildIsolations.delete(childId)
+    recentChildErrorsByChildId.delete(childId)
     const dispose = childIsolationDisposers.get(childId)
     if (dispose) {
       childIsolationDisposers.delete(childId)
       try { dispose() } catch { /* ignore late disposal */ }
+    }
+  }
+
+  function recordMissionSpillId(rootSessionId, id) {
+    if (typeof rootSessionId !== 'string' || !rootSessionId.trim()) return
+    if (typeof id !== 'string' || !id.trim()) return
+    let set = missionSessionSpillIds.get(rootSessionId)
+    if (!set) {
+      if (missionSessionSpillIds.size >= MAX_SESSION_CACHE_ENTRIES) {
+        const oldest = missionSessionSpillIds.keys().next().value
+        if (oldest !== undefined) missionSessionSpillIds.delete(oldest)
+      }
+      set = new Set()
+      missionSessionSpillIds.set(rootSessionId, set)
+    }
+    boundedAdd(set, id.trim(), 256)
+  }
+
+  function abortInStepRetries(sessionId) {
+    if (typeof sessionId !== 'string' || !sessionId) return
+    const set = activeInStepRetriesBySession.get(sessionId)
+    if (!set) return
+    activeInStepRetriesBySession.delete(sessionId)
+    for (const ctrl of [...set]) {
+      try { ctrl.abort() } catch { /* ignore */ }
+    }
+  }
+
+  function findLiveJobByChildId(childId) {
+    if (!childId) return null
+    for (const plan of plans.values()) {
+      for (const job of plan.jobs ?? []) {
+        if (job.childId === childId) return { plan, job }
+      }
+    }
+    return null
+  }
+
+  function getTrackedChildError(runId, childId = null) {
+    const entry = runId ? missionChildren.get(runId) : null
+    if (entry?.lastAgentError) return entry.lastAgentError
+    const cid = childId ?? entry?.childId ?? null
+    if (cid && recentChildErrorsByChildId.has(cid)) return recentChildErrorsByChildId.get(cid)
+    return null
+  }
+
+  function attachChildResilienceHooks(childAgent, childId) {
+    const disposers = []
+    if (typeof childAgent?.ctx?.on !== 'function') return () => {}
+
+    const transientCfg = resolveTransientRetryConfig(transientRetryOptions)
+    const stepRetries = new Map() // `${turn}:${step}` -> count
+    let totalInStepRetries = 0
+
+    try {
+      const disposeErr = childAgent.ctx.on('agent/error', payload => {
+        if (payload?.agent && payload.agent !== childAgent) return
+        const err = payload?.error
+        if (!err) return
+        recentChildErrorsByChildId.set(childId, err)
+        for (const entry of missionChildren.values()) {
+          if (entry.childId === childId) {
+            entry.lastAgentError = err
+            entry.lastAgentErrorAt = now()
+          }
+        }
+      })
+      if (typeof disposeErr === 'function') disposers.push(disposeErr)
+    } catch { /* host may not support agent/error */ }
+
+    if (transientCfg.inStepMaxRetries > 0 && transientCfg.inStepMaxTotalPerChild > 0) {
+      try {
+        const disposeReq = childAgent.ctx.on('agent/request-error', async (reqPayload, next) => {
+          const upstream = typeof next === 'function' ? await next() : undefined
+          if (upstream?.kind === 'retry') return upstream
+          if (closed || reqPayload?.signal?.aborted) return upstream
+          if (reqPayload?.agent && reqPayload.agent !== childAgent) return upstream
+
+          const transient = classifyTransientUpstreamError(reqPayload?.failure)
+          if (!transient) return upstream
+
+          const live = findLiveJobByChildId(childId)
+          const tracked = [...missionChildren.values()].find(e => e.childId === childId) ?? null
+          const activePlan = live?.plan ?? (tracked ? findPlanForTrackedChild(tracked) : null)
+          if (!activePlan || activePlan.paused || activePlan.phase === 'completed') return upstream
+          if (live?.job && (live.job.stopping || live.job.timedOut || live.job.finished || live.job.ctrl?.signal?.aborted)) {
+            return upstream
+          }
+
+          const stepKey = `${reqPayload?.turn ?? 0}:${reqPayload?.step ?? 0}`
+          const currentStepCount = stepRetries.get(stepKey) ?? 0
+          if (currentStepCount >= transientCfg.inStepMaxRetries || totalInStepRetries >= transientCfg.inStepMaxTotalPerChild) {
+            return upstream
+          }
+
+          const deadlineMs = live?.job?.deadlineMs ?? tracked?.deadlineMs ?? 0
+          const startedAt = live?.job?.startedAt ?? tracked?.startedAt ?? null
+          const remainingDeadlineMs = Number.isSafeInteger(deadlineMs) && deadlineMs > 0 && Number.isFinite(startedAt)
+            ? Math.max(0, (startedAt + deadlineMs) - now())
+            : null
+          const nextAttempt = currentStepCount + 1
+          const delayMs = computeTransientRetryDelayMs({
+            attempt: nextAttempt,
+            retryAfterMs: transient.retryAfterMs,
+            baseDelayMs: transientCfg.baseDelayMs,
+            maxBackoffMs: transientCfg.maxBackoffMs,
+            remainingDeadlineMs,
+          })
+          if (delayMs === null) return upstream
+
+          stepRetries.set(stepKey, nextAttempt)
+          totalInStepRetries++
+          if (tracked) {
+            tracked.retryAttempt = totalInStepRetries
+            tracked.maxRetryAttempts = transientCfg.inStepMaxTotalPerChild
+            tracked.lastTransientError = transient.summary
+            tracked.lastActivityAt = now()
+          }
+          ctx.logger?.warn?.(
+            `Mission: child @${tracked?.name || childId} (${tracked?.role || 'child'}) gặp lỗi upstream tạm thời `
+            + `(${transient.summary}); thử lại bước ${stepKey} (${nextAttempt}/${transientCfg.inStepMaxRetries}) sau ${delayMs}ms.`,
+          )
+
+          const retryCtrl = new AbortController()
+          const rootSid = tracked?.sessionId
+            ?? (() => {
+              for (const [rootAgent, candidate] of plans.entries()) {
+                if (candidate === activePlan) return rootAgent?.session?.id ?? null
+              }
+              return null
+            })()
+          let sessionRetries = null
+          if (rootSid) {
+            sessionRetries = activeInStepRetriesBySession.get(rootSid)
+            if (!sessionRetries) {
+              sessionRetries = new Set()
+              activeInStepRetriesBySession.set(rootSid, sessionRetries)
+            }
+            sessionRetries.add(retryCtrl)
+          }
+
+          const fusedSignal = AbortSignal.any(
+            [reqPayload?.signal, live?.job?.ctrl?.signal, retryCtrl.signal, disposeCtrl.signal].filter(Boolean),
+          )
+          let slept = false
+          try {
+            slept = await cancellableSleep(delayMs, fusedSignal)
+          } finally {
+            if (sessionRetries) {
+              sessionRetries.delete(retryCtrl)
+              if (sessionRetries.size === 0 && activeInStepRetriesBySession.get(rootSid) === sessionRetries) {
+                activeInStepRetriesBySession.delete(rootSid)
+              }
+            }
+          }
+          if (!slept || closed || fusedSignal.aborted || activePlan.paused || activePlan.phase === 'completed') {
+            return undefined
+          }
+          if (live?.job && (live.job.stopping || live.job.timedOut || live.job.finished)) {
+            return undefined
+          }
+          return { kind: 'retry' }
+        })
+        if (typeof disposeReq === 'function') disposers.push(disposeReq)
+      } catch { /* host may not support agent/request-error */ }
+    }
+
+    return () => {
+      for (let i = disposers.length - 1; i >= 0; i--) {
+        try { disposers[i]() } catch { /* ignore */ }
+      }
     }
   }
 
@@ -538,6 +715,25 @@ export function createController(
     const profile = pendingChildIsolations.get(childId)
     if (!profile) return
     pendingChildIsolations.delete(childId)
+    // Defensively record the child's canonical session IDs (including
+    // `session.header.id` hashed by `@deepseek-ai/dsh-spill-policy`) into the
+    // owning Mission's spill-ID set before Turn 1 executes.
+    const trackedForSpill = [...missionChildren.values()].find(e => e.childId === childId) ?? null
+    let rootSpillSessionId = trackedForSpill?.sessionId ?? null
+    if (!rootSpillSessionId && profile.plan) {
+      for (const [rootAgent, candidate] of plans.entries()) {
+        if (candidate === profile.plan) {
+          rootSpillSessionId = rootAgent?.session?.id ?? null
+          break
+        }
+      }
+    }
+    if (rootSpillSessionId) {
+      recordMissionSpillId(rootSpillSessionId, childId)
+      recordMissionSpillId(rootSpillSessionId, childAgent?.session?.id)
+      recordMissionSpillId(rootSpillSessionId, childAgent?.session?.header?.id)
+    }
+    const disposeResilience = attachChildResilienceHooks(childAgent, childId)
     try {
       let effectiveProfile = profile
       if (!Array.isArray(profile.allowTools) && typeof profile.role === 'string') {
@@ -548,16 +744,21 @@ export function createController(
           catalog,
           isGitReady: profile.isGitReady ?? true,
           fsInspectActive: profile.fsInspectActive ?? false,
+          allowShell: profile.allowShell,
         })
         effectiveProfile = { ...profile, allowTools }
       }
-      const dispose = await applyAgentIsolation(childAgent, effectiveProfile, {
+      const disposeIso = await applyAgentIsolation(childAgent, effectiveProfile, {
         ctx,
         cwd: effectiveProfile.cwd,
         logger: ctx?.logger,
       })
-      childIsolationDisposers.set(childId, dispose)
+      childIsolationDisposers.set(childId, () => {
+        try { disposeIso?.() } catch { /* ignore */ }
+        try { disposeResilience() } catch { /* ignore */ }
+      })
     } catch (error) {
+      childIsolationDisposers.set(childId, disposeResilience)
       ctx.logger?.warn?.(`Mission: không áp dụng được isolation cho child "${childId}": ${error?.message || String(error)}`)
     }
   }
@@ -824,10 +1025,16 @@ export function createController(
     const readonlyDepRoots = buildReadonlyDepRoots([job.cwd, job.integrationWorktree, rootCwd])
 
     const existing = missionChildren.get(job.runId)
+    const resolvedChildId = job.childId ?? job.activation?.childId ?? existing?.childId ?? null
+    const resolvedSessionId = sessionId ?? existing?.sessionId ?? null
+    if (resolvedSessionId) {
+      recordMissionSpillId(resolvedSessionId, resolvedSessionId)
+      if (resolvedChildId) recordMissionSpillId(resolvedSessionId, resolvedChildId)
+    }
     missionChildren.set(job.runId, {
       runId: job.runId,
-      childId: job.childId ?? job.activation?.childId ?? existing?.childId ?? null,
-      sessionId: sessionId ?? existing?.sessionId ?? null,
+      childId: resolvedChildId,
+      sessionId: resolvedSessionId,
       name: job.name ?? existing?.name ?? null,
       role: job.role ?? existing?.role ?? 'worker',
       mode: job.mode ?? existing?.mode ?? null,
@@ -846,6 +1053,7 @@ export function createController(
       cwd: job.cwd ?? existing?.cwd ?? null,
       worktreeTop: job.worktreeTop ?? existing?.worktreeTop ?? null,
       integrationWorktree: job.integrationWorktree ?? existing?.integrationWorktree ?? null,
+      targetHeadSource: job.targetHeadSource ?? existing?.targetHeadSource ?? null,
       startedAt: job.startedAt ?? existing?.startedAt ?? now(),
       deadlineMs: Number.isFinite(job.deadlineMs) ? job.deadlineMs : (existing?.deadlineMs ?? 0),
       isReadonly,
@@ -857,6 +1065,11 @@ export function createController(
       guardDenialsCount: existing?.guardDenialsCount ?? 0,
       lastActivityAt: existing?.lastActivityAt ?? (job.startedAt ?? now()),
       recentTools: Array.isArray(existing?.recentTools) ? existing.recentTools : [],
+      lastAgentError: existing?.lastAgentError ?? null,
+      lastAgentErrorAt: existing?.lastAgentErrorAt ?? null,
+      retryAttempt: Number.isInteger(job.retryAttempt) ? job.retryAttempt : (existing?.retryAttempt ?? 0),
+      maxRetryAttempts: Number.isInteger(job.maxRetryAttempts) ? job.maxRetryAttempts : (existing?.maxRetryAttempts ?? 0),
+      lastTransientError: job.lastTransientError ?? existing?.lastTransientError ?? null,
     })
   }
 
@@ -912,35 +1125,54 @@ export function createController(
     return undefined
   }
 
-  function resolveDynamicChildRoots(tracked, args) {
-    const roots = [...tracked.allowedRoots]
-    const subdir = childSpillSubdirName(tracked.childId)
-    if (subdir) {
-      const spillRoot = ctx?.get?.('spillStore')?.root
-      if (typeof spillRoot === 'string' && spillRoot.trim()) {
-        roots.push(join(spillRoot.trim(), subdir))
-      }
-      if (args && typeof args === 'object') {
-        const tmpBase = resolve(tmpdir())
-        const realTmpBase = (() => {
-          try { return realpathSync(tmpBase) } catch { return tmpBase }
-        })()
-        for (const key of ['file_path', 'path']) {
-          const raw = args[key]
-          if (typeof raw !== 'string' || !raw.trim()) continue
-          const candidate = resolve(raw)
-          for (const base of new Set([tmpBase, realTmpBase])) {
-            const prefix = `${base}${sep}`
-            if (!candidate.startsWith(prefix)) continue
-            const rest = candidate.slice(prefix.length).split(sep)
-            if (rest.length >= 2 && /^dsh-spill-[A-Za-z0-9._-]+$/.test(rest[0]) && rest[1] === subdir) {
-              roots.push(join(base, rest[0], subdir))
-            }
-          }
-        }
+  function collectSpillContext(agent, tracked = null, plan = null) {
+    const rawSpillRoot = ctx?.get?.('spillStore')?.root
+    const spillRoot = typeof rawSpillRoot === 'string' && rawSpillRoot.trim() ? rawSpillRoot.trim() : null
+    const ids = new Set()
+    const addId = value => {
+      if (typeof value === 'string' && value.trim()) ids.add(value.trim())
+    }
+    addId(agent?.session?.id)
+    addId(agent?.session?.header?.id)
+    addId(agent?.id)
+    addId(tracked?.childId)
+    addId(tracked?.sessionId)
+
+    const rootSessionId = tracked?.sessionId ?? agent?.session?.id ?? null
+    if (rootSessionId) {
+      addId(rootSessionId)
+      const recorded = missionSessionSpillIds.get(rootSessionId)
+      if (recorded) {
+        for (const id of recorded) addId(id)
       }
     }
-    return roots
+    if (plan && typeof plan === 'object') {
+      for (const job of plan.jobs ?? []) {
+        addId(job?.childId)
+        addId(job?.sessionId)
+      }
+      for (const task of plan.tasks ?? []) {
+        addId(task?.childId)
+        for (const run of task?.runHistory ?? []) addId(run?.childId)
+      }
+      for (const entry of plan.activeJobs ?? []) addId(entry?.childId)
+      for (const entry of plan.recentJobs ?? []) addId(entry?.childId)
+      addId(plan.lastValidation?.childId)
+      addId(plan.lastValidation?.childIds?.scrutiny)
+      addId(plan.lastValidation?.childIds?.userTesting)
+      addId(plan.scrutinyValidation?.childId)
+      addId(plan.userTestingValidation?.childId)
+      for (const hist of plan.validationHistory ?? []) {
+        addId(hist?.childId)
+        addId(hist?.childIds?.scrutiny)
+        addId(hist?.childIds?.userTesting)
+      }
+    }
+    return {
+      spillRoot,
+      spillSessionIds: [...ids],
+      allowDshSpillRead: false,
+    }
   }
 
   function streakKeyForAgent(agent) {
@@ -1042,6 +1274,8 @@ export function createController(
       const planningDenial = checkPlanningTool(exec.name, {
         approved: Boolean(plan?.approved),
         phase: plan?.phase ?? 'planning',
+        isGitReady: isGitReadyForAgent(exec.agent),
+        fsInspectActive: isFsInspectActiveFor(exec.agent),
       })
       if (planningDenial) return finishLeadDenial(planningDenial)
       return undefined
@@ -1052,28 +1286,39 @@ export function createController(
 
     const target = summarizeToolTarget(exec.name, toolArgs)
     const childPlan = findPlanForTrackedChild(tracked)
+    const spillContext = collectSpillContext(exec.agent, tracked, childPlan)
+    const childFsInspectActive = isFsInspectActiveFor(exec.agent)
     let denialObj = undefined
 
     if (tracked.validatorKind === 'user_testing') {
-      const integrationWorktree = tracked.integrationWorktree
-        ?? (childPlan?.integration?.worktreePath && existsSync(childPlan.integration.worktreePath)
-          ? childPlan.integration.worktreePath
-          : null)
+      const integrationWorktree = tracked.targetHeadSource === 'lead'
+        ? null
+        : (tracked.integrationWorktree
+          ?? (childPlan?.integration?.worktreePath && existsSync(childPlan.integration.worktreePath)
+            ? childPlan.integration.worktreePath
+            : null))
       denialObj = checkUserTestingTool(exec.name, toolArgs, {
-        allowedRoots: resolveDynamicChildRoots(tracked, toolArgs),
+        allowedRoots: tracked.allowedRoots,
         readonlyDepRoots: tracked.readonlyDepRoots,
+        extraAllowedTools: tracked.extraAllowedTools,
         integrationWorktree,
         dshHome: resolveDshHome(),
         storageDir: store.stateDir ?? undefined,
         repoRoot: resolveRootCwdForSession(tracked.sessionId, childPlan) ?? undefined,
+        ...spillContext,
+        isGitReady: tracked.isGitReady,
+        fsInspectActive: childFsInspectActive,
       })
     } else if (tracked.isReadonly) {
       // Fail closed for a tracked read-only child: even if tools.guard was
       // installed after spawn, the child may only use the allowlist.
       denialObj = checkReadonlyTool(exec.name, toolArgs, {
-        allowedRoots: resolveDynamicChildRoots(tracked, toolArgs),
+        allowedRoots: tracked.allowedRoots,
         readonlyDepRoots: tracked.readonlyDepRoots,
         extraAllowedTools: tracked.extraAllowedTools,
+        ...spillContext,
+        isGitReady: tracked.isGitReady,
+        fsInspectActive: childFsInspectActive,
       })
     } else {
       // Writable worktree worker: allow normal coding tools inside its own
@@ -1212,6 +1457,13 @@ export function createController(
         guardDenialsCount: entry.guardDenialsCount ?? 0,
         lastActivityAt: entry.lastActivityAt ?? entry.startedAt ?? null,
         recentTools: entry.recentTools.map(item => ({ ...item })),
+        ...(Number.isInteger(liveJob?.retryAttempt ?? entry.retryAttempt) && (liveJob?.retryAttempt ?? entry.retryAttempt) > 0
+          ? {
+            retryAttempt: liveJob?.retryAttempt ?? entry.retryAttempt,
+            maxRetryAttempts: liveJob?.maxRetryAttempts ?? entry.maxRetryAttempts ?? 0,
+            lastTransientError: liveJob?.lastTransientError ?? entry.lastTransientError ?? null,
+          }
+          : {}),
       })
     }
     const recentGuardDenials = (recentGuardDenialsBySession.get(sid) ?? []).map(item => ({ ...item }))
@@ -1711,6 +1963,7 @@ export function createController(
     const sessionId = agent?.session?.id
     if (!sessionId || !plan) return Promise.resolve({ ok: false })
     if (!isCurrentPlan(agent, plan)) return Promise.resolve({ ok: false })
+    if (plan.paused) abortInStepRetries(sessionId)
     missingSessions.delete(sessionId)
     publishProjection(agent, plan)
     const snapshot = serializePlan(plan, { now })
@@ -2275,12 +2528,14 @@ export function createController(
     disposeLeadIsolation(agent)
     clearPendingWake(agent)
     purgeQueuedMissionWakes(agent, plan)
+    if (sessionId) abortInStepRetries(sessionId)
     if (deletePersisted && sessionId) {
       bumpSessionGeneration(sessionId)
       boundedAdd(clearedSessions, sessionId, MAX_SESSION_CACHE_ENTRIES)
       boundedAdd(missingSessions, sessionId, MAX_SESSION_CACHE_ENTRIES)
       unsupportedVersionSessions.delete(sessionId)
       recentGuardDenialsBySession.delete(sessionId)
+      missionSessionSpillIds.delete(sessionId)
       store.remove(sessionId)
       removeSessionArtifacts(sessionId)
       publishProjection(agent, null)
@@ -2351,15 +2606,21 @@ export function createController(
       unsupportedVersionSessions.delete(sessionId)
       latestViews.delete(sessionId)
       recentGuardDenialsBySession.delete(sessionId)
+      missionSessionSpillIds.delete(sessionId)
     }
     return res
   }
 
   function dispose() {
     closed = true
+    try { disposeCtrl.abort() } catch { /* ignore */ }
+    for (const sid of [...activeInStepRetriesBySession.keys()]) abortInStepRetries(sid)
+    activeInStepRetriesBySession.clear()
     for (const agent of [...leadIsolationDisposers.keys()]) disposeLeadIsolation(agent)
     for (const childId of [...childIsolationDisposers.keys()]) disposeChildIsolation(childId)
     pendingChildIsolations.clear()
+    missionSessionSpillIds.clear()
+    recentChildErrorsByChildId.clear()
     for (const agent of [...pendingWakes.keys()]) clearPendingWake(agent)
     for (const agent of [...plans.keys()]) void forget(agent, { deletePersisted: false })
     return Promise.all([...draining])
@@ -3734,7 +3995,8 @@ export function createController(
         plan?.integration?.worktreePath,
         store.reportsDir,
       ].filter(p => typeof p === 'string' && p.trim())
-      : resolveDynamicChildRoots(tracked, args)
+      : [...tracked.allowedRoots]
+    const spillContext = collectSpillContext(agent, tracked, plan)
     const doctorCwd = resolveCwdForTarget(agent) || rootDir
     const cachedDoctor = getCachedEnvironmentDoctor({ cwd: doctorCwd }) || getCachedEnvironmentDoctor({ cwd: rootDir })
     const res = await executeFsInspect({
@@ -3742,6 +4004,7 @@ export function createController(
       targetPath: args?.path,
       rootDir,
       allowedRoots,
+      ...spillContext,
       pattern: args?.pattern,
       include: args?.include,
       caseInsensitive: Boolean(args?.case_insensitive),
@@ -4253,6 +4516,8 @@ export function createController(
     defaultMaxValidationRounds,
     defaultValidationBudgetScope,
     planningResearchTimeoutMs,
+    transientRetryOptions,
+    getTrackedChildError,
     controllerDefaults: Object.freeze({
       maxValidationRounds: defaultMaxValidationRounds,
       validationBudgetScope: defaultValidationBudgetScope,

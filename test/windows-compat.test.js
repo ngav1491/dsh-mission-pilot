@@ -23,6 +23,11 @@ const {
   normalizePathCrossPlatform,
   samePathCrossPlatform,
   isPathInsideCrossPlatform,
+  hasWindowsShortPathSegment,
+  canonicalPathSync,
+  canonicalPathWithMissingTailSync,
+  spillSessionSubdir,
+  matchDshSpillFilePath,
   resolveGitBinary,
   gitPlatformArgs,
   execFilePlatformOptions,
@@ -933,4 +938,394 @@ test('mission_fs_inspect auto-admission respects fsInspectFallback modes (auto/a
   } finally {
     rmSync(base, { recursive: true, force: true })
   }
+})
+
+test('platform.js & guard.js: DSH spill files allow strictly scoped read-only access with Windows 8.3 short paths and reject writes/escapes/temp reads', async () => {
+  // 1. Simulated Windows 8.3 short path (`HUNGPV~1`) vs long path (`HungPhamVan`)
+  assert.equal(hasWindowsShortPathSegment('C:\\Users\\HUNGPV~1\\AppData\\Local\\Temp\\dsh-spill-xzQkeP'), true)
+  assert.equal(hasWindowsShortPathSegment('C:\\Users\\HungPhamVan\\AppData\\Local\\Temp'), false)
+
+  const winLongTemp = 'C:\\Users\\HungPhamVan\\AppData\\Local\\Temp'
+  const winShortSpillLead = 'C:\\Users\\HUNGPV~1\\AppData\\Local\\Temp\\dsh-spill-xzQkeP\\session-db7c358a773e\\0b1ac85481b6-web_fetch.txt'
+  const winShortSpillChild = 'C:\\Users\\HUNGPV~1\\AppData\\Local\\Temp\\dsh-spill-xzQkeP\\session-1ea0addde9f3\\cbf0a3275a7b-web_fetch.txt'
+  const winRepoLong = 'C:\\Users\\HungPhamVan\\Projects\\demo'
+  const winRepoShortFile = 'C:\\Users\\HUNGPV~1\\Projects\\demo\\src\\index.js'
+  const expandWin83 = p => String(p).replace(/HUNGPV~1/gi, 'HungPhamVan')
+
+  assert.equal(
+    canonicalPathSync(winShortSpillLead, { platform: 'win32', realpathFn: expandWin83 }),
+    'C:\\Users\\HungPhamVan\\AppData\\Local\\Temp\\dsh-spill-xzQkeP\\session-db7c358a773e\\0b1ac85481b6-web_fetch.txt',
+  )
+  assert.equal(
+    canonicalPathWithMissingTailSync(winShortSpillChild, {
+      platform: 'win32',
+      realpathFn: p => {
+        if (p.endsWith('.txt')) {
+          const err = new Error('ENOENT')
+          err.code = 'ENOENT'
+          throw err
+        }
+        return expandWin83(p)
+      },
+    }),
+    'C:\\Users\\HungPhamVan\\AppData\\Local\\Temp\\dsh-spill-xzQkeP\\session-1ea0addde9f3\\cbf0a3275a7b-web_fetch.txt',
+  )
+
+  // Session-scoped spill match on Windows 8.3 short path -> ALLOWED for matching session IDs
+  const leadMatch = matchDshSpillFilePath(winShortSpillLead, {
+    platform: 'win32',
+    tempDir: winLongTemp,
+    allowedSessionIds: ['session-db7c358a773e', 'session-1ea0addde9f3'],
+    realpathFn: expandWin83,
+  })
+  assert.equal(leadMatch.matched, true)
+  assert.equal(leadMatch.sessionDir, 'session-db7c358a773e')
+
+  // Foreign session denied when allowedSessionIds is non-empty
+  const foreignMatch = matchDshSpillFilePath(
+    'C:\\Users\\HUNGPV~1\\AppData\\Local\\Temp\\dsh-spill-xzQkeP\\session-deadbeefcafe\\0b1ac85481b6-web_fetch.txt',
+    {
+      platform: 'win32',
+      tempDir: winLongTemp,
+      allowedSessionIds: ['session-db7c358a773e'],
+      realpathFn: expandWin83,
+    },
+  )
+  assert.equal(foreignMatch.matched, false)
+  assert.equal(foreignMatch.reason, 'session_mismatch')
+
+  // Fallback allowAnySession matches DSH `<12hex>-<name>` convention, rejects arbitrary filenames/temp paths/traversal
+  assert.equal(
+    matchDshSpillFilePath(winShortSpillChild, {
+      platform: 'win32',
+      tempDir: winLongTemp,
+      allowAnySession: true,
+      realpathFn: expandWin83,
+    }).matched,
+    true,
+  )
+  assert.equal(
+    matchDshSpillFilePath(
+      'C:\\Users\\HUNGPV~1\\AppData\\Local\\Temp\\dsh-spill-xzQkeP\\session-1ea0addde9f3\\not-a-spill-name.txt',
+      { platform: 'win32', tempDir: winLongTemp, allowAnySession: true, realpathFn: expandWin83 },
+    ).matched,
+    false,
+  )
+  for (const badPath of [
+    'C:\\Users\\HUNGPV~1\\AppData\\Local\\Temp\\unrelated.txt',
+    'C:\\Users\\HUNGPV~1\\AppData\\Local\\Temp\\other-app\\secret.txt',
+    'C:\\Users\\HUNGPV~1\\AppData\\Local\\Temp\\dsh-spill-xzQkeP\\session-1ea0addde9f3\\..\\..\\secret.txt',
+    'C:\\Users\\HUNGPV~1\\AppData\\Local\\Temp\\dsh-spill-xzQkeP\\session-1ea0addde9f3',
+    'C:\\Users\\HUNGPV~1\\AppData\\Local\\Temp\\dsh-spill-xzQkeP',
+    'C:\\Users\\HUNGPV~1\\AppData\\Local\\Temp\\dsh-spill-xzQkeP\\session-1ea0addde9f3\\nested\\0b1ac85481b6-web_fetch.txt',
+    'C:\\Users\\HUNGPV~1\\AppData\\Local\\Temp\\dsh-spill-xzQkeP\\session-1ea0addde9f3\\.env',
+  ]) {
+    assert.equal(
+      matchDshSpillFilePath(badPath, {
+        platform: 'win32',
+        tempDir: winLongTemp,
+        allowedSessionIds: ['session-1ea0addde9f3'],
+        allowAnySession: true,
+        realpathFn: expandWin83,
+      }).matched,
+      false,
+      `Must reject non-spill/escaped path: ${badPath}`,
+    )
+  }
+
+  // guard.js checkReadonlyTool: allows read / grep / mission_fs_inspect(read|grep) on Windows 8.3 spill & workspace files
+  const winGuardOpts = {
+    allowedRoots: [winRepoLong],
+    spillSessionIds: ['session-db7c358a773e', 'session-1ea0addde9f3'],
+    platform: 'win32',
+    tempDir: winLongTemp,
+    realpathFn: expandWin83,
+    isGitReady: false,
+    fsInspectActive: true,
+  }
+  assert.equal(checkReadonlyTool('read', { file_path: winShortSpillChild }, winGuardOpts), undefined)
+  assert.equal(checkReadonlyTool('grep', { path: winShortSpillChild, pattern: 'hello' }, winGuardOpts), undefined)
+  assert.equal(checkReadonlyTool('mission_fs_inspect', { op: 'read', path: winShortSpillChild }, winGuardOpts), undefined)
+  assert.equal(checkReadonlyTool('mission_fs_inspect', { op: 'grep', path: winShortSpillLead, pattern: 'hello' }, winGuardOpts), undefined)
+  // Workspace file accessed via Windows 8.3 short path -> ALLOWED
+  assert.equal(checkReadonlyTool('read', { file_path: winRepoShortFile }, winGuardOpts), undefined)
+  assert.equal(checkReadonlyTool('mission_fs_inspect', { op: 'read', path: winRepoShortFile }, winGuardOpts), undefined)
+  // list/glob/working_directory MUST NEVER accept spill dirs/files
+  assert.equal(
+    checkReadonlyTool('mission_fs_inspect', { op: 'list', path: 'C:\\Users\\HUNGPV~1\\AppData\\Local\\Temp\\dsh-spill-xzQkeP\\session-1ea0addde9f3' }, winGuardOpts)?.info?.code,
+    'MISSION_READONLY_PATH_DENIED',
+  )
+  assert.equal(
+    checkReadonlyTool('mission_fs_inspect', { op: 'glob', path: 'C:\\Users\\HUNGPV~1\\AppData\\Local\\Temp\\dsh-spill-xzQkeP\\session-1ea0addde9f3', pattern: '*' }, winGuardOpts)?.info?.code,
+    'MISSION_READONLY_PATH_DENIED',
+  )
+  assert.equal(
+    checkReadonlyTool('glob', { path: 'C:\\Users\\HUNGPV~1\\AppData\\Local\\Temp\\dsh-spill-xzQkeP\\session-1ea0addde9f3' }, winGuardOpts)?.info?.code,
+    'MISSION_READONLY_PATH_DENIED',
+  )
+  assert.equal(
+    checkReadonlyTool('working_directory', { cd: 'C:\\Users\\HUNGPV~1\\AppData\\Local\\Temp\\dsh-spill-xzQkeP\\session-1ea0addde9f3' }, winGuardOpts)?.info?.code,
+    'MISSION_READONLY_PATH_DENIED',
+  )
+  // Write/edit/delete targeting spill file MUST ALWAYS BE DENIED
+  for (const mutTool of ['write', 'edit', 'delete_file', 'apply_patch']) {
+    assert.equal(
+      checkReadonlyTool(mutTool, { file_path: winShortSpillChild }, winGuardOpts)?.info?.code,
+      'MISSION_READONLY_DENIED',
+    )
+  }
+
+  // 2. Real filesystem end-to-end tests for executeFsInspect & guard.js (including symlink escapes & simulated 8.3 alias on disk)
+  const base = mkdtempSync(join(tmpdir(), 'mission-spill-e2e-'))
+  try {
+    const ws = join(base, 'HungPhamVan', 'workspace')
+    const fakeTempLong = join(base, 'HungPhamVan', 'Temp')
+    const spillDir = join(fakeTempLong, 'dsh-spill-xzQkeP')
+    const leadSid = 'lead-win-session-001'
+    const childSid = 'child-win-session-002'
+    const leadSubdir = spillSessionSubdir(leadSid)
+    const childSubdir = spillSessionSubdir(childSid)
+    const otherSubdir = 'session-deadbeefcafe'
+    const leadSpillDir = join(spillDir, leadSubdir)
+    const childSpillDir = join(spillDir, childSubdir)
+    const otherSpillDir = join(spillDir, otherSubdir)
+    const outsideDir = join(base, 'outside')
+
+    mkdirSync(ws, { recursive: true })
+    mkdirSync(leadSpillDir, { recursive: true })
+    mkdirSync(childSpillDir, { recursive: true })
+    mkdirSync(otherSpillDir, { recursive: true })
+    mkdirSync(outsideDir, { recursive: true })
+
+    writeFileSync(join(ws, 'app.js'), 'export const ok = true\n', 'utf8')
+    const leadSpillFile = join(leadSpillDir, '0b1ac85481b6-web_fetch.txt')
+    const childSpillFile = join(childSpillDir, 'cbf0a3275a7b-web_fetch.txt')
+    const otherSpillFile = join(otherSpillDir, '112233445566-web_fetch.txt')
+    const nonSpillTempFile = join(fakeTempLong, 'other-secret.txt')
+    const outsideSecret = join(outsideDir, 'secret.txt')
+    const outsidePayload = join(outsideDir, 'aabbccddeeff-payload.txt')
+    writeFileSync(leadSpillFile, 'line one\nMATCH_TOKEN_LEAD\nline three\n', 'utf8')
+    writeFileSync(childSpillFile, 'child payload\nMATCH_TOKEN_CHILD\n', 'utf8')
+    writeFileSync(otherSpillFile, 'other session secret\n', 'utf8')
+    writeFileSync(nonSpillTempFile, 'unrelated temp secret\n', 'utf8')
+    writeFileSync(outsideSecret, 'TOP_SECRET_OUTSIDE\n', 'utf8')
+    writeFileSync(outsidePayload, 'OUTSIDE_PAYLOAD\n', 'utf8')
+
+    // Planted symlink inside spill dir escaping to outsideSecret
+    const spillSymlinkEscape = join(leadSpillDir, 'aabbccddeeff-escape.txt')
+    symlinkSync(outsideSecret, spillSymlinkEscape)
+    // Planted symlink session dir pointing to outsideDir
+    const symSessDir = join(spillDir, 'session-001122334455')
+    symlinkSync(outsideDir, symSessDir)
+    // Planted symlink dsh-spill-* root pointing to outsideDir
+    const symSpillRoot = join(fakeTempLong, 'dsh-spill-sym001')
+    symlinkSync(outsideDir, symSpillRoot)
+
+    // Simulated 8.3 short alias for real Linux paths on disk (`HUNGPV~1` -> `HungPhamVan`)
+    const { lstatSync, realpathSync } = await import('node:fs')
+    const mapAlias = p => String(p).replaceAll('HUNGPV~1', 'HungPhamVan')
+    const aliasRealpath = p => realpathSync(mapAlias(p))
+    const aliasLstat = p => lstatSync(mapAlias(p))
+    const aliasedLeadSpill = leadSpillFile.replace('HungPhamVan', 'HUNGPV~1')
+    const aliasedWsFile = join(ws, 'app.js').replace('HungPhamVan', 'HUNGPV~1')
+
+    // executeFsInspect `read` & `grep` on spill file (via 8.3 alias & direct) -> ALLOWED
+    const readSpill = await executeFsInspect({
+      op: 'read',
+      targetPath: aliasedLeadSpill,
+      rootDir: ws,
+      tempDir: fakeTempLong,
+      spillSessionIds: [leadSid, childSid],
+      realpathFn: aliasRealpath,
+      lstatFn: aliasLstat,
+    })
+    assert.equal(readSpill.ok, true)
+    assert.match(readSpill.output, /MATCH_TOKEN_LEAD/)
+
+    const grepSpill = await executeFsInspect({
+      op: 'grep',
+      targetPath: childSpillFile,
+      rootDir: ws,
+      tempDir: fakeTempLong,
+      spillSessionIds: [leadSid, childSid],
+      pattern: 'MATCH_TOKEN_CHILD',
+    })
+    assert.equal(grepSpill.ok, true)
+    assert.match(grepSpill.output, /^cbf0a3275a7b-web_fetch\.txt:2:MATCH_TOKEN_CHILD/)
+
+    // executeFsInspect `read` on workspace file via 8.3 alias -> ALLOWED
+    const readWsAlias = await executeFsInspect({
+      op: 'read',
+      targetPath: aliasedWsFile,
+      rootDir: ws,
+      realpathFn: aliasRealpath,
+      lstatFn: aliasLstat,
+    })
+    assert.equal(readWsAlias.ok, true)
+    assert.match(readWsAlias.output, /export const ok = true/)
+
+    // executeFsInspect `list` & `glob` on spill dir -> REJECTED (workspace-only!)
+    await assert.rejects(
+      () => executeFsInspect({ op: 'list', targetPath: leadSpillDir, rootDir: ws, tempDir: fakeTempLong, spillSessionIds: [leadSid] }),
+      /ngoài thư mục workspace/,
+    )
+    await assert.rejects(
+      () => executeFsInspect({ op: 'glob', targetPath: leadSpillDir, rootDir: ws, tempDir: fakeTempLong, spillSessionIds: [leadSid], pattern: '*' }),
+      /ngoài thư mục workspace/,
+    )
+    // executeFsInspect `grep` on spill DIR (not single file) -> REJECTED
+    await assert.rejects(
+      () => executeFsInspect({ op: 'grep', targetPath: leadSpillDir, rootDir: ws, tempDir: fakeTempLong, spillSessionIds: [leadSid], pattern: 'MATCH' }),
+      /ngoài thư mục workspace/,
+    )
+    // Foreign session, non-spill temp file, traversal (both escaping & in-path `../` / relative `..` into valid spill), and all symlink escapes -> REJECTED!
+    const { relative: relPath } = await import('node:path')
+    const relToLeadSpill = relPath(ws, leadSpillFile)
+    const inPathTraversalToLead = `${otherSpillDir}/../${leadSubdir}/0b1ac85481b6-web_fetch.txt`
+    await assert.rejects(
+      () => executeFsInspect({ op: 'read', targetPath: relToLeadSpill, rootDir: ws, tempDir: fakeTempLong, spillSessionIds: [leadSid] }),
+      /ngoài thư mục workspace/,
+    )
+    await assert.rejects(
+      () => executeFsInspect({ op: 'read', targetPath: inPathTraversalToLead, rootDir: ws, tempDir: fakeTempLong, spillSessionIds: [leadSid] }),
+      /ngoài thư mục workspace/,
+    )
+    assert.equal(
+      checkReadonlyTool('read', { file_path: relToLeadSpill }, { allowedRoots: [ws], tempDir: fakeTempLong, spillSessionIds: [leadSid] })?.info?.code,
+      'MISSION_READONLY_PATH_DENIED',
+    )
+    assert.equal(
+      checkReadonlyTool('mission_fs_inspect', { op: 'read', path: inPathTraversalToLead }, { allowedRoots: [ws], tempDir: fakeTempLong, spillSessionIds: [leadSid] })?.info?.code,
+      'MISSION_READONLY_PATH_DENIED',
+    )
+    await assert.rejects(
+      () => executeFsInspect({ op: 'read', targetPath: otherSpillFile, rootDir: ws, tempDir: fakeTempLong, spillSessionIds: [leadSid] }),
+      /ngoài thư mục workspace/,
+    )
+    await assert.rejects(
+      () => executeFsInspect({ op: 'read', targetPath: nonSpillTempFile, rootDir: ws, tempDir: fakeTempLong, spillSessionIds: [leadSid], allowDshSpillRead: true }),
+      /ngoài thư mục workspace/,
+    )
+    await assert.rejects(
+      () => executeFsInspect({ op: 'read', targetPath: `${leadSpillDir}/../../other-secret.txt`, rootDir: ws, tempDir: fakeTempLong, spillSessionIds: [leadSid], allowDshSpillRead: true }),
+      /ngoài thư mục workspace/,
+    )
+    await assert.rejects(
+      () => executeFsInspect({ op: 'read', targetPath: spillSymlinkEscape, rootDir: ws, tempDir: fakeTempLong, spillSessionIds: [leadSid] }),
+      /symlink/,
+    )
+    await assert.rejects(
+      () => executeFsInspect({ op: 'read', targetPath: join(symSessDir, 'aabbccddeeff-payload.txt'), rootDir: ws, tempDir: fakeTempLong, spillSessionIds: ['session-001122334455'] }),
+      /symlink/,
+    )
+    await assert.rejects(
+      () => executeFsInspect({ op: 'read', targetPath: join(symSpillRoot, leadSubdir, 'aabbccddeeff-payload.txt'), rootDir: ws, tempDir: fakeTempLong, spillSessionIds: [leadSid] }),
+      /symlink/,
+    )
+
+    // guard.js real-disk symlink escape in spill dir -> DENIED with MISSION_READONLY_PATH_DENIED
+    const guardEscape = checkReadonlyTool('mission_fs_inspect', { op: 'read', path: spillSymlinkEscape }, {
+      allowedRoots: [ws],
+      tempDir: fakeTempLong,
+      spillSessionIds: [leadSid],
+    })
+    assert.equal(guardEscape?.info?.code, 'MISSION_READONLY_PATH_DENIED')
+    assert.match(guardEscape?.reason ?? '', /symlink/)
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('guard.js: mv-user-testing pwsh verification, PowerShell variable-assignment bypass hardening, 8.3 workdir, and context-aware non-Git/fsInspect hints', () => {
+  const expandWin83 = p => String(p).replace(/HUNGPV~1/gi, 'HungPhamVan')
+  const wtLong = 'C:\\Users\\HungPhamVan\\.dsh\\storages\\mission-pilot\\worktrees\\m1\\integration'
+  const wtShort = 'C:\\Users\\HUNGPV~1\\.dsh\\storages\\mission-pilot\\worktrees\\m1\\integration'
+  const winOpts = {
+    allowedRoots: [wtLong],
+    integrationWorktree: wtLong,
+    dshHome: 'C:\\Users\\HungPhamVan\\.dsh',
+    storageDir: 'C:\\Users\\HungPhamVan\\.dsh\\storages\\mission-pilot',
+    platform: 'win32',
+    realpathFn: expandWin83,
+  }
+
+  // User Testing WITH integration worktree: read-only pwsh commands ALLOWED (including 8.3 workdir & no-space env/var assignments)
+  for (const cmd of [
+    'node .\\test\\app.test.js',
+    'npm.cmd test',
+    'Get-Content README.md',
+    'Select-String -Pattern "hello" src\\app.js',
+    '$out = node -v',
+    '$out=node -v',
+    '$env:NODE_ENV="test"; npm.cmd test',
+    '$env:NODE_ENV = "test"; npm.cmd test',
+  ]) {
+    assert.equal(
+      checkUserTestingTool('pwsh', { command: cmd, workdir: wtShort }, winOpts),
+      undefined,
+      `User Testing pwsh should allow read-only command: ${cmd}`,
+    )
+  }
+
+  // User Testing WITH integration worktree: mutating pwsh commands (incl. `$var =`, `$var=`, `$var =cmd`, `$var= cmd`, chained) DENIED
+  for (const cmd of [
+    '$x = Remove-Item secret.txt',
+    '$x=Remove-Item secret.txt',
+    '$x= Remove-Item secret.txt',
+    '$x =Remove-Item secret.txt',
+    '$script:x=Set-Content a.txt "hack"',
+    '$a=$b=Remove-Item secret.txt',
+    '$null = Set-Content a.txt "hack"',
+    '$null=del a.txt',
+    'Set-Content C:\\Users\\HUNGPV~1\\AppData\\Local\\Temp\\dsh-spill-xzQkeP\\session-1ea0addde9f3\\a.txt "x"',
+    'Remove-Item C:\\Users\\HUNGPV~1\\AppData\\Local\\Temp\\dsh-spill-xzQkeP\\session-1ea0addde9f3\\a.txt',
+    'git.exe commit -m "bad"',
+  ]) {
+    const denied = checkUserTestingTool('pwsh', { command: cmd, workdir: wtShort }, winOpts)
+    assert.equal(denied?.info?.code, 'MISSION_USER_TESTING_COMMAND_DENIED', `Must deny mutating pwsh: ${cmd}`)
+  }
+
+  // User Testing pwsh with workdir outside integrationWorktree -> DENIED
+  const badCwd = checkUserTestingTool('pwsh', { command: 'npm.cmd test', workdir: 'C:\\Users\\HungPhamVan\\AppData\\Local\\Temp' }, winOpts)
+  assert.equal(badCwd?.info?.code, 'MISSION_USER_TESTING_PATH_DENIED')
+
+  // User Testing WITHOUT integration worktree (e.g. non-Git / readonly-only): pwsh & pwsh_persistent fail closed
+  // with accurate non-Git + mission_fs_inspect hint (never falsely suggesting mission_git_inspect!)
+  for (const tool of ['pwsh', 'pwsh_persistent', 'bash']) {
+    const denied = checkUserTestingTool(tool, { command: 'npm test' }, {
+      allowedRoots: ['C:\\Users\\HungPhamVan\\PlainFolder'],
+      integrationWorktree: null,
+      isGitReady: false,
+      fsInspectActive: true,
+      platform: 'win32',
+    })
+    assert.equal(denied?.info?.code, 'MISSION_READONLY_DENIED')
+    assert.match(denied.reason, /mission_fs_inspect/)
+    assert.doesNotMatch(denied.reason, /mission_git_inspect/)
+  }
+
+  // Plain readonly worker still blocks pwsh / pwsh_persistent, adapting hints to isGitReady & fsInspectActive
+  const roNonGit = checkReadonlyTool('pwsh_persistent', { command: 'Get-ChildItem' }, {
+    allowedRoots: ['C:\\Users\\HungPhamVan\\PlainFolder'],
+    isGitReady: false,
+    fsInspectActive: true,
+  })
+  assert.equal(roNonGit?.info?.code, 'MISSION_READONLY_DENIED')
+  assert.match(roNonGit.reason, /mission_fs_inspect/)
+  assert.doesNotMatch(roNonGit.reason, /mission_git_inspect/)
+
+  const roGit = checkReadonlyTool('pwsh', { command: 'Get-ChildItem' }, {
+    allowedRoots: ['C:\\Users\\HungPhamVan\\Repo'],
+    isGitReady: true,
+    fsInspectActive: false,
+  })
+  assert.equal(roGit?.info?.code, 'MISSION_READONLY_DENIED')
+  assert.match(roGit.reason, /mission_git_inspect/)
+  assert.doesNotMatch(roGit.reason, /mission_fs_inspect/)
+
+  // Planning guard hints also adapt to isGitReady & fsInspectActive
+  const planNonGit = checkPlanningTool('pwsh', { approved: false, phase: 'planning', isGitReady: false, fsInspectActive: true })
+  assert.equal(planNonGit?.info?.code, 'MISSION_PLANNING_DENIED')
+  assert.match(planNonGit.reason, /mission_fs_inspect/)
+  assert.doesNotMatch(planNonGit.reason, /mission_git_inspect/)
 })

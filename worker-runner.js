@@ -32,6 +32,352 @@ const WORKER_EFFICIENCY_GUIDANCE = [
   '- Xuất báo cáo cuối cùng ngắn gọn, có cấu trúc rõ ràng (kết luận, bằng chứng/đường dẫn tệp, kết quả kiểm tra, rủi ro còn lại).',
 ].join('\n')
 
+export const TRANSIENT_RETRY_DEFAULTS = Object.freeze({
+  maxRetries: 2,
+  baseDelayMs: 2_000,
+  maxBackoffMs: 15_000,
+  inStepMaxRetries: 2,
+  inStepMaxTotalPerChild: 4,
+})
+
+const TRANSIENT_HTTP_STATUSES = new Set([
+  408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 529, 530,
+])
+const NON_TRANSIENT_HTTP_STATUSES = new Set([
+  400, 401, 402, 403, 404, 405, 409, 410, 413, 415, 422,
+])
+const NON_TRANSIENT_FAILURE_CODES = new Set([
+  'ABORT_ERR',
+  'ABORTED',
+  'AUTH',
+  'QUOTA',
+  'INVALID_REQUEST',
+  'CONTEXT_WINDOW_EXCEEDED',
+  'NO_ADAPTER',
+  'UNSUPPORTED_REASONING_EFFORT',
+  'INVALID_MODEL',
+  'MODEL_NOT_FOUND',
+  'MODEL_UNAVAILABLE',
+  'MODEL_NOT_ALLOWED',
+  'MODEL_SELECTION_POLICY_DENIED',
+  'MODEL_POLICY_DENIED',
+  'DUPLICATE_AGENT_NAME',
+])
+const TRANSIENT_FAILURE_CODES = new Set([
+  'SERVER',
+  'TIMEOUT',
+  'TRANSPORT',
+  'RATE_LIMIT',
+  'EMPTY_RESPONSE',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'ECONNREFUSED',
+  'EPIPE',
+  'EAI_AGAIN',
+  'ENOTFOUND',
+  'UND_ERR_SOCKET',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'HTTP_408',
+  'HTTP_429',
+  'HTTP_500',
+  'HTTP_502',
+  'HTTP_503',
+  'HTTP_504',
+  'HTTP_520',
+  'HTTP_521',
+  'HTTP_522',
+  'HTTP_523',
+  'HTTP_524',
+  'HTTP_525',
+  'HTTP_526',
+  'HTTP_529',
+  'HTTP_530',
+])
+const LEADING_OR_LABELED_STATUS_RE = /(?:^(?:Failure reason:\s*)?(?:HTTP\s+|Error\s+)?|(?:\b(?:HTTP|status|statusCode|error_code)\b[\s:="']*|\bError\s+))([45]\d\d)\b/i
+const NON_TRANSIENT_TEXT_RE = /\b(?:ABORT_ERR|AbortError|MISSION_[A-Z_]+|DUPLICATE_AGENT_NAME)\b|invalid api key|unauthorized|forbidden|quota exceeded|context.?window.?exceeded|payload too large|request body too large/iu
+const TRANSIENT_GATEWAY_TEXT_RE = /origin_response_timeout|cloudflare_error|cloudflare-5xx-errors|proxy read timeout|bad gateway|gateway timeout|service unavailable|too many requests|overloaded_error|temporarily unavailable|upstream (?:request )?timeout/iu
+const TRANSIENT_NETWORK_TEXT_RE = /\b(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|EAI_AGAIN|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT)\b|socket hang up|other side closed|premature close|stream ended (?:before|without)\b|HTTP2 request did not get a response|WebSocket closed unexpectedly/iu
+
+export function resolveTransientRetryConfig(overrides = null) {
+  const src = overrides && typeof overrides === 'object' ? overrides : {}
+  const clampInt = (val, fallback, min, max) => (
+    Number.isSafeInteger(val) && val >= min && val <= max ? val : fallback
+  )
+  const maxRetries = clampInt(src.maxRetries, TRANSIENT_RETRY_DEFAULTS.maxRetries, 0, 5)
+  const baseDelayMs = clampInt(src.baseDelayMs, TRANSIENT_RETRY_DEFAULTS.baseDelayMs, 0, 30_000)
+  const maxBackoffMs = Math.max(
+    baseDelayMs,
+    clampInt(src.maxBackoffMs, TRANSIENT_RETRY_DEFAULTS.maxBackoffMs, 0, 60_000),
+  )
+  const inStepMaxRetries = clampInt(src.inStepMaxRetries, TRANSIENT_RETRY_DEFAULTS.inStepMaxRetries, 0, 4)
+  const inStepMaxTotalPerChild = clampInt(
+    src.inStepMaxTotalPerChild,
+    TRANSIENT_RETRY_DEFAULTS.inStepMaxTotalPerChild,
+    0,
+    8,
+  )
+  return Object.freeze({
+    maxRetries,
+    baseDelayMs,
+    maxBackoffMs,
+    inStepMaxRetries,
+    inStepMaxTotalPerChild,
+  })
+}
+
+function tryParseEmbeddedJson(text) {
+  if (typeof text !== 'string') return null
+  const start = text.indexOf('{')
+  if (start < 0) return null
+  const end = text.lastIndexOf('}')
+  if (end <= start) return null
+  try {
+    const parsed = JSON.parse(text.slice(start, end + 1))
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+export function extractErrorMessage(input) {
+  if (!input) return ''
+  if (typeof input === 'string') return input.trim()
+  if (input instanceof Error) {
+    if (typeof input.failure?.message === 'string' && input.failure.message.trim()) {
+      return input.failure.message.trim()
+    }
+    return String(input.message || input).trim()
+  }
+  if (typeof input === 'object') {
+    for (const field of ['message', 'diagnostic', 'detail', 'fullText', 'text']) {
+      if (typeof input[field] === 'string' && input[field].trim()) return input[field].trim()
+    }
+    if (input.failure) {
+      const nested = extractErrorMessage(input.failure)
+      if (nested) return nested
+    }
+    if (input.error) {
+      const nested = extractErrorMessage(input.error)
+      if (nested) return nested
+    }
+  }
+  return ''
+}
+
+function collectErrorNodes(input, out, seen, depth = 0) {
+  if (input === null || input === undefined || depth > 4) return
+  if (typeof input === 'string') {
+    const trimmed = input.trim()
+    if (trimmed) out.push(trimmed)
+    return
+  }
+  if (Array.isArray(input)) {
+    for (const item of input) collectErrorNodes(item, out, seen, depth + 1)
+    return
+  }
+  if (typeof input !== 'object' || seen.has(input)) return
+  seen.add(input)
+  out.push(input)
+  for (const key of ['failure', 'error', 'cause']) {
+    if (input[key] !== undefined && input[key] !== null) {
+      collectErrorNodes(input[key], out, seen, depth + 1)
+    }
+  }
+  for (const key of ['diagnostic', 'message', 'detail', 'fullText', 'text']) {
+    if (typeof input[key] === 'string' && input[key].trim()) {
+      out.push(input[key].trim())
+    }
+  }
+}
+
+/**
+ * Classify whether an error / subagent settlement represents a transient,
+ * retryable upstream gateway, rate-limit, or transport failure (e.g. Cloudflare
+ * HTTP 524 `origin_response_timeout`, 502/503/504/429, `ECONNRESET`, `ETIMEDOUT`,
+ * or structured `retryable: true`).
+ *
+ * Returns `null` for aborts, guard denials, auth/quota/invalid-request failures,
+ * route/model-policy rejections, and ordinary logic/test failures.
+ */
+export function classifyTransientUpstreamError(input) {
+  const nodes = []
+  collectErrorNodes(input, nodes, new Set(), 0)
+  if (nodes.length === 0) return null
+
+  let status = null
+  let code = null
+  let errorName = null
+  let cloudflare = false
+  let retryableFlag = false
+  let retryAfterMs = null
+  let detail = ''
+  let rawMessage = ''
+  let textTransientMatch = false
+
+  for (const node of nodes) {
+    if (typeof node === 'string') {
+      if (!rawMessage || node.length > rawMessage.length) rawMessage = node
+      if (NON_TRANSIENT_TEXT_RE.test(node)) return null
+
+      const parsed = tryParseEmbeddedJson(node)
+      if (parsed) {
+        const jStatus = Number(parsed.status ?? parsed.error_code)
+        if (Number.isInteger(jStatus)) {
+          if (NON_TRANSIENT_HTTP_STATUSES.has(jStatus)) return null
+          if (status === null) status = jStatus
+        }
+        if (typeof parsed.error_name === 'string' && parsed.error_name.trim() && !errorName) {
+          errorName = parsed.error_name.trim()
+        }
+        if (parsed.cloudflare_error === true) cloudflare = true
+        if (parsed.retryable === true) retryableFlag = true
+        if (typeof parsed.retry_after === 'number' && Number.isFinite(parsed.retry_after) && parsed.retry_after > 0) {
+          if (retryAfterMs === null) retryAfterMs = Math.round(parsed.retry_after * 1000)
+        }
+        if (typeof parsed.detail === 'string' && parsed.detail.trim() && !detail) {
+          detail = parsed.detail.trim()
+        } else if (typeof parsed.title === 'string' && parsed.title.trim() && !detail) {
+          detail = parsed.title.trim()
+        }
+      }
+
+      const statusMatch = LEADING_OR_LABELED_STATUS_RE.exec(node)
+      if (statusMatch) {
+        const parsedStatus = Number(statusMatch[1])
+        if (NON_TRANSIENT_HTTP_STATUSES.has(parsedStatus)) return null
+        if (status === null) status = parsedStatus
+      }
+      if (!errorName) {
+        const nameMatch = /"error_name"\s*:\s*"([A-Za-z0-9._-]+)"/u.exec(node)
+        if (nameMatch) errorName = nameMatch[1]
+      }
+      if (!detail) {
+        const detailMatch = /"detail"\s*:\s*"([^"]{4,300})"/u.exec(node)
+        if (detailMatch) detail = detailMatch[1]
+      }
+      if (/"cloudflare_error"\s*:\s*true/i.test(node)) cloudflare = true
+      if (/"retryable"\s*:\s*true/i.test(node)) retryableFlag = true
+      if (retryAfterMs === null) {
+        const raMatch = /(?:"retry_after"|retry[-_ ]after)\s*[:=]\s*"?(\d+(?:\.\d+)?)"?/i.exec(node)
+        if (raMatch) {
+          const sec = Number(raMatch[1])
+          if (Number.isFinite(sec) && sec > 0) retryAfterMs = Math.round(sec * 1000)
+        }
+      }
+      if (TRANSIENT_GATEWAY_TEXT_RE.test(node) || TRANSIENT_NETWORK_TEXT_RE.test(node)) {
+        textTransientMatch = true
+      }
+      continue
+    }
+
+    if (node.name === 'AbortError') return null
+    const rawCode = typeof node.code === 'string' ? node.code.trim() : ''
+    if (rawCode) {
+      if (NON_TRANSIENT_FAILURE_CODES.has(rawCode) || rawCode.startsWith('MISSION_')) return null
+      if (!code) code = rawCode
+    }
+    const rawStatus = Number(node.status ?? node.statusCode ?? node.error_code)
+    if (Number.isInteger(rawStatus) && rawStatus >= 100 && rawStatus <= 599) {
+      if (NON_TRANSIENT_HTTP_STATUSES.has(rawStatus)) return null
+      if (status === null) status = rawStatus
+    }
+    if (typeof node.error_name === 'string' && node.error_name.trim() && !errorName) {
+      errorName = node.error_name.trim()
+    }
+    if (node.cloudflare_error === true) cloudflare = true
+    if (node.retryable === true) retryableFlag = true
+    if (retryAfterMs === null) {
+      if (typeof node.providerRetryAfterMs === 'number' && Number.isFinite(node.providerRetryAfterMs) && node.providerRetryAfterMs > 0) {
+        retryAfterMs = Math.round(node.providerRetryAfterMs)
+      } else if (typeof node.retryAfterMs === 'number' && Number.isFinite(node.retryAfterMs) && node.retryAfterMs > 0) {
+        retryAfterMs = Math.round(node.retryAfterMs)
+      } else if (typeof node.retry_after === 'number' && Number.isFinite(node.retry_after) && node.retry_after > 0) {
+        retryAfterMs = Math.round(node.retry_after * 1000)
+      }
+    }
+  }
+
+  const isTransient = (status !== null && TRANSIENT_HTTP_STATUSES.has(status))
+    || (code !== null && TRANSIENT_FAILURE_CODES.has(code))
+    || cloudflare
+    || retryableFlag
+    || textTransientMatch
+
+  if (!isTransient) return null
+
+  const labelParts = []
+  if (status !== null) labelParts.push(`HTTP ${status}`)
+  else if (code) labelParts.push(code)
+  else labelParts.push('transient upstream error')
+  if (errorName) labelParts.push(`(${errorName})`)
+  const head = labelParts.join(' ')
+  const body = detail || rawMessage
+  const summary = body && !body.startsWith(head)
+    ? clipText(`${head}: ${body}`, 240)
+    : clipText(body || head, 240)
+
+  return {
+    retryable: true,
+    status,
+    code,
+    errorName,
+    cloudflare,
+    retryAfterMs,
+    summary,
+    rawMessage: clipText(rawMessage || summary, 600),
+  }
+}
+
+/**
+ * Compute capped retry delay in milliseconds, honoring `retryAfterMs` up to
+ * `maxBackoffMs` and refusing to sleep past `remainingDeadlineMs`.
+ * Returns `null` when insufficient time remains before deadline.
+ */
+export function computeTransientRetryDelayMs({
+  attempt = 1,
+  retryAfterMs = null,
+  baseDelayMs = TRANSIENT_RETRY_DEFAULTS.baseDelayMs,
+  maxBackoffMs = TRANSIENT_RETRY_DEFAULTS.maxBackoffMs,
+  remainingDeadlineMs = null,
+} = {}) {
+  const safeAttempt = Math.max(1, Number.isSafeInteger(attempt) ? attempt : 1)
+  const safeBase = Number.isFinite(baseDelayMs) && baseDelayMs >= 0 ? baseDelayMs : TRANSIENT_RETRY_DEFAULTS.baseDelayMs
+  const safeMax = Number.isFinite(maxBackoffMs) && maxBackoffMs >= 0 ? Math.max(safeBase, maxBackoffMs) : TRANSIENT_RETRY_DEFAULTS.maxBackoffMs
+  const exp = Math.min(safeMax, safeBase * (2 ** Math.min(safeAttempt - 1, 10)))
+  let delay = exp
+  if (Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
+    delay = Math.min(safeMax, Math.max(exp, retryAfterMs))
+  }
+  delay = Math.max(0, Math.round(delay))
+  if (remainingDeadlineMs !== null && remainingDeadlineMs !== undefined && Number.isFinite(remainingDeadlineMs)) {
+    if (remainingDeadlineMs <= 0 || delay >= remainingDeadlineMs) return null
+  }
+  return delay
+}
+
+/**
+ * Sleep for `ms` milliseconds, resolving immediately to `false` when `signal`
+ * aborts (and clearing the timer cleanly so nothing leaks).
+ */
+export function cancellableSleep(ms, signal = undefined) {
+  if (signal?.aborted) return Promise.resolve(false)
+  if (!Number.isFinite(ms) || ms <= 0) return Promise.resolve(true)
+  return new Promise(resolve => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort)
+      resolve(true)
+    }, ms)
+    timer.unref?.()
+    signal?.addEventListener?.('abort', onAbort, { once: true })
+  })
+}
+
 function formatWorkerPrompt(plan, task, wtInfo, retryNotes, envOpts = undefined) {
   const base = buildWorkerPrompt(plan, task, wtInfo, retryNotes, envOpts)
   const suffix = `\n\n${WORKER_EFFICIENCY_GUIDANCE}`
@@ -92,6 +438,7 @@ export function createWorkerRunner(svc) {
     untrackMissionChild,
     registerPendingChildIsolation,
     clearPendingChildIsolation,
+    disposeChildIsolation,
     armJobDeadline,
     finish,
     enqueueLeadWake,
@@ -502,6 +849,18 @@ export function createWorkerRunner(svc) {
           retries: 0,
           maxRetries: Math.max(0, (live.workerPool?.length ?? 1) - 1),
         }
+        const transientCfg = resolveTransientRetryConfig(svc.transientRetryOptions)
+        const transientState = {
+          retries: 0,
+          maxRetries: transientCfg.maxRetries,
+          lastError: null,
+        }
+        const taskWaveStartedAt = now()
+        const remainingWorkerDeadlineMs = () => (
+          Number.isSafeInteger(live.workerTimeoutMs) && live.workerTimeoutMs > 0
+            ? Math.max(0, (taskWaveStartedAt + live.workerTimeoutMs) - now())
+            : null
+        )
         // Reserve the child id before dispatch so a guard hit or agent/created
         // isolation hook during startup can still be matched to this job (C4).
         const reservedChildId = randomUUID()
@@ -606,14 +965,45 @@ export function createWorkerRunner(svc) {
               }
               return activation
             } catch (error) {
+              if (startSignal.aborted) throw error
+              const transientPre = classifyTransientUpstreamError(error)
+              if (transientPre && transientState.retries < transientState.maxRetries) {
+                const delayMs = computeTransientRetryDelayMs({
+                  attempt: transientState.retries + 1,
+                  retryAfterMs: transientPre.retryAfterMs,
+                  baseDelayMs: transientCfg.baseDelayMs,
+                  maxBackoffMs: transientCfg.maxBackoffMs,
+                  remainingDeadlineMs: remainingWorkerDeadlineMs(),
+                })
+                if (delayMs !== null) {
+                  transientState.retries++
+                  transientState.lastError = transientPre.summary
+                  ctx.logger?.warn?.(
+                    `Mission: khởi chạy Worker @${workerName} (${task.id}) gặp lỗi upstream tạm thời (${transientPre.summary}); thử lại (${transientState.retries}/${transientState.maxRetries}) sau ${delayMs}ms.`,
+                  )
+                  const slept = await cancellableSleep(delayMs, startSignal)
+                  if (!slept || startSignal.aborted || !usable(agent, plan, startSignal) || plan.generation !== startGen) {
+                    throw new Error('Cổng Mission đã đóng hoặc tạm dừng trong lúc chờ thử lại Worker.')
+                  }
+                  disposeChildIsolation?.(reservedChildId)
+                  registerPendingChildIsolation?.(reservedChildId, buildWorkerIsolationProfile())
+                  failoverState.triedKeys.delete(key)
+                  continue
+                }
+              }
+              if (transientPre) throw error
               // Only route/model/provider/policy rejections are failover-eligible; user
               // aborts, worktree problems, gate closures and duplicate names are
               // real failures that must surface unchanged.
-              if (startSignal.aborted || !isRouteSelectionFailure(error)) throw error
+              if (!isRouteSelectionFailure(error)) throw error
               lastRouteError = error
               markPoolTierDegraded(ctx, plan, candidate, error, now())
               candidate = nextPoolTier()
-              if (candidate) consumeSlot(candidate)
+              if (candidate) {
+                consumeSlot(candidate)
+                disposeChildIsolation?.(reservedChildId)
+                registerPendingChildIsolation?.(reservedChildId, buildWorkerIsolationProfile())
+              }
             }
           }
 
@@ -870,6 +1260,233 @@ export function createWorkerRunner(svc) {
           }
         }
 
+        const attemptTransientWorkerRetry = async (failedJob, transientErr, failSum) => {
+          if (
+            isClosed()
+            || !usable(agent, plan)
+            || plan.generation !== startGen
+            || plan.completing
+            || plan.validatingStarting
+            || plan.phase === 'validating'
+            || failedJob.stopping
+            || failedJob.timedOut
+            || failedJob.ctrl.signal.aborted
+            || transientState.retries >= transientState.maxRetries
+          ) {
+            return false
+          }
+          const remainingMs = remainingWorkerDeadlineMs()
+          const delayMs = computeTransientRetryDelayMs({
+            attempt: transientState.retries + 1,
+            retryAfterMs: transientErr.retryAfterMs,
+            baseDelayMs: transientCfg.baseDelayMs,
+            maxBackoffMs: transientCfg.maxBackoffMs,
+            remainingDeadlineMs: remainingMs,
+          })
+          if (delayMs === null) return false
+
+          failedJob.terminalSettled = true
+          if (failedJob.timer) {
+            clearTimeout(failedJob.timer)
+            failedJob.timer = null
+          }
+          if (failedJob.softTimer) {
+            clearTimeout(failedJob.softTimer)
+            failedJob.softTimer = null
+          }
+          transientState.retries++
+          transientState.lastError = transientErr.summary
+
+          const nextWorkerName = makeSubagentName('worker', task.id)
+          const nextChildId = randomUUID()
+          const transferLock = Boolean(failedJob.lockAcquired && failedJob.worktreeTop)
+          const retryRunId = transferLock ? failedJob.runId : `wk-${token()}`
+          if (transferLock) failedJob.lockAcquired = false
+
+          const retryRoute = failedJob.route ? { ...failedJob.route } : tierRoute(assignedTier)
+          const retryJob = {
+            runId: retryRunId,
+            name: nextWorkerName,
+            role: 'worker',
+            mode: task.mode,
+            isGitReady: taskGitReady,
+            taskId: task.id,
+            milestoneId: task.milestoneId ?? DEFAULT_MILESTONE_ID,
+            personaSlug: task.personaSlug ?? null,
+            personaName: task.personaName ?? null,
+            ...(readonlyExtraAllowedTools.length > 0 ? { extraAllowedTools: readonlyExtraAllowedTools } : {}),
+            route: retryRoute,
+            cwd: targetCwd,
+            branch: wtInfo?.branch ?? null,
+            worktreeTop: wtInfo?.worktreeTop ?? null,
+            leaseKey,
+            lockAcquired: transferLock,
+            state: 'retrying',
+            retryAttempt: transientState.retries,
+            maxRetryAttempts: transientState.maxRetries,
+            lastTransientError: transientErr.summary,
+            childId: nextChildId,
+            sessionId,
+            startedAt: now(),
+            deadlineMs: remainingMs ?? live.workerTimeoutMs,
+            timer: null,
+            softTimer: null,
+            ctrl: new AbortController(),
+            start: null,
+            activation: null,
+            stopping: null,
+            settled: null,
+            finished: false,
+          }
+
+          plan.jobs.add(retryJob)
+          if (leaseKey) leases.set(leaseKey, retryJob)
+          finish(agent, plan, failedJob, failSum, { terminalState: 'settled' })
+          trackChild(retryJob)
+          persist(agent, plan)
+
+          ctx.logger?.warn?.(
+            `Mission: Worker @${failedJob.name} (${task.id}) gặp lỗi upstream tạm thời (${transientErr.summary}); `
+            + `tự động thử lại (${transientState.retries}/${transientState.maxRetries}) sau ${delayMs}ms (@${nextWorkerName}).`,
+          )
+
+          const retryStartSignal = retryJob.ctrl.signal
+          const slept = await cancellableSleep(delayMs, retryStartSignal)
+          if (!slept || isClosed() || !usable(agent, plan, retryStartSignal) || retryJob.stopping || plan.generation !== startGen) {
+            if (!retryJob.finished) {
+              if (task.status === 'in_progress') {
+                task.status = 'failed'
+                task.finishedAt = now()
+                task.lastError = clipText(
+                  `Đã hủy thử lại Worker sau lỗi upstream tạm thời (${transientErr.summary}) do Mission tạm dừng/đóng.`,
+                  400,
+                )
+                await syncTeamTaskOnFinish(agent, task, false).catch(ignore)
+              }
+              finish(agent, plan, retryJob, {
+                reason: 'aborted',
+                text: `Đã hủy thử lại Worker sau lỗi upstream tạm thời (${transientErr.summary}).`,
+              }, { terminalState: 'stopped' })
+            }
+            return true
+          }
+
+          retryJob.state = 'running'
+          retryJob.startedAt = now()
+          registerPendingChildIsolation?.(nextChildId, buildWorkerIsolationProfile())
+          trackChild(retryJob)
+          retryJob.start = Promise.resolve().then(async () => {
+            retryStartSignal.throwIfAborted()
+            if (isClosed() || !usable(agent, plan, retryStartSignal) || plan.generation !== startGen) {
+              throw new Error('Cổng Mission đã đóng trước khi thử lại Worker sau lỗi upstream tạm thời.')
+            }
+            return dispatch(ctx, { agent }, {
+              role: 'worker',
+              mode: task.mode,
+              route: tierRoute(retryRoute),
+              prompt,
+              name: nextWorkerName,
+              label: `Mission · ${task.id}`,
+              cwd: targetCwd,
+              worktreeTop: wtInfo?.worktreeTop,
+              delivery: 'caller',
+              childId: nextChildId,
+              autoEnableTeams: live.autoEnableTeams,
+              signal: retryStartSignal,
+            })
+          }).catch(error => {
+            clearPendingChildIsolation?.(nextChildId)
+            untrackChild(retryJob.runId)
+            throw error
+          })
+
+          try {
+            const retryActivation = await retryJob.start
+            if (!retryActivation || typeof retryActivation.dispose !== 'function' || typeof retryActivation.result?.then !== 'function') {
+              throw new Error('Dịch vụ subagent trả về activation không hợp lệ khi thử lại sau lỗi upstream tạm thời.')
+            }
+            retryJob.activation = retryActivation
+            retryJob.childId = retryActivation.childId ?? nextChildId
+            retryJob.name = retryActivation.name || nextWorkerName
+            untrackChild(retryJob.runId)
+            trackChild(retryJob)
+
+            if (isClosed() || !usable(agent, plan, retryStartSignal) || retryJob.stopping || plan.generation !== startGen) {
+              const stopRes = typeof svc.stopJob === 'function'
+                ? await svc.stopJob(retryJob, 'gate-closed', live.disposeGraceMs)
+                : { outcome: 'stopped' }
+              finish(agent, plan, retryJob, { reason: 'aborted', text: 'Mission đóng trong lúc thử lại Worker.' }, {
+                terminalState: stopRes?.outcome === 'stopping-unconfirmed' ? 'stopping-unconfirmed' : 'stopped',
+              })
+              return true
+            }
+
+            task.status = 'in_progress'
+            task.workerName = retryJob.name
+            task.childId = retryJob.childId
+            task.lastError = null
+            task.route = retryJob.route ? { ...retryJob.route } : null
+            task.attempts = (task.attempts ?? 0) + 1
+            task.startedAt = now()
+            task.finishedAt = null
+            const nextDeadlineMs = remainingWorkerDeadlineMs()
+            const effectiveDeadline = nextDeadlineMs !== null ? Math.max(1_000, nextDeadlineMs) : live.workerTimeoutMs
+            retryJob.deadlineMs = effectiveDeadline
+            armJobDeadline(agent, plan, retryJob, effectiveDeadline, live.disposeGraceMs)
+            syncGoalDisarm?.(agent, plan)
+            persist(agent, plan)
+
+            await syncTeamTaskOnStart(agent, task, retryActivation.childId, retryStartSignal)
+            attachSettlement(retryJob, retryActivation)
+            return true
+          } catch (retryError) {
+            if (retryJob.activation && !retryJob.stopping) {
+              await Promise.resolve(retryJob.activation.dispose()).catch(ignore)
+            }
+            const nextTransient = classifyTransientUpstreamError(retryError)
+            if (nextTransient && transientState.retries < transientState.maxRetries) {
+              const chained = await attemptTransientWorkerRetry(
+                retryJob,
+                nextTransient,
+                { reason: 'error', text: nextTransient.summary, fullText: '' },
+              )
+              if (chained) return true
+            }
+            const retryMsg = nextTransient
+              ? `Lỗi upstream tạm thời sau ${transientState.retries}/${transientState.maxRetries} lần thử lại: ${nextTransient.summary}`
+              : (retryError?.message || String(retryError))
+            if (retryJob.stopping || isClosed() || !usable(agent, plan) || plan.generation !== startGen) {
+              if (!retryJob.finished) {
+                finish(agent, plan, retryJob, { reason: 'aborted', text: retryMsg }, { terminalState: 'stopped' })
+              }
+              return true
+            }
+            if (!retryJob.finished) {
+              task.status = 'failed'
+              task.finishedAt = now()
+              task.lastSummary = retryMsg
+              task.lastError = clipText(retryMsg, 400)
+              appendTaskRunHistory(task, retryJob, { status: 'failed', finishedAt: task.finishedAt, reportPath: null })
+              recordRecentJob?.(plan, retryJob, { state: 'failed', finishedAt: task.finishedAt, reportName: null, error: retryMsg })
+              await syncTeamTaskOnFinish(agent, task, false).catch(ignore)
+              syncMissionArtifacts(agent, plan, 'plan')
+              const didFinish = finish(agent, plan, retryJob, { reason: 'error', text: retryMsg }, { terminalState: 'stopped' })
+              if (didFinish) {
+                enqueueLeadWake(agent, plan, {
+                  role: 'worker',
+                  name: retryJob.name,
+                  taskId: task.id,
+                  mode: task.mode,
+                  stopReason: 'error',
+                  summary: retryMsg,
+                  model: poolTierModel(retryJob.route),
+                }, { immediate: plan.jobs.size === 0 })
+              }
+            }
+            return true
+          }
+        }
+
         const attachSettlement = (activeJob, activeActivation) => {
           activeJob.settled = activeActivation.result.then(
             async res => {
@@ -880,21 +1497,53 @@ export function createWorkerRunner(svc) {
               let handoffRetried = false
               try {
                 sum = summarize(res)
+                const capturedChildError = svc.getTrackedChildError?.(activeJob.runId, activeJob.childId) ?? null
                 if (sum.reason === 'error') {
-                  const routeError = classifyPostActivationRouteFailure({ res, sum, hasPool })
-                  if (routeError) {
-                    const failText = sum.text || routeError.message
-                    const retried = await attemptPostActivationFailover(
+                  if (!sum.text && capturedChildError) {
+                    const capturedText = extractErrorMessage(capturedChildError)
+                    if (capturedText) {
+                      sum = {
+                        ...sum,
+                        text: clipText(capturedText, 2_000),
+                        fullText: sum.fullText || capturedText,
+                      }
+                    }
+                  }
+                  const transientErr = classifyTransientUpstreamError([res, sum, capturedChildError])
+                  if (transientErr) {
+                    const retried = await attemptTransientWorkerRetry(
                       activeJob,
-                      routeError,
-                      { reason: 'error', text: failText, fullText: sum.fullText },
+                      transientErr,
+                      { reason: 'error', text: transientErr.summary, fullText: sum.fullText },
                     )
                     if (retried) {
                       handoffRetried = true
                       return
                     }
-                    if (!sum.text && routeError.message) {
-                      sum = { ...sum, text: routeError.message }
+                    const exhaustedSummary = transientState.retries > 0
+                      ? `Lỗi upstream tạm thời sau ${transientState.retries}/${transientState.maxRetries} lần thử lại: ${transientErr.summary}`
+                      : `Lỗi upstream tạm thời: ${transientErr.summary}`
+                    sum = {
+                      ...sum,
+                      text: exhaustedSummary,
+                      fullText: sum.fullText || transientErr.rawMessage || exhaustedSummary,
+                    }
+                  } else {
+                    const routeError = classifyPostActivationRouteFailure({ res, sum, hasPool })
+                    if (routeError) {
+                      const failText = sum.text || routeError.message
+                      const retried = await attemptPostActivationFailover(
+                        activeJob,
+                        routeError,
+                        { reason: 'error', text: failText, fullText: sum.fullText },
+                      )
+                      if (retried) {
+                        handoffRetried = true
+                        return
+                      }
+                      if (!sum.text && routeError.message) {
+                        sum = { ...sum, text: routeError.message }
+                      }
                     }
                   }
                 }
@@ -977,20 +1626,37 @@ export function createWorkerRunner(svc) {
             },
             async errReason => {
               if (activeJob.finished || activeJob.terminalSettled) return
-              const msg = errReason?.message ? String(errReason.message) : ''
+              const capturedChildError = svc.getTrackedChildError?.(activeJob.runId, activeJob.childId) ?? null
+              let msg = extractErrorMessage(errReason) || extractErrorMessage(capturedChildError)
               let handoffRetried = false
               try {
-                const routeError = classifyPostActivationRouteFailure({ errReason, hasPool })
-                if (routeError) {
-                  const failText = msg || routeError.message
-                  const retried = await attemptPostActivationFailover(
+                const transientErr = classifyTransientUpstreamError([errReason, capturedChildError])
+                if (transientErr) {
+                  const retried = await attemptTransientWorkerRetry(
                     activeJob,
-                    routeError,
-                    { reason: 'error', text: failText, fullText: '' },
+                    transientErr,
+                    { reason: 'error', text: transientErr.summary, fullText: '' },
                   )
                   if (retried) {
                     handoffRetried = true
                     return
+                  }
+                  msg = transientState.retries > 0
+                    ? `Lỗi upstream tạm thời sau ${transientState.retries}/${transientState.maxRetries} lần thử lại: ${transientErr.summary}`
+                    : `Lỗi upstream tạm thời: ${transientErr.summary}`
+                } else {
+                  const routeError = classifyPostActivationRouteFailure({ errReason, hasPool })
+                  if (routeError) {
+                    const failText = msg || routeError.message
+                    const retried = await attemptPostActivationFailover(
+                      activeJob,
+                      routeError,
+                      { reason: 'error', text: failText, fullText: '' },
+                    )
+                    if (retried) {
+                      handoffRetried = true
+                      return
+                    }
                   }
                 }
                 if (!activeJob.finished && !activeJob.terminalSettled) {

@@ -6,8 +6,16 @@
 // on every tool invocation.
 import { lstatSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { isAbsoluteCrossPlatform, isPathInsideCrossPlatform, normalizePathCrossPlatform } from './platform.js'
+import { dirname, extname, isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path'
+import {
+  canonicalPathSync,
+  canonicalPathWithMissingTailSync,
+  isAbsoluteCrossPlatform,
+  isPathInsideCrossPlatform,
+  matchDshSpillFilePath,
+  normalizePathCrossPlatform,
+  stripWinExtendedPrefix,
+} from './platform.js'
 
 /** Tools a read-only Worker or read-only Validator may call (fail-closed). */
 export const READONLY_ALLOWED_TOOLS = Object.freeze(new Set([
@@ -186,46 +194,151 @@ export function assertNoSymlinkWithin(root, target) {
   }
 }
 
+const RAW_TRAVERSAL_SEG_RE = /(?:^|[\\/])\.\.(?:$|[\\/])/
+
+function isSpillReadEligible(toolName, args) {
+  if (toolName === 'read' || toolName === 'read_image' || toolName === 'grep') return true
+  if (toolName === 'mission_fs_inspect') {
+    const op = typeof args?.op === 'string' ? args.op.trim() : ''
+    return op === 'read' || op === 'grep'
+  }
+  return false
+}
+
+function resolveGuardTargetPath(value, baseRoot, platform = process.platform) {
+  const clean = stripWinExtendedPrefix(String(value ?? '').trim())
+  if (platform === process.platform) {
+    return isAbsolute(clean) ? resolve(clean) : resolve(baseRoot, clean)
+  }
+  const pathMod = platform === 'win32' ? win32 : posix
+  const normVal = platform === 'win32' ? clean.replaceAll('/', '\\') : clean.replaceAll('\\', '/')
+  if (isAbsoluteCrossPlatform(clean, platform)) {
+    return pathMod.normalize(normVal)
+  }
+  const normBase = platform === 'win32'
+    ? stripWinExtendedPrefix(String(baseRoot ?? '')).replaceAll('/', '\\')
+    : stripWinExtendedPrefix(String(baseRoot ?? '')).replaceAll('\\', '/')
+  return pathMod.resolve(normBase, normVal)
+}
+
+function hasAnySpillOption({ spillRoot, spillRoots, spillSessionIds, allowDshSpillRead }) {
+  if (Boolean(allowDshSpillRead)) return true
+  if (typeof spillRoot === 'string' && spillRoot.trim()) return true
+  if (Array.isArray(spillRoots) && spillRoots.some(s => typeof s === 'string' && s.trim())) return true
+  if (spillSessionIds) {
+    for (const id of spillSessionIds) {
+      if (typeof id === 'string' && id.trim()) return true
+    }
+  }
+  return false
+}
+
 /**
  * Validate path arguments of an allowlisted read-only tool against the child's
- * allowed roots (and optional read-only dependency roots such as `node_modules`).
+ * allowed roots, optional read-only dependency roots (`node_modules`), and
+ * strictly-scoped read-only DSH spill files (`<tmpdir>/dsh-spill-<rand>/session-<hash>/<file>`).
  * Symlinks whose canonical target stays strictly inside an allowed root are
- * permitted; any symlink escaping outside allowed roots is rejected.
+ * permitted; any symlink escaping outside allowed roots (or any symlink inside
+ * spill directories) is rejected. Handles Windows 8.3 short paths (`HUNGPV~1`)
+ * via native realpath canonicalization.
  * @returns {string|undefined} denial reason
  */
-export function checkReadonlyPathArgs(toolName, args, allowedRoots, { readonlyDepRoots = [] } = {}) {
+export function checkReadonlyPathArgs(toolName, args, allowedRoots, {
+  readonlyDepRoots = [],
+  spillRoot = null,
+  spillRoots = [],
+  spillSessionIds = null,
+  allowDshSpillRead = false,
+  platform = process.platform,
+  tempDir = undefined,
+  realpathFn = null,
+  lstatFn = null,
+} = {}) {
   const keys = toolName === 'working_directory' ? ['cd'] : READONLY_PATH_ARGS[toolName]
   if (!keys || !args || typeof args !== 'object') return undefined
-  const roots = uniqueResolvedRoots(Array.isArray(allowedRoots) ? allowedRoots : [])
-  const depRoots = uniqueResolvedRoots(Array.isArray(readonlyDepRoots) ? readonlyDepRoots : [])
+  const pathOpts = { platform }
+  const roots = uniqueResolvedRoots(Array.isArray(allowedRoots) ? allowedRoots : [], { realpathFn, platform })
+  const depRoots = uniqueResolvedRoots(Array.isArray(readonlyDepRoots) ? readonlyDepRoots : [], { realpathFn, platform })
   const allRoots = [...new Set([...roots, ...depRoots])]
   if (roots.length === 0) return `Mission từ chối "${toolName}": không xác định được thư mục được phép của tác vụ chỉ đọc.`
+  const spillEnabled = isSpillReadEligible(toolName, args)
+    && hasAnySpillOption({ spillRoot, spillRoots, spillSessionIds, allowDshSpillRead })
+  const canInspectReal = typeof realpathFn === 'function' || platform === process.platform
+  const doLstat = typeof lstatFn === 'function' ? lstatFn : (platform === process.platform ? lstatSync : null)
+
   for (const key of keys) {
     const value = args[key]
     if (typeof value !== 'string' || !value.trim()) continue
-    const target = isAbsolute(value) ? resolve(value) : resolve(roots[0], value)
-    const inWorkspaceRoot = roots.some(root => isPathInside(target, root))
-    const inDepRoot = !inWorkspaceRoot && depRoots.some(root => isPathInside(target, root))
+    if (value.includes('\0')) {
+      return `Mission từ chối "${toolName}": đường dẫn chứa ký tự null không hợp lệ.`
+    }
+    const target = resolveGuardTargetPath(value, roots[0], platform)
+    const inWorkspaceRoot = roots.some(root => isPathInside(target, root, pathOpts))
+    const inDepRoot = !inWorkspaceRoot && depRoots.some(root => isPathInside(target, root, pathOpts))
     if (!inWorkspaceRoot && !inDepRoot) {
+      if (spillEnabled) {
+        const spillCheck = matchDshSpillFilePath(value, {
+          platform,
+          tempDir,
+          spillRoot,
+          spillRoots,
+          allowedSessionIds: spillSessionIds,
+          allowAnySession: Boolean(allowDshSpillRead),
+          realpathFn,
+          lstatFn,
+        })
+        if (spillCheck.matched) continue
+        if (spillCheck.reason === 'symlink' || spillCheck.reason === 'symlink_escape' || spillCheck.reason === 'symlink_or_not_dir') {
+          return `Mission từ chối "${toolName}": đường dẫn "${value}" trỏ ra ngoài thư mục spill được phép qua symlink.`
+        }
+      }
+      // Handle Windows 8.3 short-path aliases (e.g. `HUNGPV~1`) or canonical OS root aliases
+      // pointing strictly into an allowed workspace/dep root (never external symlinks or `..` traversal).
+      if (canInspectReal && !RAW_TRAVERSAL_SEG_RE.test(stripWinExtendedPrefix(value))) {
+        const canonTarget = resolveRealpathWithMissingTail(target, { realpathFn, platform })
+        if (canonTarget) {
+          const canonInWorkspace = roots.some(candidate => isPathInside(canonTarget, candidate, pathOpts))
+          const canonInDep = !canonInWorkspace && depRoots.some(candidate => isPathInside(canonTarget, candidate, pathOpts))
+          if (canonInWorkspace || canonInDep) {
+            let isExternalSymlink = false
+            if (doLstat) {
+              try {
+                isExternalSymlink = doLstat(target).isSymbolicLink()
+              } catch { /* ENOENT ok */ }
+            }
+            if (!isExternalSymlink) {
+              if (canonInDep && hasSensitiveComponent(canonTarget)) {
+                return `Mission từ chối "${toolName}": đường dẫn "${value}" trỏ tới tệp nhạy cảm trong thư mục phụ thuộc.`
+              }
+              continue
+            }
+          }
+        }
+      }
       return `Mission từ chối "${toolName}": đường dẫn "${value}" nằm ngoài workspace được phép của tác vụ chỉ đọc.`
     }
     if (inDepRoot && hasSensitiveComponent(target)) {
       return `Mission từ chối "${toolName}": đường dẫn "${value}" trỏ tới tệp nhạy cảm trong thư mục phụ thuộc.`
     }
+    if (!canInspectReal) continue
     try {
       let real = null
+      const realFn = typeof realpathFn === 'function'
+        ? realpathFn
+        : (typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync)
       try {
-        real = realpathSync(target)
+        const rawReal = realFn(target)
+        real = typeof rawReal === 'string' && rawReal ? stripWinExtendedPrefix(rawReal) : null
       } catch (error) {
         if (error?.code === 'ENOENT') {
-          real = resolveRealpathWithMissingTail(target)
+          real = resolveRealpathWithMissingTail(target, { realpathFn, platform })
         } else {
           throw error
         }
       }
       if (real) {
-        const realInWorkspace = roots.some(candidate => isPathInside(real, candidate))
-        const realInDep = !realInWorkspace && depRoots.some(candidate => isPathInside(real, candidate))
+        const realInWorkspace = roots.some(candidate => isPathInside(real, candidate, pathOpts))
+        const realInDep = !realInWorkspace && depRoots.some(candidate => isPathInside(real, candidate, pathOpts))
         if (!realInWorkspace && !realInDep) {
           return `Mission từ chối "${toolName}": đường dẫn "${value}" trỏ ra ngoài workspace được phép qua symlink.`
         }
@@ -243,17 +356,41 @@ export function checkReadonlyPathArgs(toolName, args, allowedRoots, { readonlyDe
   return undefined
 }
 
+function buildReadonlyHint({ isShell = false, isGitReady = true, fsInspectActive = false } = {}) {
+  const fsLead = fsInspectActive ? '`mission_fs_inspect`, ' : ''
+  const gitPart = isGitReady !== false ? ', `mission_git_inspect` (status/log/diff/show/branch)' : ''
+  const gitListPart = isGitReady !== false ? ', `mission_git_inspect`' : ''
+  if (isShell) {
+    return `Hãy dùng ${fsLead}\`read\`, \`glob\`, \`grep\` (chỉ nhận \`{ pattern, path?, include? }\`)${gitPart} hoặc \`working_directory\` (không đối số) thay vì shell.`
+  }
+  return `Các công cụ được phép: ${fsLead}\`read\`, \`read_image\`, \`glob\`, \`grep\`${gitListPart}, \`working_directory\` (đọc cwd), \`structured_output\`, \`web_search\`, \`web_fetch\`.`
+}
+
 /**
  * Policy for read-only Workers and read-only Validators: strict allowlist,
  * default-deny for unknown/MCP/delegation/shell/mutation tools.
  * Read-only `working_directory()` (no `cd`, or `cd` inside `allowedRoots`) is permitted.
  * @returns {{reason: string, info: {name: string, code: string}}|undefined}
  */
-export function checkReadonlyTool(toolName, args, { allowedRoots = [], readonlyDepRoots = [], extraAllowedTools = null } = {}) {
+export function checkReadonlyTool(toolName, args, {
+  allowedRoots = [],
+  readonlyDepRoots = [],
+  extraAllowedTools = null,
+  spillRoot = null,
+  spillRoots = [],
+  spillSessionIds = null,
+  allowDshSpillRead = false,
+  isGitReady = true,
+  fsInspectActive = false,
+  platform = process.platform,
+  tempDir = undefined,
+  realpathFn = null,
+  lstatFn = null,
+} = {}) {
   if (toolName === 'working_directory') {
     const cd = args && typeof args === 'object' ? args.cd : undefined
     if (cd === undefined || cd === null || cd === '') return undefined
-    const pathReason = checkReadonlyPathArgs('working_directory', args, allowedRoots)
+    const pathReason = checkReadonlyPathArgs('working_directory', args, allowedRoots, { platform, realpathFn, lstatFn })
     if (pathReason) {
       return denial(pathReason, 'MissionReadonlyPathGuardError', 'MISSION_READONLY_PATH_DENIED')
     }
@@ -263,9 +400,9 @@ export function checkReadonlyTool(toolName, args, { allowedRoots = [], readonlyD
     ? extraAllowedTools.has(toolName)
     : (Array.isArray(extraAllowedTools) ? extraAllowedTools.includes(toolName) : false)
   if (READONLY_DENIED_TOOLS.has(toolName) || (!READONLY_ALLOWED_TOOLS.has(toolName) && !extraAllowed)) {
-    const hint = toolName === 'bash' || toolName === 'bash_persistent' || toolName === 'pwsh' || toolName === 'shell'
-      ? 'Hãy dùng `read`, `glob`, `grep` (chỉ nhận `{ pattern, path?, include? }`), `mission_git_inspect` (status/log/diff/show/branch) hoặc `working_directory` (không đối số) thay vì shell.'
-      : 'Các công cụ được phép: `read`, `read_image`, `glob`, `grep`, `mission_git_inspect`, `working_directory` (đọc cwd), `structured_output`, `web_search`, `web_fetch`.'
+    const isShell = toolName === 'bash' || toolName === 'bash_persistent'
+      || toolName === 'pwsh' || toolName === 'pwsh_persistent' || toolName === 'shell'
+    const hint = buildReadonlyHint({ isShell, isGitReady, fsInspectActive })
     return denial(
       `Mission từ chối: tác vụ chỉ đọc không được phép sử dụng công cụ "${toolName}". `
       + `Chỉ các công cụ đọc/khảo sát đã được allowlist mới được chạy. ${hint}`,
@@ -273,7 +410,17 @@ export function checkReadonlyTool(toolName, args, { allowedRoots = [], readonlyD
       'MISSION_READONLY_DENIED',
     )
   }
-  const pathReason = checkReadonlyPathArgs(toolName, args, allowedRoots, { readonlyDepRoots })
+  const pathReason = checkReadonlyPathArgs(toolName, args, allowedRoots, {
+    readonlyDepRoots,
+    spillRoot,
+    spillRoots,
+    spillSessionIds,
+    allowDshSpillRead,
+    platform,
+    tempDir,
+    realpathFn,
+    lstatFn,
+  })
   if (pathReason) {
     return denial(pathReason, 'MissionReadonlyPathGuardError', 'MISSION_READONLY_PATH_DENIED')
   }
@@ -711,14 +858,44 @@ export function inspectUserTestingShellCommand(command, depth = 0, { shell = nul
   }
   pushClause()
 
-  for (const tokens of clauses) {
+  for (const rawTokens of clauses) {
+    const tokens = [...rawTokens]
     let idx = 0
-    // Skip leading VAR=val assignments and transparent wrappers.
+    // Skip leading VAR=val assignments, PowerShell `$var =` / `$var=` assignments, and transparent wrappers.
     while (idx < tokens.length) {
       const w = unquoteShellWord(tokens[idx], { isPwsh })
       if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) {
         idx++
         continue
+      }
+      if (isPwsh) {
+        const pwshEq = /^\$[A-Za-z0-9_:]+=(.*)$/.exec(w)
+        if (pwshEq) {
+          const rhs = pwshEq[1]
+          if (rhs) {
+            tokens[idx] = rhs
+          } else {
+            idx++
+          }
+          continue
+        }
+        if (/^\$[A-Za-z0-9_:]+$/.test(w) && idx + 1 < tokens.length) {
+          const nextW = unquoteShellWord(tokens[idx + 1], { isPwsh })
+          if (nextW === '=') {
+            idx += 2
+            continue
+          }
+          if (nextW.startsWith('=')) {
+            const rhs = nextW.slice(1)
+            idx++
+            if (rhs) {
+              tokens[idx] = rhs
+            } else {
+              idx++
+            }
+            continue
+          }
+        }
       }
       const base = cmdBasename(tokens[idx], { isPwsh })
       if (UT_WRAPPER_COMMANDS.has(base)) {
@@ -811,21 +988,50 @@ export function inspectUserTestingShellCommand(command, depth = 0, { shell = nul
 export function checkUserTestingTool(toolName, args, {
   allowedRoots = [],
   readonlyDepRoots = [],
+  extraAllowedTools = null,
   integrationWorktree = null,
   dshHome = undefined,
   storageDir = undefined,
   repoRoot = undefined,
+  spillRoot = null,
+  spillRoots = [],
+  spillSessionIds = null,
+  allowDshSpillRead = false,
+  isGitReady = true,
+  fsInspectActive = false,
+  platform = process.platform,
+  tempDir = undefined,
+  realpathFn = null,
+  lstatFn = null,
 } = {}) {
+  const readonlyOpts = {
+    allowedRoots,
+    readonlyDepRoots,
+    extraAllowedTools,
+    spillRoot,
+    spillRoots,
+    spillSessionIds,
+    allowDshSpillRead,
+    isGitReady,
+    fsInspectActive,
+    platform,
+    tempDir,
+    realpathFn,
+    lstatFn,
+  }
   if (!integrationWorktree) {
-    return checkReadonlyTool(toolName, args, { allowedRoots, readonlyDepRoots })
+    return checkReadonlyTool(toolName, args, readonlyOpts)
   }
   if (toolName === 'working_directory') {
-    return checkReadonlyTool(toolName, args, { allowedRoots, readonlyDepRoots })
+    return checkReadonlyTool(toolName, args, readonlyOpts)
   }
+  const fsLead = fsInspectActive ? '`mission_fs_inspect`, ' : ''
+  const gitListPart = isGitReady !== false ? ', `mission_git_inspect`' : ''
+  const shellHint = platform === 'win32' ? '`pwsh`' : '`bash`'
   if (READONLY_DENIED_TOOLS.has(toolName) && !USER_TESTING_SHELL_TOOLS.has(toolName)) {
     return denial(
       `Mission từ chối: User Testing Validator không được sử dụng công cụ thay đổi hệ thống "${toolName}". `
-      + 'Chỉ đọc, khảo sát (`read`, `glob`, `grep`, `mission_git_inspect`) và lệnh kiểm chứng không sửa checkout trong integration worktree mới được phép.',
+      + `Chỉ đọc, khảo sát (${fsLead}\`read\`, \`glob\`, \`grep\`${gitListPart}) và lệnh kiểm chứng không sửa checkout trong integration worktree mới được phép.`,
       'MissionUserTestingGuardError',
       'MISSION_USER_TESTING_DENIED',
     )
@@ -834,7 +1040,17 @@ export function checkUserTestingTool(toolName, args, {
     return undefined
   }
   if (READONLY_ALLOWED_TOOLS.has(toolName)) {
-    const pathReason = checkReadonlyPathArgs(toolName, args, allowedRoots, { readonlyDepRoots })
+    const pathReason = checkReadonlyPathArgs(toolName, args, allowedRoots, {
+      readonlyDepRoots,
+      spillRoot,
+      spillRoots,
+      spillSessionIds,
+      allowDshSpillRead,
+      platform,
+      tempDir,
+      realpathFn,
+      lstatFn,
+    })
     if (pathReason) {
       return denial(pathReason, 'MissionUserTestingPathGuardError', 'MISSION_USER_TESTING_PATH_DENIED')
     }
@@ -849,18 +1065,44 @@ export function checkUserTestingTool(toolName, args, {
         'MISSION_USER_TESTING_SHELL_UNVERIFIABLE',
       )
     }
-    // Enforce cwd containment inside integrationWorktree if explicitly provided.
+    // Enforce cwd containment inside integrationWorktree if explicitly provided
+    // (handles Windows 8.3 short paths via native realpath canonicalization).
     if (args && typeof args === 'object') {
+      const wtRoots = uniqueResolvedRoots([integrationWorktree], { realpathFn, platform })
+      const pathOpts = { platform }
+      const canInspectReal = typeof realpathFn === 'function' || platform === process.platform
+      const doLstat = typeof lstatFn === 'function' ? lstatFn : (platform === process.platform ? lstatSync : null)
       for (const cwdKey of ['cwd', 'workdir', 'working_directory']) {
         const rawCwd = args[cwdKey]
         if (typeof rawCwd === 'string' && rawCwd.trim()) {
-          const resolvedCwd = isAbsolute(rawCwd) ? resolve(rawCwd) : resolve(integrationWorktree, rawCwd)
-          if (!isPathInside(resolvedCwd, integrationWorktree)) {
+          const resolvedCwd = resolveGuardTargetPath(rawCwd, integrationWorktree, platform)
+          let cwdAllowed = wtRoots.some(wt => isPathInside(resolvedCwd, wt, pathOpts))
+          if (!cwdAllowed && canInspectReal && !RAW_TRAVERSAL_SEG_RE.test(stripWinExtendedPrefix(rawCwd))) {
+            const canonCwd = resolveRealpathWithMissingTail(resolvedCwd, { realpathFn, platform })
+            if (canonCwd && wtRoots.some(wt => isPathInside(canonCwd, wt, pathOpts))) {
+              let isExtSymlink = false
+              if (doLstat) {
+                try { isExtSymlink = doLstat(resolvedCwd).isSymbolicLink() } catch { /* ENOENT ok */ }
+              }
+              cwdAllowed = !isExtSymlink
+            }
+          }
+          if (!cwdAllowed) {
             return denial(
               `Mission từ chối "${toolName}": thư mục chạy lệnh "${rawCwd}" nằm ngoài integration worktree "${integrationWorktree}".`,
               'MissionUserTestingPathGuardError',
               'MISSION_USER_TESTING_PATH_DENIED',
             )
+          }
+          if (canInspectReal) {
+            const canonCwd = resolveRealpathWithMissingTail(resolvedCwd, { realpathFn, platform })
+            if (canonCwd && !wtRoots.some(wt => isPathInside(canonCwd, wt, pathOpts))) {
+              return denial(
+                `Mission từ chối "${toolName}": thư mục chạy lệnh "${rawCwd}" trỏ ra ngoài integration worktree "${integrationWorktree}" qua symlink.`,
+                'MissionUserTestingPathGuardError',
+                'MISSION_USER_TESTING_PATH_DENIED',
+              )
+            }
           }
         }
       }
@@ -873,12 +1115,13 @@ export function checkUserTestingTool(toolName, args, {
       allowWorktreePath: integrationWorktree,
       repoRoot,
       protectRepoMirror: true,
+      platform,
     })
     if (runtimeCheck && runtimeCheck.allowed === false) {
       return denial(runtimeCheck.reason, 'MissionUserTestingGuardError', runtimeCheck.code || 'MISSION_RUNTIME_PROTECTED')
     }
     const shell = toolName.startsWith('pwsh') ? 'pwsh' : 'bash'
-    const shellViolation = inspectUserTestingShellCommand(command, 0, { shell })
+    const shellViolation = inspectUserTestingShellCommand(command, 0, { shell, platform })
     if (shellViolation) {
       return denial(
         `Mission từ chối "${toolName}": lệnh "${command.slice(0, 160)}" bị chặn (${shellViolation}) vì có thể thay đổi mã nguồn, Git hoặc vượt phạm vi integration worktree. `
@@ -891,7 +1134,7 @@ export function checkUserTestingTool(toolName, args, {
   }
   return denial(
     `Mission từ chối: User Testing Validator không được phép sử dụng công cụ "${toolName}". `
-    + 'Các công cụ được phép: `read`, `glob`, `grep`, `mission_git_inspect`, `bash` (chỉ kiểm chứng không sửa checkout), `structured_output`.',
+    + `Các công cụ được phép: ${fsLead}\`read\`, \`glob\`, \`grep\`${gitListPart}, ${shellHint} (chỉ kiểm chứng không sửa checkout), \`structured_output\`.`,
     'MissionUserTestingGuardError',
     'MISSION_USER_TESTING_DENIED',
   )
@@ -903,13 +1146,21 @@ export function checkUserTestingTool(toolName, args, {
  * cannot silently change code before the human approves the plan.
  * @returns {{reason: string, info: {name: string, code: string}}|undefined}
  */
-export function checkPlanningTool(toolName, { approved = false, phase = 'planning' } = {}) {
+export function checkPlanningTool(toolName, {
+  approved = false,
+  phase = 'planning',
+  isGitReady = true,
+  fsInspectActive = false,
+} = {}) {
   if (approved || phase !== 'planning') return undefined
   if (PLANNING_SAFE_TOOLS.has(toolName)) return undefined
   if (PLANNING_EXPLICIT_DENY.has(toolName) || PLANNING_MUTATING_RE.test(toolName) || PLANNING_SHELL_RE.test(toolName)) {
+    const fsLead = fsInspectActive ? '`mission_fs_inspect`, ' : ''
+    const gitShellPart = isGitReady !== false ? ', `mission_git_inspect` (git status/log/diff/show/branch/worktree_list)' : ''
+    const gitListPart = isGitReady !== false ? ', `mission_git_inspect`' : ''
     const alternatives = (PLANNING_SHELL_RE.test(toolName) || toolName === 'execute' || toolName === 'run_command')
-      ? 'Thay vì dùng shell, hãy dùng các công cụ chỉ đọc: `glob`, `grep` (chỉ nhận `{ pattern, path?, include? }`, dùng `(?i)` để không phân biệt hoa/thường), `read`, `mission_git_inspect` (git status/log/diff/show/branch/worktree_list), và `mission_inspect_artifact`.'
-      : 'Hãy hoàn tất khảo sát chỉ đọc bằng `glob`, `grep`, `read`, `mission_git_inspect`, sau đó gọi `mission_propose_plan` và chờ người dùng duyệt kế hoạch.'
+      ? `Thay vì dùng shell, hãy dùng các công cụ chỉ đọc: ${fsLead}\`glob\`, \`grep\` (chỉ nhận \`{ pattern, path?, include? }\`, dùng \`(?i)\` để không phân biệt hoa/thường), \`read\`${gitShellPart}, và \`mission_inspect_artifact\`.`
+      : `Hãy hoàn tất khảo sát chỉ đọc bằng ${fsLead}\`glob\`, \`grep\`, \`read\`${gitListPart}, sau đó gọi \`mission_propose_plan\` và chờ người dùng duyệt kế hoạch.`
     return denial(
       `Mission đang trong giai đoạn lập kế hoạch: công cụ "${toolName}" có thể thay đổi mã nguồn/hệ thống nên bị chặn. ${alternatives}`,
       'MissionPlanningGuardError',
@@ -997,30 +1248,17 @@ const LEAD_MUTATING_PATH_KEYS = [
 
 const DSH_WEB_SERVICE_RE = /(?:\bdsh-web\.service\b|\bsystemctl\b[^\n]*\bdsh-web\b|\bservice\s+dsh-web\b)/iu
 
-function tryRealpath(target) {
-  try {
-    return realpathSync(target)
-  } catch {
-    return null
-  }
+function tryRealpath(target, { realpathFn = null, platform = process.platform } = {}) {
+  return canonicalPathSync(target, { realpathFn, platform })
 }
 
 /**
- * Resolve symlinks on the nearest existing ancestor so symlink escapes to a
- * not-yet-created file inside a protected directory are still detected.
+ * Resolve symlinks and Windows 8.3 short paths on the nearest existing ancestor
+ * so symlink escapes to a not-yet-created file (or Windows short-path aliases)
+ * are resolved consistently.
  */
-function resolveRealpathWithMissingTail(target) {
-  let cursor = resolve(target)
-  const tail = []
-  for (let i = 0; i < 64; i++) {
-    const real = tryRealpath(cursor)
-    if (real) return tail.length > 0 ? resolve(real, ...tail.reverse()) : real
-    const parent = dirname(cursor)
-    if (parent === cursor) return null
-    tail.push(relative(parent, cursor))
-    cursor = parent
-  }
-  return null
+function resolveRealpathWithMissingTail(target, { realpathFn = null, platform = process.platform } = {}) {
+  return canonicalPathWithMissingTailSync(target, { realpathFn, platform })
 }
 
 function expandPathVars(raw, dshHome) {
@@ -1036,13 +1274,14 @@ function expandPathVars(raw, dshHome) {
   return value
 }
 
-function uniqueResolvedRoots(paths) {
+function uniqueResolvedRoots(paths, { realpathFn = null, platform = process.platform } = {}) {
   const seen = new Set()
   for (const item of paths) {
     if (typeof item !== 'string' || !item.trim()) continue
-    const resolved = resolve(item.trim())
+    const clean = stripWinExtendedPrefix(item.trim())
+    const resolved = platform === process.platform ? resolve(clean) : clean
     seen.add(resolved)
-    const real = tryRealpath(resolved)
+    const real = resolveRealpathWithMissingTail(resolved, { realpathFn, platform })
     if (real) seen.add(real)
   }
   return [...seen]
@@ -1107,14 +1346,21 @@ function checkProtectedCandidate(rawPath, { dshHome, dshHomes, storageDirs, base
     ? [platform === process.platform ? resolve(expanded) : expanded]
     : baseDirs.map(base => resolve(base, expanded))
   for (const candidate of candidates) {
+    const real = platform === process.platform ? resolveRealpathWithMissingTail(candidate, { platform }) : null
     const lexicalHit = matchProtectedZone(candidate, { dshHomes, storageDirs, allowedWorktreeRoots, repoMirrorDirs, platform })
-    if (lexicalHit) return { zone: lexicalHit, target: candidate }
-    if (platform === process.platform) {
-      const real = resolveRealpathWithMissingTail(candidate)
-      if (real && real !== candidate) {
-        const realHit = matchProtectedZone(real, { dshHomes, storageDirs, allowedWorktreeRoots, repoMirrorDirs, platform })
-        if (realHit) return { zone: realHit, target: real }
+    if (lexicalHit) {
+      // On Windows, an 8.3 short-path alias of the child's own worktree can match
+      // `dshHomes` lexically while its canonical native realpath sits inside `allowedWorktreeRoots`.
+      if (real && allowedWorktreeRoots.length > 0
+        && matchProtectedZone(real, { dshHomes, storageDirs, allowedWorktreeRoots, repoMirrorDirs, platform }) === null
+        && allowedWorktreeRoots.some(wt => isPathInside(real, wt, { platform }))) {
+        continue
       }
+      return { zone: lexicalHit, target: candidate }
+    }
+    if (real && real !== candidate) {
+      const realHit = matchProtectedZone(real, { dshHomes, storageDirs, allowedWorktreeRoots, repoMirrorDirs, platform })
+      if (realHit) return { zone: realHit, target: real }
     }
   }
   return null
@@ -1472,11 +1718,12 @@ export function assertReportPathContained(rawPath, {
     throw new Error('report_path trỏ tới tệp nhạy cảm (credentials/secrets/.env/.ssh/khóa bí mật); Mission từ chối đọc.')
   }
 
+  const nativeRealpath = typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync
   const roots = []
   const addRoot = candidate => {
     if (typeof candidate !== 'string' || !candidate.trim()) return
     try {
-      roots.push({ declared: resolve(candidate), real: realpathSync(candidate) })
+      roots.push({ declared: resolve(candidate), real: stripWinExtendedPrefix(nativeRealpath(candidate)) })
     } catch { /* unavailable root is simply not allowed */ }
   }
   addRoot(rootCwd)
@@ -1486,18 +1733,18 @@ export function assertReportPathContained(rawPath, {
     throw new Error('Không xác định được thư mục workspace của Lead để kiểm tra report_path.')
   }
 
-  const match = roots.find(root => isPathInside(absolute, root.declared))
+  const match = roots.find(root => isPathInside(absolute, root.declared) || isPathInside(absolute, root.real))
   if (!match) {
     throw new Error(
       `report_path "${rawPath}" nằm ngoài workspace của Lead và thư mục báo cáo Mission; Mission từ chối đọc tệp ngoài phạm vi.`,
     )
   }
 
-  assertNoSymlinkWithin(match.declared, absolute)
+  assertNoSymlinkWithin(isPathInside(absolute, match.declared) ? match.declared : match.real, absolute)
 
   let real
   try {
-    real = realpathSync(absolute)
+    real = stripWinExtendedPrefix(nativeRealpath(absolute))
   } catch (error) {
     if (error?.code === 'ENOENT') throw new Error(`Không tìm thấy tệp báo cáo tại report_path "${rawPath}".`)
     throw error
