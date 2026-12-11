@@ -37,9 +37,12 @@ export const MISSION_PLANNING_POLICY = `Vai trò: **Principal Architect / Techni
    (5) **Security, Storage Boundaries & Concrete Risks**: khai báo \`risks\` (\`[{ risk, mitigation }]\`) cụ thể về bảo mật, containment, ranh giới lưu trữ (\`$DSH_HOME\` vs \`<repo>\`) và regression.
    (6) **Verification Strategy**: khai báo \`assertions\` (id, description, milestone_id, \`verify_hint\` với lệnh test/kịch bản thực chạy được, required, verifier = \`"scrutiny" | "user_testing" | "both"\`) gắn vào từng task.
 
-3. QUY TẮC HỎI LÀM RÕ 2 CHIỀU (\`ask_user_question\`):
-   - **BẮT BUỘC hỏi** TRƯỚC khi gọi \`mission_propose_plan\` nếu: phạm vi/yêu cầu còn mơ hồ, có đánh đổi lớn về kiến trúc/UX/dữ liệu/bảo mật, hoặc có giả định ảnh hưởng hành vi người dùng (đưa phương án ngắn gọn + khuyến nghị rõ ràng).
-   - **CHỈ bỏ qua bước hỏi** khi đây là bugfix đã khóa chặt phạm vi hoặc đặc tả đã chốt rõ không còn đánh đổi mở.
+3. GIAO THỨC PHỎNG VẤN CÓ CẤU TRÚC (Code-First Grounded Interviewer — \`ask_user_question\`):
+   - **Đọc code TRƯỚC khi hỏi (Code-First Grounding)**: BẮT BUỘC đọc entry points, quy ước repo, callers/tests (hoặc chạy \`mission_planning_research\` khi nhiệm vụ đa mảng / \`--deep\`) TRƯỚC khi đặt câu hỏi để mọi câu hỏi và phương án khuyến nghị đều bám mã nguồn thật — TUYỆT ĐỐI không hỏi người dùng những gì có thể tự đọc từ repo.
+   - **Rà soát 5 trục mơ hồ**: (a) Scope & Non-goals, (b) Acceptance Criteria & Verification, (c) Architecture / Data / API Trade-offs, (d) UX / Edge Cases / Cross-Platform, (e) Constraints & Sensitive Permissions.
+   - **Hỏi gộp 1–2 batch gọn**: chỉ gọi 1–2 lượt \`ask_user_question\` (mỗi lượt 1–4 câu hỏi có \`options\` kèm phương án khuyến nghị dựa trên code đã đọc). Hoàn tất phỏng vấn TRƯỚC khi gọi \`mission_propose_plan\` (không gọi \`ask_user_question\` chồng lên Thẻ Duyệt Kế Hoạch).
+   - **Bỏ qua khi đặc tả đã khóa**: chỉ bỏ qua bước hỏi khi đây là bugfix đã khóa chặt phạm vi hoặc đặc tả đã chốt rõ không còn đánh đổi mở — khi đó truyền \`clarifications: { status: "locked_spec", decisions: [...], assumptions: [...] }\` vào \`mission_propose_plan\`.
+   - **Xử lý Skip / Hủy (\`ASK_CANCELLED\`) & Cấm hỏi lặp**: nếu người dùng bấm **Skip** (\`selected: []\`), trả lời một phần, hoặc đóng card (\`ASK_CANCELLED\`), hãy áp dụng phương án mặc định an toàn nhất, ghi rõ vào \`clarifications.assumptions\` (\`status: "skipped_by_user"\` hoặc \`"clarified"\`), và **TUYỆT ĐỐI KHÔNG** hỏi lặp lại cùng câu hỏi trong pha \`planning\`.
 
 4. CHUẨN ĐỀ XUẤT KẾ HOẠCH (\`mission_propose_plan\`):
    - Chia mục tiêu thành 1–${MAX_MISSION_TASKS} task độc lập (ưu tiên 1–8 task gọn, thực chất; tối đa ${MAX_MISSION_TASKS} task):
@@ -103,6 +106,7 @@ export function buildMissionPolicy({
   gitState = 'ready',
   fsFallbackActive = false,
   planningDepth = 'auto',
+  hasUserQuestions = true,
 } = {}) {
   const base = phase === 'planning'
     ? `Chế độ DSH Mission đang hoạt động trên phiên Lead này (pha planning).\n\n${MISSION_PLANNING_POLICY}`
@@ -111,7 +115,10 @@ export function buildMissionPolicy({
       : MISSION_POLICY)
   const extras = []
   if (phase === 'planning' && planningDepth === 'deep') {
-    extras.push('- Chế độ **DEEP PLANNING** đang BẬT (`--deep` hoặc `planningDepth="deep"`): BẮT BUỘC chạy `mission_planning_research` cho kế hoạch có `worktree`, khai báo ≥2 `design_options` (có `chosen: true`), ≥1 `risks`, `assertions` có `verify_hint` cụ thể, và mô tả chi tiết ≥120 ký tự theo chuẩn 5 phần cho mỗi task `worktree`.')
+    extras.push('- Chế độ **DEEP PLANNING** đang BẬT (`--deep` hoặc `planningDepth="deep"`): BẮT BUỘC chạy `mission_planning_research` cho kế hoạch có `worktree`, thực hiện phỏng vấn bám mã nguồn (hoặc khai báo `clarifications: { status: "locked_spec" }` nếu đặc tả đã khóa), khai báo ≥2 `design_options` (có `chosen: true`), ≥1 `risks`, `assertions` có `verify_hint` cụ thể, và mô tả chi tiết ≥120 ký tự theo chuẩn 5 phần cho mỗi task `worktree`. Kế hoạch đạt Quality Gate sẽ qua thêm **Adversarial Plan Critic** đối chiếu độc lập với mã nguồn trước khi mở Thẻ Duyệt.')
+  }
+  if (phase === 'planning' && hasUserQuestions === false) {
+    extras.push('- Dịch vụ hỏi tương tác `userQuestions` không khả dụng trên môi trường này: không bắt buộc gọi `ask_user_question`; hãy chốt giả định an toàn rõ ràng trong `clarifications` (`status: "locked_spec"`).')
   }
   if (platform === 'win32' || shellTool === 'pwsh') {
     extras.push('- Môi trường Windows / PowerShell (`pwsh`): dùng cú pháp PowerShell hợp lệ (tránh lặp lại `bash` nếu chỉ có `pwsh`, và dùng đường dẫn tương thích Windows).')
@@ -232,6 +239,18 @@ export function buildPlanCallMarkdown(args) {
   const tasks = Array.isArray(args?.tasks) ? args.tasks : []
   const lines = [`# Kế hoạch Mission: ${title}`, '']
   if (summary) lines.push(summary, '')
+  const clar = args?.clarifications
+  if (clar && typeof clar === 'object' && !Array.isArray(clar)) {
+    const clarStatus = typeof clar.status === 'string' && clar.status.trim() ? clar.status.trim() : null
+    const decisions = Array.isArray(clar.decisions) ? clar.decisions.filter(d => typeof d === 'string' && d.trim()) : []
+    const assumptions = Array.isArray(clar.assumptions) ? clar.assumptions.filter(a => typeof a === 'string' && a.trim()) : []
+    if (clarStatus || decisions.length > 0 || assumptions.length > 0) {
+      lines.push(`**Clarifications${clarStatus ? ` (\`${escapePlanCell(clarStatus)}\`)` : ''}:**`)
+      for (const d of decisions.slice(0, 12)) lines.push(`- Decision: ${escapePlanCell(d)}`)
+      for (const a of assumptions.slice(0, 12)) lines.push(`- Assumption: ${escapePlanCell(a)}`)
+      lines.push('')
+    }
+  }
   const caps = args?.capabilities
   if (caps && typeof caps === 'object') {
     const parts = []
@@ -427,6 +446,29 @@ export function registerMissionTools(toolCtx, control) {
           extra_tools: { type: 'array', items: { type: 'string' }, description: 'Danh sách tên tool lẻ bổ sung (không thuộc Hard-Denylist).' },
           skills: { type: 'array', items: { type: 'string' }, description: 'Các skill đã duyệt từ mission_catalog_search.' },
           reason: { type: 'string', description: 'Lý do chọn bộ năng lực này.' },
+        },
+      },
+      clarifications: {
+        type: 'object',
+        additionalProperties: false,
+        description: 'Tùy chọn: tóm tắt kết quả phỏng vấn làm rõ (Interviewer) trước khi trình kế hoạch ({ status: "clarified" | "locked_spec" | "skipped_by_user", decisions?, assumptions? }).',
+        properties: {
+          status: {
+            type: 'string',
+            required: true,
+            enum: ['clarified', 'locked_spec', 'skipped_by_user'],
+            description: 'Trạng thái làm rõ: "clarified" (đã hỏi và chốt với người dùng), "locked_spec" (đặc tả đã khóa rõ), hoặc "skipped_by_user" (người dùng skip/đóng card hỏi, dùng giả định an toàn).',
+          },
+          decisions: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Tùy chọn: danh sách quyết định đã chốt từ buổi phỏng vấn hoặc đặc tả.',
+          },
+          assumptions: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Tùy chọn: danh sách giả định an toàn áp dụng cho các câu bị skip hoặc phần chưa chỉ định.',
+          },
         },
       },
       tasks: {

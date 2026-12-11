@@ -1,0 +1,992 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+process.env.DSH_INSTALL_DIR ||= '/usr/lib/node_modules/@deepseek-ai/dsh'
+
+const { importHostModule } = await import('../schema.js')
+const { Context } = await importHostModule('@deepseek-ai/cordis')
+const { default: ToolsService, defineTool } = await importHostModule('@deepseek-ai/dsh-tools')
+const nativeExecutor = await importHostModule('@deepseek-ai/dsh-tool-executor-native')
+const { default: SystemPrompt } = await importHostModule('@deepseek-ai/dsh-system-prompt')
+const { createScope } = await importHostModule('@deepseek-ai/dsh-scope')
+
+const {
+  CORE_DEV_TOOLS,
+  HARD_DENYLIST,
+  PLANNING_CRITIC_BASE_TOOLS,
+  applyAgentIsolation,
+  buildRoleAllowlist,
+} = await import('../capabilities.js')
+const {
+  PLAN_CRITIC_OUTPUT_SCHEMA,
+  PLAN_CRITIC_TIMEOUT_MS,
+  buildPlanCriticPrompt,
+  parsePlanCriticOutput,
+  runPlanCritic,
+} = await import('../curator.js')
+const { MAX_DISPATCH_PROMPT_CHARS } = await import('../dispatch.js')
+const { createController } = await import('../controller.js')
+const { readArtifact } = await import('../artifacts.js')
+const { APPROVE_LABEL, MAX_CRITIC_LOOPS, REVIEW_QUESTION_ID, REVISE_LABEL } = await import('../plan-review.js')
+
+const leadRoute = { provider: 'p', model: 'lead-1' }
+const workerRoute = { provider: 'p', model: 'worker-1' }
+const validatorRoute = { provider: 'p', model: 'validator-1' }
+const scrutinyRoute = { provider: 'p', model: 'scrutiny-1' }
+
+function makeDummyTool(name) {
+  return defineTool({
+    name,
+    description: `Tool ${name}`,
+    parameters: {},
+    output: {
+      schema: { type: 'object', properties: { ok: { type: 'boolean', required: true } }, additionalProperties: false },
+      render: () => [{ type: 'text', text: 'ok' }],
+    },
+    async execute() { return { ok: true } },
+  })
+}
+
+function makeGitRepo(prefix = 'mission-plan-critic-') {
+  const base = mkdtempSync(join(tmpdir(), prefix))
+  const repoDir = join(base, 'repo')
+  const stateDir = join(base, 'state')
+  mkdirSync(repoDir, { recursive: true })
+  mkdirSync(stateDir, { recursive: true })
+  const git = (dir, ...args) => execFileSync('git', ['-C', dir, ...args], { stdio: 'pipe', encoding: 'utf8' })
+  git(repoDir, 'init', '-q', '-b', 'main')
+  git(repoDir, 'config', 'user.email', 'lead@test')
+  git(repoDir, 'config', 'user.name', 'lead')
+  writeFileSync(join(repoDir, 'README.md'), '# Sample Repo\n', 'utf8')
+  writeFileSync(join(repoDir, 'package.json'), '{"name":"sample"}\n', 'utf8')
+  git(repoDir, 'add', 'README.md', 'package.json')
+  git(repoDir, 'commit', '-qm', 'init')
+  return { base: realpathSync(base), repoDir: realpathSync(repoDir), stateDir: realpathSync(stateDir) }
+}
+
+function makeUnitCriticSvc({
+  repoDir,
+  config = {},
+  dispatch = undefined,
+  startActivation = undefined,
+  requireGuard = () => {},
+  isGitReady = true,
+  fsInspectActive = false,
+  artifactsDir = null,
+} = {}) {
+  const events = {
+    guardCalls: [],
+    pendingRegistered: [],
+    pendingCleared: [],
+    disposedIsolations: [],
+    trackedJobs: [],
+    untrackedRunIds: [],
+    interruptedChildIds: [],
+    disposedActivations: 0,
+    dispatchSpecs: [],
+    startActivationSpecs: [],
+  }
+
+  const agent = {
+    id: 'lead-critic-unit',
+    session: {
+      id: 'lead-critic-unit',
+      header: { cwd: repoDir },
+      requestHeader: () => ({ config: leadRoute }),
+    },
+    model: { current: () => leadRoute, select: () => {} },
+    options: leadRoute,
+  }
+
+  const plan = {
+    objective: 'Harden auth middleware and verify callers',
+    phase: 'planning',
+    approved: false,
+    paused: false,
+    generation: 1,
+    deepPlanning: true,
+    artifactsDir,
+    planningStats: {
+      researchRuns: 1,
+      catalogSearches: 1,
+      researchArtifact: artifactsDir ? 'research.md' : null,
+      qualityRetries: 0,
+    },
+  }
+
+  const services = {
+    agents: { get: id => (id === agent.session.id ? agent : undefined) },
+    subagents: {
+      rootOf: a => (a === agent ? agent : undefined),
+      interrupt: id => { events.interruptedChildIds.push(id) },
+      ...(typeof startActivation === 'function'
+        ? {
+          startActivation: async spec => {
+            events.startActivationSpecs.push(spec)
+            return startActivation(spec, events)
+          },
+        }
+        : {}),
+    },
+    workingDirectory: { get: () => repoDir },
+    llm: {
+      resolveCallConfig: async route => ({ ...route }),
+      listModels: async () => [],
+    },
+    agentTeams: {
+      isEnabled: () => true,
+      setEnabled: async () => {},
+    },
+  }
+
+  const ctx = {
+    get: key => services[key],
+    logger: { warn() {} },
+  }
+
+  const effectiveCfg = {
+    lead: leadRoute,
+    worker: workerRoute,
+    validator: validatorRoute,
+    scrutinyValidator: scrutinyRoute,
+    toolIsolation: 'strict',
+    autoEnableTeams: true,
+    ...config,
+  }
+
+  const svc = {
+    ctx,
+    config: effectiveCfg,
+    now: () => Date.now(),
+    rootIsLive: a => a === agent,
+    cwdOf: () => repoDir,
+    getPlan: () => plan,
+    safeConfigSnapshot: () => effectiveCfg,
+    effectiveConfigFor: () => effectiveCfg,
+    isFsInspectActiveFor: () => fsInspectActive,
+    isGitReadyForAgent: () => isGitReady,
+    getGitStatus: () => ({ gitState: isGitReady ? 'ready' : 'no_git', isGitReady }),
+    artifactsFor: () => (artifactsDir ? { dir: artifactsDir } : null),
+    usable: (_a, p, sig) => !sig?.aborted && !p.paused && p.phase !== 'completed',
+    ensureTeamsEnabled: async () => {},
+    requireGuardForReadonly: label => {
+      events.guardCalls.push(label)
+      return requireGuard(label)
+    },
+    registerPendingChildIsolation: (childId, profile) => {
+      events.pendingRegistered.push({ childId, profile })
+    },
+    clearPendingChildIsolation: childId => {
+      events.pendingCleared.push(childId)
+    },
+    disposeChildIsolation: childId => {
+      events.disposedIsolations.push(childId)
+    },
+    trackMissionChild: job => {
+      events.trackedJobs.push({ ...job })
+    },
+    untrackMissionChild: runId => {
+      events.untrackedRunIds.push(runId)
+    },
+    ...(typeof dispatch === 'function'
+      ? {
+        dispatch: async (_ctx, _inv, spec) => {
+          events.dispatchSpecs.push(spec)
+          return dispatch(spec, events)
+        },
+      }
+      : {}),
+  }
+
+  return { svc, agent, plan, events }
+}
+
+function makeCandidatePlanPayload() {
+  return {
+    title: 'Auth Middleware Refactor',
+    objective: 'Refactor auth verification middleware with backward compatibility',
+    summary: 'Verified src/auth.js and callers across src/routes.js; extracting pure verifyToken helper.',
+    clarifications: {
+      status: 'locked_spec',
+      decisions: ['Keep legacy v1 Authorization header format supported alongside v2'],
+      assumptions: ['No UI changes needed'],
+    },
+    design_options: [
+      {
+        title: 'Option A — Pure verification helper',
+        summary: 'Extract verifyToken into src/auth.js with strict unit tests',
+        pros: ['Clean unit testing', 'No behavior drift'],
+        cons: ['Touches two modules'],
+        chosen: true,
+      },
+      {
+        title: 'Option B — Inline middleware checks',
+        summary: 'Keep checks inside route handler',
+        pros: ['Fewer files'],
+        cons: ['Duplicated logic across routes'],
+        chosen: false,
+      },
+    ],
+    risks: [
+      {
+        risk: 'Legacy v1 bearer header parsing regression',
+        mitigation: 'Cover v1 and v2 headers in test/auth.test.js',
+      },
+    ],
+    assertions: [
+      {
+        id: 'AUTH-1',
+        description: 'verifyToken accepts valid v1/v2 tokens and rejects malformed inputs cleanly',
+        verify_hint: 'node --test test/auth.test.js',
+        verifier: 'both',
+      },
+    ],
+    tasks: [
+      {
+        id: 't1',
+        subject: 'Extract verifyToken helper in src/auth.js',
+        description: 'Files: src/auth.js, test/auth.test.js. Contract: export verifyToken(header) -> { ok, subject, code }. Handle empty, malformed, and expired tokens with v1/v2 backward compatibility. Verify with node --test test/auth.test.js. Non-goals: do not alter login UI.',
+        mode: 'worktree',
+        write_scopes: ['src/auth.js', 'test/auth.test.js'],
+        assertion_ids: ['AUTH-1'],
+      },
+    ],
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 1. capabilities.js 'planning_critic' allowlist & real DSH isolation
+// ---------------------------------------------------------------------------
+
+test('capabilities.js planning_critic allowlist enforces Git/fsInspect gating and blocks forbidden tools', async () => {
+  const expectedBase = [...PLANNING_CRITIC_BASE_TOOLS].sort()
+  assert.deepEqual(expectedBase, [
+    'glob',
+    'grep',
+    'mnemon_document_search',
+    'mnemon_recall',
+    'read',
+    'structured_output',
+    'working_directory',
+  ])
+
+  // Git ready, fsInspect off
+  const gitReadyOnly = buildRoleAllowlist('planning_critic', { isGitReady: true, fsInspectActive: false })
+  assert.deepEqual(gitReadyOnly, [
+    'glob',
+    'grep',
+    'mission_git_inspect',
+    'mnemon_document_search',
+    'mnemon_recall',
+    'read',
+    'structured_output',
+    'working_directory',
+  ])
+
+  // Non-Git, fsInspect off -> excludes mission_git_inspect AND mission_fs_inspect
+  const nonGitNoFs = buildRoleAllowlist('planning_critic', { isGitReady: false, fsInspectActive: false })
+  assert.deepEqual(nonGitNoFs, expectedBase)
+  assert.equal(nonGitNoFs.includes('mission_git_inspect'), false)
+  assert.equal(nonGitNoFs.includes('mission_fs_inspect'), false)
+
+  // Non-Git, fsInspect on -> includes mission_fs_inspect, excludes mission_git_inspect
+  const nonGitWithFs = buildRoleAllowlist('planning_critic', { isGitReady: false, fsInspectActive: true })
+  assert.equal(nonGitWithFs.includes('mission_fs_inspect'), true)
+  assert.equal(nonGitWithFs.includes('mission_git_inspect'), false)
+
+  // Git ready, fsInspect on -> includes BOTH
+  const gitWithFs = buildRoleAllowlist('planning_critic', { isGitReady: true, fsInspectActive: true })
+  assert.equal(gitWithFs.includes('mission_git_inspect'), true)
+  assert.equal(gitWithFs.includes('mission_fs_inspect'), true)
+
+  // Falsy non-boolean isGitReady must NOT admit mission_git_inspect
+  const nullGit = buildRoleAllowlist('planning_critic', { isGitReady: null, fsInspectActive: false })
+  assert.equal(nullGit.includes('mission_git_inspect'), false)
+
+  // Even when plan grants core-dev, sensitive groups, ask_user_question, mission_inspect_artifact,
+  // or Hard-Denylist tools, NONE leak into planning_critic!
+  const poisonedPlan = {
+    capabilities: {
+      toolGroups: ['core-dev', 'web', 'mcp:frida', 'agency', 'undo', 'skills'],
+      extraTools: ['ask_user_question', 'mission_inspect_artifact', 'summon_expert', 'bash', 'write'],
+    },
+    capabilityGrants: [
+      { target: 'all_workers', addedToolGroups: ['core-dev', 'mcp:frida'], addedTools: ['ask_user_question', 'mission_inspect_artifact'] },
+      { target: 'lead', addedToolGroups: ['core-dev'], addedTools: ['mission_inspect_artifact'] },
+    ],
+  }
+  const isolated = buildRoleAllowlist('planning_critic', {
+    plan: poisonedPlan,
+    isGitReady: true,
+    fsInspectActive: true,
+  })
+  assert.equal(isolated.includes('mission_inspect_artifact'), false, 'must exclude Lead-only mission_inspect_artifact')
+  assert.equal(isolated.includes('ask_user_question'), false, 'must never admit ask_user_question to subagent')
+  assert.equal(isolated.includes('skill'), false)
+  assert.equal(isolated.includes('web_search'), false)
+  assert.equal(isolated.includes('run_code'), false)
+  for (const denied of HARD_DENYLIST) {
+    assert.equal(isolated.includes(denied), false, `planning_critic must never admit Hard-Denylist tool ${denied}`)
+  }
+  for (const devTool of CORE_DEV_TOOLS) {
+    assert.equal(isolated.includes(devTool), false, `planning_critic must never admit write/shell tool ${devTool}`)
+  }
+
+  // Real DSH Cordis tools.restrict() + system-prompt/assemble + suppressRuntimeContext verification
+  const root = new Context()
+  await Promise.all([
+    root.plugin(SystemPrompt, {}),
+    root.plugin(ToolsService),
+    root.plugin(nativeExecutor),
+  ])
+  try {
+    for (const name of [
+      'read', 'glob', 'grep', 'working_directory', 'mnemon_recall', 'mnemon_document_search',
+      'mission_git_inspect', 'mission_fs_inspect', 'mission_inspect_artifact', 'ask_user_question',
+      'write', 'bash', 'summon_expert', 'skill',
+    ]) {
+      root.tools.register(makeDummyTool(name))
+    }
+    root.systemPrompt.section({ name: 'tool:read', order: 1100, text: 'read' })
+    root.systemPrompt.section({ name: 'tool:bash', order: 1000, text: 'bash' })
+    root.systemPrompt.section({ name: 'mnemon', order: 120, text: 'mnemon' })
+    root.systemPrompt.section({ name: 'agency:experts', order: 117, text: 'agency' })
+    root.systemPrompt.context({ name: 'working-directory:current', order: 100, required: true, text: 'CWD' })
+    root.systemPrompt.context({ name: 'optional:noise', order: 200, text: 'NOISE' })
+
+    const child = { id: 'pc-1', session: { id: 'pc-1' } }
+    const scope = createScope(root, child)
+    child.ctx = scope.ctx
+    child.ctx.get('tools').register(makeDummyTool('structured_output'))
+
+    const dispose = await applyAgentIsolation(child, {
+      toolIsolation: 'strict',
+      allowTools: nonGitWithFs,
+      allowMnemon: true,
+      allowMcp: false,
+      filterPromptSections: true,
+      suppressRuntimeContext: true,
+    }, { ctx: root })
+
+    const visible = [...root.tools.view(child).visible.keys()].sort()
+    assert.deepEqual(visible, [
+      'glob',
+      'grep',
+      'mission_fs_inspect',
+      'mnemon_document_search',
+      'mnemon_recall',
+      'read',
+      'structured_output',
+      'working_directory',
+    ])
+
+    const assembly = await root.systemPrompt.assemble({ scope: child, agent: child })
+    const sectionNames = assembly.sections.map(s => s.name)
+    assert.ok(sectionNames.includes('tool:read'))
+    assert.ok(sectionNames.includes('mnemon'))
+    assert.ok(!sectionNames.includes('tool:bash'))
+    assert.ok(!sectionNames.includes('agency:experts'))
+    const ctxNames = assembly.contexts.map(c => c.name)
+    assert.ok(ctxNames.includes('working-directory:current'))
+    assert.ok(!ctxNames.includes('optional:noise'))
+
+    dispose()
+    await scope.dispose()
+  } finally {
+    await root.fiber.dispose()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 2. Option-B static import seam check (Rule R11)
+// ---------------------------------------------------------------------------
+
+test('Rule R11 Option-B static import seam: capabilities.js and curator.js never import orchestration modules', () => {
+  const forbidden = /(?:controller|plan-review|worker-runner|validation|worktree|integration|projection|repo-mirror|artifacts)\.js/
+  const capsSrc = readFileSync(new URL('../capabilities.js', import.meta.url), 'utf8')
+  const curatorSrc = readFileSync(new URL('../curator.js', import.meta.url), 'utf8')
+  assert.equal(forbidden.test(capsSrc), false, 'capabilities.js must not import/reference orchestration modules')
+  assert.equal(forbidden.test(curatorSrc), false, 'curator.js must not import/reference orchestration modules')
+})
+
+// ---------------------------------------------------------------------------
+// 3. Schema, prompt builder & output parser unit checks
+// ---------------------------------------------------------------------------
+
+test('PLAN_CRITIC_OUTPUT_SCHEMA, buildPlanCriticPrompt, and parsePlanCriticOutput honor contract', () => {
+  assert.equal(PLAN_CRITIC_TIMEOUT_MS, 120_000)
+  assert.deepEqual(PLAN_CRITIC_OUTPUT_SCHEMA.properties.verdict.enum, ['APPROVE', 'APPROVE_WITH_NOTES', 'REVISE'])
+  assert.deepEqual(PLAN_CRITIC_OUTPUT_SCHEMA.required, [
+    'verdict',
+    'summary',
+    'verified_paths',
+    'critical_findings',
+    'warnings',
+    'open_questions',
+  ])
+  assert.equal(PLAN_CRITIC_OUTPUT_SCHEMA.additionalProperties, false)
+
+  const prompt = buildPlanCriticPrompt(makeCandidatePlanPayload(), {
+    platform: 'win32',
+    isGitReady: false,
+    fsInspectActive: true,
+    researchArtifactPath: '/tmp/dsh-home/sessions/s1/mission/research.md',
+  })
+  assert.ok(prompt.length <= MAX_DISPATCH_PROMPT_CHARS)
+  assert.ok(prompt.includes('Auth Middleware Refactor'))
+  assert.ok(prompt.includes('DO NOT call `mission_git_inspect`'))
+  assert.ok(prompt.includes('mission_fs_inspect'))
+  assert.ok(prompt.includes('research.md'))
+  assert.ok(prompt.includes('DO NOT call `mission_inspect_artifact`'))
+  assert.ok(prompt.includes('NEVER call `ask_user_question`'))
+  assert.ok(prompt.includes('Windows (`win32`)'))
+  assert.ok(prompt.includes('Keep legacy v1 Authorization header'))
+
+  // Direct structured payload
+  const parsedDirect = parsePlanCriticOutput({
+    verdict: 'REVISE',
+    summary: 'Found nonexistent file reference',
+    verified_paths: ['src/routes.js', 'src/routes.js'],
+    critical_findings: [
+      { area: 'paths', message: 'src/missing.js does not exist', evidence: 'glob returned 0 matches' },
+    ],
+    warnings: ['Consider testing expired JWT'],
+    open_questions: ['Should v1 tokens log deprecation warnings?'],
+  })
+  assert.deepEqual(parsedDirect, {
+    verdict: 'REVISE',
+    summary: 'Found nonexistent file reference',
+    verifiedPaths: ['src/routes.js'],
+    criticalFindings: [
+      { area: 'paths', message: 'src/missing.js does not exist', evidence: 'glob returned 0 matches' },
+    ],
+    warnings: ['Consider testing expired JWT'],
+    openQuestions: ['Should v1 tokens log deprecation warnings?'],
+  })
+
+  // Fenced JSON inside activation result envelope
+  const parsedFenced = parsePlanCriticOutput({
+    stopReason: 'completed',
+    output: [{
+      type: 'text',
+      text: 'Review finished:\n```json\n{"verdict":"APPROVE_WITH_NOTES","summary":"Solid plan","verified_paths":["README.md"],"critical_findings":[],"warnings":["Watch edge case"],"open_questions":[]}\n```',
+    }],
+  })
+  assert.equal(parsedFenced.verdict, 'APPROVE_WITH_NOTES')
+  assert.deepEqual(parsedFenced.verifiedPaths, ['README.md'])
+  assert.deepEqual(parsedFenced.warnings, ['Watch edge case'])
+
+  // Fail closed on malformed/incomplete outputs
+  assert.equal(parsePlanCriticOutput(null), null)
+  assert.equal(parsePlanCriticOutput('plain prose without json'), null)
+  assert.equal(parsePlanCriticOutput({ verdict: 'PASS', summary: 'wrong enum' }), null)
+  assert.equal(parsePlanCriticOutput({ stopReason: 'aborted', structured: { verdict: 'APPROVE', summary: 'x' } }), null)
+  assert.equal(parsePlanCriticOutput({ verdict: 'REVISE', summary: 'bad', critical_findings: ['not-an-object'] }), null)
+})
+
+// ---------------------------------------------------------------------------
+// 4. runPlanCritic unit tests (APPROVE, REVISE, route priority, retry, timeout/error, finally cleanup)
+// ---------------------------------------------------------------------------
+
+test('runPlanCritic: APPROVE, REVISE, route failover, transient retry, timeout & error fail-open with finally cleanup', async () => {
+  const { base, repoDir } = makeGitRepo('mission-critic-unit-')
+  try {
+    // 4a. APPROVE via direct subagents.startActivation (no svc.dispatch) verifying spawn options & cleanup
+    {
+      const { svc, agent, events } = makeUnitCriticSvc({
+        repoDir,
+        isGitReady: true,
+        fsInspectActive: false,
+        startActivation: async spec => ({
+          childId: spec.childId,
+          name: spec.name,
+          result: Promise.resolve({
+            stopReason: 'completed',
+            structured: {
+              verdict: 'APPROVE',
+              summary: 'All paths, callers, and verify commands verified.',
+              verified_paths: ['README.md', 'package.json'],
+              critical_findings: [],
+              warnings: [],
+              open_questions: [],
+            },
+          }),
+          dispose: async () => { events.disposedActivations++ },
+        }),
+      })
+
+      const res = await runPlanCritic(svc, agent, makeCandidatePlanPayload(), new AbortController().signal)
+      assert.equal(res.ok, true)
+      assert.equal(res.verdict, 'APPROVE')
+      assert.equal(res.summary, 'All paths, callers, and verify commands verified.')
+      assert.deepEqual(res.verifiedPaths, ['README.md', 'package.json'])
+      assert.deepEqual(res.criticalFindings, [])
+      assert.equal(res.error, null)
+      assert.equal(res.modelLabel, `${scrutinyRoute.provider}/${scrutinyRoute.model}`)
+      assert.equal(typeof res.at, 'string')
+      assert.ok(res.childId)
+
+      assert.deepEqual(events.guardCalls, ['Plan critic subagent'])
+      assert.equal(events.startActivationSpecs.length, 1)
+      assert.equal(events.startActivationSpecs[0].provider, 'spawn')
+      assert.equal(events.startActivationSpecs[0].delivery, 'caller')
+      assert.equal(events.startActivationSpecs[0].suppressRuntimeContext, true)
+      assert.deepEqual(events.startActivationSpecs[0].outputSchema, PLAN_CRITIC_OUTPUT_SCHEMA)
+      assert.equal(events.pendingRegistered.length, 1)
+      assert.equal(events.pendingRegistered[0].profile.role, 'planning_critic')
+      assert.equal(events.pendingRegistered[0].profile.suppressRuntimeContext, true)
+      assert.equal(events.pendingRegistered[0].profile.allowTools.includes('mission_inspect_artifact'), false)
+      assert.equal(events.pendingRegistered[0].profile.allowTools.includes('ask_user_question'), false)
+      assert.equal(events.trackedJobs.length, 1)
+      assert.equal(events.trackedJobs[0].role, 'planning_critic')
+      assert.equal(events.trackedJobs[0].mode, 'readonly')
+      assert.equal(events.pendingCleared.length, 1)
+      assert.equal(events.disposedIsolations.length, 1)
+      assert.equal(events.untrackedRunIds.length, 1)
+      assert.equal(events.disposedActivations, 1)
+    }
+
+    // 4b. REVISE with critical findings + route priority failover (scrutiny -> validator -> workerPool[0] -> lead)
+    {
+      const attemptedModels = []
+      const { svc, agent, events } = makeUnitCriticSvc({
+        repoDir,
+        config: {
+          scrutinyValidator: scrutinyRoute,
+          validator: validatorRoute,
+          workerPool: [{ ...workerRoute, weight: 1 }],
+          lead: leadRoute,
+        },
+        dispatch: async spec => {
+          attemptedModels.push(spec.route.model)
+          if (spec.route.model === scrutinyRoute.model) {
+            const err = new Error('model not allowed for this session')
+            err.code = 'MODEL_NOT_ALLOWED'
+            throw err
+          }
+          if (spec.route.model === validatorRoute.model) {
+            const err = new Error('model unavailable')
+            err.code = 'MODEL_UNAVAILABLE'
+            throw err
+          }
+          return {
+            childId: spec.childId,
+            name: spec.name,
+            result: Promise.resolve({
+              stopReason: 'completed',
+              structured: {
+                verdict: 'REVISE',
+                summary: 'Task t1 references missing file src/auth.js',
+                verified_paths: ['package.json'],
+                critical_findings: [
+                  {
+                    area: 'paths',
+                    message: 'src/auth.js does not exist in repo',
+                    evidence: 'glob src/auth.js returned empty',
+                  },
+                ],
+                warnings: ['Add negative test case'],
+                open_questions: ['Should auth live under lib/auth.js instead?'],
+              },
+            }),
+            dispose: async () => { events.disposedActivations++ },
+          }
+        },
+      })
+
+      const res = await runPlanCritic(svc, agent, makeCandidatePlanPayload(), new AbortController().signal)
+      assert.deepEqual(attemptedModels, [scrutinyRoute.model, validatorRoute.model, workerRoute.model])
+      assert.equal(res.ok, true)
+      assert.equal(res.verdict, 'REVISE')
+      assert.equal(res.modelLabel, `${workerRoute.provider}/${workerRoute.model}`)
+      assert.equal(res.criticalFindings.length, 1)
+      assert.equal(res.criticalFindings[0].area, 'paths')
+      assert.match(res.criticalFindings[0].message, /src\/auth\.js/)
+      assert.deepEqual(res.openQuestions, ['Should auth live under lib/auth.js instead?'])
+      assert.equal(events.pendingCleared.length, 1)
+      assert.equal(events.untrackedRunIds.length, 1)
+    }
+
+    // 4c. Bounded transient retry (1 retry on transient 503 succeeds on 2nd attempt with fresh childId)
+    {
+      const seenChildIds = []
+      let attempts = 0
+      const { svc, agent, events } = makeUnitCriticSvc({
+        repoDir,
+        dispatch: async spec => {
+          attempts++
+          seenChildIds.push(spec.childId)
+          if (attempts === 1) {
+            const err = new Error('HTTP 503 Service Unavailable')
+            err.status = 503
+            throw err
+          }
+          return {
+            childId: spec.childId,
+            name: spec.name,
+            result: Promise.resolve({
+              stopReason: 'completed',
+              structured: {
+                verdict: 'APPROVE',
+                summary: 'Verified on transient retry.',
+                verified_paths: ['README.md'],
+                critical_findings: [],
+                warnings: [],
+                open_questions: [],
+              },
+            }),
+            dispose: async () => { events.disposedActivations++ },
+          }
+        },
+      })
+
+      const res = await runPlanCritic(svc, agent, makeCandidatePlanPayload(), new AbortController().signal, {
+        timeoutMs: 5_000,
+        retryDelayMs: 5,
+      })
+      assert.equal(attempts, 2)
+      assert.notEqual(seenChildIds[0], seenChildIds[1], 'retry must allocate a fresh childId')
+      assert.equal(res.ok, true)
+      assert.equal(res.verdict, 'APPROVE')
+      assert.equal(events.pendingCleared.length, 2)
+      assert.equal(events.untrackedRunIds.length, 2)
+    }
+
+    // 4d. Timeout fail-open: never throws, interrupts child, disposes activation, cleans up in finally
+    {
+      const { svc, agent, events } = makeUnitCriticSvc({
+        repoDir,
+        dispatch: async spec => ({
+          childId: spec.childId,
+          name: spec.name,
+          result: new Promise(() => {}), // hangs forever
+          dispose: async () => { events.disposedActivations++ },
+        }),
+      })
+
+      const res = await runPlanCritic(svc, agent, makeCandidatePlanPayload(), new AbortController().signal, {
+        timeoutMs: 40,
+      })
+      assert.equal(res.ok, false)
+      assert.equal(res.verdict, 'ERROR')
+      assert.match(res.error, /thời gian chờ/i)
+      assert.equal(events.interruptedChildIds.length, 1)
+      assert.equal(events.disposedActivations, 1)
+      assert.equal(events.pendingCleared.length, 1)
+      assert.equal(events.disposedIsolations.length, 1)
+      assert.equal(events.untrackedRunIds.length, 1)
+    }
+
+    // 4e. Fail-open on guard error (never spawns child, never throws raw error)
+    {
+      const { svc, agent, events } = makeUnitCriticSvc({
+        repoDir,
+        requireGuard: () => {
+          throw new Error('tools.guard unavailable on host')
+        },
+        dispatch: async () => {
+          throw new Error('should never spawn when guard check fails')
+        },
+      })
+
+      const res = await runPlanCritic(svc, agent, makeCandidatePlanPayload(), new AbortController().signal)
+      assert.equal(res.ok, false)
+      assert.equal(res.verdict, 'ERROR')
+      assert.match(res.error, /tools\.guard unavailable/i)
+      assert.equal(events.dispatchSpecs.length, 0)
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 5. End-to-end proposePlan + Plan Critic tests (REVISE -> MAX_CRITIC_LOOPS=1
+//    fail-open with warning, error fail-open & inFlightReview release)
+// ---------------------------------------------------------------------------
+
+function createE2EHarness({ repoDir, stateDir, onDispatch, onAsk = null, config = {} }) {
+  const askCalls = []
+  const dispatchedSpecs = []
+  const leadAgent = {
+    id: 'sess-e2e-critic',
+    session: {
+      id: 'sess-e2e-critic',
+      header: { cwd: repoDir },
+      requestHeader: () => ({ config: leadRoute }),
+      appendPluginRecord() {},
+    },
+    model: { current: () => leadRoute, select: () => {} },
+    followup: () => {},
+    options: leadRoute,
+  }
+  const services = {
+    agents: { get: id => (id === leadAgent.session.id ? leadAgent : undefined) },
+    subagents: {
+      rootOf: a => (a === leadAgent ? leadAgent : undefined),
+      interrupt: () => {},
+    },
+    workingDirectory: { get: () => repoDir },
+    llm: {
+      resolveCallConfig: async route => ({ ...route }),
+      listModels: async () => [
+        { id: leadRoute.model, name: 'Lead 1' },
+        { id: workerRoute.model, name: 'Worker 1' },
+        { id: scrutinyRoute.model, name: 'Scrutiny 1' },
+      ],
+    },
+    agentTeams: {
+      isEnabled: () => true,
+      setEnabled: async () => {},
+      listTasks: () => [],
+      createTask: async (_a, req) => ({ id: `team-${req.subject}`, revision: 1, ...req }),
+      updateTask: async () => {},
+      getTask: () => ({ revision: 1 }),
+    },
+    tools: {
+      definitions: () => [
+        'read', 'glob', 'grep', 'working_directory', 'structured_output',
+        'mnemon_recall', 'mnemon_document_search', 'mission_git_inspect',
+        'mission_propose_plan', 'mission_planning_research', 'ask_user_question',
+      ].map(name => ({ name, description: name, parameters: {} })),
+    },
+    userQuestions: {
+      ask: async req => {
+        askCalls.push(req)
+        if (typeof onAsk === 'function') return onAsk(req)
+        return { answers: [{ id: REVIEW_QUESTION_ID, selected: [APPROVE_LABEL] }] }
+      },
+    },
+  }
+  const ctx = {
+    get: key => services[key],
+    logger: { warn() {} },
+    on: () => () => {},
+  }
+  const control = createController(ctx, {
+    lead: leadRoute,
+    worker: workerRoute,
+    validator: validatorRoute,
+    scrutinyValidator: scrutinyRoute,
+    planningDepth: 'deep',
+    ...config,
+  }, {
+    stateDir,
+    wakeBatchMs: 0,
+    dispatch: async (_ctx, _inv, spec) => {
+      dispatchedSpecs.push(spec)
+      return onDispatch(spec, dispatchedSpecs.length)
+    },
+  })
+  control.markGuardInstalled()
+  return { control, leadAgent, askCalls, dispatchedSpecs }
+}
+
+test('E2E proposePlan + Plan Critic: REVISE rejects once, 2nd pass hits MAX_CRITIC_LOOPS=1 and fails open into PlanReviewPanel with warning', async () => {
+  assert.equal(MAX_CRITIC_LOOPS, 1)
+  const { base, repoDir, stateDir } = makeGitRepo('mission-e2e-critic-revise-')
+  try {
+    let criticCalls = 0
+    const h = createE2EHarness({
+      repoDir,
+      stateDir,
+      onDispatch: async spec => {
+        criticCalls++
+        return {
+          childId: spec.childId,
+          name: spec.name,
+          result: Promise.resolve({
+            stopReason: 'completed',
+            structured: {
+              verdict: 'REVISE',
+              summary: `Critic pass #${criticCalls} spotted missing caller updates.`,
+              verified_paths: ['README.md', 'package.json'],
+              critical_findings: [
+                {
+                  area: 'callers',
+                  message: `Pass #${criticCalls}: caller src/routes.js not listed in write_scopes`,
+                  evidence: 'grep verifyToken matched src/routes.js:12',
+                },
+              ],
+              warnings: ['Verify v1 fallback warning'],
+              open_questions: ['Should v1 token format be removed?'],
+            },
+          }),
+          dispose: async () => {},
+        }
+      },
+    })
+    try {
+      const started = await h.control.handler({
+        agent: h.leadAgent,
+        rawInput: 'Refactor auth verification middleware',
+        attachments: [],
+        signal: new AbortController().signal,
+      })
+      assert.equal(started.kind, 'success')
+      const plan = h.control.getPlan(h.leadAgent)
+      assert.equal(plan.deepPlanning, true)
+      // Simulate prior planning research so Quality Gate passes straight into Plan Critic.
+      plan.planningStats.researchRuns = 1
+
+      const payloadV1 = makeCandidatePlanPayload()
+      // 1st proposePlan: Critic returns REVISE -> blocks BEFORE PlanReviewPanel!
+      await assert.rejects(
+        () => h.control.proposePlan(h.leadAgent, payloadV1, { signal: new AbortController().signal }),
+        /Adversarial Plan Critic|src\/routes\.js/i,
+      )
+      assert.equal(criticCalls, 1)
+      assert.equal(h.askCalls.length, 0, 'REVISE on loop 0 must reject BEFORE opening PlanReviewPanel')
+      assert.equal(plan.inFlightReview, false, 'inFlightReview must be released in finally after REVISE rejection')
+      assert.equal(plan.planningStats.criticRuns, 1)
+      assert.equal(plan.planningStats.criticLoopsUsed, 1)
+      assert.equal(plan.planningStats.lastCritic.verdict, 'REVISE')
+      // Rule R5: persisted to $DSH_HOME/.../mission/research.md, ZERO writes to <repo>/.mission/ in planning!
+      assert.equal(existsSync(join(repoDir, '.mission')), false)
+      const researchArt = readArtifact(stateDir, { sessionId: h.leadAgent.session.id, kind: 'research' })
+      assert.equal(researchArt.ok, true)
+      assert.match(researchArt.value.text, /plan_critic|src\/routes\.js/i)
+
+      // 2nd proposePlan with modified plan (new planHash): Critic still returns REVISE,
+      // hits MAX_CRITIC_LOOPS=1 -> MUST FAIL OPEN into PlanReviewPanel with prominent Critic warning!
+      const payloadV2 = makeCandidatePlanPayload()
+      payloadV2.tasks[0].write_scopes = ['src/auth.js', 'src/routes.js', 'test/auth.test.js']
+      const approved = await h.control.proposePlan(h.leadAgent, payloadV2, { signal: new AbortController().signal })
+      assert.equal(criticCalls, 2)
+      assert.equal(h.askCalls.length, 1, '2nd REVISE hitting MAX_CRITIC_LOOPS=1 must fail open into PlanReviewPanel')
+      assert.equal(approved.approved, true)
+      assert.equal(plan.inFlightReview, false)
+      assert.equal(plan.planningStats.criticRuns, 2)
+      assert.equal(plan.planningStats.criticLoopsUsed, 1)
+
+      const reviewDetail = h.askCalls[0].questions[0].detail
+      assert.match(reviewDetail, /Adversarial Plan Critic/i)
+      assert.match(reviewDetail, /REVISE/)
+      assert.match(reviewDetail, /src\/routes\.js/)
+      assert.match(reviewDetail, /chạm trần vòng phản biện|fail-open|MAX_CRITIC_LOOPS/i)
+    } finally {
+      await h.control.dispose()
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('E2E proposePlan + Plan Critic: APPROVE renders critic summary and planHash cache avoids duplicate critic runs', async () => {
+  const { base, repoDir, stateDir } = makeGitRepo('mission-e2e-critic-approve-')
+  try {
+    let criticCalls = 0
+    let askMode = 'revise'
+    const h = createE2EHarness({
+      repoDir,
+      stateDir,
+      onAsk: async () => (
+        askMode === 'revise'
+          ? { answers: [{ id: REVIEW_QUESTION_ID, selected: [REVISE_LABEL], custom: 'Looks almost ready' }] }
+          : { answers: [{ id: REVIEW_QUESTION_ID, selected: [APPROVE_LABEL] }] }
+      ),
+      onDispatch: async spec => {
+        criticCalls++
+        return {
+          childId: spec.childId,
+          name: spec.name,
+          result: Promise.resolve({
+            stopReason: 'completed',
+            structured: {
+              verdict: 'APPROVE_WITH_NOTES',
+              summary: 'Verified paths and Cross-Task Interface Contracts cleanly.',
+              verified_paths: ['README.md', 'package.json'],
+              critical_findings: [],
+              warnings: ['Double-check expired token test coverage'],
+              open_questions: [],
+            },
+          }),
+          dispose: async () => {},
+        }
+      },
+    })
+    try {
+      const started = await h.control.handler({
+        agent: h.leadAgent,
+        rawInput: 'Refactor auth verification middleware',
+        attachments: [],
+        signal: new AbortController().signal,
+      })
+      assert.equal(started.kind, 'success')
+      const plan = h.control.getPlan(h.leadAgent)
+      plan.planningStats.researchRuns = 1
+
+      // 1st call runs Plan Critic -> opens PlanReviewPanel (user chooses revise)
+      const payload = makeCandidatePlanPayload()
+      const first = await h.control.proposePlan(h.leadAgent, payload, {
+        signal: new AbortController().signal,
+      })
+      assert.equal(criticCalls, 1)
+      assert.equal(first.status, 'revise')
+      assert.equal(plan.inFlightReview, false)
+
+      // 2nd identical proposal reuses cached lastCritic by planHash -> zero extra critic spawn!
+      askMode = 'approve'
+      const approved = await h.control.proposePlan(h.leadAgent, payload, {
+        signal: new AbortController().signal,
+      })
+      assert.equal(criticCalls, 1, 'identical planHash must reuse cached critic result')
+      assert.equal(approved.approved, true)
+      assert.equal(plan.inFlightReview, false)
+      assert.equal(plan.planningStats.criticRuns, 1)
+      assert.equal(plan.planningStats.lastCritic.verdict, 'APPROVE_WITH_NOTES')
+      assert.equal(h.askCalls.length, 2)
+      const detail = h.askCalls[1].questions[0].detail
+      assert.match(detail, /Adversarial Plan Critic/i)
+      assert.match(detail, /APPROVE_WITH_NOTES/)
+      assert.match(detail, /Verified paths and Cross-Task Interface Contracts cleanly/)
+      assert.match(detail, /Double-check expired token test coverage/)
+    } finally {
+      await h.control.dispose()
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('E2E proposePlan + Plan Critic: critic error fails open with warning and always releases inFlightReview', async () => {
+  const { base, repoDir, stateDir } = makeGitRepo('mission-e2e-critic-error-')
+  try {
+    const h = createE2EHarness({
+      repoDir,
+      stateDir,
+      onDispatch: async () => {
+        throw new Error('Upstream critic gateway 400 malformed schema')
+      },
+    })
+    try {
+      const started = await h.control.handler({
+        agent: h.leadAgent,
+        rawInput: 'Harden auth middleware',
+        attachments: [],
+        signal: new AbortController().signal,
+      })
+      assert.equal(started.kind, 'success')
+      const plan = h.control.getPlan(h.leadAgent)
+      plan.planningStats.researchRuns = 1
+
+      const res = await h.control.proposePlan(h.leadAgent, makeCandidatePlanPayload(), {
+        signal: new AbortController().signal,
+      })
+      assert.equal(res.approved, true, 'Critic error must fail open so human can still review and approve')
+      assert.equal(h.askCalls.length, 1)
+      assert.equal(plan.inFlightReview, false, 'inFlightReview must be released cleanly in finally')
+      assert.equal(plan.planningStats.lastCritic.verdict, 'ERROR')
+      assert.match(h.askCalls[0].questions[0].detail, /Adversarial Plan Critic/i)
+      assert.match(h.askCalls[0].questions[0].detail, /ERROR|không thể hoàn tất/i)
+    } finally {
+      await h.control.dispose()
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})

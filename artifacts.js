@@ -206,6 +206,18 @@ export function renderPlanVersionMarkdown(plan, { version = null, routingSnapsho
   if (plan?.summary) {
     lines.push('## Survey & strategy', '', String(plan.summary), '')
   }
+  if (isPlainObject(plan?.clarifications) && plan.clarifications.status) {
+    lines.push('## Clarifications & assumptions', '', `- **Status:** \`${cell(plan.clarifications.status)}\``)
+    if (Array.isArray(plan.clarifications.decisions) && plan.clarifications.decisions.length > 0) {
+      lines.push('- **Decisions:**')
+      for (const d of plan.clarifications.decisions) lines.push(`  - ${d}`)
+    }
+    if (Array.isArray(plan.clarifications.assumptions) && plan.clarifications.assumptions.length > 0) {
+      lines.push('- **Assumptions:**')
+      for (const a of plan.clarifications.assumptions) lines.push(`  - ${a}`)
+    }
+    lines.push('')
+  }
   if (Array.isArray(plan?.designOptions) && plan.designOptions.length > 0) {
     lines.push('## Design options & trade-offs', '')
     for (const opt of plan.designOptions) {
@@ -325,6 +337,18 @@ export function renderPlanMarkdown(plan) {
     '',
   ]
   if (plan?.summary) lines.push('## Survey & strategy', '', String(plan.summary), '')
+  if (isPlainObject(plan?.clarifications) && plan.clarifications.status) {
+    lines.push('## Clarifications & assumptions', '', `- **Status:** \`${cell(plan.clarifications.status)}\``)
+    if (Array.isArray(plan.clarifications.decisions) && plan.clarifications.decisions.length > 0) {
+      lines.push('- **Decisions:**')
+      for (const d of plan.clarifications.decisions) lines.push(`  - ${d}`)
+    }
+    if (Array.isArray(plan.clarifications.assumptions) && plan.clarifications.assumptions.length > 0) {
+      lines.push('- **Assumptions:**')
+      for (const a of plan.clarifications.assumptions) lines.push(`  - ${a}`)
+    }
+    lines.push('')
+  }
   if (Array.isArray(plan?.designOptions) && plan.designOptions.length > 0) {
     lines.push('## Design options & trade-offs', '')
     for (const opt of plan.designOptions) {
@@ -587,14 +611,38 @@ function researchHeader(objective = '') {
   ].join('\n')
 }
 
+const RESEARCH_SECTION_SPLIT_RE = /\n(?=## (?:Run #|\[user_clarifications\]|\[plan_critic\]))/u
+
+function trimResearchSections(combined, objective = '') {
+  const splitSections = text => {
+    const parts = text.split(RESEARCH_SECTION_SPLIT_RE)
+    return { header: parts.shift() ?? researchHeader(objective).trimEnd(), sections: parts }
+  }
+  let out = combined
+  let parsed = splitSections(out)
+  while (Buffer.byteLength(out, 'utf8') > MAX_RESEARCH_BYTES && parsed.sections.length > 1) {
+    parsed.sections.shift()
+    out = `${parsed.header}\n\n${parsed.sections.join('\n').replace(/\s+$/u, '')}\n`
+    parsed = splitSections(out)
+  }
+  if (Buffer.byteLength(out, 'utf8') > MAX_RESEARCH_BYTES && parsed.sections.length === 1) {
+    const single = parsed.sections[0]
+    const slice = Buffer.from(single, 'utf8').subarray(0, MAX_RESEARCH_BYTES - 512).toString('utf8')
+    out = `${parsed.header}\n\n${slice.trimEnd()}\n\n… _(truncated to fit ${MAX_RESEARCH_BYTES} byte artifact cap)_\n`
+  }
+  return out
+}
+
 /**
- * Append a completed `mission_planning_research` batch to `research.md`,
- * trimming oldest run sections if needed to stay safely below `MAX_RESEARCH_BYTES`
- * (well under `MAX_ARTIFACT_BYTES` so `readArtifact` always succeeds).
+ * Append a completed `mission_planning_research` batch (or a structured
+ * `user_clarifications` / `plan_critic` section) to `research.md`,
+ * trimming oldest top-level sections if needed to stay safely below
+ * `MAX_RESEARCH_BYTES` (well under `MAX_ARTIFACT_BYTES` so `readArtifact`
+ * always succeeds). Strictly written under `$DSH_HOME` (never `<repo>/.mission/`).
  */
 export function appendResearchEntries(
   existing,
-  { runNumber = 1, objective = '', entries = [], at = Date.now() } = {},
+  { runNumber = 1, objective = '', entries = [], kind = null, at = Date.now() } = {},
 ) {
   const list = Array.isArray(entries) ? entries.filter(item => item && typeof item === 'object') : []
   if (list.length === 0) return existing || researchHeader(objective)
@@ -617,28 +665,108 @@ export function appendResearchEntries(
       content,
     ].join('\n')
   })
+  const heading = kind === 'user_clarifications'
+    ? `## [user_clarifications] — ${stamp}`
+    : (kind === 'plan_critic'
+      ? `## [plan_critic] — ${stamp}`
+      : `## Run #${safeRun} — ${stamp}`)
   const section = [
-    `## Run #${safeRun} — ${stamp}`,
+    heading,
     '',
     ...entryBlocks,
   ].join('\n\n')
-  let combined = `${body}\n\n${section}\n`
-  const splitSections = text => {
-    const parts = text.split(/\n(?=## Run #)/u)
-    return { header: parts.shift() ?? researchHeader(objective).trimEnd(), sections: parts }
+  return trimResearchSections(`${body}\n\n${section}\n`, objective)
+}
+
+/**
+ * Append a structured `[user_clarifications]` section to `research.md`
+ * (strictly under `$DSH_HOME`, never `<repo>/.mission/` — Rule R5).
+ */
+export function appendClarificationSection(
+  existing,
+  {
+    objective = '',
+    status = 'clarified',
+    summary = '',
+    answeredCount = 0,
+    skippedCount = 0,
+    cancelled = false,
+    decisions = [],
+    assumptions = [],
+    at = Date.now(),
+  } = {},
+) {
+  const body = existing && existing.trim() ? existing.trimEnd() : researchHeader(objective).trimEnd()
+  const stamp = new Date(at).toISOString()
+  const lines = [
+    `## [user_clarifications] — ${stamp}`,
+    '',
+    `- **Status:** \`${cell(status || (cancelled ? 'cancelled' : 'clarified'))}\``,
+    `- **Answered:** ${Number.isInteger(answeredCount) ? answeredCount : 0} · **Skipped:** ${Number.isInteger(skippedCount) ? skippedCount : 0}${cancelled ? ' · **Cancelled/Dismissed:** yes' : ''}`,
+  ]
+  if (typeof summary === 'string' && summary.trim()) {
+    lines.push('', summary.trim())
   }
-  let parsed = splitSections(combined)
-  while (Buffer.byteLength(combined, 'utf8') > MAX_RESEARCH_BYTES && parsed.sections.length > 1) {
-    parsed.sections.shift()
-    combined = `${parsed.header}\n\n${parsed.sections.join('\n').replace(/\s+$/u, '')}\n`
-    parsed = splitSections(combined)
+  if (Array.isArray(decisions) && decisions.length > 0) {
+    lines.push('', '**Decisions:**', ...decisions.map(d => `- ${String(d).trim()}`))
   }
-  if (Buffer.byteLength(combined, 'utf8') > MAX_RESEARCH_BYTES && parsed.sections.length === 1) {
-    const single = parsed.sections[0]
-    const slice = Buffer.from(single, 'utf8').subarray(0, MAX_RESEARCH_BYTES - 512).toString('utf8')
-    combined = `${parsed.header}\n\n${slice.trimEnd()}\n\n… _(truncated to fit ${MAX_RESEARCH_BYTES} byte artifact cap)_\n`
+  if (Array.isArray(assumptions) && assumptions.length > 0) {
+    lines.push('', '**Assumptions:**', ...assumptions.map(a => `- ${String(a).trim()}`))
   }
-  return combined
+  return trimResearchSections(`${body}\n\n${lines.join('\n')}\n`, objective)
+}
+
+/**
+ * Append a structured `[plan_critic]` section to `research.md`
+ * (strictly under `$DSH_HOME`, never `<repo>/.mission/` — Rule R5).
+ */
+export function appendPlanCriticSection(
+  existing,
+  {
+    objective = '',
+    verdict = 'ERROR',
+    summary = '',
+    modelLabel = null,
+    planHash = null,
+    verifiedPaths = [],
+    criticalFindings = [],
+    warnings = [],
+    openQuestions = [],
+    error = null,
+    at = Date.now(),
+  } = {},
+) {
+  const body = existing && existing.trim() ? existing.trimEnd() : researchHeader(objective).trimEnd()
+  const stamp = new Date(at).toISOString()
+  const lines = [
+    `## [plan_critic] — ${stamp}`,
+    '',
+    `- **Verdict:** \`${cell(verdict)}\`${modelLabel ? ` · **Model:** \`${cell(modelLabel)}\`` : ''}${planHash ? ` · **Plan hash:** \`${cell(planHash.slice(0, 12))}\`` : ''}`,
+  ]
+  if (typeof summary === 'string' && summary.trim()) {
+    lines.push('', summary.trim())
+  }
+  if (typeof error === 'string' && error.trim()) {
+    lines.push('', `**Error:** ${error.trim()}`)
+  }
+  if (Array.isArray(criticalFindings) && criticalFindings.length > 0) {
+    lines.push('', '**Critical findings:**')
+    for (const item of criticalFindings) {
+      const area = item?.area ? `[${cell(item.area)}] ` : ''
+      const evidence = item?.evidence ? ` _(evidence: ${item.evidence})_` : ''
+      lines.push(`- ${area}${String(item?.message ?? '').trim()}${evidence}`)
+    }
+  }
+  if (Array.isArray(warnings) && warnings.length > 0) {
+    lines.push('', '**Warnings:**', ...warnings.map(w => `- ${String(w).trim()}`))
+  }
+  if (Array.isArray(openQuestions) && openQuestions.length > 0) {
+    lines.push('', '**Open questions:**', ...openQuestions.map(q => `- ${String(q).trim()}`))
+  }
+  if (Array.isArray(verifiedPaths) && verifiedPaths.length > 0) {
+    lines.push('', `**Verified paths (${verifiedPaths.length}):** ${verifiedPaths.slice(0, 40).map(p => `\`${cell(p)}\``).join(', ')}`)
+  }
+  return trimResearchSections(`${body}\n\n${lines.join('\n')}\n`, objective)
 }
 
 export function readResearchFile(dir) {
@@ -764,15 +892,39 @@ export function createMissionArtifacts({ stateDir, sessionId, now = Date.now, lo
         return false
       }
     },
-    appendResearch({ runNumber = 1, objective = '', entries = [], at = now() } = {}) {
+    appendResearch({ runNumber = 1, objective = '', entries = [], kind = null, at = now() } = {}) {
       try {
         if (!ensureDirs()) return null
         const current = readResearchFile(dir)
-        const next = appendResearchEntries(current, { runNumber, objective, entries, at })
+        const next = appendResearchEntries(current, { runNumber, objective, entries, kind, at })
         atomicWriteSync(join(dir, ARTIFACT_FILES.research), next)
         return ARTIFACT_FILES.research
       } catch (error) {
         warn('không ghi được research.md', error)
+        return null
+      }
+    },
+    appendClarifications(payload = {}) {
+      try {
+        if (!ensureDirs()) return null
+        const current = readResearchFile(dir)
+        const next = appendClarificationSection(current, { at: now(), ...payload })
+        atomicWriteSync(join(dir, ARTIFACT_FILES.research), next)
+        return ARTIFACT_FILES.research
+      } catch (error) {
+        warn('không ghi được user_clarifications vào research.md', error)
+        return null
+      }
+    },
+    appendPlanCritic(payload = {}) {
+      try {
+        if (!ensureDirs()) return null
+        const current = readResearchFile(dir)
+        const next = appendPlanCriticSection(current, { at: now(), ...payload })
+        atomicWriteSync(join(dir, ARTIFACT_FILES.research), next)
+        return ARTIFACT_FILES.research
+      } catch (error) {
+        warn('không ghi được plan_critic vào research.md', error)
         return null
       }
     },

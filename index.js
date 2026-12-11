@@ -139,6 +139,48 @@ function parseMissionProjectionView(value) {
     && !isPlainObject(value.approvedRoutingSnapshot)) {
     throw new Error('mission projection approvedRoutingSnapshot must be an object or null')
   }
+  if (value.deepPlanning !== undefined && typeof value.deepPlanning !== 'boolean') {
+    throw new Error('mission projection deepPlanning must be a boolean')
+  }
+  if (value.planningStats !== undefined && value.planningStats !== null) {
+    if (!isPlainObject(value.planningStats)) {
+      throw new Error('mission projection planningStats must be an object or null')
+    }
+    const ps = value.planningStats
+    for (const key of ['researchRuns', 'catalogSearches', 'qualityRetries', 'clarificationsAsked', 'criticRuns', 'criticLoopsUsed']) {
+      if (ps[key] !== undefined && !Number.isInteger(ps[key])) {
+        throw new Error(`mission projection planningStats.${key} must be an integer`)
+      }
+    }
+    for (const key of ['interviewDismissed', 'interviewNudged', 'pendingAskInFlight']) {
+      if (ps[key] !== undefined && typeof ps[key] !== 'boolean') {
+        throw new Error(`mission projection planningStats.${key} must be a boolean`)
+      }
+    }
+    if (ps.lastClarifications !== undefined && ps.lastClarifications !== null && !isPlainObject(ps.lastClarifications)) {
+      throw new Error('mission projection planningStats.lastClarifications must be an object or null')
+    }
+    if (ps.lastCritic !== undefined && ps.lastCritic !== null) {
+      if (!isPlainObject(ps.lastCritic)) {
+        throw new Error('mission projection planningStats.lastCritic must be an object or null')
+      }
+      for (const key of ['verifiedPaths', 'criticalFindings', 'warnings', 'openQuestions']) {
+        if (ps.lastCritic[key] !== undefined && !Array.isArray(ps.lastCritic[key])) {
+          throw new Error(`mission projection planningStats.lastCritic.${key} must be an array`)
+        }
+      }
+    }
+  }
+  if (value.clarifications !== undefined && value.clarifications !== null) {
+    if (!isPlainObject(value.clarifications)) {
+      throw new Error('mission projection clarifications must be an object or null')
+    }
+    for (const key of ['decisions', 'assumptions']) {
+      if (value.clarifications[key] !== undefined && !Array.isArray(value.clarifications[key])) {
+        throw new Error(`mission projection clarifications.${key} must be an array`)
+      }
+    }
+  }
   return value
 }
 

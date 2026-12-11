@@ -245,6 +245,28 @@ export function normalizeRequestedCapabilities(raw) {
   }
 }
 
+export const CLARIFICATION_STATUSES = Object.freeze(['clarified', 'locked_spec', 'skipped_by_user'])
+const CLARIFICATION_STATUS_SET = new Set(CLARIFICATION_STATUSES)
+
+/** Normalize optional `clarifications` declared in `mission_propose_plan` (ADR-0005). */
+export function normalizePlanClarifications(raw) {
+  if (raw === undefined || raw === null) return null
+  if (!isPlainObject(raw)) {
+    throw new Error('clarifications phải là một object { status, decisions?, assumptions? } (có thể bỏ trống).')
+  }
+  const status = typeof raw.status === 'string' ? raw.status.trim() : ''
+  if (!CLARIFICATION_STATUS_SET.has(status)) {
+    throw new Error(
+      `clarifications.status "${status}" không hợp lệ (chỉ nhận: ${CLARIFICATION_STATUSES.join(', ')}).`,
+    )
+  }
+  return {
+    status,
+    decisions: normalizeStringList(raw.decisions, { max: 24, maxLen: 500 }),
+    assumptions: normalizeStringList(raw.assumptions, { max: 24, maxLen: 500 }),
+  }
+}
+
 function normalizePlanTask(item, milestones, assertions) {
   const id = exactId(item?.id, 'Task ID', TASK_ID_RE, 48)
   const milestoneIds = new Set(milestones.map(m => m.id))
@@ -1295,6 +1317,9 @@ export const PLAN_QUALITY_MIN_DESC_DEEP = 120
  * - In `deepPlanning` (`--deep` or `planningDepth === 'deep'`):
  *   * One-time non-deadlocking research nudge when `worktree` tasks exist and
  *     `mission_planning_research` has not been run yet (`!qualityNudged`).
+ *   * One-time non-deadlocking interview nudge when `hasUserQuestions` is true,
+ *     `clarificationsAsked === 0`, `!clarifications?.status`, `!interviewNudged`,
+ *     and `!interviewDismissed` (ADR-0005). Never deadlocks subsequent calls.
  *   * Requires non-empty `assertions` (with >= 1 `verifyHint`) when any
  *     `worktree` task exists, `risks.length >= 1`, `designOptions.length >= 2`
  *     with >= 1 `chosen: true`, and `worktree` task descriptions >= 120 chars.
@@ -1310,6 +1335,8 @@ export function evaluatePlanQuality({
   risks = [],
   deepPlanning = false,
   planningStats = null,
+  clarifications = null,
+  hasUserQuestions = false,
 } = {}) {
   const taskList = Array.isArray(tasks) ? tasks : []
   const worktreeTasks = taskList.filter(t => t?.mode === 'worktree')
@@ -1318,22 +1345,46 @@ export function evaluatePlanQuality({
   const riskList = Array.isArray(risks) ? risks : []
   const researchRuns = Number.isInteger(planningStats?.researchRuns) ? planningStats.researchRuns : 0
   const qualityNudged = Boolean(planningStats?.qualityNudged)
+  const clarificationsAsked = Number.isInteger(planningStats?.clarificationsAsked) ? planningStats.clarificationsAsked : 0
+  const interviewNudged = Boolean(planningStats?.interviewNudged)
+  const interviewDismissed = Boolean(planningStats?.interviewDismissed)
+  const hasClarificationStatus = typeof clarifications?.status === 'string' && clarifications.status.trim().length > 0
 
   // Small readonly-only or single-worktree standard plans stay lightweight.
   if (!deepPlanning && worktreeTasks.length < 2) {
     return { ok: true, issues: [], researchNudge: false }
   }
 
+  const isSubstantiveDeepPlan = worktreeTasks.length >= 1 || taskList.length >= 3
+  const shouldInterviewNudge = Boolean(
+    deepPlanning
+    && isSubstantiveDeepPlan
+    && hasUserQuestions
+    && clarificationsAsked === 0
+    && !hasClarificationStatus
+    && !interviewNudged
+    && !interviewDismissed,
+  )
+
+  const interviewNudgeMessage = 'Chế độ Deep Planning đang BẬT nhưng chưa có bước phỏng vấn làm rõ (`ask_user_question`) và chưa khai báo `clarifications.status`. '
+    + 'Hãy đọc mã nguồn thực tế trước rồi hỏi 1–2 batch câu hỏi ngắn gọn có phương án khuyến nghị qua `ask_user_question` nếu còn điểm mở (phạm vi/non-goals, tiêu chí nghiệm thu, đánh đổi kiến trúc/UX/dữ liệu), '
+    + 'hoặc nếu đặc tả đã khóa chặt không còn đánh đổi mở, hãy gọi lại `mission_propose_plan` kèm `clarifications: { status: "locked_spec", decisions: [...], assumptions: [...] }`.'
+
   // Deep planning one-time research nudge (never deadlocks on retry).
+  // When both research and interview have not run yet, combine into one non-deadlocking
+  // nudge so Lead addresses both without wasting extra turns or deadlocking retries.
   if (deepPlanning && worktreeTasks.length >= 1 && researchRuns === 0 && !qualityNudged) {
+    const nudgeIssues = [
+      'Chế độ Deep Planning đang BẬT nhưng chưa chạy `mission_planning_research` trước khi đề xuất kế hoạch có task `worktree`. '
+      + 'Hãy chạy ít nhất 1 đợt khảo sát song song (`codebase_scout` và/hoặc `capability_curator`, `web_researcher`) để xác minh mã nguồn thực tế, callers, test và `write_scopes`. '
+      + '(Nếu môi trường offline hoặc đã đọc trực tiếp đủ tệp liên quan, hãy gọi lại `mission_propose_plan` lần nữa để tiếp tục.)',
+      ...(shouldInterviewNudge ? [interviewNudgeMessage] : []),
+    ]
     return {
       ok: false,
       researchNudge: true,
-      issues: [
-        'Chế độ Deep Planning đang BẬT nhưng chưa chạy `mission_planning_research` trước khi đề xuất kế hoạch có task `worktree`. '
-        + 'Hãy chạy ít nhất 1 đợt khảo sát song song (`codebase_scout` và/hoặc `capability_curator`, `web_researcher`) để xác minh mã nguồn thực tế, callers, test và `write_scopes`. '
-        + '(Nếu môi trường offline hoặc đã đọc trực tiếp đủ tệp liên quan, hãy gọi lại `mission_propose_plan` lần nữa để tiếp tục.)',
-      ],
+      interviewNudge: shouldInterviewNudge,
+      issues: nudgeIssues,
     }
   }
 
@@ -1359,6 +1410,9 @@ export function evaluatePlanQuality({
         + 'Hãy viết đủ 5 phần: tệp/symbol đã xác minh, thay đổi + Cross-Task Interface Contract, edge cases/guardrails, lệnh kiểm thử & tiêu chí nghiệm thu, và non-goals.',
       )
     }
+    if (shouldInterviewNudge) {
+      issues.push(interviewNudgeMessage)
+    }
   } else {
     // Standard multi-worktree plan (`worktreeTasks.length >= 2`).
     if (assertions.length === 0) {
@@ -1380,6 +1434,7 @@ export function evaluatePlanQuality({
     ok: issues.length === 0,
     issues,
     researchNudge: false,
+    interviewNudge: shouldInterviewNudge,
   }
 }
 

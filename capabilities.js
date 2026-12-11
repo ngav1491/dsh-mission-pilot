@@ -134,6 +134,16 @@ export const MISSION_LEAD_TOOLS = Object.freeze([
   'ask_user_question',
 ])
 
+export const PLANNING_CRITIC_BASE_TOOLS = Object.freeze([
+  'read',
+  'glob',
+  'grep',
+  'working_directory',
+  'structured_output',
+  'mnemon_recall',
+  'mnemon_document_search',
+])
+
 const CORE_READ_SET = new Set(CORE_READ_TOOLS)
 const CORE_DEV_SET = new Set(CORE_DEV_TOOLS)
 const WEB_SET = new Set(WEB_TOOLS)
@@ -783,6 +793,22 @@ export function buildRoleAllowlist(role, {
         catalog,
         readonly: true,
       }).allow)
+
+    case 'planning_critic':
+      // Strictly read-only adversarial plan critic (ADR-0005):
+      // - Excludes `mission_inspect_artifact` (Lead-only; reads research.md via `read`).
+      // - Never admits `ask_user_question`, write/shell tools, or delegation tools (Rule R2).
+      // - Admits `mission_git_inspect` ONLY when `isGitReady === true` and
+      //   `mission_fs_inspect` ONLY when `fsInspectActive === true`.
+      return finalize(expandToolAllowlist({
+        groups: [],
+        extraTools: [
+          ...PLANNING_CRITIC_BASE_TOOLS,
+          ...(isGitReady === true ? ['mission_git_inspect'] : []),
+        ],
+        catalog,
+        readonly: true,
+      }).allow, { hideGitWhenNotReady: true })
 
     default:
       return finalize(expandToolAllowlist({ groups: ['core-read'], catalog, readonly: true }).allow, { hideGitWhenNotReady: true })

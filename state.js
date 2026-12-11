@@ -555,6 +555,88 @@ function normalizeRepoMirrorState(raw) {
   }
 }
 
+const MAX_CLARIFICATIONS_SUMMARY_CHARS = 4_096
+const VALID_CLARIFICATION_STATUSES = new Set(['clarified', 'locked_spec', 'skipped_by_user'])
+const VALID_LAST_CLARIFICATION_STATUSES = new Set(['clarified', 'locked_spec', 'skipped_by_user', 'cancelled'])
+const VALID_CRITIC_VERDICTS = new Set(['APPROVE', 'APPROVE_WITH_NOTES', 'REVISE', 'ERROR', 'SKIPPED'])
+
+function normalizePlanClarificationsState(raw) {
+  if (!isPlainObject(raw)) return null
+  const status = typeof raw.status === 'string' && VALID_CLARIFICATION_STATUSES.has(raw.status.trim())
+    ? raw.status.trim()
+    : null
+  if (!status) return null
+  return {
+    status,
+    decisions: normalizeOptionalStringArray(raw.decisions, 24).map(s => s.slice(0, 500)),
+    assumptions: normalizeOptionalStringArray(raw.assumptions, 24).map(s => s.slice(0, 500)),
+  }
+}
+
+function normalizeLastClarificationsState(raw) {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    return trimmed ? trimmed.slice(0, MAX_CLARIFICATIONS_SUMMARY_CHARS) : null
+  }
+  if (!isPlainObject(raw)) return null
+  const summary = typeof raw.summary === 'string' ? raw.summary.trim().slice(0, MAX_CLARIFICATIONS_SUMMARY_CHARS) : ''
+  const answeredCount = Number.isInteger(raw.answeredCount) && raw.answeredCount >= 0 ? raw.answeredCount : 0
+  const skippedCount = Number.isInteger(raw.skippedCount) && raw.skippedCount >= 0 ? raw.skippedCount : 0
+  const cancelled = Boolean(raw.cancelled)
+  const at = typeof raw.at === 'string' && raw.at.trim() ? raw.at.trim().slice(0, 64) : null
+  const status = typeof raw.status === 'string' && VALID_LAST_CLARIFICATION_STATUSES.has(raw.status.trim())
+    ? raw.status.trim()
+    : null
+  const decisions = normalizeOptionalStringArray(raw.decisions, 24).map(s => s.slice(0, 500))
+  const assumptions = normalizeOptionalStringArray(raw.assumptions, 24).map(s => s.slice(0, 500))
+  if (!summary && answeredCount === 0 && skippedCount === 0 && !cancelled && !status && decisions.length === 0 && assumptions.length === 0) {
+    return null
+  }
+  return {
+    ...(status ? { status } : {}),
+    summary,
+    answeredCount,
+    skippedCount,
+    ...(cancelled ? { cancelled: true } : {}),
+    ...(decisions.length > 0 ? { decisions } : {}),
+    ...(assumptions.length > 0 ? { assumptions } : {}),
+    at,
+  }
+}
+
+function normalizeLastCriticState(raw) {
+  if (!isPlainObject(raw)) return null
+  const verdict = typeof raw.verdict === 'string' && VALID_CRITIC_VERDICTS.has(raw.verdict.trim())
+    ? raw.verdict.trim()
+    : null
+  if (!verdict) return null
+  const criticalFindings = Array.isArray(raw.criticalFindings)
+    ? raw.criticalFindings
+      .filter(isPlainObject)
+      .slice(0, 24)
+      .map(item => ({
+        area: typeof item.area === 'string' && item.area.trim() ? item.area.trim().slice(0, 120) : 'general',
+        message: typeof item.message === 'string' ? item.message.trim().slice(0, 800) : '',
+        ...(typeof item.evidence === 'string' && item.evidence.trim() ? { evidence: item.evidence.trim().slice(0, 600) } : {}),
+      }))
+      .filter(item => item.message)
+    : []
+  return {
+    ok: raw.ok !== false && verdict !== 'ERROR',
+    verdict,
+    planHash: typeof raw.planHash === 'string' && /^[a-f0-9]{64}$/u.test(raw.planHash) ? raw.planHash : null,
+    summary: typeof raw.summary === 'string' ? raw.summary.trim().slice(0, 2_000) : '',
+    verifiedPaths: normalizeOptionalStringArray(raw.verifiedPaths, 64).map(s => s.slice(0, 260)),
+    criticalFindings,
+    warnings: normalizeOptionalStringArray(raw.warnings, 24).map(s => s.slice(0, 600)),
+    openQuestions: normalizeOptionalStringArray(raw.openQuestions, 16).map(s => s.slice(0, 500)),
+    childId: typeof raw.childId === 'string' && raw.childId.trim() ? raw.childId.trim().slice(0, 128) : null,
+    modelLabel: typeof raw.modelLabel === 'string' && raw.modelLabel.trim() ? raw.modelLabel.trim().slice(0, 160) : null,
+    error: typeof raw.error === 'string' && raw.error.trim() ? raw.error.trim().slice(0, 600) : null,
+    at: typeof raw.at === 'string' && raw.at.trim() ? raw.at.trim().slice(0, 64) : null,
+  }
+}
+
 function normalizePlanningStatsState(raw) {
   if (!isPlainObject(raw)) return null
   const researchRuns = Number.isInteger(raw.researchRuns) && raw.researchRuns >= 0 ? raw.researchRuns : 0
@@ -564,12 +646,28 @@ function normalizePlanningStatsState(raw) {
     ? raw.researchArtifact.trim().slice(0, 120)
     : null
   const qualityNudged = Boolean(raw.qualityNudged)
+  const clarificationsAsked = Number.isInteger(raw.clarificationsAsked) && raw.clarificationsAsked >= 0
+    ? raw.clarificationsAsked
+    : 0
+  const interviewDismissed = Boolean(raw.interviewDismissed)
+  const interviewNudged = Boolean(raw.interviewNudged)
+  const lastClarifications = normalizeLastClarificationsState(raw.lastClarifications)
+  const criticRuns = Number.isInteger(raw.criticRuns) && raw.criticRuns >= 0 ? raw.criticRuns : 0
+  const criticLoopsUsed = Number.isInteger(raw.criticLoopsUsed) && raw.criticLoopsUsed >= 0 ? raw.criticLoopsUsed : 0
+  const lastCritic = normalizeLastCriticState(raw.lastCritic)
   return {
     researchRuns,
     catalogSearches,
     researchArtifact,
     qualityRetries,
     ...(qualityNudged ? { qualityNudged: true } : {}),
+    clarificationsAsked,
+    ...(interviewDismissed ? { interviewDismissed: true } : {}),
+    ...(interviewNudged ? { interviewNudged: true } : {}),
+    ...(lastClarifications !== null ? { lastClarifications } : {}),
+    criticRuns,
+    criticLoopsUsed,
+    ...(lastCritic !== null ? { lastCritic } : {}),
   }
 }
 
@@ -1120,6 +1218,9 @@ export function migrateSnapshot(raw, { now = Date.now } = {}) {
     capabilityGrants: normalizeCapabilityGrantsState(current.capabilityGrants),
     repoMirror: normalizeRepoMirrorState(current.repoMirror),
     ...(current.deepPlanning === true ? { deepPlanning: true } : {}),
+    ...(normalizePlanClarificationsState(current.clarifications)
+      ? { clarifications: normalizePlanClarificationsState(current.clarifications) }
+      : {}),
     ...(normalizePlanningStatsState(current.planningStats)
       ? { planningStats: normalizePlanningStatsState(current.planningStats) }
       : {}),
@@ -1250,6 +1351,9 @@ export function serializePlan(plan, { now = Date.now } = {}) {
     capabilityGrants: normalizeCapabilityGrantsState(plan.capabilityGrants),
     repoMirror: normalizeRepoMirrorState(plan.repoMirror),
     ...(plan.deepPlanning === true ? { deepPlanning: true } : {}),
+    ...(normalizePlanClarificationsState(plan.clarifications)
+      ? { clarifications: normalizePlanClarificationsState(plan.clarifications) }
+      : {}),
     ...(normalizePlanningStatsState(plan.planningStats)
       ? { planningStats: normalizePlanningStatsState(plan.planningStats) }
       : {}),
@@ -1406,6 +1510,9 @@ export function hydratePlan(snapshot, { now = Date.now } = {}) {
     capabilityGrants: normalizeCapabilityGrantsState(migrated.capabilityGrants),
     repoMirror: normalizeRepoMirrorState(migrated.repoMirror),
     ...(migrated.deepPlanning === true ? { deepPlanning: true } : {}),
+    ...(normalizePlanClarificationsState(migrated.clarifications)
+      ? { clarifications: normalizePlanClarificationsState(migrated.clarifications) }
+      : {}),
     ...(normalizePlanningStatsState(migrated.planningStats)
       ? { planningStats: normalizePlanningStatsState(migrated.planningStats) }
       : {}),

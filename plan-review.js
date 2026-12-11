@@ -5,6 +5,7 @@ import {
   computePlanHash,
   evaluatePlanQuality,
   normalizeDesignOptions,
+  normalizePlanClarifications,
   normalizePlanContract,
   normalizePlanRisks,
   normalizeRequestedCapabilities,
@@ -41,6 +42,82 @@ const GIT_BOOTSTRAP_CANCEL_LABEL = 'Hủy — không khởi tạo Git'
 // flag is treated as orphaned (the wait itself is aborted at the timeout).
 const REVIEW_STALE_GRACE_MS = 60_000
 export const DEFAULT_REVIEW_TIMEOUT_MS = 1_800_000
+export const MAX_CRITIC_LOOPS = 1
+
+function ensurePlanningStatsObj(plan) {
+  if (!plan.planningStats || typeof plan.planningStats !== 'object') {
+    plan.planningStats = {
+      researchRuns: 0,
+      catalogSearches: 0,
+      researchArtifact: null,
+      qualityRetries: 0,
+      clarificationsAsked: 0,
+      criticRuns: 0,
+      criticLoopsUsed: 0,
+    }
+  }
+  return plan.planningStats
+}
+
+function normalizeCriticOutcome(raw, planHash, now) {
+  if (!raw || typeof raw !== 'object') return null
+  const validVerdicts = new Set(['APPROVE', 'APPROVE_WITH_NOTES', 'REVISE', 'ERROR', 'SKIPPED'])
+  const rawVerdict = typeof raw.verdict === 'string' ? raw.verdict.trim().toUpperCase() : 'ERROR'
+  const verdict = validVerdicts.has(rawVerdict) ? rawVerdict : 'ERROR'
+  const criticalFindings = Array.isArray(raw.criticalFindings)
+    ? raw.criticalFindings
+      .filter(item => item && typeof item === 'object')
+      .slice(0, 24)
+      .map(item => ({
+        area: typeof item.area === 'string' && item.area.trim() ? item.area.trim().slice(0, 120) : 'general',
+        message: typeof item.message === 'string' ? item.message.trim().slice(0, 800) : '',
+        ...(typeof item.evidence === 'string' && item.evidence.trim() ? { evidence: item.evidence.trim().slice(0, 600) } : {}),
+      }))
+      .filter(item => item.message)
+    : []
+  const stringList = (arr, max, maxLen) => (Array.isArray(arr)
+    ? arr.filter(s => typeof s === 'string' && s.trim()).map(s => s.trim().slice(0, maxLen)).slice(0, max)
+    : [])
+  return {
+    ok: raw.ok !== false && verdict !== 'ERROR',
+    verdict,
+    planHash: typeof planHash === 'string' ? planHash : null,
+    summary: typeof raw.summary === 'string' ? raw.summary.trim().slice(0, 2_000) : '',
+    verifiedPaths: stringList(raw.verifiedPaths, 64, 260),
+    criticalFindings,
+    warnings: stringList(raw.warnings, 24, 600),
+    openQuestions: stringList(raw.openQuestions, 16, 500),
+    childId: typeof raw.childId === 'string' && raw.childId.trim() ? raw.childId.trim().slice(0, 128) : null,
+    modelLabel: typeof raw.modelLabel === 'string' && raw.modelLabel.trim() ? raw.modelLabel.trim().slice(0, 160) : null,
+    error: typeof raw.error === 'string' && raw.error.trim() ? raw.error.trim().slice(0, 600) : null,
+    at: typeof raw.at === 'string' && raw.at.trim() ? raw.at.trim().slice(0, 64) : new Date(now()).toISOString(),
+  }
+}
+
+function formatPlanCriticRejection(critic) {
+  const lines = [
+    `Adversarial Plan Critic yêu cầu chỉnh sửa kế hoạch trước khi mở Thẻ Duyệt (verdict=${critic.verdict}`
+      + `${critic.modelLabel ? `, model=${critic.modelLabel}` : ''}):`,
+  ]
+  if (critic.summary) lines.push(`Tóm tắt phản biện: ${critic.summary}`)
+  if (critic.criticalFindings.length > 0) {
+    lines.push('Các phát hiện nghiêm trọng cần khắc phục:')
+    critic.criticalFindings.forEach((f, idx) => {
+      const ev = f.evidence ? ` (bằng chứng: ${f.evidence})` : ''
+      lines.push(`${idx + 1}. [${f.area}] ${f.message}${ev}`)
+    })
+  }
+  if (critic.warnings.length > 0) {
+    lines.push('Cảnh báo bổ sung:')
+    for (const w of critic.warnings.slice(0, 8)) lines.push(`- ${w}`)
+  }
+  if (critic.openQuestions.length > 0) {
+    lines.push('Câu hỏi mở cần xác minh với mã nguồn hoặc hỏi người dùng qua `ask_user_question`:')
+    for (const q of critic.openQuestions.slice(0, 8)) lines.push(`- ${q}`)
+  }
+  lines.push('Hãy kiểm tra lại mã nguồn thực tế, chỉnh sửa kế hoạch (hoặc hỏi làm rõ người dùng nếu còn câu hỏi mở) rồi gọi lại `mission_propose_plan`.')
+  return lines.join('\n')
+}
 
 export function buildPlanReviewMarkdown({
   title,
@@ -52,6 +129,10 @@ export function buildPlanReviewMarkdown({
   designOptions = [],
   risks = [],
   capabilities = null,
+  clarifications = null,
+  lastClarifications = null,
+  lastCritic = null,
+  criticBypassedByLoopCap = false,
   live,
   displayNames,
 }) {
@@ -98,6 +179,69 @@ export function buildPlanReviewMarkdown({
     summary,
     '',
   ]
+  const clarStatus = clarifications?.status ?? lastClarifications?.status ?? null
+  const clarDecisions = Array.isArray(clarifications?.decisions) && clarifications.decisions.length > 0
+    ? clarifications.decisions
+    : (Array.isArray(lastClarifications?.decisions) ? lastClarifications.decisions : [])
+  const clarAssumptions = Array.isArray(clarifications?.assumptions) && clarifications.assumptions.length > 0
+    ? clarifications.assumptions
+    : (Array.isArray(lastClarifications?.assumptions) ? lastClarifications.assumptions : [])
+  const clarSummary = typeof lastClarifications?.summary === 'string' && lastClarifications.summary.trim()
+    ? lastClarifications.summary.trim()
+    : (typeof lastClarifications === 'string' && lastClarifications.trim() ? lastClarifications.trim() : '')
+  if (clarStatus || clarDecisions.length > 0 || clarAssumptions.length > 0 || clarSummary) {
+    lines.push('### Quyết định đã chốt & Giả định (Clarifications)')
+    if (clarStatus) lines.push(`- **Trạng thái làm rõ:** \`${escapeMarkdownCell(clarStatus)}\``)
+    if (clarDecisions.length > 0) {
+      lines.push('- **Quyết định đã chốt:**')
+      for (const item of clarDecisions.slice(0, 12)) lines.push(`  - ${item}`)
+    }
+    if (clarAssumptions.length > 0) {
+      lines.push('- **Giả định an toàn:**')
+      for (const item of clarAssumptions.slice(0, 12)) lines.push(`  - ${item}`)
+    }
+    if (clarDecisions.length === 0 && clarAssumptions.length === 0 && clarSummary) {
+      lines.push(clipText(clarSummary, 1_500))
+    }
+    lines.push('')
+  }
+  if (lastCritic && typeof lastCritic === 'object' && lastCritic.verdict && lastCritic.verdict !== 'SKIPPED') {
+    lines.push('### Thẩm định Phản biện (Adversarial Plan Critic)')
+    const modelBit = lastCritic.modelLabel ? ` · Model: \`${escapeMarkdownCell(lastCritic.modelLabel)}\`` : ''
+    const verifiedBit = Array.isArray(lastCritic.verifiedPaths) && lastCritic.verifiedPaths.length > 0
+      ? ` · Đã đối chiếu ${lastCritic.verifiedPaths.length} đường dẫn`
+      : ''
+    lines.push(`- **Kết luận Critic:** \`${escapeMarkdownCell(lastCritic.verdict)}\`${modelBit}${verifiedBit}`)
+    if (lastCritic.verdict === 'ERROR') {
+      lines.push(
+        `> ⚠️ **Plan Critic không thể hoàn tất phản biện do lỗi/timeout:** ${clipText(lastCritic.error || 'unknown error', 400)}. `
+        + 'Thẻ Duyệt vẫn được mở (fail-open) để anh trực tiếp xem xét và quyết định.',
+      )
+    } else if (lastCritic.verdict === 'REVISE' && (criticBypassedByLoopCap || (lastCritic.criticalFindings?.length ?? 0) > 0)) {
+      lines.push(
+        '> ⚠️ **CẢNH BÁO CRITIC (đã chạm trần vòng phản biện — fail-open để người dùng quyết định):** '
+        + 'Critic vẫn ghi nhận điểm cần lưu ý dưới đây. Anh có thể bấm **Chỉnh sửa kế hoạch** để Lead xử lý tiếp hoặc **Duyệt & Chạy Mission** nếu chấp nhận rủi ro.',
+      )
+    }
+    if (lastCritic.summary) lines.push(`- **Nhận xét tổng quan:** ${clipText(lastCritic.summary, 1_200)}`)
+    if (Array.isArray(lastCritic.criticalFindings) && lastCritic.criticalFindings.length > 0) {
+      lines.push('- **Phát hiện nghiêm trọng:**')
+      for (const f of lastCritic.criticalFindings.slice(0, 12)) {
+        const area = f?.area ? `[\`${escapeMarkdownCell(f.area)}\`] ` : ''
+        const ev = f?.evidence ? ` _(bằng chứng: ${clipText(f.evidence, 240)})_` : ''
+        lines.push(`  - ⚠️ ${area}${clipText(f?.message ?? '', 400)}${ev}`)
+      }
+    }
+    if (Array.isArray(lastCritic.warnings) && lastCritic.warnings.length > 0) {
+      lines.push('- **Cảnh báo:**')
+      for (const w of lastCritic.warnings.slice(0, 12)) lines.push(`  - ${clipText(w, 400)}`)
+    }
+    if (Array.isArray(lastCritic.openQuestions) && lastCritic.openQuestions.length > 0) {
+      lines.push('- **Câu hỏi mở từ Critic:**')
+      for (const q of lastCritic.openQuestions.slice(0, 8)) lines.push(`  - ${clipText(q, 400)}`)
+    }
+    lines.push('')
+  }
   if (capabilities && typeof capabilities === 'object') {
     lines.push('### Năng lực & Cô lập (Capabilities & Isolation)')
     lines.push(`- **Chế độ cô lập:** \`${capabilities.mode ?? 'strict'}\``)
@@ -433,6 +577,7 @@ export function createPlanReview(svc) {
         plan.reviewStartedAt = null
       }
       plan.inFlightReview = true
+      plan.pendingAskInFlight = false
       plan.reviewStartedAt = now()
       startEpoch = plan.epoch
       startGen = plan.generation
@@ -452,6 +597,7 @@ export function createPlanReview(svc) {
       const designOptions = normalizeDesignOptions(coerceDesignOptionsInput(args?.design_options, { strict: true }))
       const risks = normalizePlanRisks(args?.risks)
       const requestedCaps = normalizeRequestedCapabilities(args?.capabilities)
+      const clarifications = normalizePlanClarifications(args?.clarifications)
 
       // Enforce Hard-Denylist & readonly write-group restrictions on plan/task capabilities.
       const badGroups = [
@@ -473,6 +619,7 @@ export function createPlanReview(svc) {
 
       // Calibrated Plan Quality Gate: deepen shallow deep/multi-worktree plans
       // BEFORE opening the interactive Plan Review Card to the user.
+      const hasUserQuestions = typeof ctx.get('userQuestions')?.ask === 'function'
       const quality = evaluatePlanQuality({
         tasks,
         validationContract,
@@ -480,21 +627,17 @@ export function createPlanReview(svc) {
         risks,
         deepPlanning: Boolean(plan.deepPlanning),
         planningStats: plan.planningStats ?? null,
+        clarifications,
+        hasUserQuestions,
       })
       if (!quality.ok) {
-        if (!plan.planningStats || typeof plan.planningStats !== 'object') {
-          plan.planningStats = {
-            researchRuns: 0,
-            catalogSearches: 0,
-            researchArtifact: null,
-            qualityRetries: 0,
-          }
-        }
-        plan.planningStats.qualityRetries = (Number.isInteger(plan.planningStats.qualityRetries)
-          ? plan.planningStats.qualityRetries
-          : 0) + 1
+        const stats = ensurePlanningStatsObj(plan)
+        stats.qualityRetries = (Number.isInteger(stats.qualityRetries) ? stats.qualityRetries : 0) + 1
         if (quality.researchNudge) {
-          plan.planningStats.qualityNudged = true
+          stats.qualityNudged = true
+        }
+        if (quality.interviewNudge) {
+          stats.interviewNudged = true
         }
         persist(agent, plan)
         throw new Error(
@@ -502,6 +645,103 @@ export function createPlanReview(svc) {
           + quality.issues.map((line, i) => `${i + 1}. ${line}`).join('\n')
           + '\nHãy bổ sung đầy đủ rồi gọi lại `mission_propose_plan`.',
         )
+      }
+
+      // Adversarial Plan Critic (ADR-0005): runs ONLY in deepPlanning when
+      // worktreeTasks >= 1 or tasks >= 3, strictly AFTER evaluatePlanQuality
+      // passes and BEFORE Git Bootstrap & userQuestions.ask.
+      const worktreeTasks = tasks.filter(t => t.mode === 'worktree')
+      const shouldRunCritic = Boolean(
+        plan.deepPlanning
+        && (worktreeTasks.length >= 1 || tasks.length >= 3)
+        && typeof svc.runPlanCritic === 'function',
+      )
+      let criticResult = null
+      let criticBypassedByLoopCap = false
+      if (shouldRunCritic) {
+        const candidatePlanHash = computePlanHash({
+          objective: plan.objective,
+          tasks,
+          milestones,
+          validationContract,
+        })
+        const stats = ensurePlanningStatsObj(plan)
+        const prevCritic = stats.lastCritic
+
+        if (prevCritic && prevCritic.planHash === candidatePlanHash
+          && typeof prevCritic.verdict === 'string' && prevCritic.verdict !== 'ERROR' && prevCritic.verdict !== 'SKIPPED') {
+          criticResult = prevCritic
+        } else {
+          const candidatePlan = {
+            title,
+            objective: plan.objective,
+            summary,
+            tasks,
+            milestones,
+            validationContract,
+            designOptions,
+            risks,
+            capabilities: requestedCaps,
+            clarifications,
+            planHash: candidatePlanHash,
+            deepPlanning: Boolean(plan.deepPlanning),
+            artifactsDir: artifactsFor(sessionId)?.dir ?? plan.artifactsDir ?? null,
+            researchArtifact: stats.researchArtifact ?? null,
+          }
+          let rawCritic
+          try {
+            rawCritic = await svc.runPlanCritic(agent, candidatePlan, exec?.signal)
+          } catch (error) {
+            rawCritic = {
+              ok: false,
+              verdict: 'ERROR',
+              summary: '',
+              verifiedPaths: [],
+              criticalFindings: [],
+              warnings: [],
+              openQuestions: [],
+              childId: null,
+              modelLabel: null,
+              error: error?.message || String(error),
+              at: new Date(now()).toISOString(),
+            }
+          }
+          if (!usable(agent, plan, exec?.signal) || plan.generation !== startGen || plan.epoch !== startEpoch) {
+            throw new Error('Phiên Mission đã thay đổi hoặc tạm dừng trong lúc chạy Adversarial Plan Critic.')
+          }
+          const normalizedCritic = normalizeCriticOutcome(rawCritic, candidatePlanHash, now)
+          if (normalizedCritic && normalizedCritic.verdict !== 'SKIPPED') {
+            criticResult = normalizedCritic
+            stats.criticRuns = (Number.isInteger(stats.criticRuns) ? stats.criticRuns : 0) + 1
+            stats.lastCritic = normalizedCritic
+            const artifacts = artifactsFor(sessionId)
+            if (artifacts && typeof artifacts.appendPlanCritic === 'function') {
+              const artName = artifacts.appendPlanCritic({
+                objective: plan.objective,
+                ...normalizedCritic,
+                at: now(),
+              })
+              if (artName) {
+                if (!plan.artifactsDir && artifacts.dir) plan.artifactsDir = artifacts.dir
+                stats.researchArtifact = artName
+              }
+            }
+            persist(agent, plan)
+          }
+        }
+
+        if (criticResult && criticResult.verdict === 'REVISE') {
+          const hasCritical = Array.isArray(criticResult.criticalFindings) && criticResult.criticalFindings.length > 0
+          const loopsUsed = Number.isInteger(stats.criticLoopsUsed) ? stats.criticLoopsUsed : 0
+          if (hasCritical && loopsUsed < MAX_CRITIC_LOOPS) {
+            stats.criticLoopsUsed = loopsUsed + 1
+            persist(agent, plan)
+            throw new Error(formatPlanCriticRejection(criticResult))
+          }
+          if (hasCritical) {
+            criticBypassedByLoopCap = true
+          }
+        }
       }
 
       // Enrich tasks with Agency persona display name/emoji when available (best-effort).
@@ -671,6 +911,10 @@ export function createPlanReview(svc) {
         designOptions,
         risks,
         capabilities: capabilitiesSummary,
+        clarifications,
+        lastClarifications: plan.planningStats?.lastClarifications ?? null,
+        lastCritic: criticResult,
+        criticBypassedByLoopCap,
         live,
         displayNames,
       })
@@ -803,6 +1047,7 @@ export function createPlanReview(svc) {
         plan.designOptions = designOptions
         plan.risks = risks
         plan.capabilities = capabilitiesSummary
+        if (clarifications) plan.clarifications = clarifications
         if (!Array.isArray(plan.capabilityGrants)) plan.capabilityGrants = []
         plan.milestoneValidations = {}
         plan.validationHistory = []
@@ -814,6 +1059,7 @@ export function createPlanReview(svc) {
         plan.approvedAt = new Date(now()).toISOString()
         plan.planVersion = (Number.isInteger(plan.planVersion) ? plan.planVersion : 0) + 1
         plan.pendingReapproval = false
+        plan.pendingAskInFlight = false
         plan.approved = true
         plan.phase = 'executing'
         plan.validationCycle++

@@ -206,6 +206,76 @@ function projectRecentJobs(plan) {
     }))
 }
 
+function projectPlanningStats(plan) {
+  const raw = isPlainObject(plan?.planningStats) ? plan.planningStats : null
+  const pendingAskInFlight = Boolean(plan?.pendingAskInFlight && plan?.phase === 'planning' && !plan?.approved)
+  if (!raw && !pendingAskInFlight) return null
+  const lastClar = isPlainObject(raw?.lastClarifications)
+    ? {
+      ...(typeof raw.lastClarifications.status === 'string' ? { status: raw.lastClarifications.status } : {}),
+      summary: clipText(String(raw.lastClarifications.summary ?? ''), 2_000),
+      answeredCount: Number.isInteger(raw.lastClarifications.answeredCount) && raw.lastClarifications.answeredCount >= 0
+        ? raw.lastClarifications.answeredCount
+        : 0,
+      skippedCount: Number.isInteger(raw.lastClarifications.skippedCount) && raw.lastClarifications.skippedCount >= 0
+        ? raw.lastClarifications.skippedCount
+        : 0,
+      ...(raw.lastClarifications.cancelled ? { cancelled: true } : {}),
+      ...(Array.isArray(raw.lastClarifications.decisions) && raw.lastClarifications.decisions.length > 0
+        ? { decisions: raw.lastClarifications.decisions.slice(0, 24).map(d => clipText(String(d ?? ''), 400)) }
+        : {}),
+      ...(Array.isArray(raw.lastClarifications.assumptions) && raw.lastClarifications.assumptions.length > 0
+        ? { assumptions: raw.lastClarifications.assumptions.slice(0, 24).map(a => clipText(String(a ?? ''), 400)) }
+        : {}),
+      at: typeof raw.lastClarifications.at === 'string' ? raw.lastClarifications.at : null,
+    }
+    : (typeof raw?.lastClarifications === 'string' && raw.lastClarifications.trim()
+      ? { summary: clipText(raw.lastClarifications.trim(), 2_000), answeredCount: 0, skippedCount: 0, at: null }
+      : null)
+  const lastCritic = isPlainObject(raw?.lastCritic) && typeof raw.lastCritic.verdict === 'string'
+    ? {
+      ok: raw.lastCritic.ok !== false && raw.lastCritic.verdict !== 'ERROR',
+      verdict: raw.lastCritic.verdict,
+      planHash: typeof raw.lastCritic.planHash === 'string' ? raw.lastCritic.planHash : null,
+      summary: clipText(String(raw.lastCritic.summary ?? ''), 1_000),
+      verifiedPaths: Array.isArray(raw.lastCritic.verifiedPaths)
+        ? raw.lastCritic.verifiedPaths.slice(0, 64).map(p => clipText(String(p ?? ''), 260))
+        : [],
+      criticalFindings: Array.isArray(raw.lastCritic.criticalFindings)
+        ? raw.lastCritic.criticalFindings.slice(0, 12).map(f => ({
+          area: clipText(String(f?.area ?? 'general'), 80),
+          message: clipText(String(f?.message ?? ''), 400),
+          ...(typeof f?.evidence === 'string' && f.evidence ? { evidence: clipText(f.evidence, 300) } : {}),
+        }))
+        : [],
+      warnings: Array.isArray(raw.lastCritic.warnings)
+        ? raw.lastCritic.warnings.slice(0, 12).map(w => clipText(String(w ?? ''), 400))
+        : [],
+      openQuestions: Array.isArray(raw.lastCritic.openQuestions)
+        ? raw.lastCritic.openQuestions.slice(0, 12).map(q => clipText(String(q ?? ''), 400))
+        : [],
+      childId: typeof raw.lastCritic.childId === 'string' ? raw.lastCritic.childId : null,
+      modelLabel: typeof raw.lastCritic.modelLabel === 'string' ? clipText(raw.lastCritic.modelLabel, 120) : null,
+      error: typeof raw.lastCritic.error === 'string' && raw.lastCritic.error ? clipText(raw.lastCritic.error, 400) : null,
+      at: typeof raw.lastCritic.at === 'string' ? raw.lastCritic.at : null,
+    }
+    : null
+  return {
+    researchRuns: Number.isInteger(raw?.researchRuns) && raw.researchRuns >= 0 ? raw.researchRuns : 0,
+    catalogSearches: Number.isInteger(raw?.catalogSearches) && raw.catalogSearches >= 0 ? raw.catalogSearches : 0,
+    researchArtifact: typeof raw?.researchArtifact === 'string' && raw.researchArtifact ? raw.researchArtifact : null,
+    qualityRetries: Number.isInteger(raw?.qualityRetries) && raw.qualityRetries >= 0 ? raw.qualityRetries : 0,
+    clarificationsAsked: Number.isInteger(raw?.clarificationsAsked) && raw.clarificationsAsked >= 0 ? raw.clarificationsAsked : 0,
+    interviewDismissed: Boolean(raw?.interviewDismissed),
+    interviewNudged: Boolean(raw?.interviewNudged),
+    pendingAskInFlight,
+    lastClarifications: lastClar,
+    criticRuns: Number.isInteger(raw?.criticRuns) && raw.criticRuns >= 0 ? raw.criticRuns : 0,
+    criticLoopsUsed: Number.isInteger(raw?.criticLoopsUsed) && raw.criticLoopsUsed >= 0 ? raw.criticLoopsUsed : 0,
+    lastCritic,
+  }
+}
+
 export function buildMissionWireView(plan, {
   maxWorkers = 2,
   maxValidationRounds = 3,
@@ -427,6 +497,19 @@ export function buildMissionWireView(plan, {
         dir: typeof plan.repoMirror.dir === 'string' && plan.repoMirror.dir ? plan.repoMirror.dir : null,
         lastSyncedAt: typeof plan.repoMirror.lastSyncedAt === 'string' && plan.repoMirror.lastSyncedAt ? plan.repoMirror.lastSyncedAt : null,
         error: typeof plan.repoMirror.error === 'string' && plan.repoMirror.error ? clipText(plan.repoMirror.error, 400) : null,
+      }
+      : null,
+    deepPlanning: Boolean(plan.deepPlanning),
+    planningStats: projectPlanningStats(plan),
+    clarifications: isPlainObject(plan.clarifications)
+      ? {
+        status: String(plan.clarifications.status ?? ''),
+        decisions: Array.isArray(plan.clarifications.decisions)
+          ? plan.clarifications.decisions.slice(0, 24).map(d => clipText(String(d ?? ''), 400))
+          : [],
+        assumptions: Array.isArray(plan.clarifications.assumptions)
+          ? plan.clarifications.assumptions.slice(0, 24).map(a => clipText(String(a ?? ''), 400))
+          : [],
       }
       : null,
     keptWorktreesCount,

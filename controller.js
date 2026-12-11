@@ -121,6 +121,7 @@ import {
   isWriteOrMutatingTool,
   lookupAgencyExpert,
 } from './capabilities.js'
+import * as curatorModule from './curator.js'
 import {
   runPlanningResearch as runCuratorPlanningResearch,
   searchCapabilitiesCatalog,
@@ -241,6 +242,8 @@ export function createController(
     maxValidationRounds = undefined,
     wakeBatchMs = DEFAULT_WAKE_BATCH_MS,
     planningResearchTimeoutMs = undefined,
+    planCriticTimeoutMs = undefined,
+    planCritic = undefined,
     transientRetryOptions = undefined,
     now = Date.now,
   } = {},
@@ -477,6 +480,7 @@ export function createController(
     const shellTool = cachedDoctor?.shellTool ?? (process.platform === 'win32' ? 'pwsh' : 'bash')
     const fsFallbackActive = isFsInspectActiveFor(agent)
     const planningDepth = plan?.deepPlanning || cfg.planningDepth === 'deep' ? 'deep' : 'auto'
+    const hasUserQuestions = typeof ctx.get('userQuestions')?.ask === 'function'
     return buildMissionPolicy({
       phase: plan?.phase ?? null,
       platform: process.platform,
@@ -484,6 +488,7 @@ export function createController(
       gitState,
       fsFallbackActive,
       planningDepth,
+      hasUserQuestions,
     })
   }
 
@@ -741,17 +746,29 @@ export function createController(
     const disposeResilience = attachChildResilienceHooks(childAgent, childId)
     try {
       let effectiveProfile = profile
-      if (!Array.isArray(profile.allowTools) && typeof profile.role === 'string') {
-        const catalog = await discoverCapabilitiesCatalog(ctx, profile.cwd, undefined, { scope: childAgent }).catch(() => null)
-        const allowTools = buildRoleAllowlist(profile.role, {
-          plan: profile.plan ?? null,
-          task: profile.task ?? null,
+      if (profile.role === 'planning_critic') {
+        requireGuardForReadonly('Plan critic subagent')
+        effectiveProfile = {
+          ...profile,
+          allowMnemon: profile.allowMnemon ?? true,
+          allowMcp: false,
+          filterPromptSections: true,
+          suppressRuntimeContext: true,
+          skills: [],
+          personaSlug: null,
+        }
+      }
+      if (!Array.isArray(effectiveProfile.allowTools) && typeof effectiveProfile.role === 'string') {
+        const catalog = await discoverCapabilitiesCatalog(ctx, effectiveProfile.cwd, undefined, { scope: childAgent }).catch(() => null)
+        const allowTools = buildRoleAllowlist(effectiveProfile.role, {
+          plan: effectiveProfile.plan ?? null,
+          task: effectiveProfile.task ?? null,
           catalog,
-          isGitReady: profile.isGitReady ?? true,
-          fsInspectActive: profile.fsInspectActive ?? false,
-          allowShell: profile.allowShell,
+          isGitReady: effectiveProfile.isGitReady ?? true,
+          fsInspectActive: effectiveProfile.fsInspectActive ?? false,
+          allowShell: effectiveProfile.allowShell,
         })
-        effectiveProfile = { ...profile, allowTools }
+        effectiveProfile = { ...effectiveProfile, allowTools }
       }
       const disposeIso = await applyAgentIsolation(childAgent, effectiveProfile, {
         ctx,
@@ -867,6 +884,8 @@ export function createController(
     if (!Number.isInteger(plan.validationAttempts)) plan.validationAttempts = plan.roundsUsed
     if (plan.generation === undefined) plan.generation = getSessionGeneration(sessionId)
     if (plan.inFlightReview === undefined) plan.inFlightReview = false
+    if (plan.pendingAskInFlight === undefined) plan.pendingAskInFlight = false
+    if (plan.clarifications === undefined) plan.clarifications = null
     if (plan.completing === undefined) plan.completing = false
     if (plan.validatingStarting === undefined) plan.validatingStarting = false
     if (plan.blockedReason === undefined) plan.blockedReason = null
@@ -1017,7 +1036,10 @@ export function createController(
   function trackMissionChild(job, plan = null) {
     if (!job?.runId) return
     const sessionId = job.sessionId ?? job.agentSessionId ?? null
-    const isReadonly = job.role === 'validator' || job.mode === 'readonly' || job.validatorKind === 'user_testing'
+    const isReadonly = job.role === 'validator'
+      || job.role === 'planning_critic'
+      || job.mode === 'readonly'
+      || job.validatorKind === 'user_testing'
     const allowedRoots = []
     if (typeof job.cwd === 'string' && job.cwd) allowedRoots.push(job.cwd)
     if (typeof job.integrationWorktree === 'string' && job.integrationWorktree) {
@@ -1281,8 +1303,14 @@ export function createController(
         phase: plan?.phase ?? 'planning',
         isGitReady: isGitReadyForAgent(exec.agent),
         fsInspectActive: isFsInspectActiveFor(exec.agent),
+        inFlightReview: Boolean(plan?.inFlightReview),
       })
       if (planningDenial) return finishLeadDenial(planningDenial)
+      // Synchronous RAM-only tracking for Lead `ask_user_question` during planning
+      // (zero async `tools/pre-execute` waterfall, zero `session.v4.jsonl` bloat — Rule R6).
+      if (exec.name === 'ask_user_question' && plan && plan.phase === 'planning' && !plan.approved) {
+        plan.pendingAskInFlight = true
+      }
       return undefined
     }
 
@@ -1383,10 +1411,172 @@ export function createController(
     return undefined
   }
 
+  function extractToolResultText(result) {
+    if (!result) return ''
+    if (typeof result.content === 'string') return result.content
+    if (Array.isArray(result.content)) {
+      return result.content
+        .map(part => (part && typeof part === 'object' && typeof part.text === 'string' ? part.text : (typeof part === 'string' ? part : '')))
+        .filter(Boolean)
+        .join('\n')
+    }
+    if (typeof result.text === 'string') return result.text
+    return ''
+  }
+
+  function parseAskUserAnswers(result) {
+    if (result && typeof result === 'object' && isPlainObject(result.value) && Array.isArray(result.value.answers)) {
+      return result.value.answers
+    }
+    if (result && typeof result === 'object' && Array.isArray(result.answers)) {
+      return result.answers
+    }
+    const text = extractToolResultText(result).trim()
+    if (!text) return null
+    try {
+      const parsed = JSON.parse(text)
+      if (isPlainObject(parsed) && Array.isArray(parsed.answers)) return parsed.answers
+    } catch { /* non-JSON content */ }
+    return null
+  }
+
+  function isPendingAskResult(result) {
+    if (!result || typeof result !== 'object') return false
+    if (result.pending === true || result.value?.pending === true) return true
+    const text = extractToolResultText(result).trim()
+    if (!text) return false
+    try {
+      const parsed = JSON.parse(text)
+      if (isPlainObject(parsed) && parsed.pending === true) return true
+    } catch { /* non-JSON content */ }
+    return false
+  }
+
+  function recordLeadClarificationResult(agent, plan, exec, result) {
+    if (!agent || !plan || plan.phase !== 'planning' || plan.approved) return
+    // In DSH `dsh-tool-ask-user` `timed` mode, foreground timeout returns
+    // `{ isError: false, value: { pending: true, callId, message } }` while the
+    // UI card remains open — never misclassify this as answered/clarified.
+    if (!result?.isError && isPendingAskResult(result)) return
+    const at = now()
+    const isoAt = new Date(at).toISOString()
+    const stats = ensurePlanningStats(plan)
+    stats.clarificationsAsked = (Number.isInteger(stats.clarificationsAsked) ? stats.clarificationsAsked : 0) + 1
+
+    const toolArgs = exec?.arguments ?? exec?.input
+    const rawQuestions = Array.isArray(toolArgs?.questions) ? toolArgs.questions : []
+    const questionById = new Map()
+    for (const q of rawQuestions) {
+      if (q && typeof q === 'object' && typeof q.id === 'string' && q.id.trim()) {
+        questionById.set(q.id.trim(), q)
+      }
+    }
+
+    let entry
+    if (result?.isError) {
+      stats.interviewDismissed = true
+      const rawCode = result?.error?.code ?? result?.error?.info?.code ?? result?.info?.code ?? ''
+      const errText = extractToolResultText(result) || result?.error?.message || rawCode || 'ASK_CANCELLED'
+      const summary = clipText(
+        `Phỏng vấn làm rõ bị hủy/đóng (${rawCode || 'error'}): ${String(errText).replace(/\s+/gu, ' ').trim()}`,
+        4_000,
+      )
+      entry = {
+        status: 'cancelled',
+        summary,
+        answeredCount: 0,
+        skippedCount: rawQuestions.length,
+        cancelled: true,
+        at: isoAt,
+      }
+    } else {
+      const answers = parseAskUserAnswers(result)
+      let answeredCount = 0
+      let skippedCount = 0
+      const lines = []
+      const decisions = []
+      if (Array.isArray(answers) && answers.length > 0) {
+        for (const item of answers) {
+          if (!item || typeof item !== 'object') continue
+          const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `q${lines.length + 1}`
+          const qMeta = questionById.get(id)
+          const label = typeof qMeta?.question === 'string' && qMeta.question.trim()
+            ? clipText(qMeta.question.trim().replace(/\s+/gu, ' '), 160)
+            : (typeof qMeta?.header === 'string' && qMeta.header.trim() ? qMeta.header.trim() : id)
+          const selected = Array.isArray(item.selected)
+            ? item.selected.filter(s => typeof s === 'string' && s.trim()).map(s => s.trim())
+            : []
+          const custom = typeof item.custom === 'string' && item.custom.trim() ? item.custom.trim() : ''
+          if (selected.length === 0 && !custom) {
+            skippedCount++
+            lines.push(`- **${label}**: _(skipped by user)_`)
+          } else {
+            answeredCount++
+            const answerParts = [
+              ...(selected.length > 0 ? [selected.join(', ')] : []),
+              ...(custom ? [`custom: ${custom}`] : []),
+            ]
+            const answerStr = clipText(answerParts.join(' · '), 320)
+            lines.push(`- **${label}**: ${answerStr}`)
+            decisions.push(clipText(`${label}: ${answerStr}`, 480))
+          }
+        }
+      } else {
+        const fallbackText = extractToolResultText(result).trim()
+        if (fallbackText) {
+          answeredCount = 1
+          lines.push(clipText(fallbackText, 3_600))
+        }
+      }
+      const status = answeredCount === 0 && skippedCount > 0 ? 'skipped_by_user' : 'clarified'
+      const summary = clipText(lines.join('\n') || '(no clarification details)', 4_000)
+      entry = {
+        status,
+        summary,
+        answeredCount,
+        skippedCount,
+        ...(decisions.length > 0 ? { decisions: decisions.slice(0, 24) } : {}),
+        at: isoAt,
+      }
+    }
+
+    stats.lastClarifications = entry
+    // Append strictly to `$DSH_HOME/.../mission/research.md` (NEVER `<repo>/.mission/` during planning — Rule R5).
+    const sessionId = agent?.session?.id
+    const artifacts = sessionId ? artifactsFor(sessionId) : null
+    if (artifacts && typeof artifacts.appendClarifications === 'function') {
+      const artName = artifacts.appendClarifications({
+        objective: plan.objective,
+        ...entry,
+        at,
+      })
+      if (artName) {
+        if (!plan.artifactsDir && artifacts.dir) plan.artifactsDir = artifacts.dir
+        stats.researchArtifact = artName
+      }
+    }
+    if (isCurrentPlan(agent, plan)) {
+      persist(agent, plan)
+    }
+  }
+
   function onToolResult(exec, result) {
     if (!exec?.agent || !exec?.name) return
     if (!result?.isError) {
       setDenialStreak(exec.agent, null)
+    }
+    // Observe Lead `ask_user_question` in `phase === 'planning'` BEFORE child-only lookup (ADR-0005).
+    if (isMissionLead(exec.agent) && exec.name === 'ask_user_question') {
+      const leadPlan = getPlan(exec.agent)
+      if (leadPlan && leadPlan.phase === 'planning' && !leadPlan.approved) {
+        const leadErrCode = result?.error?.info?.code ?? result?.error?.code ?? result?.info?.code ?? ''
+        if (typeof leadErrCode === 'string' && leadErrCode.startsWith('MISSION_')) {
+          return
+        }
+        leadPlan.pendingAskInFlight = false
+        recordLeadClarificationResult(exec.agent, leadPlan, exec, result)
+      }
+      return
     }
     const tracked = findMissionChild(exec.agent)
     if (!tracked) return
@@ -1933,7 +2123,10 @@ export function createController(
   function getPlan(agent) {
     if (!agent?.session?.id) return undefined
     const existing = plans.get(agent)
-    if (existing) return existing
+    if (existing) {
+      if (existing.pendingAskInFlight === undefined) existing.pendingAskInFlight = false
+      return existing
+    }
     const sessionId = agent.session.id
     if (clearedSessions.has(sessionId) || missingSessions.has(sessionId) || !rootIsLive(agent)) return undefined
     const detailed = store.loadDetailed(sessionId)
@@ -2787,17 +2980,38 @@ export function createController(
         ? plan.planningStats.researchArtifact
         : null,
       qualityRetries: Number.isInteger(plan.planningStats?.qualityRetries) ? plan.planningStats.qualityRetries : 0,
+      clarificationsAsked: Number.isInteger(plan.planningStats?.clarificationsAsked) ? plan.planningStats.clarificationsAsked : 0,
+      interviewDismissed: Boolean(plan.planningStats?.interviewDismissed),
+      pendingAskInFlight: Boolean(isPlanningPhase && !plan.approved && plan.pendingAskInFlight),
+      criticRuns: Number.isInteger(plan.planningStats?.criticRuns) ? plan.planningStats.criticRuns : 0,
+      criticLoopsUsed: Number.isInteger(plan.planningStats?.criticLoopsUsed) ? plan.planningStats.criticLoopsUsed : 0,
+      lastCritic: isPlainObject(plan.planningStats?.lastCritic) ? plan.planningStats.lastCritic : null,
     }
     const planningProgressLine = isPlanningPhase
       ? `Tiến độ lập kế hoạch: planningDepth=${planningDepth} · researchRuns=${planningStats.researchRuns} · catalogSearches=${planningStats.catalogSearches}`
+        + ` · clarificationsAsked=${planningStats.clarificationsAsked}`
+        + `${planningStats.interviewDismissed ? ' · interviewDismissed=true' : ''}`
+        + `${planningStats.pendingAskInFlight ? ' · pendingAskInFlight=true (awaiting_clarification)' : ''}`
+        + `${planningStats.criticRuns > 0 ? ` · criticRuns=${planningStats.criticRuns}` : ''}`
+        + `${planningStats.lastCritic?.verdict ? ` · lastCritic=${planningStats.lastCritic.verdict}` : ''}`
         + `${planningStats.researchArtifact ? ` · researchArtifact=${planningStats.researchArtifact}` : ''}`
         + `${planningStats.qualityRetries > 0 ? ` · qualityRetries=${planningStats.qualityRetries}` : ''}`
       : null
+    const interviewAlertLine = isPlanningPhase && planningStats.interviewDismissed
+      ? 'Lưu ý Interview (interviewDismissed=true): người dùng đã đóng/hủy thẻ hỏi làm rõ — KHÔNG mở lại popup ask_user_question ngay; hãy trao đổi qua văn bản hoặc chốt giả định an toàn trong clarifications (status="skipped_by_user") khi trình kế hoạch.'
+      : null
+    const criticStateLine = isPlanningPhase && planningStats.lastCritic?.verdict
+      ? `Plan Critic gần nhất: verdict=${planningStats.lastCritic.verdict}`
+        + `${Array.isArray(planningStats.lastCritic.criticalFindings) && planningStats.lastCritic.criticalFindings.length > 0
+          ? ` (${planningStats.lastCritic.criticalFindings.length} critical finding)`
+          : ''}`
+        + `${planningStats.lastCritic.summary ? ` — ${clipText(planningStats.lastCritic.summary, 200)}` : ''}`
+      : null
     const planningStageLine = isPlanningPhase
       ? (planningStats.researchRuns === 0 && planningDepth === 'deep'
-        ? 'Giai đoạn: Khảo sát chuyên sâu (chưa chạy mission_planning_research — hãy đọc mã nguồn thực tế, chạy khảo sát song song & kiểm chứng bằng chứng trước khi đề xuất kế hoạch)'
+        ? 'Giai đoạn: Khảo sát chuyên sâu (chưa chạy mission_planning_research — hãy đọc mã nguồn thực tế, chạy khảo sát song song & kiểm chứng bằng chứng trước khi phỏng vấn và đề xuất kế hoạch)'
         : (planningStats.researchRuns === 0
-          ? 'Giai đoạn: Khảo sát & Phân tích kiến trúc (đọc tệp/symbol/caller/test thực tế, đánh giá 6 chiều & hỏi làm rõ nếu có đánh đổi trước khi đề xuất kế hoạch)'
+          ? 'Giai đoạn: Khảo sát & Phân tích kiến trúc (đọc tệp/symbol/caller/test thực tế trước khi hỏi làm rõ, đánh giá 6 chiều & hỏi làm rõ nếu có đánh đổi trước khi đề xuất kế hoạch)'
           : `Giai đoạn: Tổng hợp & Hoàn thiện kế hoạch (đã có bằng chứng khảo sát tại ${planningStats.researchArtifact || 'research.md'}; hãy khóa Cross-Task Interface Contracts, design_options, risks & assertions có verify_hint trước khi đề xuất kế hoạch)`))
       : null
     const runningLine = (!isPlanningPhase || running.length > 0)
@@ -2812,6 +3026,8 @@ export function createController(
       envLine,
       fingerprintLine,
       planningProgressLine,
+      interviewAlertLine,
+      criticStateLine,
       planningStageLine,
       capabilitiesLine,
       runningLine,
@@ -3846,6 +4062,7 @@ export function createController(
     plan.completing = false
     plan.validatingStarting = false
     plan.inFlightReview = false
+    plan.pendingAskInFlight = false
     plan.reviewStartedAt = null
     plan.phase = plan.phase === 'validating' ? 'executing' : plan.phase
     for (const task of plan.tasks ?? []) {
@@ -4526,6 +4743,9 @@ export function createController(
         catalogSearches: 0,
         researchArtifact: null,
         qualityRetries: 0,
+        clarificationsAsked: 0,
+        criticRuns: 0,
+        criticLoopsUsed: 0,
       }
     }
     return plan.planningStats
@@ -4577,6 +4797,28 @@ export function createController(
 
   async function runPlanningResearch(agent, args = {}, signal = undefined) {
     return runCuratorPlanningResearch(svc, agent, args, signal)
+  }
+
+  async function runPlanCritic(agent, candidatePlan, signal = undefined, opts = undefined) {
+    if (typeof planCritic === 'function') {
+      return planCritic(svc, agent, candidatePlan, signal, opts)
+    }
+    if (typeof curatorModule.runPlanCritic === 'function') {
+      return curatorModule.runPlanCritic(svc, agent, candidatePlan, signal, opts)
+    }
+    return {
+      ok: false,
+      verdict: 'SKIPPED',
+      summary: 'Plan critic module is not available.',
+      verifiedPaths: [],
+      criticalFindings: [],
+      warnings: [],
+      openQuestions: [],
+      childId: null,
+      modelLabel: null,
+      error: null,
+      at: new Date(now()).toISOString(),
+    }
   }
 
   async function grantCapabilities(agent, args = {}, exec = undefined) {
@@ -4863,6 +5105,7 @@ export function createController(
     defaultMaxValidationRounds,
     defaultValidationBudgetScope,
     planningResearchTimeoutMs,
+    planCriticTimeoutMs,
     transientRetryOptions,
     getTrackedChildError,
     controllerDefaults: Object.freeze({
@@ -4893,6 +5136,7 @@ export function createController(
     maybeRunLazyGc,
     artifactsFor,
     recordPlanningResearch,
+    runPlanCritic,
     syncMissionArtifacts,
     syncRepoMirrorForPlan,
     publishProjection,
@@ -4978,6 +5222,7 @@ export function createController(
     inspectArtifact,
     searchCatalog,
     runPlanningResearch,
+    runPlanCritic,
     grantCapabilities,
     getLiveActivity,
     resolveSessionWorkspaceRoot,

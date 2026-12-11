@@ -1151,8 +1151,18 @@ export function checkPlanningTool(toolName, {
   phase = 'planning',
   isGitReady = true,
   fsInspectActive = false,
+  inFlightReview = false,
 } = {}) {
   if (approved || phase !== 'planning') return undefined
+  if (inFlightReview && toolName === 'ask_user_question') {
+    return denial(
+      'Thẻ Duyệt Kế Hoạch (PlanReviewPanel) đang mở (`inFlightReview=true`); '
+      + 'không được gọi `ask_user_question` chồng lên Thẻ Duyệt Kế Hoạch. '
+      + 'Hãy hoàn tất phỏng vấn làm rõ trước khi gọi `mission_propose_plan` hoặc chờ người dùng phản hồi trên Thẻ Duyệt.',
+      'MissionPlanningReviewLockError',
+      'MISSION_PLANNING_REVIEW_LOCKED',
+    )
+  }
   if (PLANNING_SAFE_TOOLS.has(toolName)) return undefined
   if (PLANNING_EXPLICIT_DENY.has(toolName) || PLANNING_MUTATING_RE.test(toolName) || PLANNING_SHELL_RE.test(toolName)) {
     const fsLead = fsInspectActive ? '`mission_fs_inspect`, ' : ''

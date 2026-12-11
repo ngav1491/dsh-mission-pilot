@@ -1,4 +1,5 @@
-// Capability Curator & Parallel Planning Research (0.4.2).
+// Capability Curator, Parallel Planning Research (0.4.2), and
+// Adversarial Plan Critic (0.5.0, ADR-0005).
 //
 // Self-contained module designed for clean future extraction into an
 // independent `dsh-capability-curator` package (Option B). Owns:
@@ -7,9 +8,12 @@
 //   - `mission_planning_research`: 1..3 parallel, strictly read-only planning
 //     subagents (`capability_curator`, `codebase_scout`, `web_researcher`)
 //     with Worker Pool failover, Lead route fallback, and 180s timeout.
+//   - `runPlanCritic`: strictly read-only adversarial Plan Critic subagent
+//     (`planning_critic`) with structured verdict schema and 120s bounded timeout.
 import { randomUUID } from 'node:crypto'
-import { isAbsolute } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import {
+  PLANNING_CRITIC_BASE_TOOLS,
   buildRepoFingerprint,
   buildRoleAllowlist,
   discoverCapabilitiesCatalog,
@@ -21,7 +25,9 @@ import { routeKey } from './pool.js'
 import {
   clipText,
   ignore,
+  isPlainObject,
   isRouteSelectionFailure,
+  poolTierModel,
   summarize,
   tierRoute,
   token,
@@ -35,6 +41,39 @@ export const PLANNING_RESEARCH_TIMEOUT_MS = 180_000
 export const MAX_RESEARCH_SUMMARY_CHARS = 6_000
 export const DEFAULT_CATALOG_LIMIT = 12
 export const MAX_CATALOG_LIMIT = 20
+
+export const PLAN_CRITIC_TIMEOUT_MS = 120_000
+export const PLAN_CRITIC_VERDICTS = Object.freeze(['APPROVE', 'APPROVE_WITH_NOTES', 'REVISE'])
+export const PLAN_CRITIC_ALLOWLIST = Object.freeze([
+  ...PLANNING_CRITIC_BASE_TOOLS,
+  'mission_git_inspect',
+])
+
+export const PLAN_CRITIC_OUTPUT_SCHEMA = Object.freeze({
+  type: 'object',
+  properties: {
+    verdict: { type: 'string', enum: ['APPROVE', 'APPROVE_WITH_NOTES', 'REVISE'] },
+    summary: { type: 'string' },
+    verified_paths: { type: 'array', items: { type: 'string' } },
+    critical_findings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          area: { type: 'string' },
+          message: { type: 'string' },
+          evidence: { type: 'string' },
+        },
+        required: ['area', 'message', 'evidence'],
+        additionalProperties: false,
+      },
+    },
+    warnings: { type: 'array', items: { type: 'string' } },
+    open_questions: { type: 'array', items: { type: 'string' } },
+  },
+  required: ['verdict', 'summary', 'verified_paths', 'critical_findings', 'warnings', 'open_questions'],
+  additionalProperties: false,
+})
 
 const RESEARCH_ROLE_SET = new Set(RESEARCH_ROLES)
 
@@ -603,5 +642,942 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
       '',
       ...sections,
     ].join('\n\n'),
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Adversarial Plan Critic (0.5.0 · ADR-0005)
+// ---------------------------------------------------------------------------
+
+const PLAN_CRITIC_VERDICT_SET = new Set(PLAN_CRITIC_VERDICTS)
+
+const CRITIC_TRANSIENT_HTTP_STATUSES = new Set([
+  408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 529, 530,
+])
+const CRITIC_TRANSIENT_CODES = new Set([
+  'SERVER',
+  'TIMEOUT',
+  'TRANSPORT',
+  'RATE_LIMIT',
+  'EMPTY_RESPONSE',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'ECONNREFUSED',
+  'EPIPE',
+  'EAI_AGAIN',
+  'ENOTFOUND',
+  'UND_ERR_SOCKET',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'HTTP_408',
+  'HTTP_429',
+  'HTTP_500',
+  'HTTP_502',
+  'HTTP_503',
+  'HTTP_504',
+  'HTTP_520',
+  'HTTP_521',
+  'HTTP_522',
+  'HTTP_523',
+  'HTTP_524',
+  'HTTP_525',
+  'HTTP_526',
+  'HTTP_529',
+  'HTTP_530',
+])
+const CRITIC_NON_TRANSIENT_CODES = new Set([
+  'ABORT_ERR',
+  'ABORTED',
+  'AUTH',
+  'QUOTA',
+  'INVALID_REQUEST',
+  'CONTEXT_WINDOW_EXCEEDED',
+  'NO_ADAPTER',
+  'UNSUPPORTED_REASONING_EFFORT',
+  'INVALID_MODEL',
+  'MODEL_NOT_FOUND',
+  'MODEL_UNAVAILABLE',
+  'MODEL_NOT_ALLOWED',
+  'MODEL_SELECTION_POLICY_DENIED',
+  'MODEL_POLICY_DENIED',
+  'DUPLICATE_AGENT_NAME',
+  'MISSION_SESSION_CHANGED',
+])
+const CRITIC_NON_TRANSIENT_RE = /\b(?:ABORT_ERR|AbortError|MISSION_[A-Z_]+|DUPLICATE_AGENT_NAME)\b|invalid api key|unauthorized|forbidden|quota exceeded|context.?window.?exceeded|payload too large/iu
+const CRITIC_TRANSIENT_TEXT_RE = /\b(?:408|429|500|502|503|504|52[0-6]|529|530)\b|origin_response_timeout|cloudflare_error|bad gateway|gateway timeout|service unavailable|too many requests|rate.?limit|overloaded|temporarily unavailable|upstream (?:request )?timeout|\b(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|EAI_AGAIN|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT)\b|socket hang up|premature close/iu
+
+function isTransientCriticError(input) {
+  if (!input) return false
+  const items = Array.isArray(input) ? input : [input]
+  for (const item of items) {
+    if (!item) continue
+    if (typeof item === 'object') {
+      if (item.name === 'AbortError' || CRITIC_NON_TRANSIENT_CODES.has(item.code)) return false
+      if (CRITIC_TRANSIENT_CODES.has(item.code)) return true
+      const status = Number(item.status ?? item.statusCode ?? item.failure?.status ?? item.failure?.statusCode)
+      if (Number.isInteger(status)) {
+        if (CRITIC_TRANSIENT_HTTP_STATUSES.has(status)) return true
+        if (status >= 400 && status < 500) return false
+      }
+      if (typeof item.failure?.code === 'string') {
+        if (CRITIC_NON_TRANSIENT_CODES.has(item.failure.code)) return false
+        if (CRITIC_TRANSIENT_CODES.has(item.failure.code)) return true
+      }
+    }
+    const msg = typeof item === 'string'
+      ? item
+      : (typeof item?.message === 'string'
+        ? item.message
+        : (typeof item?.failure?.message === 'string' ? item.failure.message : ''))
+    if (!msg) continue
+    if (CRITIC_NON_TRANSIENT_RE.test(msg)) return false
+    if (CRITIC_TRANSIENT_TEXT_RE.test(msg)) return true
+  }
+  return false
+}
+
+function cancellableCriticSleep(ms, signal) {
+  if (signal?.aborted) return Promise.resolve(false)
+  if (!Number.isFinite(ms) || ms <= 0) return Promise.resolve(true)
+  return new Promise(resolve => {
+    let done = false
+    const onAbort = () => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      resolve(false)
+    }
+    const timer = setTimeout(() => {
+      if (done) return
+      done = true
+      signal?.removeEventListener?.('abort', onAbort)
+      resolve(true)
+    }, ms)
+    timer.unref?.()
+    signal?.addEventListener?.('abort', onAbort, { once: true })
+  })
+}
+
+function awaitCriticWithBudget(promise, ms, childSignal, outerSignal) {
+  return new Promise((resolve, reject) => {
+    if (outerSignal?.aborted) {
+      resolve({ timedOut: false, aborted: true })
+      return
+    }
+    if (childSignal?.aborted) {
+      resolve({ timedOut: true, aborted: false })
+      return
+    }
+    let settled = false
+    const cleanup = () => {
+      clearTimeout(timer)
+      childSignal?.removeEventListener?.('abort', onAbort)
+    }
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve({ timedOut: !outerSignal?.aborted, aborted: Boolean(outerSignal?.aborted) })
+    }
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve({ timedOut: true, aborted: false })
+    }, Math.max(1, ms))
+    timer.unref?.()
+    childSignal?.addEventListener?.('abort', onAbort, { once: true })
+    Promise.resolve(promise).then(
+      value => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve({ timedOut: false, aborted: false, value })
+      },
+      error => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(error)
+      },
+    )
+  })
+}
+
+function normalizeStringList(raw, { max = 50, maxChars = 1_000 } = {}) {
+  if (raw === undefined || raw === null) return { ok: true, list: [] }
+  if (!Array.isArray(raw)) return { ok: false, list: [] }
+  const out = []
+  const seen = new Set()
+  for (const item of raw) {
+    if (typeof item !== 'string') return { ok: false, list: [] }
+    const clean = item.trim()
+    if (!clean || seen.has(clean)) continue
+    seen.add(clean)
+    out.push(clipText(clean, maxChars))
+    if (out.length >= max) break
+  }
+  return { ok: true, list: out }
+}
+
+function normalizeCriticalFindings(raw) {
+  if (raw === undefined || raw === null) return { ok: true, list: [] }
+  if (!Array.isArray(raw)) return { ok: false, list: [] }
+  const out = []
+  for (const item of raw) {
+    if (!isPlainObject(item)) return { ok: false, list: [] }
+    const message = typeof item.message === 'string' ? item.message.trim() : ''
+    if (!message) continue
+    const area = typeof item.area === 'string' && item.area.trim()
+      ? clipText(item.area.trim(), 120)
+      : 'general'
+    const evidence = typeof item.evidence === 'string' && item.evidence.trim()
+      ? clipText(item.evidence.trim(), 1_500)
+      : undefined
+    out.push({
+      area,
+      message: clipText(message, 1_500),
+      ...(evidence !== undefined ? { evidence } : {}),
+    })
+    if (out.length >= 50) break
+  }
+  return { ok: true, list: out }
+}
+
+function validateStructuredCriticObject(obj) {
+  if (!isPlainObject(obj)) return null
+  const verdict = typeof obj.verdict === 'string' ? obj.verdict.trim() : ''
+  if (!PLAN_CRITIC_VERDICT_SET.has(verdict)) return null
+  if (typeof obj.summary !== 'string') return null
+
+  const verifiedPathsRes = normalizeStringList(obj.verified_paths ?? obj.verifiedPaths, { max: 100, maxChars: 500 })
+  if (!verifiedPathsRes.ok) return null
+  const findingsRes = normalizeCriticalFindings(obj.critical_findings ?? obj.criticalFindings)
+  if (!findingsRes.ok) return null
+  const warningsRes = normalizeStringList(obj.warnings, { max: 50, maxChars: 1_000 })
+  if (!warningsRes.ok) return null
+  const openQuestionsRes = normalizeStringList(obj.open_questions ?? obj.openQuestions, { max: 30, maxChars: 1_000 })
+  if (!openQuestionsRes.ok) return null
+
+  return {
+    verdict,
+    summary: clipText(obj.summary.trim(), 4_000),
+    verifiedPaths: verifiedPathsRes.list,
+    criticalFindings: findingsRes.list,
+    warnings: warningsRes.list,
+    openQuestions: openQuestionsRes.list,
+  }
+}
+
+function parseCriticJsonFromText(text) {
+  const trimmed = String(text ?? '').trim()
+  if (!trimmed) return null
+  const tryJson = candidate => {
+    try {
+      return validateStructuredCriticObject(JSON.parse(candidate))
+    } catch {
+      return null
+    }
+  }
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    const direct = tryJson(trimmed)
+    if (direct) return direct
+  }
+  const fenceRe = /```(?:json\b)?\s*([\s\S]*?)```/gi
+  const matches = [...trimmed.matchAll(fenceRe)]
+  for (let i = matches.length - 1; i >= 0; i--) {
+    const parsed = tryJson(matches[i][1].trim())
+    if (parsed) return parsed
+  }
+  const firstBrace = trimmed.indexOf('{')
+  const lastBrace = trimmed.lastIndexOf('}')
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    const embedded = tryJson(trimmed.slice(firstBrace, lastBrace + 1))
+    if (embedded) return embedded
+  }
+  return null
+}
+
+/**
+ * Parse and normalize Plan Critic output from a structured payload, raw JSON
+ * string, or full subagent activation result envelope. Returns `null` when
+ * incomplete or malformed (fail-closed on parser, fail-open in `runPlanCritic`).
+ */
+export function parsePlanCriticOutput(raw) {
+  if (raw === null || raw === undefined) return null
+  if (typeof raw === 'string') return parseCriticJsonFromText(raw)
+  if (!isPlainObject(raw)) return null
+
+  // Direct structured payload.
+  if (typeof raw.verdict === 'string') {
+    return validateStructuredCriticObject(raw)
+  }
+
+  // Subagent activation result envelope (`{ stopReason, structured, output }`).
+  if (raw.stopReason !== undefined && raw.stopReason !== 'completed') {
+    return null
+  }
+  const structuredCandidate = raw.structured ?? raw.structuredOutput ?? null
+  if (structuredCandidate !== null && structuredCandidate !== undefined) {
+    return validateStructuredCriticObject(structuredCandidate)
+  }
+  if (Array.isArray(raw.output)) {
+    const sum = summarize(raw)
+    if (sum.reason !== 'completed') return null
+    return parseCriticJsonFromText(sum.fullText)
+  }
+  return null
+}
+
+/**
+ * Build the adversarial read-only prompt for the `planning_critic` subagent
+ * verifying a candidate Mission plan directly against the repository.
+ */
+export function buildPlanCriticPrompt(candidatePlan = {}, opts = {}) {
+  const plan = isPlainObject(candidatePlan) ? candidatePlan : {}
+  const platform = typeof opts.platform === 'string' && opts.platform ? opts.platform : process.platform
+  const isGitReady = opts.isGitReady !== false
+  const fsInspectActive = Boolean(opts.fsInspectActive)
+  const researchArtifactPath = typeof opts.researchArtifactPath === 'string' && opts.researchArtifactPath.trim()
+    ? opts.researchArtifactPath.trim()
+    : null
+  const repoFingerprint = isPlainObject(opts.repoFingerprint) ? opts.repoFingerprint : null
+  const previousCritic = isPlainObject(opts.previousCritic) ? opts.previousCritic : null
+
+  const availableTools = [
+    '`read`',
+    '`glob`',
+    '`grep`',
+    '`working_directory`',
+    '`structured_output`',
+    ...(fsInspectActive ? ['`mission_fs_inspect` (pure-Node read/list/glob/grep fallback)'] : []),
+    ...(isGitReady ? ['`mission_git_inspect`'] : []),
+    '`mnemon_recall`/`mnemon_document_search` (if available)',
+  ]
+
+  const envNotes = [
+    ...(isGitReady ? [] : ['- Workspace is NOT a ready Git repository: DO NOT call `mission_git_inspect`.']),
+    ...(platform === 'win32' ? ['- Host OS is Windows (`win32`): flag Windows path/shell portability edge cases.'] : []),
+    ...(researchArtifactPath
+      ? [`- Prior planning research & user clarifications are stored at \`${researchArtifactPath}\` — you may inspect it directly via \`read\` (DO NOT call \`mission_inspect_artifact\`, which is Lead-only).`]
+      : ['- DO NOT call `mission_inspect_artifact` (Lead-only).']),
+  ]
+
+  const objective = String(plan.objective ?? opts.objective ?? '').trim()
+  const title = String(plan.title ?? '').trim()
+  const summary = String(plan.summary ?? '').trim()
+  const tasks = Array.isArray(plan.tasks) ? plan.tasks : []
+  const milestones = Array.isArray(plan.milestones) ? plan.milestones : []
+  const assertions = Array.isArray(plan.validationContract)
+    ? plan.validationContract
+    : (Array.isArray(plan.assertions) ? plan.assertions : [])
+  const designOptions = Array.isArray(plan.designOptions)
+    ? plan.designOptions
+    : (Array.isArray(plan.design_options) ? plan.design_options : [])
+  const risks = Array.isArray(plan.risks) ? plan.risks : []
+  const capabilities = isPlainObject(plan.capabilities) ? plan.capabilities : null
+  const clarifications = isPlainObject(plan.clarifications) ? plan.clarifications : null
+
+  const sections = [
+    [
+      'You are an independent, adversarial READ-ONLY Plan Critic for DSH Mission planning.',
+      `Available read-only tools: ${availableTools.join(', ')}.`,
+      ...envNotes,
+      '- NEVER attempt file writes, edits, shell commands, or spawning subagents.',
+      '- NEVER call `ask_user_question` (subagents cannot prompt the user directly). Put any unresolved user-facing ambiguity in `open_questions[]` so Lead can clarify with the user.',
+      '',
+      'Verify this candidate plan directly against the real repository (zero guessing) across 6 checks:',
+      '1. **File Paths & Symbols**: Verify cited paths, exported functions, routes, and config keys exist in the repo. Flag hallucinated paths or wrong signatures.',
+      '2. **Callers & Impact Radius**: Check callers, importers, and tests of every symbol being modified; flag missed callers or breaking contract regressions.',
+      '3. **`write_scopes` Completeness & Disjointness**: Verify every file a `worktree` task plans to modify (including tests/generated outputs) is covered by its `write_scopes`, and parallel sibling tasks do not collide.',
+      '4. **Cross-Task Interface Contracts & Dependencies**: Verify parallel/dependent tasks agree on exact function signatures, HTTP routes, JSON schemas, error codes, and `blocked_by` ordering.',
+      '5. **Verification & Assertions (`verify_hint`)**: Verify cited test files, scripts, and commands actually exist and genuinely verify the objective.',
+      '6. **Clarifications, Governance & Edge Cases**: Check alignment with user clarifications/assumptions, repo governance docs (`AGENTS.md`, registries, ADRs if present), backward compatibility, and OS/non-Git boundaries.',
+      '',
+      'Verdict rules (return strictly via `structured_output` matching `PLAN_CRITIC_OUTPUT_SCHEMA`):',
+      '- `APPROVE`: Plan is grounded in verified codebase evidence with zero blocking defects.',
+      '- `APPROVE_WITH_NOTES`: Plan is safe for human review; put non-blocking improvements in `warnings[]`.',
+      '- `REVISE`: Use ONLY when you verified concrete blocking defects backed by codebase evidence in `critical_findings[]` (`{ area, message, evidence }`). Do NOT reject on style preferences.',
+      '- Populate `verified_paths[]` with the actual repo files you inspected.',
+    ].join('\n'),
+    `Environment: platform=${platform}, gitReady=${isGitReady}, fsInspectFallback=${fsInspectActive}`,
+  ]
+
+  if (repoFingerprint?.markers?.length) {
+    sections.push(
+      `Repo fingerprint: markers=[${repoFingerprint.markers.join(', ')}], ecosystems=[${(repoFingerprint.ecosystems ?? []).join(', ')}]`,
+    )
+  }
+
+  if (previousCritic && typeof previousCritic.verdict === 'string') {
+    const prevFindings = Array.isArray(previousCritic.criticalFindings) ? previousCritic.criticalFindings : []
+    const prevLines = [
+      `Previous Critic Review (verdict=${previousCritic.verdict}): ${clipText(previousCritic.summary || '', 600)}`,
+      ...prevFindings.slice(0, 8).map(f => `- [${f.area || 'general'}] ${clipText(f.message || '', 300)}`),
+    ]
+    sections.push(prevLines.join('\n'))
+  }
+
+  sections.push([
+    '## Candidate Plan',
+    objective ? `Objective: ${clipText(objective, 2_500)}` : '',
+    title ? `Title: ${clipText(title, 300)}` : '',
+    summary ? `Summary:\n${clipText(summary, 4_000)}` : '',
+  ].filter(Boolean).join('\n'))
+
+  if (clarifications) {
+    const cLines = ['## User Clarifications & Assumptions']
+    if (clarifications.status) cLines.push(`Status: ${clarifications.status}`)
+    if (Array.isArray(clarifications.decisions) && clarifications.decisions.length > 0) {
+      cLines.push('Decisions:', ...clarifications.decisions.slice(0, 15).map(d => `- ${clipText(String(d), 400)}`))
+    }
+    if (Array.isArray(clarifications.assumptions) && clarifications.assumptions.length > 0) {
+      cLines.push('Assumptions:', ...clarifications.assumptions.slice(0, 15).map(a => `- ${clipText(String(a), 400)}`))
+    }
+    sections.push(cLines.join('\n'))
+  }
+
+  if (milestones.length > 0) {
+    sections.push([
+      '## Milestones',
+      ...milestones.slice(0, 12).map(m =>
+        `- ${m.id}: ${clipText(m.title || '', 160)}${m.description ? ` — ${clipText(m.description, 300)}` : ''}`),
+    ].join('\n'))
+  }
+
+  if (tasks.length > 0) {
+    const taskLines = ['## Tasks']
+    for (const t of tasks.slice(0, 32)) {
+      const scopes = t.writeScopes ?? t.write_scopes ?? []
+      const deps = t.blockedBy ?? t.blocked_by ?? []
+      const assertionIds = t.assertionIds ?? t.assertion_ids ?? []
+      const toolGroups = t.toolGroups ?? t.tool_groups ?? []
+      const milestoneId = t.milestoneId ?? t.milestone_id ?? ''
+      const personaSlug = t.personaSlug ?? t.persona_slug ?? ''
+      const meta = [
+        `mode=${t.mode || 'worktree'}`,
+        milestoneId ? `milestone=${milestoneId}` : null,
+        deps.length ? `blocked_by=[${deps.join(', ')}]` : null,
+        scopes.length ? `write_scopes=[${scopes.join(', ')}]` : null,
+        assertionIds.length ? `assertions=[${assertionIds.join(', ')}]` : null,
+        toolGroups.length ? `tool_groups=[${toolGroups.join(', ')}]` : null,
+        personaSlug ? `persona=${personaSlug}` : null,
+      ].filter(Boolean).join(' · ')
+      taskLines.push(`### ${t.id || '?'} — ${clipText(t.subject || '', 200)} (${meta})`)
+      if (t.description) taskLines.push(clipText(t.description, 1_800))
+    }
+    sections.push(taskLines.join('\n'))
+  }
+
+  if (assertions.length > 0) {
+    sections.push([
+      '## Validation Assertions',
+      ...assertions.slice(0, 32).map(a => {
+        const hint = a.verifyHint ?? a.verify_hint ?? ''
+        const ms = a.milestoneId ?? a.milestone_id ?? ''
+        return `- ${a.id || '?'} (${a.verifier || 'both'}${ms ? `, ${ms}` : ''}): ${clipText(a.description || '', 400)}${hint ? ` | verify_hint: ${clipText(hint, 300)}` : ''}`
+      }),
+    ].join('\n'))
+  }
+
+  if (designOptions.length > 0) {
+    sections.push([
+      '## Design Options',
+      ...designOptions.slice(0, 8).map(opt =>
+        `- ${opt.chosen ? '[CHOSEN] ' : ''}${clipText(opt.title || '', 160)}: ${clipText(opt.summary || '', 400)}`),
+    ].join('\n'))
+  }
+
+  if (risks.length > 0) {
+    sections.push([
+      '## Risks & Mitigations',
+      ...risks.slice(0, 16).map(r =>
+        `- Risk: ${clipText(r.risk || '', 300)} | Mitigation: ${clipText(r.mitigation || '', 300)}`),
+    ].join('\n'))
+  }
+
+  if (capabilities) {
+    const groups = capabilities.toolGroups ?? capabilities.tool_groups ?? []
+    const extra = capabilities.extraTools ?? capabilities.extra_tools ?? []
+    const skills = capabilities.skills ?? []
+    sections.push([
+      '## Requested Capabilities',
+      `tool_groups=[${groups.join(', ')}], extra_tools=[${extra.join(', ')}], skills=[${skills.join(', ')}]`,
+      capabilities.reason ? `reason: ${clipText(capabilities.reason, 400)}` : '',
+    ].filter(Boolean).join('\n'))
+  }
+
+  const prompt = sections.filter(Boolean).join('\n\n')
+  return prompt.length <= MAX_DISPATCH_PROMPT_CHARS ? prompt : clipText(prompt, MAX_DISPATCH_PROMPT_CHARS)
+}
+
+/**
+ * Run the strictly read-only Adversarial Plan Critic (`planning_critic`) against
+ * a candidate Mission plan prior to Git bootstrap & PlanReviewPanel.
+ *
+ * Always fails open on timeout/error/malformed output (returning
+ * `{ ok: false, verdict: 'ERROR', error, ... }`) and always cleans up pending
+ * isolation & child tracking in `finally` so `proposePlan` can never deadlock.
+ */
+export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = undefined, opts = {}) {
+  const nowFn = typeof svc?.now === 'function' ? svc.now : () => Date.now()
+  const makeAt = () => new Date(nowFn()).toISOString()
+  const makeResult = (fields = {}) => ({
+    ok: Boolean(fields.ok),
+    verdict: fields.verdict ?? 'ERROR',
+    summary: typeof fields.summary === 'string' ? fields.summary : '',
+    verifiedPaths: Array.isArray(fields.verifiedPaths) ? fields.verifiedPaths : [],
+    criticalFindings: Array.isArray(fields.criticalFindings) ? fields.criticalFindings : [],
+    warnings: Array.isArray(fields.warnings) ? fields.warnings : [],
+    openQuestions: Array.isArray(fields.openQuestions) ? fields.openQuestions : [],
+    childId: fields.childId ?? null,
+    modelLabel: fields.modelLabel ?? null,
+    error: fields.error ?? null,
+    at: fields.at ?? makeAt(),
+  })
+
+  try {
+    const {
+      ctx,
+      config,
+      rootIsLive,
+      cwdOf,
+      getPlan,
+      safeConfigSnapshot,
+      effectiveConfigFor,
+      getEffectiveConfig,
+      usable,
+      ensureTeamsEnabled,
+      requireGuardForReadonly,
+      trackMissionChild,
+      untrackMissionChild,
+      registerPendingChildIsolation,
+      clearPendingChildIsolation,
+      disposeChildIsolation,
+      dispatch,
+      isFsInspectActiveFor,
+      isGitReadyForAgent,
+      getGitStatus,
+      artifactsFor,
+      getArtifactsDir,
+      getTrackedChildError,
+      planCriticTimeoutMs,
+      transientRetryOptions,
+    } = svc ?? {}
+
+    if (signal?.aborted) {
+      return makeResult({ ok: false, verdict: 'ERROR', error: 'Plan critic bị hủy trước khi khởi chạy (aborted).' })
+    }
+    if (typeof rootIsLive === 'function' && !rootIsLive(agent)) {
+      return makeResult({ ok: false, verdict: 'ERROR', error: 'Chỉ phiên Lead gốc mới được chạy Plan Critic.' })
+    }
+
+    const plan = typeof getPlan === 'function' ? getPlan(agent) : null
+    if (plan && (plan.paused || plan.phase === 'completed' || plan.approved)) {
+      return makeResult({
+        ok: false,
+        verdict: 'SKIPPED',
+        summary: 'Bỏ qua Plan Critic vì trạng thái Mission không còn ở giai đoạn planning.',
+      })
+    }
+
+    // Fail-closed security invariant: never spawn a read-only critic without tools.guard.
+    if (typeof requireGuardForReadonly === 'function') {
+      requireGuardForReadonly('Plan critic subagent')
+    }
+
+    const resolveEffectiveCfg = typeof effectiveConfigFor === 'function'
+      ? effectiveConfigFor
+      : (typeof getEffectiveConfig === 'function' ? getEffectiveConfig : null)
+    const cfg = typeof safeConfigSnapshot === 'function'
+      ? safeConfigSnapshot(agent)
+      : (resolveEffectiveCfg ? resolveEffectiveCfg(agent) : (config ?? {}))
+    const effectiveCfg = resolveEffectiveCfg ? resolveEffectiveCfg(agent) : (config ?? cfg ?? {})
+
+    if (typeof ensureTeamsEnabled === 'function') {
+      await ensureTeamsEnabled(agent, signal, { autoEnableTeams: cfg?.autoEnableTeams })
+    }
+
+    const live = await validateLiveConfig(ctx, effectiveCfg, agent, signal)
+    const rootCwd = (typeof cwdOf === 'function' ? cwdOf(agent) : null)
+      ?? ctx?.get?.('workingDirectory')?.get?.(agent?.session)
+      ?? agent?.session?.header?.cwd
+      ?? null
+    if (!isAbsolute(rootCwd ?? '')) {
+      return makeResult({ ok: false, verdict: 'ERROR', error: 'Không xác định được thư mục làm việc tuyệt đối của phiên Lead.' })
+    }
+
+    const sessionId = agent?.session?.id ?? null
+    const startGen = plan?.generation
+
+    let gitState = 'no_git'
+    let isGitReady = false
+    if (typeof opts?.isGitReady === 'boolean') {
+      isGitReady = opts.isGitReady
+      gitState = isGitReady ? 'ready' : 'no_git'
+    } else if (typeof getGitStatus === 'function') {
+      const gs = await Promise.resolve(getGitStatus(agent, rootCwd)).catch(() => null)
+      gitState = typeof gs?.gitState === 'string' && gs.gitState
+        ? gs.gitState
+        : (gs?.isGitReady === true || gs?.isGitRepo === true ? 'ready' : 'no_git')
+      isGitReady = gitState === 'ready' || gs?.isGitReady === true
+    } else {
+      const gitProbe = await probeWorkspaceGitState(rootCwd).catch(() => null)
+      if (gitProbe && typeof gitProbe.gitState === 'string') {
+        gitState = gitProbe.gitState
+        isGitReady = gitState === 'ready'
+      } else if (typeof isGitReadyForAgent === 'function') {
+        isGitReady = Boolean(isGitReadyForAgent(agent))
+        gitState = isGitReady ? 'ready' : 'no_git'
+      }
+    }
+
+    const fsInspectActive = typeof opts?.fsInspectActive === 'boolean'
+      ? opts.fsInspectActive
+      : Boolean(isFsInspectActiveFor?.(agent))
+
+    const artifactsDir = candidatePlan?.artifactsDir
+      ?? (typeof getArtifactsDir === 'function' ? getArtifactsDir(agent, plan) : null)
+      ?? (sessionId && typeof artifactsFor === 'function' ? artifactsFor(sessionId)?.dir : null)
+      ?? plan?.artifactsDir
+      ?? null
+    const researchFile = candidatePlan?.researchArtifact ?? plan?.planningStats?.researchArtifact ?? null
+    const researchArtifactPath = typeof artifactsDir === 'string' && artifactsDir && typeof researchFile === 'string' && researchFile
+      ? join(artifactsDir, researchFile)
+      : null
+
+    const catalog = await discoverCapabilitiesCatalog(ctx, rootCwd, signal, { scope: agent }).catch(() => null)
+    const allowTools = buildRoleAllowlist('planning_critic', {
+      plan,
+      catalog,
+      isGitReady,
+      fsInspectActive,
+    })
+
+    const platform = typeof opts?.platform === 'string' && opts.platform ? opts.platform : process.platform
+    const repoFingerprint = plan?.repoFingerprint ?? buildRepoFingerprint(rootCwd, {
+      platform,
+      gitState,
+      fsFallbackActive: fsInspectActive,
+    })
+
+    // Route priority: scrutinyValidator ?? validator -> workerPool[0..N] -> lead.
+    const candidateRoutes = []
+    const seenKeys = new Set()
+    const pushRoute = rawRoute => {
+      if (!rawRoute?.provider || !rawRoute?.model) return
+      const normalized = tierRoute(rawRoute)
+      const key = routeKey(normalized)
+      if (!key || seenKeys.has(key)) return
+      seenKeys.add(key)
+      candidateRoutes.push(normalized)
+    }
+    pushRoute(live.scrutinyValidator ?? live.validator)
+    pushRoute(live.validator)
+    for (const tier of Array.isArray(live.workerPool) ? live.workerPool : []) {
+      const key = routeKey(tier)
+      if (key && plan?.poolDegraded?.[key]) continue
+      pushRoute(tier)
+    }
+    pushRoute(live.lead)
+    if (candidateRoutes.length === 0) {
+      return makeResult({ ok: false, verdict: 'ERROR', error: 'Không có route model nào khả dụng để chạy Plan Critic.' })
+    }
+
+    const prompt = buildPlanCriticPrompt(candidatePlan, {
+      objective: candidatePlan?.objective ?? plan?.objective ?? '',
+      platform,
+      isGitReady,
+      fsInspectActive,
+      researchArtifactPath,
+      repoFingerprint,
+      previousCritic: opts?.previousCritic ?? plan?.planningStats?.lastCritic ?? null,
+    })
+
+    const rawTimeout = opts?.timeoutMs ?? planCriticTimeoutMs
+    const timeoutMs = Number.isSafeInteger(rawTimeout) && rawTimeout > 0
+      ? rawTimeout
+      : PLAN_CRITIC_TIMEOUT_MS
+    const deadlineAt = nowFn() + timeoutMs
+    const remainingMs = () => deadlineAt - nowFn()
+    const maxTransientRetries = Number.isSafeInteger(opts?.maxTransientRetries) && opts.maxTransientRetries >= 0
+      ? Math.min(opts.maxTransientRetries, 2)
+      : 1
+    const retryBaseDelayMs = Number.isSafeInteger(opts?.retryDelayMs) && opts.retryDelayMs >= 0
+      ? opts.retryDelayMs
+      : (Number.isSafeInteger(transientRetryOptions?.baseDelayMs) ? transientRetryOptions.baseDelayMs : 1_500)
+
+    let transientRetriesUsed = 0
+
+    while (true) {
+      if (signal?.aborted) {
+        return makeResult({ ok: false, verdict: 'ERROR', error: 'Plan critic bị hủy (aborted).' })
+      }
+      const budgetLeft = remainingMs()
+      if (budgetLeft <= 0) {
+        return makeResult({
+          ok: false,
+          verdict: 'ERROR',
+          error: `Plan critic vượt quá thời gian chờ (${Math.round(timeoutMs / 1000)}s).`,
+        })
+      }
+
+      const runId = `pc-${token()}`
+      const reservedChildId = randomUUID()
+      const subagentName = makeSubagentName('validator', 'plan-critic')
+      const ctrl = new AbortController()
+      const childSignal = signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal
+      const attemptTimer = setTimeout(() => ctrl.abort(new Error('Plan critic timed out')), Math.max(1, budgetLeft))
+      attemptTimer.unref?.()
+
+      let usedRoute = candidateRoutes[0]
+      let activation = null
+      const job = {
+        runId,
+        childId: reservedChildId,
+        sessionId,
+        name: subagentName,
+        role: 'planning_critic',
+        mode: 'readonly',
+        isGitReady,
+        taskId: null,
+        milestoneId: null,
+        route: usedRoute,
+        cwd: rootCwd,
+        startedAt: nowFn(),
+        deadlineMs: timeoutMs,
+        state: 'running',
+        extraAllowedTools: [],
+      }
+
+      registerPendingChildIsolation?.(reservedChildId, {
+        role: 'planning_critic',
+        toolIsolation: cfg?.toolIsolation ?? 'strict',
+        allowTools,
+        allowMnemon: true,
+        allowMcp: false,
+        filterPromptSections: true,
+        suppressRuntimeContext: true,
+        skills: [],
+        personaSlug: null,
+        cwd: rootCwd,
+        isGitReady,
+        fsInspectActive,
+        plan,
+      })
+      trackMissionChild?.(job, plan)
+
+      const startChild = async route => {
+        if (typeof dispatch === 'function') {
+          return dispatch(ctx, { agent }, {
+            role: 'validator',
+            mode: 'readonly',
+            route,
+            prompt,
+            name: subagentName,
+            label: 'Mission · planning_critic',
+            cwd: rootCwd,
+            delivery: 'caller',
+            outputSchema: PLAN_CRITIC_OUTPUT_SCHEMA,
+            childId: reservedChildId,
+            autoEnableTeams: live.autoEnableTeams ?? cfg?.autoEnableTeams ?? true,
+            signal: childSignal,
+          })
+        }
+        const subagents = ctx?.get?.('subagents')
+        if (typeof subagents?.startActivation !== 'function') {
+          throw new Error('Dịch vụ subagent không khả dụng để chạy Plan Critic.')
+        }
+        return subagents.startActivation({
+          provider: 'spawn',
+          parent: agent,
+          name: subagentName,
+          label: 'Mission · planning_critic',
+          cwd: rootCwd,
+          maxDepth: 1,
+          agentOptions: {
+            provider: route.provider,
+            model: route.model,
+            ...(route.reasoningEffort !== undefined ? { reasoningEffort: route.reasoningEffort } : {}),
+          },
+          prompt: [{ type: 'text', text: prompt }],
+          signal: childSignal,
+          delivery: 'caller',
+          outputSchema: PLAN_CRITIC_OUTPUT_SCHEMA,
+          suppressRuntimeContext: true,
+          childId: reservedChildId,
+        })
+      }
+
+      let shouldRetryTransient = false
+      let retryLogMsg = ''
+
+      try {
+        let lastRouteErr = null
+        for (const route of candidateRoutes) {
+          childSignal.throwIfAborted()
+          if (typeof usable === 'function' && plan && (!usable(agent, plan, childSignal) || (startGen !== undefined && plan.generation !== startGen))) {
+            throw Object.assign(
+              new Error('Phiên Mission đã đóng hoặc thay đổi trong lúc chạy Plan Critic.'),
+              { code: 'MISSION_SESSION_CHANGED' },
+            )
+          }
+          try {
+            usedRoute = route
+            job.route = route
+            activation = await startChild(route)
+            break
+          } catch (error) {
+            lastRouteErr = error
+            if (childSignal.aborted || !isRouteSelectionFailure(error)) throw error
+          }
+        }
+        if (!activation) {
+          throw lastRouteErr ?? new Error('Không thể khởi chạy Plan Critic trên bất kỳ route nào.')
+        }
+
+        if (activation.childId && activation.childId !== reservedChildId) {
+          job.childId = activation.childId
+          trackMissionChild?.(job, plan)
+        }
+
+        const modelLabel = usedRoute?.provider && usedRoute?.model ? poolTierModel(usedRoute) : null
+        const awaited = await awaitCriticWithBudget(activation.result, Math.max(1, remainingMs()), childSignal, signal)
+
+        if (awaited.aborted) {
+          ctrl.abort()
+          const subagents = ctx?.get?.('subagents')
+          if (job.childId && typeof subagents?.interrupt === 'function') {
+            try { subagents.interrupt(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
+          }
+          await Promise.resolve(activation.dispose?.()).catch(ignore)
+          return makeResult({
+            ok: false,
+            verdict: 'ERROR',
+            childId: job.childId,
+            modelLabel,
+            error: 'Plan critic bị hủy (aborted).',
+          })
+        }
+
+        if (awaited.timedOut) {
+          ctrl.abort()
+          const subagents = ctx?.get?.('subagents')
+          if (job.childId && typeof subagents?.interrupt === 'function') {
+            try { subagents.interrupt(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
+          }
+          await Promise.resolve(activation.dispose?.()).catch(ignore)
+          return makeResult({
+            ok: false,
+            verdict: 'ERROR',
+            childId: job.childId,
+            modelLabel,
+            error: `Plan critic vượt quá thời gian chờ (${Math.round(timeoutMs / 1000)}s).`,
+          })
+        }
+
+        const resValue = awaited.value
+        await Promise.resolve(activation.dispose?.()).catch(ignore)
+
+        const sum = summarize(resValue)
+        if (sum.reason !== 'completed') {
+          const capturedChildError = getTrackedChildError?.(runId, job.childId) ?? null
+          if (!signal?.aborted
+            && transientRetriesUsed < maxTransientRetries
+            && isTransientCriticError([resValue, sum.text, capturedChildError])
+            && remainingMs() > 0) {
+            shouldRetryTransient = true
+            retryLogMsg = `stopReason=${sum.reason}`
+          } else {
+            return makeResult({
+              ok: false,
+              verdict: 'ERROR',
+              childId: job.childId,
+              modelLabel,
+              error: clipText(`Plan critic dừng sớm (stopReason=${sum.reason})${sum.text ? `: ${sum.text}` : ''}`, 400),
+            })
+          }
+        } else {
+          const parsed = parsePlanCriticOutput(resValue)
+          if (!parsed) {
+            return makeResult({
+              ok: false,
+              verdict: 'ERROR',
+              childId: job.childId,
+              modelLabel,
+              error: 'Plan critic trả về kết quả không khớp PLAN_CRITIC_OUTPUT_SCHEMA.',
+            })
+          }
+          return makeResult({
+            ok: true,
+            verdict: parsed.verdict,
+            summary: parsed.summary,
+            verifiedPaths: parsed.verifiedPaths,
+            criticalFindings: parsed.criticalFindings,
+            warnings: parsed.warnings,
+            openQuestions: parsed.openQuestions,
+            childId: job.childId,
+            modelLabel,
+            error: null,
+          })
+        }
+      } catch (error) {
+        const abortedByTimeout = ctrl.signal.aborted && !signal?.aborted
+        ctrl.abort()
+        if (activation) await Promise.resolve(activation.dispose?.()).catch(ignore)
+        const modelLabel = usedRoute?.provider && usedRoute?.model ? poolTierModel(usedRoute) : null
+        if (!signal?.aborted
+          && !abortedByTimeout
+          && error?.code !== 'MISSION_SESSION_CHANGED'
+          && transientRetriesUsed < maxTransientRetries
+          && isTransientCriticError(error)
+          && remainingMs() > 0) {
+          shouldRetryTransient = true
+          retryLogMsg = clipText(error?.message || String(error), 200)
+        } else {
+          const timedOutByTimer = abortedByTimeout || (!signal?.aborted && remainingMs() <= 0)
+          return makeResult({
+            ok: false,
+            verdict: 'ERROR',
+            childId: job.childId,
+            modelLabel,
+            error: timedOutByTimer
+              ? `Plan critic vượt quá thời gian chờ (${Math.round(timeoutMs / 1000)}s).`
+              : clipText(error?.message || String(error), 400),
+          })
+        }
+      } finally {
+        clearTimeout(attemptTimer)
+        clearPendingChildIsolation?.(reservedChildId)
+        disposeChildIsolation?.(reservedChildId)
+        if (job.childId && job.childId !== reservedChildId) {
+          disposeChildIsolation?.(job.childId)
+        }
+        untrackMissionChild?.(runId)
+      }
+
+      if (shouldRetryTransient) {
+        transientRetriesUsed++
+        const delayMs = Math.min(retryBaseDelayMs, Math.max(0, remainingMs() - 50))
+        ctx?.logger?.warn?.(
+          `Mission: Plan Critic gặp lỗi upstream tạm thời (${retryLogMsg}); thử lại (${transientRetriesUsed}/${maxTransientRetries}) sau ${delayMs}ms.`,
+        )
+        const slept = await cancellableCriticSleep(delayMs, signal)
+        if (!slept || signal?.aborted) {
+          return makeResult({ ok: false, verdict: 'ERROR', error: 'Plan critic bị hủy trong lúc chờ thử lại (aborted).' })
+        }
+        continue
+      }
+      break
+    }
+
+    return makeResult({ ok: false, verdict: 'ERROR', error: 'Plan critic kết thúc không có kết quả.' })
+  } catch (error) {
+    return makeResult({
+      ok: false,
+      verdict: 'ERROR',
+      error: clipText(error?.message || String(error), 400),
+    })
   }
 }
