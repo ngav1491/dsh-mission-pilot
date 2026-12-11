@@ -459,8 +459,9 @@
         return { ok: false, error: { message: 'artifact unavailable' } }
       }
       try {
-        const response = await fetch(ARTIFACT_ROUTE, {
+        const response = await fetch(resolveMissionApiUrl(ARTIFACT_ROUTE), {
           method: 'POST',
+          credentials: 'same-origin',
           ...(signal ? { signal } : {}),
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(body),

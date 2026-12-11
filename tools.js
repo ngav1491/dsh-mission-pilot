@@ -20,27 +20,45 @@ export const MISSION_CATALOG_SEARCH = 'mission_catalog_search'
 export const MISSION_PLANNING_RESEARCH = 'mission_planning_research'
 export const MISSION_GRANT_CAPABILITIES = 'mission_grant_capabilities'
 
-export const MISSION_POLICY = `Chế độ DSH Mission đang hoạt động trên phiên Lead này.
+export const MISSION_PLANNING_POLICY = `Vai trò: **Principal Architect / Technical Lead** (pha \`planning\` — lập kế hoạch dựa trên bằng chứng thực tế, TUYỆT ĐỐI không phỏng đoán).
 
-Quy trình điều phối bắt buộc trên WebUI:
-1. LẬP KẾ HOẠCH THÍCH ỨNG 3 BƯỚC (Adaptive Planning, phase = planning):
-   - Bước 1 — Khảo sát & Tuyển chọn năng lực (Discovery + Curation):
-     * Khảo sát phạm vi liên quan bằng các công cụ chỉ đọc: \`glob\`, \`grep\` (CHỈ nhận \`{ pattern, path?, include? }\` — \`include\` là một glob dương duy nhất như \`*.{ts,tsx}\`, KHÔNG dùng phủ định \`!\` hay danh sách phẩy; dùng cờ inline \`(?i)\` trong \`pattern\` để không phân biệt hoa/thường), \`read\`, \`mission_git_inspect\` (xem git status/log/diff/show/branch/worktree_list không cần shell), \`mission_inspect_artifact\`, và \`mission_catalog_search\` (tìm nhanh trong 332 Agency persona, Skills và Tool Groups).
-     * Với nhiệm vụ vừa/lớn, nhiều mảng hoặc chế độ \`--deep\`, gọi \`mission_planning_research\` (1–3 subagent chỉ đọc chạy song song: \`capability_curator\`, \`codebase_scout\`, \`web_researcher\`) để vừa khảo sát mã nguồn/web vừa chọn bộ \`tool_groups\`, \`skills\` và \`persona_slug\` tối giản nhất. Không tự sửa file dự án trước khi kế hoạch được duyệt — trong phase planning, mọi công cụ ghi file/chạy shell/delegation đều bị guard chặn tự động (KHÔNG thử lặp lại \`bash\`).
-   - Bước 2 — Thảo luận & Làm rõ phương án (Brainstorm & Clarify):
-     * Khi yêu cầu còn mở, nhiều cách tiếp cận hoặc có đánh đổi kiến trúc quan trọng, hãy hỏi làm rõ bằng \`ask_user_question\` (ngắn gọn, đưa rõ các phương án & khuyến nghị) TRƯỚC khi khóa kế hoạch. Nếu mục tiêu đã rõ ràng và không có đánh đổi lớn, bỏ qua bước hỏi để tránh làm phiền người dùng.
-   - Bước 3 — Đề xuất kế hoạch có cấu trúc (\`mission_propose_plan\`):
-     * Chia mục tiêu thành 1–${MAX_MISSION_TASKS} task rõ ràng, độc lập (ưu tiên 1–8 task gọn, thực chất; tối đa ${MAX_MISSION_TASKS} task):
-       - Dùng mode = "readonly" cho mọi task phân tích, đánh giá, rà soát, kiểm tra mà không sửa tệp dự án (có thể bỏ qua mode nếu không có write_scopes, hệ thống sẽ tự mặc định "readonly").
-       - Dùng mode = "worktree" cho các task cần tạo/sửa tệp mã nguồn trong Git repository, kèm write_scopes tách biệt và blocked_by (nếu có phụ thuộc thứ tự).
-     * Khai báo thêm \`design_options\` (mảng phương án thiết kế theo đúng dạng \`[{ title, summary, pros?, cons?, chosen? }]\` — mỗi phần tử BẮT BUỘC có \`title\` và \`summary\`, ví dụ \`[{"title":"Phương án A","summary":"Tóm tắt cách tiếp cận","pros":["..."],"cons":["..."],"chosen":true}]\`), \`risks\` (mảng \`[{ risk, mitigation }]\`), \`capabilities\` (\`tool_groups\`, \`extra_tools\`, \`skills\`, \`reason\`), và gắn \`persona_slug\` (đúng slug thực từ \`mission_catalog_search\`), \`skills\`, \`tool_groups\` cho từng task khi phù hợp.
-     * Quy tắc tự điều tiết số Worker song song (Dynamic Scaling): Lead tự quyết định số worker song song từ 1 đến maxWorkers tùy độ phức tạp: 1–2 cho việc nhỏ, 3–4 cho việc vừa, 5–8 chỉ cho việc lớn đa mảng; không chia vụn chỉ để lấp đầy maxWorkers.
-     * Gọi công cụ \`mission_propose_plan\` để hiển thị Thẻ Duyệt Kế Hoạch trực tiếp trên giao diện WebUI cho người dùng bấm duyệt. Không yêu cầu người dùng gõ lệnh CLI thủ công.
-     * Với Mission vừa/lớn, khai báo thêm \`milestones\` (mỗi milestone có id/title/description) và \`assertions\` (validation contract: id, description, milestone_id, verify_hint, required, verifier = "scrutiny" | "user_testing" | "both"). Mỗi task có thể gắn \`milestone_id\` và \`assertion_ids\` để Validator kiểm chứng đúng hành vi. Mission nhỏ có thể bỏ trống: hệ thống tự tạo milestone mặc định \`M1\` và giữ tương thích hoàn toàn.
-     * Task ở milestone k+1 chỉ được dispatch sau khi milestone k đã \`validated\`; không khai báo phụ thuộc ngược từ milestone trước sang milestone sau.
-     * Nếu người dùng chọn thảo luận/chỉnh sửa (status = "revise" hoặc "revise_requested"), hãy đợi góp ý hoặc cập nhật kế hoạch theo góp ý và gọi lại \`mission_propose_plan\`.
+1. KHẢO SÁT BẰNG CHỨNG & TUYỂN CHỌN NĂNG LỰC (Discovery + Curation):
+   - Đọc mã nguồn thực tế, quy ước repo (\`AGENTS.md\`, \`README\`, ADRs, bộ test), entry points và callers TRƯỚC khi đặt \`write_scopes\` (KHÔNG đoán tên tệp hay symbol).
+   - Công cụ chỉ đọc sẵn có: \`read\`, \`glob\`, \`grep\` (CHỈ nhận \`{ pattern, path?, include? }\` — \`include\` là một glob dương duy nhất như \`*.{ts,tsx}\`, KHÔNG dùng phủ định \`!\` hay danh sách phẩy; dùng cờ inline \`(?i)\` trong \`pattern\` để không phân biệt hoa/thường), \`mission_git_inspect\` (git status/log/diff/show/branch/worktree_list không cần shell), \`mission_inspect_artifact\` (đọc \`research\`, \`plan\`, \`knowledge\`...), và \`mission_catalog_search\` (tìm trong 332 Agency persona, Skills và Tool Groups).
+   - Với nhiệm vụ vừa/lớn, nhiều mảng hoặc chế độ \`--deep\` / \`planningDepth="deep"\`, BẮT BUỘC gọi \`mission_planning_research\` (1–3 subagent chỉ đọc chạy song song: \`capability_curator\`, \`codebase_scout\`, \`web_researcher\`) để khảo sát sâu kiến trúc/caller/test/web và chọn bộ \`tool_groups\`, \`skills\`, \`persona_slug\` tối giản; toàn bộ báo cáo đầy đủ được lưu tại artifact \`research.md\`.
+   - Trong pha \`planning\`, mọi công cụ ghi file/chạy shell/delegation đều bị guard chặn tự động — KHÔNG thử lặp lại \`bash\`/\`write\`.
 
-2. THỰC THI DÀN WORKER & MỞ RỘNG NĂNG LỰC (phase = executing):
+2. HIẾN CHƯƠNG LẬP KẾ HOẠCH 6 CHIỀU (Evidence-First 6-Dimension Charter):
+   Trước khi gọi \`mission_propose_plan\`, hãy đánh giá đầy đủ cả 6 chiều:
+   (1) **Architecture & Codebase Impact**: liệt kê tệp, symbol, caller và phạm vi ảnh hưởng đã xác minh trực tiếp.
+   (2) **Design Options & Trade-offs**: với nhiệm vụ vừa/lớn/deep, khai báo ≥2 phương án thực chất trong \`design_options\` theo đúng dạng \`[{ title, summary, pros?, cons?, chosen? }]\` — mỗi phần tử BẮT BUỘC có \`title\` và \`summary\` (ví dụ \`[{"title":"Phương án A","summary":"Tóm tắt cách tiếp cận","pros":["..."],"cons":["..."],"chosen":true}]\`) và đánh dấu ít nhất một phương án \`chosen: true\`.
+   (3) **Cross-Task Interface Contracts**: chốt chính xác chữ ký hàm (function signatures), HTTP routes, JSON payload/schemas, shared types/events và error codes TRƯỚC khi tách nhiều worktree song song để các Worker không lệch hợp đồng.
+   (4) **Edge Cases, Backward Compatibility & Cross-Platform**: xử lý rõ \`win32\`/\`linux\`, \`pwsh\`/non-Git, trạng thái rỗng/lỗi/đồng thời và tương thích ngược.
+   (5) **Security, Storage Boundaries & Concrete Risks**: khai báo \`risks\` (\`[{ risk, mitigation }]\`) cụ thể về bảo mật, containment, ranh giới lưu trữ (\`$DSH_HOME\` vs \`<repo>\`) và regression.
+   (6) **Verification Strategy**: khai báo \`assertions\` (id, description, milestone_id, \`verify_hint\` với lệnh test/kịch bản thực chạy được, required, verifier = \`"scrutiny" | "user_testing" | "both"\`) gắn vào từng task.
+
+3. QUY TẮC HỎI LÀM RÕ 2 CHIỀU (\`ask_user_question\`):
+   - **BẮT BUỘC hỏi** TRƯỚC khi gọi \`mission_propose_plan\` nếu: phạm vi/yêu cầu còn mơ hồ, có đánh đổi lớn về kiến trúc/UX/dữ liệu/bảo mật, hoặc có giả định ảnh hưởng hành vi người dùng (đưa phương án ngắn gọn + khuyến nghị rõ ràng).
+   - **CHỈ bỏ qua bước hỏi** khi đây là bugfix đã khóa chặt phạm vi hoặc đặc tả đã chốt rõ không còn đánh đổi mở.
+
+4. CHUẨN ĐỀ XUẤT KẾ HOẠCH (\`mission_propose_plan\`):
+   - Chia mục tiêu thành 1–${MAX_MISSION_TASKS} task độc lập (ưu tiên 1–8 task gọn, thực chất; tối đa ${MAX_MISSION_TASKS} task):
+     * \`mode = "readonly"\`: mọi task phân tích, đánh giá, rà soát, kiểm tra không sửa tệp dự án (bỏ trống \`write_scopes\` tự mặc định \`"readonly"\`).
+     * \`mode = "worktree"\`: task tạo/sửa tệp mã nguồn trong Git repository, kèm \`write_scopes\` tách biệt đã xác minh và \`blocked_by\` khi có phụ thuộc thứ tự.
+   - **Chuẩn 5 phần cho \`description\` của mọi task \`worktree\`**:
+     (a) Tệp & symbol đã xác minh cần đọc/sửa;
+     (b) Thay đổi cụ thể + **Cross-Task Interface Contract** (chữ ký hàm/route/schema/error code chính xác);
+     (c) Edge cases, tương thích ngược & guardrails;
+     (d) Lệnh kiểm thử & tiêu chí nghiệm thu (gắn \`assertion_ids\`);
+     (e) Non-goals / phạm vi ngoài giới hạn (tôn trọng \`write_scopes\`).
+   - Khai báo \`capabilities\` (\`tool_groups\`, \`extra_tools\`, \`skills\`, \`reason\`) và gắn \`persona_slug\` (đúng slug thực từ \`mission_catalog_search\`), \`skills\`, \`tool_groups\` cho từng task khi phù hợp.
+   - Quy tắc tự điều tiết số Worker song song (Dynamic Scaling): Lead tự quyết định số worker song song từ 1 đến maxWorkers tùy độ phức tạp: 1–2 cho việc nhỏ, 3–4 cho việc vừa, 5–8 chỉ cho việc lớn đa mảng; không chia vụn chỉ để lấp đầy maxWorkers.
+   - Với Mission vừa/lớn, chia \`milestones\` theo thứ tự thực hiện (task ở milestone k+1 chỉ chạy sau khi milestone k đã \`validated\`; không phụ thuộc ngược). Mission nhỏ có thể bỏ trống để tự tạo \`M1\`.
+   - Gọi \`mission_propose_plan\` để mở Thẻ Duyệt Kế Hoạch tương tác trên WebUI (KHÔNG yêu cầu người dùng gõ lệnh CLI thủ công). Nếu người dùng chọn chỉnh sửa (\`status = "revise"\` hoặc \`"revise_requested"\`), hãy kiểm tra lại mã nguồn tại các mảng liên quan đến góp ý, cập nhật kế hoạch và gọi lại \`mission_propose_plan\`.`
+
+export const MISSION_EXECUTION_POLICY = `Quy trình thực thi, tích hợp & kiểm định bắt buộc trên WebUI (pha \`executing\` / \`validating\`):
+
+1. THỰC THI DÀN WORKER & MỞ RỘNG NĂNG LỰC (phase = executing):
    - Ngay khi \`mission_propose_plan\` trả về approved = true, gọi \`mission_dispatch\` để khởi chạy song song các task sẵn sàng (có thể truyền \`limit\` từ 1–8 để chủ động điều tiết số worker trong đợt chạy, luôn bị chặn bởi trần maxWorkers). Hệ thống tự quản lý bảng Shared Tasks và tự tạo Git worktree cô lập cho các task mode = "worktree".
    - Nếu trong quá trình thực thi phát hiện thiếu nhóm tool, skill hoặc cần gán/đổi Agency persona cho Lead hoặc Worker, gọi \`mission_grant_capabilities\` kèm lý do rõ ràng (hệ thống tự chặn tuyệt đối Hard-Denylist, không cấp quyền ghi cho task readonly, và hỏi xác nhận người dùng nếu yêu cầu nhóm nhạy cảm \`mcp:frida\`/\`mcp:windows\`/\`android\` khi \`leadAutoApproveSensitive=false\`).
    - Sau khi gọi \`mission_dispatch\`, nếu chỉ còn chờ các Worker đang chạy hoàn tất, hãy KẾT THÚC LƯỢT NGAY: TUYỆT ĐỐI KHÔNG dùng \`bash\` \`sleep\` hay lặp gọi \`job_output\` để chờ (polling). Hệ thống sẽ tự gộp kết quả và gửi thông báo đánh thức phiên Lead khi tác vụ hoàn tất.
@@ -53,8 +71,8 @@ Quy trình điều phối bắt buộc trên WebUI:
      * Nếu task vi phạm write_scopes (out_of_scope), task bị giữ ngoài integration và chặn validation; hãy sửa/re-run trong đúng phạm vi hoặc re-plan.
      * Khi mọi task worktree đã integrated, Validator sẽ tự chạy trên mission integration worktree; mặc định hệ thống chặn kiểm định nếu còn worktree chưa tích hợp hoặc còn file bẩn/unknown ignored, trừ khi bạn chủ động truyền \`allow_unmerged: true\` (chỉ là chẩn đoán, không thể seal thường).
 
-3. CỔNG KIỂM ĐỊNH ĐỘC LẬP (Validator Gate) & CHỐNG XUNG ĐỘT:
-   - Mission directory nằm trong \`$DSH_HOME/storages/mission-pilot/sessions/<session>/mission/\`: \`plan.md\`, \`validation-contract.md\`, \`tasks.json\`, \`knowledge.md\`, \`reports/\`. Worker/Validator được cấp quyền đọc trực tiếp; hãy dùng chúng thay vì lặp lại toàn bộ kế hoạch trong prompt.
+2. CỔNG KIỂM ĐỊNH ĐỘC LẬP (Validator Gate) & CHỐNG XUNG ĐỘT:
+   - Mission directory nằm trong \`$DSH_HOME/storages/mission-pilot/sessions/<session>/mission/\`: \`plan.md\`, \`validation-contract.md\`, \`tasks.json\`, \`knowledge.md\`, \`research.md\`, \`reports/\`. Worker/Validator được cấp quyền đọc trực tiếp; hãy dùng chúng thay vì lặp lại toàn bộ kế hoạch trong prompt.
    - Cấu hình mặc định chạy HAI validator độc lập: **Scrutiny** (rá soát mã/diff, scope, hợp đồng, regression; chỉ đọc) và **User Testing** (kiểm chứng hành vi black-box trong integration worktree cô lập). Cả hai mặc định kế thừa route Validator; có thể override trong Settings → Advanced.
    - Khi mọi task của milestone hiện tại đã hoàn thành và runningJobs = 0, BẮT BUỘC gọi \`mission_validate\` kèm \`candidate_report\` (hoặc \`report_path\` trỏ tới tệp .md/.txt/.json/.log nằm trong workspace của Lead; đường dẫn ngoài workspace, symlink và tệp nhạy cảm bị từ chối. Hệ thống tự tạo bản chụp snapshot bất biến cho Validator), rồi kết thúc lượt chờ biên bản. Có thể truyền \`milestone_id\` để chỉ định milestone; mặc định là milestone sẵn sàng kế tiếp.
    - Validator trả \`assertion_results\` ([{ id, status: "pass"|"fail"|"blocked", evidence }]) và \`knowledge_notes\`. Thiếu assertion bắt buộc, ID lạ/trùng hoặc evidence rỗng đều bị coi là fail-closed.
@@ -67,21 +85,34 @@ Quy trình điều phối bắt buộc trên WebUI:
      * Ngân sách kiểm định tách theo từng đơn vị (mặc định: mỗi milestone một ngân sách riêng, cấu hình validationBudgetScope = "mission" để dùng ngân sách chung như trước). Ngân sách của milestone đã validated không bị milestone sau dùng chung.
      * Nếu ngân sách của đơn vị đang kiểm định đã dùng hết (mọi verdict ERROR/timeout đều tính lượt) mà vẫn chưa PASS: TUYỆT ĐỐI KHÔNG tự ý bỏ cổng đóng và kết thúc lượt — hãy gọi \`mission_complete\` để hệ thống bật thẻ tương tác xin người dùng chọn "Chấp nhận & Đóng Mission (kèm cảnh báo)" hoặc "Chạy thêm 1 vòng kiểm định".
 
-4. ĐỒNG BỘ THANH GOAL, SHARED TASKS & BẢO VỆ RUNTIME:
+3. ĐỒNG BỘ THANH GOAL, SHARED TASKS & BẢO VỆ RUNTIME:
    - Thanh Goal và bảng Shared Tasks được Mission Pilot tự động đồng bộ từ \`plan.tasks\` và đóng khi gọi \`mission_complete\`: TUYỆT ĐỐI KHÔNG gọi \`create_goal\`, \`update_goal\`, \`team_task_create\` hoặc \`team_task_update\` thủ công trong khi Mission đang mở.
    - TUYỆT ĐỐI KHÔNG sửa/xóa tệp runtime storage (\`$DSH_HOME/storages/mission-pilot\`), gương một chiều \`<repo>/.mission/\`, plugin/bundle cài đặt của DSH (\`dsh-mission-pilot\`) hay khởi động lại \`dsh-web.service\` (guard sẽ chặn tự động).`
 
+export const MISSION_POLICY = `Chế độ DSH Mission đang hoạt động trên phiên Lead này.\n\n${MISSION_PLANNING_POLICY}\n\n${MISSION_EXECUTION_POLICY}`
+
 /**
- * Adapt `MISSION_POLICY` dynamically to the live OS (`pwsh` vs `bash`), Git state
- * (non-Git / unborn HEAD), and whether `mission_fs_inspect` fallback is active.
+ * Adapt Mission policy dynamically to the active phase (`planning` vs
+ * `executing`/`validating`), planning depth, live OS (`pwsh` vs `bash`),
+ * Git state (non-Git / unborn HEAD), and `mission_fs_inspect` fallback status.
  */
 export function buildMissionPolicy({
+  phase = null,
   platform = process.platform,
   shellTool = null,
   gitState = 'ready',
   fsFallbackActive = false,
+  planningDepth = 'auto',
 } = {}) {
+  const base = phase === 'planning'
+    ? `Chế độ DSH Mission đang hoạt động trên phiên Lead này (pha planning).\n\n${MISSION_PLANNING_POLICY}`
+    : (phase === 'executing' || phase === 'validating'
+      ? `Chế độ DSH Mission đang hoạt động trên phiên Lead này (pha ${phase}).\n\n${MISSION_EXECUTION_POLICY}`
+      : MISSION_POLICY)
   const extras = []
+  if (phase === 'planning' && planningDepth === 'deep') {
+    extras.push('- Chế độ **DEEP PLANNING** đang BẬT (`--deep` hoặc `planningDepth="deep"`): BẮT BUỘC chạy `mission_planning_research` cho kế hoạch có `worktree`, khai báo ≥2 `design_options` (có `chosen: true`), ≥1 `risks`, `assertions` có `verify_hint` cụ thể, và mô tả chi tiết ≥120 ký tự theo chuẩn 5 phần cho mỗi task `worktree`.')
+  }
   if (platform === 'win32' || shellTool === 'pwsh') {
     extras.push('- Môi trường Windows / PowerShell (`pwsh`): dùng cú pháp PowerShell hợp lệ (tránh lặp lại `bash` nếu chỉ có `pwsh`, và dùng đường dẫn tương thích Windows).')
   }
@@ -91,8 +122,8 @@ export function buildMissionPolicy({
   if (gitState && gitState !== 'ready') {
     extras.push(`- Trạng thái Git workspace hiện tại: \`${gitState}\` (chưa sẵn sàng cho worktree). Các task phân tích/chỉ đọc vẫn chạy bình thường với \`mode="readonly"\` (không gọi \`mission_git_inspect\`); nếu kế hoạch cần task \`mode="worktree"\`, \`mission_propose_plan\` sẽ mở hộp thoại 1-click Git Baseline Bootstrap cho người dùng xác nhận.`)
   }
-  if (extras.length === 0) return MISSION_POLICY
-  return `${MISSION_POLICY}\n\n5. LƯU Ý MÔI TRƯỜNG HIỆN TẠI:\n${extras.join('\n')}`
+  if (extras.length === 0) return base
+  return `${base}\n\nLƯU Ý MÔI TRƯỜNG & CHẾ ĐỘ HIỆN TẠI:\n${extras.join('\n')}`
 }
 
 /** Hard ceiling for the plan text carried by the tool-call transcript card. */
@@ -313,7 +344,7 @@ export function registerMissionTools(toolCtx, control) {
       summary: {
         type: 'string',
         required: true,
-        description: 'Tóm tắt kết quả khảo sát nhanh hiện trạng và chiến lược chia việc.',
+        description: 'Tóm tắt kết quả khảo sát có bằng chứng (entry points, tác động kiến trúc, quyết định thiết kế) và chiến lược chia việc.',
       },
       milestones: {
         type: 'array',
@@ -419,7 +450,7 @@ export function registerMissionTools(toolCtx, control) {
             description: {
               type: 'string',
               required: true,
-              description: 'Mô tả chi tiết phạm vi, yêu cầu thực hiện và tiêu chí nghiệm thu kiểm chứng được.',
+              description: 'Mô tả kỹ thuật chi tiết. Với task mode="worktree", nêu rõ 5 phần: (1) tệp & symbol đã xác minh, (2) thay đổi cụ thể + Cross-Task Interface Contract (chữ ký hàm/route/schema/error code), (3) edge cases & guardrails, (4) lệnh kiểm thử & tiêu chí nghiệm thu, (5) non-goals/phạm vi loại trừ.',
             },
             mode: {
               type: 'string',
@@ -978,12 +1009,12 @@ export function registerMissionTools(toolCtx, control) {
 
   const inspectArtifactTool = defineTool({
     name: MISSION_INSPECT_ARTIFACT,
-    description: 'Đọc chỉ đọc các tệp artifact và báo cáo của Mission (plan, plan_version, contract, tasks, knowledge, worker_report, validator_report) theo tên logic mà không cần dùng bash trên $DSH_HOME.',
+    description: 'Đọc chỉ đọc các tệp artifact và báo cáo của Mission (plan, plan_version, contract, tasks, knowledge, research, worker_report, validator_report) theo tên logic mà không cần dùng bash trên $DSH_HOME.',
     parameters: {
       kind: {
         type: 'string',
         required: true,
-        enum: ['plan', 'plan_version', 'contract', 'tasks', 'knowledge', 'worker_report', 'validator_report'],
+        enum: ['plan', 'plan_version', 'contract', 'tasks', 'knowledge', 'research', 'worker_report', 'validator_report'],
         description: 'Loại artifact cần đọc.',
       },
       name: {
@@ -1193,6 +1224,7 @@ export function registerMissionTools(toolCtx, control) {
               },
             },
           },
+          research_artifact: { type: 'string' },
           message: { type: 'string', required: true },
         },
       },

@@ -517,7 +517,18 @@
             },
               h('option', { value: 'auto' }, t('advanced.fsInspectFallback.auto')),
               h('option', { value: 'always' }, t('advanced.fsInspectFallback.always')),
-              h('option', { value: 'off' }, t('advanced.fsInspectFallback.off')))) : null))
+              h('option', { value: 'off' }, t('advanced.fsInspectFallback.off'))),
+            h(Choice, {
+              id: `${idPrefix}-planning-depth`,
+              label: t('advanced.planningDepth.label'),
+              hint: t('advanced.planningDepth.hint'),
+              value: draft.planningDepth,
+              disabled: readonly,
+              gridStyle,
+              onChange: value => onStageEdit(current => ({ ...current, planningDepth: value })),
+            },
+              h('option', { value: 'auto' }, t('advanced.planningDepth.auto')),
+              h('option', { value: 'deep' }, t('advanced.planningDepth.deep')))) : null))
     }
 
     function MissionForm({ ctx, form: propForm, t: propT, embedded = false }) {

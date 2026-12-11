@@ -109,6 +109,16 @@ export const MNEMON_CORE_TOOLS = Object.freeze([
   'mnemon_runtime_memory',
 ])
 
+export const MISSION_LEAD_PLANNING_TOOLS = Object.freeze([
+  'mission_propose_plan',
+  'mission_planning_research',
+  'mission_catalog_search',
+  'mission_git_inspect',
+  'mission_fs_inspect',
+  'mission_inspect_artifact',
+  'ask_user_question',
+])
+
 export const MISSION_LEAD_TOOLS = Object.freeze([
   'mission_propose_plan',
   'mission_dispatch',
@@ -688,7 +698,8 @@ export function buildRoleAllowlist(role, {
   switch (role) {
     case 'lead_planning':
       return finalize(expandToolAllowlist({
-        groups: ['core-read', 'web', 'mnemon-read', 'mission-lead'],
+        groups: ['core-read', 'web', 'mnemon-read'],
+        extraTools: MISSION_LEAD_PLANNING_TOOLS,
         catalog,
         readonly: false,
       }).allow)

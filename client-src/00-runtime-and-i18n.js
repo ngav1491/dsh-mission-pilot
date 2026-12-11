@@ -43,6 +43,7 @@
       repoMirrorMode: 'on-approve',
       repoMirrorMaxKeep: 10,
       fsInspectFallback: 'auto',
+      planningDepth: 'auto',
     })
 
     const MIN_TIMEOUT_MS = 60_000
@@ -59,6 +60,7 @@
     const CAPABILITY_CURATOR_MODES = Object.freeze(['auto', 'always', 'inline'])
     const REPO_MIRROR_MODES = Object.freeze(['on-approve', 'on-seal', 'off'])
     const FS_INSPECT_FALLBACK_MODES = Object.freeze(['auto', 'always', 'off'])
+    const PLANNING_DEPTH_MODES = Object.freeze(['auto', 'deep'])
     const PROJECT_OVERRIDE_KEYS = Object.freeze([
       'lead',
       'worker',
@@ -78,6 +80,7 @@
       'repoMirrorMode',
       'repoMirrorMaxKeep',
       'fsInspectFallback',
+      'planningDepth',
     ])
     const MIN_REPO_MIRROR_MAX_KEEP = 1
     const MAX_REPO_MIRROR_MAX_KEEP = 50
@@ -163,7 +166,7 @@
       'error.unsupportedPoolEffort': 'Worker Pool priority #{priority}: reasoning effort "{effort}" is not supported by {provider}/{model}. Reset Reasoning to default before saving.',
       'advanced.toggle': 'Advanced',
       'advanced.hint': 'Runtime timeouts, shutdown grace period, Agent Teams automation, capability isolation, repo mirror, and persisted state retention.',
-      'advanced.projectHint': 'Capability isolation, curator, repo mirror, and FS inspect fallback overrides for this project (timeouts and state retention live in Global Default).',
+      'advanced.projectHint': 'Planning depth, capability isolation, curator, repo mirror, and FS inspect fallback overrides for this project (timeouts and state retention live in Global Default).',
       'advanced.workerTimeoutMs.label': 'Worker timeout (ms)',
       'advanced.workerTimeoutMs.hint': 'Per-Worker timeout in milliseconds (60,000–7,200,000; default 1,200,000 = 20m; 0 disables).',
       'advanced.validatorTimeoutMs.label': 'Validator timeout (ms)',
@@ -200,6 +203,10 @@
       'advanced.fsInspectFallback.auto': 'Auto — admit only when shell/Git needs fallback (default)',
       'advanced.fsInspectFallback.always': 'Always — always admit mission_fs_inspect',
       'advanced.fsInspectFallback.off': 'Off — never admit mission_fs_inspect',
+      'advanced.planningDepth.label': 'Planning depth',
+      'advanced.planningDepth.hint': 'Controls how deeply Lead researches the codebase and audits trade-offs before proposing a plan (default auto).',
+      'advanced.planningDepth.auto': 'Adaptive (standard)',
+      'advanced.planningDepth.deep': 'Deep planning (research + trade-offs + strict gate)',
       'budget.title': 'Validation budget',
       'budget.maxRounds.label': 'Rounds per budget unit',
       'budget.maxRounds.hint': 'Maximum validation rounds for each budget unit (1–12, default 3). A dual round still counts as one attempt.',
@@ -569,6 +576,9 @@
       'models.scopeGlobal': 'Global Default',
       'models.loading': 'Loading project configuration…',
       'models.projectUnavailableFallback': 'Per-project configuration is unavailable in this environment; showing Global Default settings.',
+      'models.errorNoWorkspace': 'No workspace directory is bound to this session yet. Open or start a chat inside a project workspace, then click Retry — or configure Global Default.',
+      'models.errorSessionInactive': 'This session is not active on the Host yet. Send a message or click Retry — or configure Global Default.',
+      'models.switchGlobal': 'Open Global Default',
       'models.statusCustom': 'Custom project config',
       'models.statusInheriting': 'Inheriting global defaults',
       'models.effectiveStripHeading': 'Effective routes',
@@ -676,7 +686,7 @@
       'error.unsupportedPoolEffort': 'Worker Pool ưu tiên #{priority}: mức suy luận "{effort}" không được model {provider}/{model} hỗ trợ. Hãy đặt lại Reasoning về mặc định trước khi lưu.',
       'advanced.toggle': 'Nâng cao',
       'advanced.hint': 'Thời gian chờ tối đa, dừng êm, tự động bật Agent Teams, cô lập năng lực, bản sao .mission/ và thời hạn lưu trạng thái.',
-      'advanced.projectHint': 'Ghi đè cô lập công cụ, curator, bản sao .mission/ và dự phòng FS cho dự án này (timeout và thời hạn lưu trạng thái nằm ở Mặc định toàn cục).',
+      'advanced.projectHint': 'Ghi đè độ sâu lập kế hoạch, cô lập công cụ, curator, bản sao .mission/ và dự phòng FS cho dự án này (timeout và thời hạn lưu trạng thái nằm ở Mặc định toàn cục).',
       'advanced.workerTimeoutMs.label': 'Timeout Worker (ms)',
       'advanced.workerTimeoutMs.hint': 'Thời gian chờ tối đa mỗi lượt Worker (60.000–7.200.000 ms; mặc định 1.200.000 = 20 phút; 0 để tắt).',
       'advanced.validatorTimeoutMs.label': 'Timeout Validator (ms)',
@@ -713,6 +723,10 @@
       'advanced.fsInspectFallback.auto': 'Tự động — chỉ nạp khi thiếu shell/Git (mặc định)',
       'advanced.fsInspectFallback.always': 'Luôn bật — luôn nạp mission_fs_inspect',
       'advanced.fsInspectFallback.off': 'Tắt — không nạp mission_fs_inspect',
+      'advanced.planningDepth.label': 'Độ sâu lập kế hoạch',
+      'advanced.planningDepth.hint': 'Điều khiển mức độ Lead khảo sát mã nguồn và phân tích đánh đổi trước khi đề xuất kế hoạch (mặc định auto).',
+      'advanced.planningDepth.auto': 'Thích ứng (mặc định)',
+      'advanced.planningDepth.deep': 'Lập kế hoạch chuyên sâu (khảo sát + đánh đổi + cổng kiểm soát chặt)',
       'budget.title': 'Ngân sách kiểm định',
       'budget.maxRounds.label': 'Số vòng mỗi đơn vị ngân sách',
       'budget.maxRounds.hint': 'Số vòng kiểm định tối đa cho mỗi đơn vị ngân sách (1–12, mặc định 3). Một vòng dual vẫn chỉ tính một lượt.',
@@ -1082,6 +1096,9 @@
       'models.scopeGlobal': 'Mặc định toàn cục',
       'models.loading': 'Đang tải cấu hình dự án…',
       'models.projectUnavailableFallback': 'Cấu hình riêng theo dự án không khả dụng trong môi trường này; đang hiển thị Mặc định toàn cục.',
+      'models.errorNoWorkspace': 'Phiên này chưa gắn với thư mục dự án nào. Hãy mở hoặc bắt đầu hội thoại trong một workspace dự án rồi nhấn Thử lại — hoặc chỉnh Mặc định toàn cục.',
+      'models.errorSessionInactive': 'Phiên này chưa hoạt động trên Host. Hãy gửi một tin nhắn hoặc nhấn Thử lại — hoặc chỉnh Mặc định toàn cục.',
+      'models.switchGlobal': 'Mở Mặc định toàn cục',
       'models.statusCustom': 'Cấu hình riêng của dự án',
       'models.statusInheriting': 'Đang kế thừa mặc định toàn cục',
       'models.effectiveStripHeading': 'Route đang có hiệu lực',

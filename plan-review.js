@@ -3,6 +3,7 @@
 import {
   DEFAULT_MILESTONE_ID,
   computePlanHash,
+  evaluatePlanQuality,
   normalizeDesignOptions,
   normalizePlanContract,
   normalizePlanRisks,
@@ -470,6 +471,39 @@ export function createPlanReview(svc) {
         }
       }
 
+      // Calibrated Plan Quality Gate: deepen shallow deep/multi-worktree plans
+      // BEFORE opening the interactive Plan Review Card to the user.
+      const quality = evaluatePlanQuality({
+        tasks,
+        validationContract,
+        designOptions,
+        risks,
+        deepPlanning: Boolean(plan.deepPlanning),
+        planningStats: plan.planningStats ?? null,
+      })
+      if (!quality.ok) {
+        if (!plan.planningStats || typeof plan.planningStats !== 'object') {
+          plan.planningStats = {
+            researchRuns: 0,
+            catalogSearches: 0,
+            researchArtifact: null,
+            qualityRetries: 0,
+          }
+        }
+        plan.planningStats.qualityRetries = (Number.isInteger(plan.planningStats.qualityRetries)
+          ? plan.planningStats.qualityRetries
+          : 0) + 1
+        if (quality.researchNudge) {
+          plan.planningStats.qualityNudged = true
+        }
+        persist(agent, plan)
+        throw new Error(
+          `Kế hoạch chưa đạt chuẩn chất lượng trước khi mở Thẻ Duyệt Kế Hoạch:\n`
+          + quality.issues.map((line, i) => `${i + 1}. ${line}`).join('\n')
+          + '\nHãy bổ sung đầy đủ rồi gọi lại `mission_propose_plan`.',
+        )
+      }
+
       // Enrich tasks with Agency persona display name/emoji when available (best-effort).
       await Promise.all(tasks.map(async task => {
         if (!task.personaSlug) return
@@ -742,8 +776,9 @@ export function createPlanReview(svc) {
       if (!approved) {
         const feedback = String(item?.custom ?? '').trim()
         const msg = feedback
-          ? `Người dùng yêu cầu chỉnh sửa kế hoạch với góp ý: "${feedback}". Hãy điều chỉnh và gọi lại mission_propose_plan.`
-          : 'Người dùng chọn chỉnh sửa kế hoạch. Hãy rà soát/điều chỉnh và gọi lại mission_propose_plan.'
+          ? `Người dùng yêu cầu chỉnh sửa kế hoạch với góp ý: "${feedback}". `
+            + 'Trước khi gọi lại mission_propose_plan, hãy kiểm tra lại mã nguồn thực tế (tệp, callers, tests) tại các mảng liên quan đến góp ý — dùng công cụ chỉ đọc hoặc mission_planning_research nếu cần — cập nhật rõ design_options, Cross-Task Interface Contracts, risks/assertions và mô tả task tương ứng rồi mới trình lại Thẻ Duyệt Kế Hoạch.'
+          : 'Người dùng chọn chỉnh sửa kế hoạch. Hãy làm rõ điểm cần điều chỉnh (và kiểm tra lại mã nguồn thực tế ở các phần liên quan nếu cần), cập nhật kế hoạch và gọi lại mission_propose_plan.'
         return {
           status: 'revise',
           approved: false,

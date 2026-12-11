@@ -109,7 +109,10 @@ test('workspace-config.js: validates allowed keys, enforces models.js rules, mer
       workspaceProfileKey('C:\\Users\\Dev\\MyRepo\\', 'win32'),
       workspaceProfileKey('c:/users/dev/myrepo', 'win32'),
     )
-    assert.equal(ALLOWED_WORKSPACE_OVERRIDE_KEYS.length, 18)
+    assert.equal(ALLOWED_WORKSPACE_OVERRIDE_KEYS.length, 19)
+    assert.ok(ALLOWED_WORKSPACE_OVERRIDE_KEYS.includes('planningDepth'))
+    assert.deepEqual(validateWorkspaceOverrides({ planningDepth: 'deep' }), { planningDepth: 'deep' })
+    assert.throws(() => validateWorkspaceOverrides({ planningDepth: 'shallow' }), /planningDepth/)
   } finally {
     rmSync(base, { recursive: true, force: true })
   }
@@ -378,6 +381,239 @@ test('POST /api/mission-pilot/workspace-config enforces auth, derives root stric
       assert.deepEqual(resetRes.data.workspaceOverrides, {})
       assert.deepEqual(resetRes.data.effectiveConfig.worker, globalWorker)
       assert.equal(resetRes.data.effectiveConfig.maxWorkers, 2)
+    } finally {
+      for (const d of effects.reverse()) await d?.()
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('0.4.5 resolveSessionWorkspaceRoot & workspace-config route handle real DSH Host session.header.cwd, sessionPersistence.stat, workspaceRegistry, defaultDirectory, and strictly reject client paths', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'mission-ws-dsh-host-'))
+  try {
+    const stateDir = join(base, 'dsh-home')
+    const dirAgent = join(base, 'agent-header-app')
+    const dirSession = join(base, 'session-header-app')
+    const dirPersisted = join(base, 'persisted-app')
+    const dirWsById = join(base, 'ws-by-id-app')
+    const dirWsOwner = join(base, 'ws-owner-app')
+    const dirDefault = join(base, 'default-dir-app')
+    for (const d of [dirAgent, dirSession, dirPersisted, dirWsById, dirWsOwner, dirDefault]) {
+      mkdirSync(d, { recursive: true })
+    }
+
+    const liveAgentOnlyHeader = { id: 'sess-agent-hdr', session: { id: 'sess-agent-hdr', header: { cwd: dirAgent } } }
+    const liveSessionOnlyHeader = { id: 'sess-live-hdr', header: { cwd: dirSession } }
+    const liveSessionNoCwd = { id: 'sess-no-cwd', header: {} }
+    const liveSessionBlankWithDefault = { id: 'sess-blank-live', header: {} }
+
+    const workspaces = new Map([
+      ['ws-uuid-1', { id: 'ws-uuid-1', path: dirWsById, sessionIds: [] }],
+      ['ws-uuid-2', { id: 'ws-uuid-2', record: { path: dirWsOwner }, sessionIds: ['sess-ws-owned'] }],
+    ])
+
+    const routes = new Map()
+    let currentWorkspaces = workspaces
+    const services = {
+      profileContext: { home: stateDir },
+      agents: {
+        get: id => (id === 'sess-agent-hdr' ? liveAgentOnlyHeader : undefined),
+      },
+      subagents: { rootOf: a => a },
+      workingDirectory: {
+        defaultDirectory: dirDefault,
+        // Mirrors real DSH WorkingDirectory.get(): falls back to defaultDirectory when session has no cwd!
+        get: session => {
+          if (session?.header?.cwd) return session.header.cwd
+          return dirDefault
+        },
+      },
+      sessionPersistence: {
+        stat: async id => {
+          if (id === 'sess-persisted') return { header: { id, version: 4, cwd: dirPersisted, isSeeded: false } }
+          if (id === 'sess-persisted-no-cwd') return { header: { id, version: 4, isSeeded: false } }
+          return undefined
+        },
+      },
+      workspaceRegistry: {
+        get: id => currentWorkspaces.get(id),
+        list: () => [...currentWorkspaces.values()],
+      },
+      // Real DSH Host SessionStore exposes `list(): Session[]` (method, NOT `.getSnapshot().byId`)!
+      sessions: {
+        get: id => {
+          if (id === 'sess-live-hdr') return liveSessionOnlyHeader
+          if (id === 'sess-no-cwd') return liveSessionNoCwd
+          if (id === 'sess-blank-live') return liveSessionBlankWithDefault
+          return undefined
+        },
+        list: () => [liveSessionOnlyHeader, liveSessionNoCwd, liveSessionBlankWithDefault],
+      },
+      tools: {
+        definitions: () => ['read', 'glob', 'grep'].map(name => ({ name })),
+        register() { return () => {} },
+        guard() { return () => {} },
+      },
+      systemPrompt: { section() { return () => {} }, context() { return () => {} } },
+      connection: {
+        fetch: {
+          register(def) {
+            routes.set(def.path, def)
+            return () => {}
+          },
+        },
+      },
+    }
+
+    const effects = []
+    const ctx = {
+      fiber: {},
+      commands: { register() { return () => {} } },
+      effect(cb) { const d = cb(); effects.push(d); return d },
+      on() { return () => {} },
+      inject(deps, cb) {
+        if (deps.every(d => services[d])) {
+          cb({
+            ...services,
+            effect(c) { const d = c(); effects.push(d); return d },
+            get: k => services[k],
+          })
+        }
+      },
+      get: k => services[k],
+      logger: { warn() {} },
+    }
+
+    clearEnvironmentDoctorCache()
+    apply(ctx, { maxWorkers: 2, planningDepth: 'auto' })
+    const wsRoute = routes.get(WORKSPACE_CONFIG_ROUTE)
+    assert.ok(wsRoute, 'workspace-config route must be registered on real DSH services')
+
+    const callRoute = async body => {
+      const resp = await wsRoute.fetch({ json: async () => body })
+      return { status: resp.status, data: await resp.json() }
+    }
+
+    try {
+      // (a) liveAgent.session.header.cwd
+      const rAgent = await callRoute({ action: 'get', sessionId: 'sess-agent-hdr' })
+      assert.equal(rAgent.status, 200)
+      assert.equal(rAgent.data.workspaceRoot, dirAgent)
+
+      // (b) liveSession.header.cwd (with real DSH `sessions.list()` method)
+      const rLive = await callRoute({ action: 'get', sessionId: 'sess-live-hdr' })
+      assert.equal(rLive.status, 200)
+      assert.equal(rLive.data.workspaceRoot, dirSession)
+
+      // (d) Idle / unopened persisted session via `await sessionPersistence.stat(sessionId)`
+      const rPersisted = await callRoute({ action: 'get', sessionId: 'sess-persisted' })
+      assert.equal(rPersisted.status, 200)
+      assert.equal(rPersisted.data.workspaceRoot, dirPersisted)
+
+      // (e1) Brand-new blank session passing DSH `workspaceId` -> resolved strictly via workspaceRegistry.get()
+      const rWsId = await callRoute({
+        action: 'get',
+        sessionId: 'sess-brand-new-unpersisted',
+        workspaceId: 'ws-uuid-1',
+        workspaceRoot: '/etc/passwd',
+        cwd: '/tmp',
+      })
+      assert.equal(rWsId.status, 200)
+      assert.equal(rWsId.data.workspaceRoot, dirWsById)
+
+      // (e1b) Brand-new live session with no header.cwd where wdSvc.get() returns defaultDirectory:
+      // explicit `workspaceId` MUST resolve to ws-uuid-1 instead of being preempted by defaultDirectory!
+      const rBlankWithWsId = await callRoute({
+        action: 'get',
+        sessionId: 'sess-blank-live',
+        workspaceId: 'ws-uuid-1',
+      })
+      assert.equal(rBlankWithWsId.status, 200)
+      assert.equal(rBlankWithWsId.data.workspaceRoot, dirWsById)
+
+      // (e1c) workspaceId-only request (blank composer before sessionId exists)
+      const rWsIdOnly = await callRoute({ action: 'get', workspaceId: 'ws-uuid-1' })
+      assert.equal(rWsIdOnly.status, 200)
+      assert.equal(rWsIdOnly.data.workspaceRoot, dirWsById)
+
+      // (e2) Session owned by a workspace via `workspaceRegistry.list()` (`sessionIds` + `.record.path`)
+      const rWsOwned = await callRoute({ action: 'get', sessionId: 'sess-ws-owned' })
+      assert.equal(rWsOwned.status, 200)
+      assert.equal(rWsOwned.data.workspaceRoot, dirWsOwner)
+
+      // (g1) Known persisted session without recorded cwd -> falls back safely to `wdSvc.defaultDirectory`
+      const rPersistedDefault = await callRoute({ action: 'get', sessionId: 'sess-persisted-no-cwd' })
+      assert.equal(rPersistedDefault.status, 200)
+      assert.equal(rPersistedDefault.data.workspaceRoot, dirDefault)
+
+      // Security: unknown session + spoofed filesystem path in workspaceId/workspaceRoot/cwd with 2 workspaces -> 404 no-workspace!
+      const rSpoofed = await callRoute({
+        action: 'get',
+        sessionId: 'sess-totally-unknown',
+        workspaceId: dirAgent,
+        workspaceRoot: dirAgent,
+        cwd: dirAgent,
+      })
+      assert.equal(rSpoofed.status, 404)
+      assert.equal(rSpoofed.data.ok, false)
+      assert.equal(rSpoofed.data.error.code, 'mission-workspace-config/no-workspace')
+
+      // (g2) Brand-new blank session with no workspaceId on a single-workspace Host -> safely resolves that single workspace
+      currentWorkspaces = new Map([['ws-only', { id: 'ws-only', path: dirWsById, sessionIds: [] }]])
+      const rSingleWs = await callRoute({ action: 'get', sessionId: 'sess-blank-single-ws' })
+      assert.equal(rSingleWs.status, 200)
+      assert.equal(rSingleWs.data.workspaceRoot, dirWsById)
+
+      // Persist per-project `planningDepth: 'deep'` override through the route and read it back cleanly
+      const rSetDepth = await callRoute({
+        action: 'set',
+        sessionId: 'sess-persisted',
+        overrides: { planningDepth: 'deep' },
+      })
+      assert.equal(rSetDepth.status, 200)
+      assert.equal(rSetDepth.data.hasWorkspaceProfile, true)
+      assert.equal(rSetDepth.data.workspaceOverrides.planningDepth, 'deep')
+      assert.equal(rSetDepth.data.effectiveConfig.planningDepth, 'deep')
+      assert.equal(rSetDepth.data.globalConfig.planningDepth, 'auto')
+
+      // Snapshot-store `knownSessions()` + brand-new blank session with valid workspaceId bypasses spurious 403,
+      // while spoofed workspaceId STILL fails closed with 403!
+      services.sessions.get = () => undefined
+      services.sessions.list = { getSnapshot: () => ({ byId: { 'sess-known': { cwd: dirSession } } }) }
+      const rBlankValidWs = await callRoute({
+        action: 'get',
+        sessionId: 'sess-brand-new-blank',
+        workspaceId: 'ws-only',
+      })
+      assert.equal(rBlankValidWs.status, 200)
+      assert.equal(rBlankValidWs.data.workspaceRoot, dirWsById)
+
+      const rBlankSpoofWs = await callRoute({
+        action: 'get',
+        sessionId: 'sess-brand-new-blank',
+        workspaceId: '/etc/passwd',
+      })
+      assert.equal(rBlankSpoofWs.status, 403)
+      assert.equal(rBlankSpoofWs.data.error.code, 'mission-workspace-config/session')
+
+      // Crash-safety: if WorkspaceRegistry.get/list throws before startup completes, route fails closed cleanly (403, never unhandled 500)
+      const origWsGet = services.workspaceRegistry.get
+      const origWsList = services.workspaceRegistry.list
+      services.workspaceRegistry.get = () => { throw new Error('workspace registry not initialized') }
+      services.workspaceRegistry.list = () => { throw new Error('workspace registry not initialized') }
+      try {
+        const rNotReady = await callRoute({
+          action: 'get',
+          sessionId: 'sess-brand-new-blank',
+          workspaceId: 'ws-only',
+        })
+        assert.equal(rNotReady.status, 403)
+        assert.equal(rNotReady.data.error.code, 'mission-workspace-config/session')
+      } finally {
+        services.workspaceRegistry.get = origWsGet
+        services.workspaceRegistry.list = origWsList
+      }
     } finally {
       for (const d of effects.reverse()) await d?.()
     }

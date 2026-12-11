@@ -302,14 +302,31 @@ export function apply(ctx, config) {
           }, { status: 400, headers: { 'cache-control': 'no-store' } })
         }
         const sessionId = typeof body?.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : null
-        if (!sessionId) {
+        const workspaceId = typeof body?.workspaceId === 'string' && body.workspaceId.trim() ? body.workspaceId.trim() : null
+        if (!sessionId && !workspaceId) {
           return Response.json({
             ok: false,
             error: { code: 'mission-workspace-config/bad-request', message: 'sessionId is required' },
           }, { status: 400, headers: { 'cache-control': 'no-store' } })
         }
         const known = knownSessions()
-        if (known && !Object.hasOwn(known, sessionId)) {
+        const wsReg = connectionCtx.workspaceRegistry ?? ctx.get('workspaceRegistry')
+        let hasValidWorkspaceId = false
+        if (workspaceId && wsReg) {
+          try {
+            if (typeof wsReg.get === 'function' && wsReg.get(workspaceId)) {
+              hasValidWorkspaceId = true
+            }
+          } catch { /* fail closed before WorkspaceRegistry startup completes */ }
+          if (!hasValidWorkspaceId) {
+            try {
+              if (typeof wsReg.list === 'function' && wsReg.list()?.some?.(w => w?.id === workspaceId)) {
+                hasValidWorkspaceId = true
+              }
+            } catch { /* fail closed before WorkspaceRegistry startup completes */ }
+          }
+        }
+        if (known && (!sessionId || !Object.hasOwn(known, sessionId)) && !hasValidWorkspaceId) {
           return Response.json({
             ok: false,
             error: { code: 'mission-workspace-config/session', message: 'workspace-config session is not active' },

@@ -25,12 +25,14 @@ import { atomicWriteSyncSafe, isPathInsideCrossPlatform } from './platform.js'
 
 export const MISSION_DIR_NAME = 'mission'
 export const MAX_KNOWLEDGE_BYTES = 64 * 1024
+export const MAX_RESEARCH_BYTES = 192 * 1024
 export const MAX_ARTIFACT_BYTES = 256 * 1024
 export const ARTIFACT_FILES = Object.freeze({
   plan: 'plan.md',
   contract: 'validation-contract.md',
   tasks: 'tasks.json',
   knowledge: 'knowledge.md',
+  research: 'research.md',
   reports: 'reports',
 })
 
@@ -39,6 +41,7 @@ const FIXED_ARTIFACT_KINDS = Object.freeze({
   contract: ARTIFACT_FILES.contract,
   tasks: ARTIFACT_FILES.tasks,
   knowledge: ARTIFACT_FILES.knowledge,
+  research: ARTIFACT_FILES.research,
 })
 
 const PLAN_VERSION_NAME_RE = /^plan-v\d{1,4}\.md$/
@@ -571,6 +574,82 @@ export function readKnowledgeFile(dir) {
   }
 }
 
+function researchHeader(objective = '') {
+  const objLine = typeof objective === 'string' && objective.trim()
+    ? `> **Objective:** ${objective.trim().replace(/\r?\n/gu, ' ').slice(0, 400)}\n`
+    : ''
+  return [
+    '# Mission Planning Research',
+    '',
+    'Full read-only discovery outputs from `mission_planning_research` (stored strictly under `$DSH_HOME`, never mirrored to `<repo>/.mission/` during `planning`). Newest runs appear last.',
+    ...(objLine ? ['', objLine.trimEnd()] : []),
+    '',
+  ].join('\n')
+}
+
+/**
+ * Append a completed `mission_planning_research` batch to `research.md`,
+ * trimming oldest run sections if needed to stay safely below `MAX_RESEARCH_BYTES`
+ * (well under `MAX_ARTIFACT_BYTES` so `readArtifact` always succeeds).
+ */
+export function appendResearchEntries(
+  existing,
+  { runNumber = 1, objective = '', entries = [], at = Date.now() } = {},
+) {
+  const list = Array.isArray(entries) ? entries.filter(item => item && typeof item === 'object') : []
+  if (list.length === 0) return existing || researchHeader(objective)
+  const body = existing && existing.trim() ? existing.trimEnd() : researchHeader(objective).trimEnd()
+  const stamp = new Date(at).toISOString()
+  const safeRun = Number.isInteger(runNumber) && runNumber >= 1 ? runNumber : 1
+  const entryBlocks = list.map(entry => {
+    const role = String(entry.role ?? 'research')
+    const status = String(entry.status ?? 'unknown')
+    const model = String(entry.model ?? '—')
+    const focus = String(entry.focus ?? '').replace(/\r?\n/gu, ' ').trim()
+    const content = typeof entry.fullText === 'string' && entry.fullText.trim()
+      ? entry.fullText.trim()
+      : (typeof entry.summary === 'string' && entry.summary.trim()
+        ? entry.summary.trim()
+        : (entry.error ? `Error: ${entry.error}` : '_(empty)_'))
+    return [
+      `### [${role}] (${status} · ${model}) — ${focus}`,
+      '',
+      content,
+    ].join('\n')
+  })
+  const section = [
+    `## Run #${safeRun} — ${stamp}`,
+    '',
+    ...entryBlocks,
+  ].join('\n\n')
+  let combined = `${body}\n\n${section}\n`
+  const splitSections = text => {
+    const parts = text.split(/\n(?=## Run #)/u)
+    return { header: parts.shift() ?? researchHeader(objective).trimEnd(), sections: parts }
+  }
+  let parsed = splitSections(combined)
+  while (Buffer.byteLength(combined, 'utf8') > MAX_RESEARCH_BYTES && parsed.sections.length > 1) {
+    parsed.sections.shift()
+    combined = `${parsed.header}\n\n${parsed.sections.join('\n').replace(/\s+$/u, '')}\n`
+    parsed = splitSections(combined)
+  }
+  if (Buffer.byteLength(combined, 'utf8') > MAX_RESEARCH_BYTES && parsed.sections.length === 1) {
+    const single = parsed.sections[0]
+    const slice = Buffer.from(single, 'utf8').subarray(0, MAX_RESEARCH_BYTES - 512).toString('utf8')
+    combined = `${parsed.header}\n\n${slice.trimEnd()}\n\n… _(truncated to fit ${MAX_RESEARCH_BYTES} byte artifact cap)_\n`
+  }
+  return combined
+}
+
+export function readResearchFile(dir) {
+  if (!dir) return ''
+  try {
+    return readFileSync(join(dir, ARTIFACT_FILES.research), 'utf8')
+  } catch {
+    return ''
+  }
+}
+
 /**
  * Create the artifact manager for one live session. All methods are best-effort:
  * artifact I/O must never break Mission orchestration.
@@ -683,6 +762,18 @@ export function createMissionArtifacts({ stateDir, sessionId, now = Date.now, lo
       } catch (error) {
         warn('không ghi được knowledge.md', error)
         return false
+      }
+    },
+    appendResearch({ runNumber = 1, objective = '', entries = [], at = now() } = {}) {
+      try {
+        if (!ensureDirs()) return null
+        const current = readResearchFile(dir)
+        const next = appendResearchEntries(current, { runNumber, objective, entries, at })
+        atomicWriteSync(join(dir, ARTIFACT_FILES.research), next)
+        return ARTIFACT_FILES.research
+      } catch (error) {
+        warn('không ghi được research.md', error)
+        return null
       }
     },
     read(name) {

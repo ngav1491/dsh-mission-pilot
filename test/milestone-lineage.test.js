@@ -151,13 +151,16 @@ test('M1(t1 worktree) -> PASS -> M2(t2 -> t3 -> t4 worktree) integrates mid-mile
         { id: 'A2', description: 'Mid-chain files present', milestone_id: 'M2', verifier: 'both', required: true },
         { id: 'A3', description: 'Final chain files present', milestone_id: 'M3', verifier: 'both', required: true },
       ],
+      risks: [
+        { risk: 'Mid-milestone lineage drift across M1->M2->M3', mitigation: 'Integrate each prerequisite worktree before dispatching dependent tasks' },
+      ],
       tasks: [
-        { id: 't1', subject: 'Build M1', description: 'Create m1.txt', mode: 'worktree', write_scopes: ['m1.txt'], milestone_id: 'M1', assertion_ids: ['A1'] },
-        { id: 't2', subject: 'M2 step 1', description: 'Create m2-t2.txt', mode: 'worktree', write_scopes: ['m2-t2.txt'], blocked_by: ['t1'], milestone_id: 'M2' },
-        { id: 't3', subject: 'M2 step 2', description: 'Create m2-t3.txt', mode: 'worktree', write_scopes: ['m2-t3.txt'], blocked_by: ['t2'], milestone_id: 'M2' },
-        { id: 't4', subject: 'M2 step 3', description: 'Create m2-t4.txt', mode: 'worktree', write_scopes: ['m2-t4.txt'], blocked_by: ['t3'], milestone_id: 'M2', assertion_ids: ['A2'] },
-        { id: 't5', subject: 'M3 step 1', description: 'Create m3-t5.txt', mode: 'worktree', write_scopes: ['m3-t5.txt'], blocked_by: ['t4'], milestone_id: 'M3' },
-        { id: 't6', subject: 'M3 step 2', description: 'Create m3-t6.txt', mode: 'worktree', write_scopes: ['m3-t6.txt'], blocked_by: ['t5'], milestone_id: 'M3', assertion_ids: ['A3'] },
+        { id: 't1', subject: 'Build M1', description: 'Files: m1.txt. Create foundation file m1.txt for M1 baseline lineage and verify file presence before M2 dispatch.', mode: 'worktree', write_scopes: ['m1.txt'], milestone_id: 'M1', assertion_ids: ['A1'] },
+        { id: 't2', subject: 'M2 step 1', description: 'Files: m2-t2.txt. Create m2-t2.txt building on m1.txt lineage and verify committed output for t3 handoff.', mode: 'worktree', write_scopes: ['m2-t2.txt'], blocked_by: ['t1'], milestone_id: 'M2' },
+        { id: 't3', subject: 'M2 step 2', description: 'Files: m2-t3.txt. Create m2-t3.txt building on m2-t2.txt lineage and verify committed output for t4 handoff.', mode: 'worktree', write_scopes: ['m2-t3.txt'], blocked_by: ['t2'], milestone_id: 'M2' },
+        { id: 't4', subject: 'M2 step 3', description: 'Files: m2-t4.txt. Create m2-t4.txt completing M2 chain and verify all M2 files integrate cleanly for A2.', mode: 'worktree', write_scopes: ['m2-t4.txt'], blocked_by: ['t3'], milestone_id: 'M2', assertion_ids: ['A2'] },
+        { id: 't5', subject: 'M3 step 1', description: 'Files: m3-t5.txt. Create m3-t5.txt building on validated M2 head and verify committed output for t6 handoff.', mode: 'worktree', write_scopes: ['m3-t5.txt'], blocked_by: ['t4'], milestone_id: 'M3' },
+        { id: 't6', subject: 'M3 step 2', description: 'Files: m3-t6.txt. Create m3-t6.txt completing final M3 chain and verify cumulative A1/A2/A3 acceptance.', mode: 'worktree', write_scopes: ['m3-t6.txt'], blocked_by: ['t5'], milestone_id: 'M3', assertion_ids: ['A3'] },
       ],
     }, { signal: new AbortController().signal, concludeTurn: () => {} })
     assert.equal(approved.approved, true)
@@ -264,10 +267,13 @@ test('3 milestones all PASS on first attempt complete within the default 3-round
         { id: 'A2', description: 'Phase 2 behavior', milestone_id: 'M2', verifier: 'both', required: true },
         { id: 'A3', description: 'Phase 3 behavior', milestone_id: 'M3', verifier: 'both', required: true },
       ],
+      risks: [
+        { risk: 'Validation round budget exhaustion across milestones', mitigation: 'Validate each milestone cleanly on first pass' },
+      ],
       tasks: [
-        { id: 't1', subject: 'P1', description: 'D1', mode: 'worktree', write_scopes: ['p1.js'], milestone_id: 'M1', assertion_ids: ['A1'] },
-        { id: 't2', subject: 'P2', description: 'D2', mode: 'worktree', write_scopes: ['p2.js'], blocked_by: ['t1'], milestone_id: 'M2', assertion_ids: ['A2'] },
-        { id: 't3', subject: 'P3', description: 'D3', mode: 'worktree', write_scopes: ['p3.js'], blocked_by: ['t2'], milestone_id: 'M3', assertion_ids: ['A3'] },
+        { id: 't1', subject: 'P1', description: 'Files: p1.js. Export p1 constant for M1 contract and verify module syntax and integration cleanly for A1.', mode: 'worktree', write_scopes: ['p1.js'], milestone_id: 'M1', assertion_ids: ['A1'] },
+        { id: 't2', subject: 'P2', description: 'Files: p2.js. Export p2 constant for M2 contract on top of M1 head and verify integration cleanly for A2.', mode: 'worktree', write_scopes: ['p2.js'], blocked_by: ['t1'], milestone_id: 'M2', assertion_ids: ['A2'] },
+        { id: 't3', subject: 'P3', description: 'Files: p3.js. Export p3 constant for M3 contract on top of M2 head and verify cumulative acceptance for A3.', mode: 'worktree', write_scopes: ['p3.js'], blocked_by: ['t2'], milestone_id: 'M3', assertion_ids: ['A3'] },
       ],
     }, { signal: new AbortController().signal, concludeTurn: () => {} })
     const plan = h.control.getPlan(h.agent)
@@ -327,9 +333,12 @@ test('changed head or planHash invalidates a stale PASS at final acceptance, whi
         { id: 'A1', description: 'M1 contract', milestone_id: 'M1', verifier: 'both', required: true },
         { id: 'A2', description: 'M2 contract', milestone_id: 'M2', verifier: 'both', required: true },
       ],
+      risks: [
+        { risk: 'Stale validation receipt after integration head moves', mitigation: 'Re-validate cumulatively on updated headSha and planHash' },
+      ],
       tasks: [
-        { id: 't1', subject: 'T1', description: 'D1', mode: 'worktree', write_scopes: ['f1.txt'], milestone_id: 'M1', assertion_ids: ['A1'] },
-        { id: 't2', subject: 'T2', description: 'D2', mode: 'worktree', write_scopes: ['f2.txt'], blocked_by: ['t1'], milestone_id: 'M2', assertion_ids: ['A2'] },
+        { id: 't1', subject: 'T1', description: 'Files: f1.txt. Write v1 content to f1.txt for M1 contract and verify head integration cleanly for A1.', mode: 'worktree', write_scopes: ['f1.txt'], milestone_id: 'M1', assertion_ids: ['A1'] },
+        { id: 't2', subject: 'T2', description: 'Files: f2.txt. Write v2 content to f2.txt for M2 contract on top of M1 and verify cumulative A1/A2 integrity.', mode: 'worktree', write_scopes: ['f2.txt'], blocked_by: ['t1'], milestone_id: 'M2', assertion_ids: ['A2'] },
       ],
     }, { signal: new AbortController().signal, concludeTurn: () => {} })
     const plan = h.control.getPlan(h.agent)

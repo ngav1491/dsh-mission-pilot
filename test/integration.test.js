@@ -384,9 +384,27 @@ test('P0-7 plan-time overlap is rejected for concurrent scopes and allowed when 
     const overlapping = {
       title: 'Overlap',
       summary: 'Two concurrent writers',
+      assertions: [
+        { id: 'A1', description: 'src and src/auth.js changes integrate cleanly', verify_hint: 'check files' },
+      ],
+      risks: [
+        { risk: 'Concurrent edits in src/', mitigation: 'Serialize dependent worktrees via blocked_by' },
+      ],
       tasks: [
-        { id: 'a', subject: 'A', description: 'A', mode: 'worktree', write_scopes: ['src'] },
-        { id: 'b', subject: 'B', description: 'B', mode: 'worktree', write_scopes: ['src/auth.js'] },
+        {
+          id: 'a',
+          subject: 'A',
+          description: 'Files: src/index.js. Implement base module export contract and verify imports pass cleanly without side effects.',
+          mode: 'worktree',
+          write_scopes: ['src'],
+        },
+        {
+          id: 'b',
+          subject: 'B',
+          description: 'Files: src/auth.js. Implement auth helper adhering to src/index.js contract and verify unit behavior cleanly.',
+          mode: 'worktree',
+          write_scopes: ['src/auth.js'],
+        },
       ],
     }
     await assert.rejects(h.control.proposePlan(h.agent, overlapping), /write_scopes|chồng lấn/i)

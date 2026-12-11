@@ -865,10 +865,16 @@ test('Phase B.8: net-diff scope revert, write_scopes glob rejection, reset_workt
       await h.control.proposePlan(h.agent, {
         title: 'Conflict & Supersede',
         summary: 'Test conflict retry and superseding fix task',
+        assertions: [
+          { id: 'A1', description: 'a.txt and b.txt integrate strictly within write_scopes', verify_hint: 'git status && inspect diff' },
+        ],
+        risks: [
+          { risk: 'Worker out-of-scope write or merge conflict on shared files', mitigation: 'Enforce net-diff write_scopes and supersede violating branch' },
+        ],
         tasks: [
-          { id: 't1', subject: 'Edit A', description: 'Change a.txt', mode: 'worktree', write_scopes: ['a.txt'] },
-          { id: 't2', subject: 'Edit B', description: 'Change b.txt', mode: 'worktree', write_scopes: ['b.txt'] },
-          { id: 't3', subject: 'Noop', description: 'No changes', mode: 'worktree', write_scopes: ['README.md'] },
+          { id: 't1', subject: 'Edit A', description: 'Files: a.txt. Update a.txt strictly within write_scopes and commit clean change for integration verification.', mode: 'worktree', write_scopes: ['a.txt'], assertion_ids: ['A1'] },
+          { id: 't2', subject: 'Edit B', description: 'Files: b.txt. Update b.txt strictly within write_scopes without touching a.txt and verify clean merge.', mode: 'worktree', write_scopes: ['b.txt'], assertion_ids: ['A1'] },
+          { id: 't3', subject: 'Noop', description: 'Files: README.md. Inspect README.md and leave unchanged if no edits are needed, recording clean no_changes status.', mode: 'worktree', write_scopes: ['README.md'] },
         ],
       })
       const plan = h.control.getPlan(h.agent)
@@ -950,7 +956,7 @@ test('Phase B.8: net-diff scope revert, write_scopes glob rejection, reset_workt
       // Test conflict retry on live tip: branch fix-a2 cleanly from current integration head,
       // advance integration on a.txt (simulating a competing branch), then commit conflicting a.txt on fix-a2!
       await h.control.addFixTasks(h.agent, {
-        tasks: [{ id: 'fix-a2', subject: 'Edit A again', description: 'Conflict retry test', mode: 'worktree', write_scopes: ['a.txt'] }],
+        tasks: [{ id: 'fix-a2', subject: 'Edit A again', description: 'Conflict retry test', mode: 'worktree', write_scopes: ['a.txt'], supersedes_task_ids: ['t1'] }],
       })
       await h.control.dispatchTasks(h.agent, { taskIds: ['fix-a2'] })
       const a2Wt = plan.worktrees['fix-a2'].worktreeTop

@@ -188,7 +188,7 @@ export function createCommands(svc) {
       `maxWorkers: ${cfg.maxWorkers} (Lead tự chọn 1–${cfg.maxWorkers} worker song song theo độ phức tạp)`,
       `Ngân sách kiểm định: ${budgetScope === 'mission' ? 'toàn Mission' : 'theo từng milestone'} · tối đa ${budgetMax} lượt/đơn vị (ERROR/timeout vẫn tính lượt)`,
       `autoEnableTeams: ${cfg.autoEnableTeams} | workerTimeoutMs: ${cfg.workerTimeoutMs} | validatorTimeoutMs: ${cfg.validatorTimeoutMs} | disposeGraceMs: ${cfg.disposeGraceMs} | stateTtlDays: ${cfg.stateTtlDays}`,
-      `toolIsolation: ${cfg.toolIsolation} | capabilityCurator: ${cfg.capabilityCurator} | leadAutoApproveSensitive: ${cfg.leadAutoApproveSensitive} | repoMirrorMode: ${cfg.repoMirrorMode} (maxKeep=${cfg.repoMirrorMaxKeep}) | fsInspectFallback: ${cfg.fsInspectFallback}`,
+      `toolIsolation: ${cfg.toolIsolation} | capabilityCurator: ${cfg.capabilityCurator} | leadAutoApproveSensitive: ${cfg.leadAutoApproveSensitive} | repoMirrorMode: ${cfg.repoMirrorMode} (maxKeep=${cfg.repoMirrorMaxKeep}) | fsInspectFallback: ${cfg.fsInspectFallback} | planningDepth: ${cfg.planningDepth}`,
       live
         ? 'Preflight: SẴN SÀNG (cả 3 vai trò đều hợp lệ trên DSH runtime).'
         : `Preflight: LỖI — ${preflightError ?? 'kiểm tra cấu hình model/effort trong Plugins → Mission pilot.'}`,
@@ -461,6 +461,7 @@ export function createCommands(svc) {
       })
       const planMaxRounds = svc.explicitMaxValidationRounds ?? cfg.maxValidationRounds ?? defaultMaxValidationRounds
       const planBudgetScope = cfg.validationBudgetScope === 'mission' ? 'mission' : 'milestone'
+      const deepPlanning = Boolean(deep) || cfg.planningDepth === 'deep'
       let plan
       let createdErr = null
       await withPlanLock(sessionId, async () => {
@@ -501,7 +502,13 @@ export function createCommands(svc) {
           capabilityGrants: [],
           repoMirror: null,
           repoFingerprint: fingerprint,
-          deepPlanning: Boolean(deep),
+          deepPlanning,
+          planningStats: {
+            researchRuns: 0,
+            catalogSearches: 0,
+            researchArtifact: null,
+            qualityRetries: 0,
+          },
           epoch: 0,
           validationCycle: 0,
           validatedCycle: -1,
@@ -558,7 +565,7 @@ export function createCommands(svc) {
 
       try {
         const msg = createMissionMessage(
-          kickoffMessageText(text, { deep: Boolean(deep), fingerprint, capabilityCurator: cfg.capabilityCurator }),
+          kickoffMessageText(text, { deep: deepPlanning, fingerprint, capabilityCurator: cfg.capabilityCurator }),
           `Khởi tạo Mission: ${text}`,
           inv.attachments ?? [],
         )

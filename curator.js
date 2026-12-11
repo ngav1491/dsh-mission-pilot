@@ -32,6 +32,7 @@ export const CATALOG_SEARCH_TYPES = Object.freeze(['all', 'agency', 'skill', 'to
 export const RESEARCH_ROLES = Object.freeze(['capability_curator', 'codebase_scout', 'web_researcher'])
 export const MAX_RESEARCH_AGENTS = 3
 export const PLANNING_RESEARCH_TIMEOUT_MS = 180_000
+export const MAX_RESEARCH_SUMMARY_CHARS = 6_000
 export const DEFAULT_CATALOG_LIMIT = 12
 export const MAX_CATALOG_LIMIT = 20
 
@@ -218,6 +219,10 @@ export function buildResearchPrompt(role, {
   queryHints = [],
   repoFingerprint = null,
   catalogOverview = '',
+  platform = process.platform,
+  isGitReady = true,
+  fsInspectActive = false,
+  deep = false,
 } = {}) {
   const hintsLine = Array.isArray(queryHints) && queryHints.length > 0
     ? `Query hints: ${queryHints.map(h => `"${String(h).trim()}"`).filter(Boolean).join(', ')}`
@@ -225,33 +230,63 @@ export function buildResearchPrompt(role, {
   const fpLine = repoFingerprint?.markers?.length
     ? `Repo fingerprint: markers=[${repoFingerprint.markers.join(', ')}], ecosystems=[${repoFingerprint.ecosystems.join(', ')}], suggested_groups=[${repoFingerprint.suggestedToolGroups.join(', ')}]`
     : ''
+  const envLine = `Environment: platform=${platform}, gitReady=${Boolean(isGitReady)}, fsInspectFallback=${Boolean(fsInspectActive)}, depth=${deep ? 'deep' : 'standard'}`
+  const summaryBudget = deep ? '3,500–6,000 chars' : '3,500–4,500 chars'
 
   let roleInstructions
   if (role === 'capability_curator') {
+    const curatorBudget = deep ? '<3,000 chars' : '<2,000 chars'
     roleInstructions = [
       'You are the READ-ONLY Capability Curator for DSH Mission planning.',
-      'Your job: inspect the live capability catalog via `mission_catalog_search` (and optionally `glob`/`read` at repo root) and recommend the MINIMAL, HIGH-PRECISION set of:',
+      `Your job: inspect the live capability catalog via \`mission_catalog_search\` (and optionally \`glob\`/\`read\`${fsInspectActive ? ' or `mission_fs_inspect`' : ''} at repo root) and recommend the MINIMAL, HIGH-PRECISION set of:`,
       '1. Mission `tool_groups` (avoid heavy unrequested MCP/Android/Frida groups unless the objective genuinely requires them; NEVER recommend hard-denied groups `agency` or `undo`).',
       '2. Approved `skills` (exact names returned by `mission_catalog_search`).',
       '3. Specialist Agency `persona_slug` per task archetype (ONLY exact slugs returned by `mission_catalog_search` — NEVER fabricate a slug!).',
-      'Return a concise structured recommendation (<1,500 chars) listing exact tool_groups, skills, candidate persona_slugs (with 1-line rationale), and heavy groups to keep hidden.',
+      '4. Heavy/irrelevant groups to keep hidden for token savings.',
+      `NEVER attempt file writes or shell commands. Return a concise structured recommendation (${curatorBudget}) listing exact tool_groups, skills, candidate persona_slugs (with 1-line rationale), and heavy groups to keep hidden.`,
     ].join('\n')
   } else if (role === 'codebase_scout') {
+    const scoutTools = [
+      '`read`',
+      '`glob`',
+      '`grep`',
+      ...(fsInspectActive ? ['`mission_fs_inspect` (pure-Node read/list/glob/grep fallback)'] : []),
+      ...(isGitReady ? ['`mission_git_inspect`'] : []),
+      '`mnemon_recall`/`mnemon_document_search` (if available)',
+    ]
+    const envNotes = [
+      ...(isGitReady ? [] : ['- Workspace is NOT a ready Git repository: DO NOT call `mission_git_inspect`.']),
+      ...(platform === 'win32' ? ['- Host OS is Windows (`win32`): report POSIX-style relative paths cleanly and flag any Windows path/shell portability edge cases.'] : []),
+    ]
     roleInstructions = [
-      'You are a READ-ONLY Codebase Scout for DSH Mission planning.',
-      'Use `read`, `glob`, `grep`, `mission_git_inspect`, and `mnemon_recall`/`mnemon_document_search` (if available) to map relevant files, architecture boundaries, existing tests, and safe disjoint `write_scopes` for parallel workers.',
-      'NEVER attempt file writes or shell commands. Return a concise, evidence-backed summary (<2,000 chars) with exact file paths, key symbols, test commands/files, and suggested task boundaries.',
+      'You are a Principal-level READ-ONLY Codebase Scout for DSH Mission planning.',
+      `Available read-only tools: ${scoutTools.join(', ')}.`,
+      ...envNotes,
+      'Inspect real files directly (zero guessing) and organize your evidence-backed report under these 5 exact headings:',
+      '1. **Architecture & Entry Points**: exact file paths, module responsibilities, exported symbols, config/schema definitions, and repo conventions (`AGENTS.md`, ADRs, `README`).',
+      '2. **Callers & Impact Radius**: who imports/calls each target symbol, shared wire/storage contracts, and downstream consumers that could break.',
+      '3. **Existing Patterns & Test Runner**: test framework, exact test files, reusable test helpers/fixtures, and exact commands to verify changes.',
+      '4. **Edge Cases & Risks**: backward compatibility, error/empty/concurrency states, security/storage boundaries, and cross-platform (`win32`/`linux`, non-Git) considerations.',
+      '5. **Disjoint `write_scopes` & Cross-Task Interface Contracts**: concrete non-overlapping file/directory scopes for parallel workers and exact function signatures, HTTP routes, JSON schemas, or error codes tasks must pin.',
+      `NEVER attempt file writes or shell commands. Return a dense, evidence-backed technical report (${summaryBudget}) citing verified file paths and line numbers/symbols.`,
     ].join('\n')
   } else {
     roleInstructions = [
       'You are a READ-ONLY Web Researcher for DSH Mission planning.',
-      'Use `web_search`, `web_fetch`, and `read` to verify external APIs, documentation, version compatibility, or best practices relevant to the focus area.',
-      'NEVER attempt file writes or shell commands. Return a concise, source-cited summary (<2,000 chars) of verified facts and caveats.',
+      `Use \`web_search\`, \`web_fetch\`, and \`read\`${fsInspectActive ? ' (or `mission_fs_inspect`)' : ''} to verify external APIs, documentation, version compatibility, and security/architecture best practices relevant to the focus area.`,
+      'Organize your findings under these 4 exact headings:',
+      '1. **Authoritative Sources & Exact Versions**: official docs, specs, or changelogs with URLs and version numbers.',
+      '2. **API & Behavior Contracts**: exact signatures, return shapes, status/error codes, limits, and compatibility requirements.',
+      '3. **Caveats, Breaking Changes & Cross-Platform Edge Cases**: OS differences (`win32`/POSIX), deprecations, failure modes, and security pitfalls.',
+      '4. **Recommended Integration Pattern & Verification**: concrete implementation guidance and how to verify behavior.',
+      `NEVER attempt file writes or shell commands. Return a dense, source-cited technical summary (${summaryBudget}) of verified facts and caveats.`,
     ].join('\n')
   }
 
   const prompt = [
     roleInstructions,
+    '',
+    envLine,
     '',
     `Mission objective:\n${clipText(objective, 3_000)}`,
     '',
@@ -375,6 +410,8 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
   const timeoutMs = Number.isSafeInteger(planningResearchTimeoutMs) && planningResearchTimeoutMs > 0
     ? planningResearchTimeoutMs
     : PLANNING_RESEARCH_TIMEOUT_MS
+  const deepMode = Boolean(plan.deepPlanning || cfg.planningDepth === 'deep')
+  const fullEntries = new Array(specs.length)
 
   const runOne = async (spec, idx) => {
     const runId = `pr-${token()}`
@@ -393,6 +430,10 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
       queryHints: spec.queryHints,
       repoFingerprint,
       catalogOverview: spec.role === 'capability_curator' ? catalogOverview : '',
+      platform: process.platform,
+      isGitReady,
+      fsInspectActive,
+      deep: deepMode,
     })
 
     // Rotate starting route across parallel agents, with full failover to remaining routes + Lead.
@@ -489,7 +530,7 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
           try { subagents.interrupt(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
         }
         await Promise.resolve(activation.dispose?.()).catch(ignore)
-        return {
+        const timedEntry = {
           role: spec.role,
           focus: spec.focus,
           status: 'timed_out',
@@ -497,22 +538,27 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
           summary: '',
           error: `Research agent "${spec.role}" vượt quá thời gian chờ (${Math.round(timeoutMs / 1000)}s).`,
         }
+        fullEntries[idx] = { ...timedEntry, fullText: '' }
+        return timedEntry
       }
 
       const sum = summarize(awaited.value)
       await Promise.resolve(activation.dispose?.()).catch(ignore)
-      return {
+      const rawText = sum.fullText || sum.text || '(không có phản hồi)'
+      const doneEntry = {
         role: spec.role,
         focus: spec.focus,
         status: sum.reason === 'completed' ? 'completed' : sum.reason,
         model: `${usedRoute.provider}/${usedRoute.model}`,
-        summary: clipText(sum.fullText || sum.text || '(không có phản hồi)', 4_000),
+        summary: clipText(rawText, MAX_RESEARCH_SUMMARY_CHARS),
         ...(sum.reason !== 'completed' ? { error: `stopReason=${sum.reason}` } : {}),
       }
+      fullEntries[idx] = { ...doneEntry, fullText: rawText }
+      return doneEntry
     } catch (error) {
       ctrl.abort()
       if (activation) await Promise.resolve(activation.dispose?.()).catch(ignore)
-      return {
+      const errEntry = {
         role: spec.role,
         focus: spec.focus,
         status: 'error',
@@ -520,6 +566,8 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
         summary: '',
         error: clipText(error?.message || String(error), 400),
       }
+      fullEntries[idx] = { ...errEntry, fullText: '' }
+      return errEntry
     } finally {
       clearPendingChildIsolation?.(reservedChildId)
       disposeChildIsolation?.(job.childId ?? reservedChildId)
@@ -529,16 +577,29 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
 
   const settled = await Promise.all(specs.map((spec, idx) => runOne(spec, idx)))
   const okCount = settled.filter(r => r.status === 'completed').length
+  const persistedArtifact = await Promise.resolve(
+    svc.recordPlanningResearch?.(agent, plan, {
+      results: settled,
+      fullEntries: fullEntries.filter(Boolean),
+      okCount,
+      at: now(),
+    }),
+  ).catch(() => null)
   const sections = settled.map(entry => [
     `### [${entry.role}] (${entry.status} · ${entry.model}) — ${entry.focus}`,
     entry.summary || (entry.error ? `Error: ${entry.error}` : '(trống)'),
   ].join('\n'))
+  const artifactHint = typeof persistedArtifact === 'string' && persistedArtifact
+    ? `Đã lưu toàn bộ kết quả khảo sát tại artifact \`${persistedArtifact}\` (gọi \`mission_inspect_artifact({ kind: "research" })\` để xem đầy đủ).`
+    : ''
 
   return {
     ok: okCount > 0,
     results: settled,
+    ...(typeof persistedArtifact === 'string' && persistedArtifact ? { research_artifact: persistedArtifact } : {}),
     message: [
       `Planning research hoàn tất (${okCount}/${settled.length} agent thành công).`,
+      ...(artifactHint ? [artifactHint] : []),
       '',
       ...sections,
     ].join('\n\n'),

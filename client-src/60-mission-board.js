@@ -1,10 +1,12 @@
-    function MissionBoardTab({ ctx, sessionId, onOpenArtifact, onOpenSubagent, useProjection, useTabInfo, missionFace, sessions, onRunCommand, t: propT }) {
+    function MissionBoardTab({ ctx, sessionId: propSessionId, onOpenArtifact, onOpenSubagent, useProjection, useTabInfo, missionFace, sessions, onRunCommand, t: propT }) {
       const t = useMissionT(ctx, propT)
+      const sessionId = useActiveSessionId(ctx, propSessionId)
+      const workspaceId = useActiveWorkspaceId(ctx, sessionId)
       const tabInfo = typeof useTabInfo === 'function' ? useTabInfo() : null
       const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
       const resolvedSessions = sessions ?? readService(ctx, 'sessions')
       const viewIntent = React.useSyncExternalStore(subscribeBoardViewIntent, getBoardViewIntent, getBoardViewIntent)
-      const workspaceState = useWorkspaceConfig(sessionId)
+      const workspaceState = useWorkspaceConfig(sessionId, workspaceId)
       const [pending, setPending] = React.useState(false)
       const [actionError, setActionError] = React.useState(null)
       const [activeView, setActiveView] = React.useState(() => {
@@ -1062,8 +1064,9 @@
             : null))
     }
 
-    function MissionBoardTabTitle({ ctx, sessionId, useProjection, missionFace, sessions, t: propT }) {
+    function MissionBoardTabTitle({ ctx, sessionId: propSessionId, useProjection, missionFace, sessions, t: propT }) {
       const t = useMissionT(ctx, propT)
+      const sessionId = useActiveSessionId(ctx, propSessionId)
       const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
       if (!mission) return h('span', null, t('board.title'))
       const { done, total } = missionTaskStats(mission)

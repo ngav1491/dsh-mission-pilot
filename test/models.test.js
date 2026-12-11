@@ -49,6 +49,7 @@ const DEFAULT_EXTRAS = {
   repoMirrorMode: 'on-approve',
   repoMirrorMaxKeep: 10,
   fsInspectFallback: 'auto',
+  planningDepth: 'auto',
 }
 
 function context(policy = [worker, validator], resolve = async route => route, target = agent) {
@@ -82,7 +83,7 @@ test('actual DSH schema exposes editable volatile fields with safe defaults and 
     assert.deepEqual(Object.keys(Config.dict[key].dict), ['provider', 'model', 'reasoningEffort'])
     assert.deepEqual(value[key].get(), {})
   }
-  for (const key of ['maxWorkers', 'workerTimeoutMs', 'validatorTimeoutMs', 'reviewTimeoutMs', 'disposeGraceMs', 'autoEnableTeams', 'stateTtlDays', 'workerPool', 'workerPoolMode', 'validatorMode', 'scrutinyValidator', 'userTestingValidator', 'maxValidationRounds', 'validationBudgetScope', 'enforceSessionModelPolicy', 'toolIsolation', 'leadAutoApproveSensitive', 'capabilityCurator', 'repoMirrorMode', 'repoMirrorMaxKeep', 'fsInspectFallback']) {
+  for (const key of ['maxWorkers', 'workerTimeoutMs', 'validatorTimeoutMs', 'reviewTimeoutMs', 'disposeGraceMs', 'autoEnableTeams', 'stateTtlDays', 'workerPool', 'workerPoolMode', 'validatorMode', 'scrutinyValidator', 'userTestingValidator', 'maxValidationRounds', 'validationBudgetScope', 'enforceSessionModelPolicy', 'toolIsolation', 'leadAutoApproveSensitive', 'capabilityCurator', 'repoMirrorMode', 'repoMirrorMaxKeep', 'fsInspectFallback', 'planningDepth']) {
     assert.equal(Config.dict[key].meta.volatile, true)
   }
   assert.deepEqual(value.workerPool.get(), [])
@@ -656,4 +657,20 @@ test('enforceSessionModelPolicy fails closed when no allowlist is recorded, and 
   )
   const advisoryLead = await validateLiveConfig(withPolicy, { lead: { provider: 'z', model: 'x' } }, agent)
   assert.ok(advisoryLead.policyWarnings.some(entry => entry.role === 'validator' && entry.advisory === true))
+})
+
+test('planningDepth validates default "auto", accepts "auto" | "deep", and rejects invalid values', () => {
+  assert.equal(models.DEFAULT_PLANNING_DEPTH, 'auto')
+  assert.deepEqual(models.PLANNING_DEPTH_MODES, ['auto', 'deep'])
+  assert.equal(Config({}).planningDepth.get(), 'auto')
+  assert.equal(inspectConfig({}).planningDepth, 'auto')
+  assert.equal(normalizeConfig({}).planningDepth, 'auto')
+  assert.equal(inspectConfig(Config({ planningDepth: 'deep' })).planningDepth, 'deep')
+  assert.equal(normalizeConfig(Config({ planningDepth: 'deep' })).planningDepth, 'deep')
+  assert.equal(normalizeConfig({ planningDepth: 'auto' }).planningDepth, 'auto')
+  for (const bad of ['fast', 'shallow', 1, true]) {
+    assert.throws(() => Config({ planningDepth: bad }))
+    assert.throws(() => inspectConfig({ planningDepth: bad }), /planningDepth/)
+    assert.throws(() => normalizeConfig({ planningDepth: bad }), /planningDepth/)
+  }
 })

@@ -1,4 +1,4 @@
-# Mission Pilot Workflows (`0.4.3`)
+# Mission Pilot Workflows (`0.4.5`)
 
 End-to-end operational workflows and non-negotiable invariants for `@local/dsh-mission-pilot`. Companion to [ARCHITECTURE.md](ARCHITECTURE.md) and [FEATURE-REGISTRY.md](FEATURE-REGISTRY.md).
 
@@ -10,38 +10,45 @@ Triggered by `/mission <objective>`, `/mission plan [--deep] <objective>`, or `/
 
 ```mermaid
 flowchart TD
-  Start["/mission [--deep] <objective>"] --> Prep["Auto-Prep (commands.js + controller.js)\n• Merge 2-tier Workspace → Global config\n• Enable Agent Teams (if autoEnableTeams)\n• Switch Lead model (if lead route configured)\n• Attach synced Goal UI (non-destructive)\n• Build 0-token Repo Fingerprint (+ platform, gitState, fsFallback)\n• Apply strict Lead planning isolation"]
-  Prep --> Triage{"Task Complexity /\n--deep flag /\ncapabilityCurator setting"}
-  Triage -- "Trivial & inline" --> DirectScan["Lead direct read-only scan\n(read, glob, grep, mission_git_inspect,\nmission_catalog_search, or mission_fs_inspect if admitted)"]
-  Triage -- "Standard / Multi-domain / --deep" --> Research["Parallel mission_planning_research (1..3 readonly subagents)\n• capability_curator (tools/skills/332 Agency personas)\n• codebase_scout (code/git/mnemon)\n• web_researcher (docs/external specs)"]
-  Research --> Synthesize["Lead synthesizes compact reports"]
+  Start["/mission [--deep] <objective>"] --> Prep["Auto-Prep (commands.js + controller.js)\n• Merge 2-tier Workspace → Global config\n• Resolve planningDepth ('auto' | 'deep' / --deep)\n• Enable Agent Teams (if autoEnableTeams)\n• Switch Lead model (if lead route configured)\n• Attach synced Goal UI (non-destructive)\n• Build 0-token Repo Fingerprint (+ platform, gitState, fsFallback)\n• Apply lead_planning isolation + MISSION_PLANNING_POLICY"]
+  Prep --> Triage{"Task Complexity /\n--deep or planningDepth='deep' /\ncapabilityCurator setting"}
+  Triage -- "Trivial & inline" --> DirectScan["Lead direct read-only scan\n(read, glob, grep, mission_git_inspect,\nmission_catalog_search, mission_inspect_artifact,\nor mission_fs_inspect if admitted)"]
+  Triage -- "Standard / Multi-domain / Deep" --> Research["Parallel mission_planning_research (1..3 readonly subagents)\n• capability_curator (tools/skills/332 Agency personas)\n• codebase_scout (5-section arch/callers/tests/risks/scopes)\n• web_researcher (4-section authoritative API/compat)\n• Persist full outputs → $DSH_HOME/.../mission/research.md"]
+  Research --> Synthesize["Lead synthesizes evidence\n(6-Dimension Charter + Cross-Task Interface Contracts)"]
   DirectScan --> ClarifyCheck
-  Synthesize --> ClarifyCheck{"Requirements open or\narchitectural trade-offs?"}
-  ClarifyCheck -- "Yes (or --deep)" --> AskUser["Brainstorm & Clarify via ask_user_question\n(Skip if objective is unambiguous)"]
-  ClarifyCheck -- "No" --> Propose
-  AskUser --> Propose["mission_propose_plan\n• milestones & validation contract (assertions)\n• design_options & risks\n• capabilities (toolGroups, skills, hiddenGroups)\n• tasks (mode, write_scopes, blocked_by,\n  persona_slug, skills, tool_groups)"]
-  Propose --> ValidatePlan["Plan Validation (plan-review.js + contract.js)\n• Milestone DAG & assertion refs\n• Concurrent write_scopes overlap check\n• Live model preflight & pool warnings\n• Hard-Denylist check on requested capabilities"]
-  ValidatePlan --> GitGate{"Any worktree task on\nno_git / unborn_head?"}
+  Synthesize --> ClarifyCheck{"Open scope or major\narchitecture/UX/security trade-offs?"}
+  ClarifyCheck -- "Yes (MUST ask)" --> AskUser["Clarify via ask_user_question\n(Skip ONLY for tightly scoped bugfix\nor fully locked spec)"]
+  ClarifyCheck -- "No (locked spec)" --> Propose
+  AskUser --> Propose["mission_propose_plan\n• milestones & assertions (with verify_hint)\n• design_options (≥2 with chosen:true in deep) & risks\n• capabilities (toolGroups, skills, hiddenGroups)\n• tasks (mode, write_scopes, blocked_by, persona_slug,\n  5-part worktree description + Interface Contracts)"]
+  Propose --> ValidatePlan["Plan Validation & Calibrated Plan Quality Gate\n(plan-review.js + contract.js evaluatePlanQuality)\n• Milestone DAG, assertion refs & write_scopes overlap\n• Quality Gate (deep + multi-worktree ≥2; 1-time research nudge;\n  lightweight passthrough for small readonly / single-worktree)\n• Live model preflight & Hard-Denylist check"]
+  ValidatePlan -- "Quality Gate rejected" --> RevisePlan["Return actionable issues to Lead\n(planningStats.qualityRetries++ · no Review Card yet)"]
+  RevisePlan --> Propose
+  ValidatePlan -- "Passed" --> GitGate{"Any worktree task on\nno_git / unborn_head?"}
   GitGate -- "no_git_binary" --> GitErr["Abort with OS-specific\nGit install hint (winget / pkg)"]
   GitGate -- "no_git / unborn_head" --> BootAsk["userQuestions.ask (mission-git-bootstrap)\n1-Click Git Baseline Bootstrap?"]
   BootAsk -- "Cancel" --> BootCancel["Abort proposePlan\n(suggest readonly or manual git init)"]
   BootAsk -- "Confirm" --> BootRun["bootstrapGitBaseline(rootCwd)\ngit init (if needed) + commit --allow-empty\n(NEVER git add -A)"]
   BootRun --> ReviewCard
   GitGate -- "ready / readonly-only" --> ReviewCard["Native PlanReviewPanel\n(userQuestions intent='plan-review', reviewTimeoutMs)"]
-  ReviewCard -- "Request changes / Timeout" --> Revise["Stay in phase='planning'\nUser replies in chat → Lead revises"]
+  ReviewCard -- "Request changes / Timeout" --> Revise["Stay in phase='planning'\nLead re-inspects affected files/callers/tests\n& updates plan before re-proposing"]
   Revise --> Propose
-  ReviewCard -- "Approve" --> Approved["Immutable Approval Binding\n• planHash (SHA-256) · approvedAt · planVersion++\n• phase = 'executing'\n• Save plan.md + plan-v<N>.md\n• Best-effort Agent Teams sync\n• Start <repo>/.mission/ mirror (if on-approve)"]
+  ReviewCard -- "Approve" --> Approved["Immutable Approval Binding\n• planHash (SHA-256) · approvedAt · planVersion++\n• phase = 'executing' (switch to MISSION_EXECUTION_POLICY\n  & lead_executing tools)\n• Save plan.md + plan-v<N>.md\n• Best-effort Agent Teams sync\n• Start <repo>/.mission/ mirror (if on-approve)"]
 ```
 
 ### Planning Invariants
-1. **Strict planning lock**: While `phase === 'planning'` (or `pendingReapproval === true`), `checkPlanningTool` denies every file mutation, shell execution, raw subagent spawn, `mission_dispatch`, `mission_integrate`, `mission_validate`, `mission_add_fix_tasks`, `mission_grant_capabilities`, and `mission_complete`.
-2. **Read-only research ceiling**: `mission_planning_research` is admitted to Lead **only** in `phase === 'planning'`, spawns 1–3 parallel strictly read-only subagents (`capability_curator`, `codebase_scout`, `web_researcher`) with 180s timeout, Worker Pool routing + failover (Lead fallback), and tight per-role `tools.restrict` allowlists:
+1. **Strict planning lock & phase-split policy (`0.4.5`)**: While `phase === 'planning'` (or `pendingReapproval === true`), `buildMissionPolicy` injects `MISSION_PLANNING_POLICY` (6-Dimension Evidence-First Charter, 2-way `ask_user_question` rules, 5-part `worktree` `task.description`), `<mission-state>` emits planning progress (`planningDepth`, `researchRuns`, `catalogSearches`, `researchArtifact`, `qualityRetries`) without rushing Turn-1 `mission_propose_plan`, `buildRoleAllowlist('lead_planning')` restricts Lead to `MISSION_LEAD_PLANNING_TOOLS` (hiding execution-only tools from the schema), and `checkPlanningTool` denies every file mutation, shell execution, raw subagent spawn, `mission_dispatch`, `mission_integrate`, `mission_validate`, `mission_add_fix_tasks`, `mission_grant_capabilities`, and `mission_complete`.
+2. **Read-only research ceiling & `$DSH_HOME` `research.md` artifact (`0.4.2` / `0.4.5`)**: `mission_planning_research` is admitted to Lead **only** in `phase === 'planning'`, spawns 1–3 parallel strictly read-only subagents (`capability_curator`, `codebase_scout`, `web_researcher`) with 180s timeout, OS/`isGitReady`/`fsInspectActive`/`deep`-aware prompts (`3,500–4,500` chars standard / `3,500–6,000` chars deep; `MAX_RESEARCH_SUMMARY_CHARS = 6_000`), Worker Pool routing + failover (Lead fallback), and tight per-role `tools.restrict` allowlists:
    - `capability_curator`: `mission_catalog_search`, `read`, `glob`, `working_directory`, `structured_output`
-   - `codebase_scout`: `read`, `glob`, `grep`, `mission_git_inspect`, `mnemon_recall`, `mnemon_document_search`, `working_directory`
+   - `codebase_scout`: `read`, `glob`, `grep`, `mission_git_inspect` *(omitted when `!isGitReady`)*, `mnemon_recall`, `mnemon_document_search`, `working_directory` *(+ `mission_fs_inspect` when fallback active)*
    - `web_researcher`: `web_search`, `web_fetch`, `read`, `working_directory`
-3. **Zero repo pollution before approval**: `<repo>/.mission/` is NEVER created or written while `phase === 'planning'`.
-4. **Immutable approval binding**: `planHash` hashes canonical objective, milestones, validation contract assertions, and tasks. Editing the Mission objective via Goal UI after approval revokes approval (`approved = false`, `phase = 'planning'`, `pendingReapproval = true`, `planHash = null`) while preserving worktrees and evidence.
-5. **No legacy bypass**: `/mission start` and `/mission confirm` are retired and always return an explanatory error.
+   Full outputs append to `$DSH_HOME/storages/mission-pilot/sessions/<key>/mission/research.md` (`MAX_RESEARCH_BYTES = 192 KB`, FIFO-trimmed by run section, readable via `mission_inspect_artifact` `kind: 'research'` and `POST /api/mission-pilot/artifact`), and are **never** mirrored to `<repo>/.mission/` during `planning` (ADR-0003).
+3. **Calibrated Plan Quality Gate (`0.4.5`)**: `evaluatePlanQuality` (`contract.js`) runs before `userQuestions.ask()` in `proposePlan`:
+   - Small `readonly`-only and single-worktree standard (`!deepPlanning`) plans pass with zero friction.
+   - Deep plans (`--deep` or `planningDepth: 'deep'`): one-time non-deadlocking `mission_planning_research` nudge when `worktreeTasks >= 1 && researchRuns === 0 && !qualityNudged`; requires `assertions >= 1` (with `>= 1` non-empty `verifyHint`) when `worktreeTasks >= 1`, `risks >= 1`, `designOptions >= 2` (with `>= 1` `chosen: true`), and `worktree` descriptions `>= 120` chars (`PLAN_QUALITY_MIN_DESC_DEEP`).
+   - Standard multi-worktree plans (`!deepPlanning && worktreeTasks >= 2`): requires `assertions >= 1`, `risks >= 1`, and `worktree` descriptions `>= 80` chars (`PLAN_QUALITY_MIN_DESC_STANDARD`).
+4. **Zero repo pollution before approval**: `<repo>/.mission/` is NEVER created or written while `phase === 'planning'` (including `research.md`).
+5. **Immutable approval binding**: `planHash` hashes canonical objective, milestones, validation contract assertions, and tasks. Editing the Mission objective via Goal UI after approval revokes approval (`approved = false`, `phase = 'planning'`, `pendingReapproval = true`, `planHash = null`) while preserving worktrees and evidence.
+6. **No legacy bypass**: `/mission start` and `/mission confirm` are retired and always return an explanatory error.
 
 ---
 
@@ -66,7 +73,7 @@ flowchart TD
 ### Execution & Provisioning Invariants
 1. **Dual-layer isolation**: `tools.restrict({ allow })` shrinks the tool schema visible to the LLM (eliminating ~120+ irrelevant tools and ~22 KB `<available_skills>` when `skill` is excluded), while `tools.guard` enforces hard security boundaries synchronously on every call.
 2. **Role-specific isolation profiles**:
-   - **Lead**: When `toolIsolation === 'strict'`, restricted to `mission-lead` + `core-read` + `mnemon-core` (when Mnemon enabled) + plan-approved safe groups (plus `ask_user_question`). Restored unconditionally on seal, clear, cancel, or dispose. When `toolIsolation === 'workers-only'`, Lead keeps its global tools while children remain isolated. When `'off'`, `tools.restrict` is skipped (security `tools.guard` STILL runs!).
+   - **Lead**: When `toolIsolation === 'strict'`, `lead_planning` restricts Lead to `MISSION_LEAD_PLANNING_TOOLS` + `core-read` + `web` + `mnemon-read` (hiding execution-only tools during `planning`), then `lead_executing` switches to `MISSION_LEAD_TOOLS` (`mission-lead`) + `core-read` + `mnemon-core` (when Mnemon enabled) + plan-approved safe groups (plus `ask_user_question`) alongside `MISSION_EXECUTION_POLICY`. Restored unconditionally on seal, clear, cancel, or dispose. When `toolIsolation === 'workers-only'`, Lead keeps its global tools while children remain isolated. When `'off'`, `tools.restrict` is skipped (security `tools.guard` STILL runs!).
    - **Worktree Worker**: `core-read` + `core-dev` + `mnemon-read` + task/plan-approved `toolGroups`/`skills` + Agency persona overlay.
    - **Readonly Worker / Scrutiny Validator**: Strict `READONLY_ALLOWED_TOOLS` subset + `mnemon-read` (never write/shell/delegation tools); `mission_git_inspect` is excluded when `!isGitReady`.
    - **User Testing Validator**: Read-only tools + bounded `bash`/`pwsh` (`checkUserTestingTool` PowerShell/POSIX quote, backtick, here-string, `$var=cmd` assignment & `$null`/`NUL`-aware scanner + `realpath.native` Windows 8.3 containment) **only** when running inside an isolated `integrationWorktree` (`allowShell: true`); on non-Git or readonly-only Missions (`allowShell: false`), shell tools are hidden from `tools.restrict` and blocked fail-closed by `guard.js` (Rule R10).
@@ -127,7 +134,7 @@ flowchart TD
 
 ---
 
-## 4. Environment Doctor, Non-Git Bootstrap & Per-Project Config Workflows (`0.4.3`)
+## 4. Environment Doctor, Non-Git Bootstrap & Per-Project Config Workflows (`0.4.3` / `0.4.5`)
 
 ```mermaid
 flowchart TD
@@ -140,8 +147,8 @@ flowchart TD
   end
 
   subgraph WsCfgFlow["2-Tier Workspace → Global Config (workspace-config.js + index.js)"]
-    Sidebar["Right Sidebar [ Board | Plan | Models ]\n(available pre-mission & active)\nScope: This Project vs Global Default"] --> Route["POST /api/mission-pilot/workspace-config\n(knownSessions gate · root derived strictly from sessionId)\naction: get | set | reset | doctor"]
-    Route --> Store["$DSH_HOME/storages/mission-pilot/\nworkspace-profiles.json\n(atomicWriteSyncSafe · zero repo files)"]
+    Sidebar["Right Sidebar [ Board | Plan | Models ]\n(available pre-mission & active)\nuiSession fallback + sanitized workspaceId\nScope: This Project vs Global Default"] --> Route["POST /api/mission-pilot/workspace-config\n(credentials: same-origin · resolveMissionApiUrl)\nknownSessions OR Host-verified workspaceId\nasync resolveSessionWorkspaceRoot (never client path)"]
+    Route --> Store["$DSH_HOME/storages/mission-pilot/\nworkspace-profiles.json\n(atomicWriteSyncSafe · 19 override keys · zero repo files)"]
     Store --> Merge["controller.js safeConfigSnapshot(agentOrCwd)\nmergeWorkspaceConfig(globalConfig, workspaceOverrides)"]
     Merge --> Runtime["Applies immediately to plan-review,\nworker-runner, validation, commands & capabilities\n(Global Plugin Settings untouched)"]
   end
@@ -151,7 +158,7 @@ flowchart TD
 1. **Zero token tax on healthy hosts**: Under default `fsInspectFallback: 'auto'`, `mission_fs_inspect` is gated by `when: ({ agent }) => control.shouldAdmitFsInspect(agent)` and omitted from tool schemas whenever Environment Doctor reports `needsFsFallback === false`.
 2. **Confirmed empty-baseline Git bootstrap**: `bootstrapGitBaseline(cwd)` runs ONLY after user approval on `userQuestions.ask()` (`mission-git-bootstrap`) and executes `git init` (when `no_git`) followed by `git -c user.name="DSH Mission" -c user.email="mission@local" commit --allow-empty -m "chore: initial baseline before mission"`. It **never** calls `git add -A`.
 3. **Clean non-Git degradation**: Outside a ready Git repository (`no_git`, `unborn_head`, `no_git_binary`), `mission_git_inspect` is hidden from Workers/Validators, Validator prompts instruct direct workspace inspection, and direct calls to `mission_git_inspect` return structured non-error JSON `{ ok: false, gitAvailable: false, gitState, hint }`.
-4. **Workspace isolation without repo pollution**: `POST /api/mission-pilot/workspace-config` never trusts a client-supplied path; it derives `workspaceRoot` from the Host's session record for `sessionId`, keys profiles via `normalizePathCrossPlatform(canonicalRoot)`, and persists exclusively under `$DSH_HOME/storages/mission-pilot/workspace-profiles.json`.
+4. **Workspace isolation without repo pollution (`0.4.3` / `0.4.5`)**: `POST /api/mission-pilot/workspace-config` never trusts a client-supplied filesystem path; it derives `workspaceRoot` strictly server-side via async `resolveSessionWorkspaceRoot` (`session.header.cwd`, `sessionPersistence.stat`, `workspaceRegistry.get(workspaceId)` / `list()` session ownership, plan cwd, or server `defaultDirectory`), keys profiles via `normalizePathCrossPlatform(canonicalRoot)`, and persists exclusively under `$DSH_HOME/storages/mission-pilot/workspace-profiles.json`. The WebUI sends `credentials: 'same-origin'` and parses JSON error codes before marking `unavailable: true`, so structured `mission-workspace-config/no-workspace` responses show Retry without locking out **`This Project`**.
 
 ---
 
@@ -187,4 +194,4 @@ flowchart LR
    - Verify `journalctl -u dsh-web.service -n 50 --no-pager` shows clean mount with no schema/projection/client errors.
 5. **Instant rollback path**:
    - Repoint `@local/dsh-mission-pilot` in `/root/.dsh/profiles/web/package.json` back to `file:/root/.dsh/bundles/dsh-mission-pilot-<prev>`, reinstall the profile dependency, and run `systemctl restart dsh-web.service`.
-   - Because state schema v4 is strictly additive, active sessions created under `0.4.3` remain loadable on `0.4.2` without manual migration.
+   - Because state schema v4 is strictly additive, active sessions created under `0.4.5` remain loadable on earlier `0.4.x` releases without manual migration.

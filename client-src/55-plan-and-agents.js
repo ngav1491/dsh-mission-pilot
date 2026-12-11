@@ -40,8 +40,9 @@
           try { controller?.abort?.() } catch { /* ignore */ }
           controller = typeof AbortController === 'function' ? new AbortController() : null
           try {
-            const response = await fetch(LIVE_ACTIVITY_ROUTE, {
+            const response = await fetch(resolveMissionApiUrl(LIVE_ACTIVITY_ROUTE), {
               method: 'POST',
+              credentials: 'same-origin',
               ...(controller ? { signal: controller.signal } : {}),
               headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ sessionId }),

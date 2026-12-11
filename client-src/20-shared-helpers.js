@@ -68,6 +68,9 @@
       draft.fsInspectFallback = value && FS_INSPECT_FALLBACK_MODES.includes(value.fsInspectFallback)
         ? value.fsInspectFallback
         : DEFAULTS.fsInspectFallback
+      draft.planningDepth = value && PLANNING_DEPTH_MODES.includes(value.planningDepth)
+        ? value.planningDepth
+        : DEFAULTS.planningDepth
       return draft
     }
 
@@ -476,6 +479,18 @@
         ops.push({ op: 'set', path: ['fsInspectFallback'], value: fsInspectFallback })
       }
 
+      const planningDepth = PLANNING_DEPTH_MODES.includes(draft.planningDepth)
+        ? draft.planningDepth
+        : DEFAULTS.planningDepth
+      const basePlanningDepth = PLANNING_DEPTH_MODES.includes(baseDraft?.planningDepth)
+        ? baseDraft.planningDepth
+        : DEFAULTS.planningDepth
+      if (baseDraft
+        ? planningDepth !== basePlanningDepth
+        : planningDepth !== DEFAULTS.planningDepth) {
+        ops.push({ op: 'set', path: ['planningDepth'], value: planningDepth })
+      }
+
       return ops
     }
 
@@ -484,7 +499,7 @@
     /**
      * Build minimal per-project overrides object relative to Global Default draft.
      * Reuses `operations()` so route, pool, range, and boolean validation stay single-sourced,
-     * while restricting output strictly to `PROJECT_OVERRIDE_KEYS` (18 allowed project fields).
+     * while restricting output strictly to `PROJECT_OVERRIDE_KEYS` (19 allowed project fields).
      */
     function buildWorkspaceOverrides(draft, globalDraft = null, t = createLocalTranslator('en')) {
       const reference = globalDraft ?? toDraft({})
@@ -621,8 +636,9 @@
             if (mountedRef.current && reqIdRef.current === reqId) setState(empty)
             return
           }
-          const response = await fetch(ROUTE_POLICY_ROUTE, {
+          const response = await fetch(resolveMissionApiUrl(ROUTE_POLICY_ROUTE), {
             method: 'POST',
+            credentials: 'same-origin',
             ...(controller ? { signal: controller.signal } : {}),
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(activeSessionId ? { sessionId: activeSessionId } : {}),

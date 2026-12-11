@@ -4630,8 +4630,9 @@ test('0.4.3 Phase 1 verifier fixes: 18-key project allowlist, cross-session race
     createLocalTranslator,
   } = mod.__internals
 
-  // 1. PROJECT_OVERRIDE_KEYS matches the exact 18 backend-allowed workspace override keys, and buildWorkspaceOverrides never emits the 6 global-only keys.
-  assert.equal(PROJECT_OVERRIDE_KEYS.length, 18)
+  // 1. PROJECT_OVERRIDE_KEYS matches the exact 19 backend-allowed workspace override keys, and buildWorkspaceOverrides never emits the 6 global-only keys.
+  assert.equal(PROJECT_OVERRIDE_KEYS.length, 19)
+  assert.ok(PROJECT_OVERRIDE_KEYS.includes('planningDepth'))
   const baseGlobal = toDraft({
     workerTimeoutMs: 1_200_000,
     validatorTimeoutMs: 600_000,
@@ -4773,6 +4774,7 @@ test('0.4.3 Phase 1 verifier fixes: 18-key project allowlist, cross-session race
     'mp-ws-repo-mirror-mode',
     'mp-ws-repo-mirror-max-keep',
     'mp-ws-fs-inspect-fallback',
+    'mp-ws-planning-depth',
   ]) {
     assert.equal(findAll(panel.tree, n => n.props?.id === visibleId).length, 1, `Project scope must show #${visibleId}`)
   }
@@ -4945,4 +4947,546 @@ test('0.4.4 ActiveAgentsStrip retrying state pill (S.pillWarn), retryAttempt/las
   assert.ok(viText.includes('Đang thử lại'))
   assert.ok(viText.includes('Thử lại 1/2'))
   viTree.unmount()
+})
+
+test('0.4.5 planningDepth: DEFAULTS, 19-key PROJECT_OVERRIDE_KEYS, MissionForm (Global) and MissionModelsPanel (Project) saves, EN/VI parity & CSS tokens', async () => {
+  const { React, mount } = createReactHarness()
+  const wsCalls = []
+  let serverState = {
+    ok: true,
+    sessionId: 's-plan',
+    workspaceRoot: '/repos/demo',
+    workspaceName: 'demo',
+    hasWorkspaceProfile: false,
+    updatedAt: null,
+    globalConfig: { maxWorkers: 2, planningDepth: 'auto' },
+    workspaceOverrides: {},
+    effectiveConfig: { maxWorkers: 2, planningDepth: 'auto' },
+    environment: {
+      platform: 'linux',
+      arch: 'x64',
+      checkedAt: '2026-12-11T10:00:00.000Z',
+      overall: 'ok',
+      gitState: 'ready',
+      shellTool: 'bash',
+      fsFallbackActive: false,
+      checks: [],
+    },
+  }
+
+  const { mod } = loadClient(React, {
+    fetch: async (url, init) => {
+      const body = JSON.parse(init.body)
+      if (url === '/api/mission-pilot/workspace-config') {
+        wsCalls.push({ url, init, body })
+        if (body.action === 'set') {
+          const overrides = body.overrides || {}
+          serverState = {
+            ...serverState,
+            hasWorkspaceProfile: Object.keys(overrides).length > 0,
+            workspaceOverrides: overrides,
+            effectiveConfig: { ...serverState.globalConfig, ...overrides },
+          }
+        }
+        return { ok: true, status: 200, json: async () => serverState }
+      }
+      return { ok: false, status: 404, json: async () => ({ ok: false }) }
+    },
+    AbortController,
+  })
+  const {
+    DEFAULTS,
+    PLANNING_DEPTH_MODES,
+    PROJECT_OVERRIDE_KEYS,
+    DICT_EN,
+    DICT_VI,
+    S,
+    FOCUS_CSS,
+    toDraft,
+    operations,
+    buildWorkspaceOverrides,
+    MissionForm,
+    MissionModelsPanel,
+  } = mod.__internals
+
+  // 1. DEFAULTS, PLANNING_DEPTH_MODES, PROJECT_OVERRIDE_KEYS (19 keys), and 100% EN/VI parity.
+  assert.equal(DEFAULTS.planningDepth, 'auto')
+  assert.deepEqual(plain(PLANNING_DEPTH_MODES), ['auto', 'deep'])
+  assert.equal(PROJECT_OVERRIDE_KEYS.length, 19)
+  assert.ok(PROJECT_OVERRIDE_KEYS.includes('planningDepth'))
+  assert.deepEqual(Object.keys(DICT_EN).sort(), Object.keys(DICT_VI).sort())
+  assert.equal(DICT_EN['advanced.planningDepth.auto'], 'Adaptive (standard)')
+  assert.equal(DICT_VI['advanced.planningDepth.auto'], 'Thích ứng (mặc định)')
+  assert.ok(DICT_EN['advanced.planningDepth.deep'].includes('Deep planning'))
+  assert.ok(DICT_VI['advanced.planningDepth.deep'].includes('Lập kế hoạch chuyên sâu'))
+
+  // Valid --dsw-* (and DSH layout --dsh-*) CSS tokens check across styles + focus CSS.
+  const styleBlob = `${JSON.stringify(S)}\n${FOCUS_CSS}`
+  const customVars = [...styleBlob.matchAll(/var\((--[a-z0-9-]+)/gi)].map(m => m[1])
+  assert.ok(customVars.length > 0)
+  for (const token of customVars) {
+    assert.ok(
+      token.startsWith('--dsw-') || token.startsWith('--dsh-'),
+      `unexpected CSS custom property ${token}; must use --dsw-* or --dsh-*`,
+    )
+  }
+
+  // 2. toDraft / operations / buildWorkspaceOverrides handle planningDepth cleanly.
+  const baseDraft = toDraft({})
+  assert.equal(baseDraft.planningDepth, 'auto')
+  const deepDraft = { ...baseDraft, planningDepth: 'deep' }
+  assert.deepEqual(plain(operations(deepDraft, baseDraft)), [{ op: 'set', path: ['planningDepth'], value: 'deep' }])
+  assert.deepEqual(plain(buildWorkspaceOverrides(deepDraft, baseDraft)), { planningDepth: 'deep' })
+  assert.equal(toDraft({ planningDepth: 'invalid-mode' }).planningDepth, 'auto')
+
+  // 3. Global MissionForm renders #mp-planning-depth in Advanced and saves { op: 'set', path: ['planningDepth'], value: 'deep' }.
+  const globalForm = createMockForm({ maxWorkers: 2, planningDepth: 'auto' }, 1)
+  const ctx = createMockCtx({
+    form: globalForm,
+    localeActive: 'en',
+    catalogFn: async () => ({ ok: true, value: { groups: SAMPLE_GROUPS, failures: [] } }),
+  })
+  const formView = mount(MissionForm, { ctx })
+  await flush()
+  formView.rerender()
+  findAll(formView.tree, n => n.props?.id === 'mp-advanced-toggle')[0].props.onClick()
+  formView.rerender()
+  const globalSelect = findAll(formView.tree, n => n.props?.id === 'mp-planning-depth')[0]
+  assert.ok(globalSelect, 'Global MissionForm Advanced must render #mp-planning-depth')
+  assert.equal(globalSelect.props.value, 'auto')
+  globalSelect.props.onChange({ target: { value: 'deep' } })
+  formView.rerender()
+  await findAll(formView.tree, n => n.type === 'button' && textOf(n).includes('Save configuration'))[0].props.onClick()
+  formView.rerender()
+  assert.deepEqual(plain(globalForm.mutateCalls.at(-1).ops), [{ op: 'set', path: ['planningDepth'], value: 'deep' }])
+  formView.unmount()
+
+  // 4. MissionModelsPanel (This Project scope) renders #mp-ws-planning-depth and saves { planningDepth: 'deep' }.
+  const panel = mount(MissionModelsPanel, { ctx, sessionId: 's-plan' })
+  await flush()
+  panel.rerender()
+  findAll(panel.tree, n => n.props?.id === 'mp-ws-advanced-toggle')[0].props.onClick()
+  panel.rerender()
+  const projectSelect = findAll(panel.tree, n => n.props?.id === 'mp-ws-planning-depth')[0]
+  assert.ok(projectSelect, 'Project scope Advanced must render #mp-ws-planning-depth')
+  assert.equal(projectSelect.props.value, 'auto')
+  projectSelect.props.onChange({ target: { value: 'deep' } })
+  panel.rerender()
+  await findAll(panel.tree, n => n.props?.['data-mission-models-save'] !== undefined)[0].props.onClick()
+  await flush()
+  panel.rerender()
+  assert.deepEqual(plain(wsCalls.at(-1).body), {
+    action: 'set',
+    sessionId: 's-plan',
+    overrides: { planningDepth: 'deep' },
+  })
+  panel.unmount()
+})
+
+test('0.4.5 Sidebar Project Models fix: no-workspace JSON vs route-404, Retry recovery, uiSession fallback, workspaceId discovery, credentials, and document.baseURI URLs', async () => {
+  const { React, mount } = createReactHarness()
+  const recordedFetches = []
+
+  // 1. Verify fetchWorkspaceConfig distinguishes structured mission-workspace-config/no-workspace 404 from true missing-route 404,
+  //    passes credentials: 'same-origin', sanitizes workspaceId (rejecting host paths), and resolves subpath document.baseURI.
+  {
+    const { mod } = loadClient(React, {
+      URL,
+      document: { baseURI: 'https://proxy.example.com/dsh/' },
+      fetch: async (url, init) => {
+        recordedFetches.push({ url, credentials: init?.credentials, body: JSON.parse(init.body) })
+        const body = JSON.parse(init.body)
+        if (body.sessionId === 's-no-ws') {
+          return {
+            ok: false,
+            status: 404,
+            json: async () => ({
+              ok: false,
+              error: { code: 'mission-workspace-config/no-workspace', message: 'workspace root is unavailable for this session' },
+            }),
+          }
+        }
+        if (body.sessionId === 's-inactive') {
+          return {
+            ok: false,
+            status: 403,
+            json: async () => ({
+              ok: false,
+              error: { code: 'mission-workspace-config/session', message: 'workspace-config session is not active' },
+            }),
+          }
+        }
+        if (body.sessionId === 's-route-404') {
+          return {
+            ok: false,
+            status: 404,
+            json: async () => ({ ok: false, error: 'Not Found' }),
+          }
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            sessionId: body.sessionId,
+            workspaceRoot: '/repos/demo',
+            workspaceName: 'demo',
+            effectiveConfig: { maxWorkers: 2 },
+            globalConfig: { maxWorkers: 2 },
+          }),
+        }
+      },
+      AbortController,
+    })
+    const {
+      fetchWorkspaceConfig,
+      fetchMissionArtifact,
+      resolveMissionApiUrl,
+      sanitizeWorkspaceId,
+      WORKSPACE_CONFIG_ROUTE,
+      ARTIFACT_ROUTE,
+    } = mod.__internals
+
+    assert.equal(
+      resolveMissionApiUrl(WORKSPACE_CONFIG_ROUTE),
+      'https://proxy.example.com/dsh/api/mission-pilot/workspace-config',
+    )
+    assert.equal(sanitizeWorkspaceId('550e8400-e29b-41d4-a716-446655440000'), '550e8400-e29b-41d4-a716-446655440000')
+    assert.equal(sanitizeWorkspaceId('/mnt/data/secret'), null)
+    assert.equal(sanitizeWorkspaceId('C:\\Users\\dev\\repo'), null)
+    assert.equal(sanitizeWorkspaceId('../escape'), null)
+
+    const noWs = await fetchWorkspaceConfig({ action: 'get', sessionId: 's-no-ws', workspaceId: '/forbidden/path' })
+    assert.equal(noWs.ok, false)
+    assert.equal(noWs.unavailable, false, 'structured mission-workspace-config/no-workspace MUST NOT set unavailable=true')
+    assert.equal(noWs.error.code, 'mission-workspace-config/no-workspace')
+    assert.equal(recordedFetches.at(-1).url, 'https://proxy.example.com/dsh/api/mission-pilot/workspace-config')
+    assert.equal(recordedFetches.at(-1).credentials, 'same-origin')
+    assert.equal('workspaceId' in recordedFetches.at(-1).body, false, 'filesystem path must be stripped from workspaceId')
+
+    const inactive = await fetchWorkspaceConfig({ action: 'get', sessionId: 's-inactive', workspaceId: 'ws-uuid-1' })
+    assert.equal(inactive.ok, false)
+    assert.equal(inactive.unavailable, false)
+    assert.equal(inactive.error.code, 'mission-workspace-config/session')
+    assert.equal(recordedFetches.at(-1).body.workspaceId, 'ws-uuid-1')
+
+    const route404 = await fetchWorkspaceConfig({ action: 'get', sessionId: 's-route-404' })
+    assert.equal(route404.ok, false)
+    assert.equal(route404.unavailable, true, 'bare 404 without mission-workspace-config/* code must set unavailable=true')
+
+    await fetchMissionArtifact({ sessionId: 's-ok', kind: 'plan' })
+    assert.equal(recordedFetches.at(-1).url, `https://proxy.example.com/dsh/${ARTIFACT_ROUTE.slice(1)}`)
+    assert.equal(recordedFetches.at(-1).credentials, 'same-origin')
+  }
+
+  // Root deployment (`document.baseURI === 'http://127.0.0.1:3000/'`) keeps canonical root-relative routes,
+  // while cross-origin Electron `<base href="http://127.0.0.1:43210/">` resolves against baseURI.
+  {
+    const { mod } = loadClient(React, {
+      URL,
+      document: { baseURI: 'http://127.0.0.1:3000/' },
+    })
+    assert.equal(mod.__internals.resolveMissionApiUrl('/api/mission-pilot/workspace-config'), '/api/mission-pilot/workspace-config')
+  }
+  {
+    const { mod } = loadClient(React, {
+      URL,
+      location: { origin: 'null' },
+      document: { baseURI: 'http://127.0.0.1:43210/' },
+    })
+    assert.equal(
+      mod.__internals.resolveMissionApiUrl('/api/mission-pilot/workspace-config'),
+      'http://127.0.0.1:43210/api/mission-pilot/workspace-config',
+    )
+  }
+
+  // 2. MissionModelsPanel & MissionBoardTab:
+  //    - `mission-workspace-config/no-workspace` keeps This Project clickable (NOT disabled!), shows localized error + Retry + Open Global Default.
+  //    - `uiSession` fallback provides `sessionId` when prop is omitted and updates when switching sessions.
+  //    - `workspaces.list` provides `workspaceId` (UUID, never path) and auto-recovers once workspace list hydrates!
+  //    - Even on true route-404 (`unavailable`), This Project tab stays clickable and compact Retry re-probes cleanly.
+  const panelCalls = []
+  let mode = 'no-workspace'
+  const { mod } = loadClient(React, {
+    fetch: async (url, init) => {
+      const body = JSON.parse(init.body)
+      panelCalls.push({ url, credentials: init?.credentials, body })
+      if (url === '/api/mission-pilot/route-policy') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, value: { sessionId: body.sessionId } }) }
+      }
+      if (url === '/api/mission-pilot/workspace-config') {
+        if (mode === 'route-404') {
+          return { ok: false, status: 404, json: async () => ({ ok: false }) }
+        }
+        if (mode === 'no-workspace' && !body.workspaceId) {
+          return {
+            ok: false,
+            status: 404,
+            json: async () => ({
+              ok: false,
+              error: { code: 'mission-workspace-config/no-workspace', message: 'workspace root is unavailable for this session' },
+            }),
+          }
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            sessionId: body.sessionId,
+            workspaceRoot: '/repos/hydrated-app',
+            workspaceName: 'hydrated-app',
+            hasWorkspaceProfile: false,
+            updatedAt: null,
+            globalConfig: { maxWorkers: 2, planningDepth: 'auto' },
+            workspaceOverrides: {},
+            effectiveConfig: { maxWorkers: 2, planningDepth: 'auto' },
+            environment: {
+              platform: 'linux',
+              arch: 'x64',
+              checkedAt: '2026-12-11T10:30:00.000Z',
+              overall: 'ok',
+              gitState: 'ready',
+              shellTool: 'bash',
+              fsFallbackActive: false,
+              checks: [],
+            },
+          }),
+        }
+      }
+      return { ok: false, status: 404, json: async () => ({ ok: false }) }
+    },
+    AbortController,
+  })
+  const { MissionBoardTab, MissionModelsPanel } = mod.__internals
+
+  const uiSessionCurrent = createObservable({ key: 'sess-blank-1' })
+  const workspacesList = createObservable({ items: [], archivedSessionIds: [], pinnedSessionIds: [], state: 'idle', phase: 'pending', error: null })
+  const ctx = createMockCtx({
+    form: createMockForm({ maxWorkers: 2 }, 1),
+    localeActive: 'en',
+    catalogFn: async () => ({ ok: true, value: { groups: SAMPLE_GROUPS, failures: [] } }),
+  })
+  ctx.uiSession = { adapter: { current: uiSessionCurrent } }
+  ctx.workspaces = { list: workspacesList }
+
+  // Mount MissionModelsPanel WITHOUT passing props.sessionId -> falls back to uiSession ('sess-blank-1').
+  const panel = mount(MissionModelsPanel, { ctx })
+  await flush()
+  panel.rerender()
+
+  // Verify credentials: 'same-origin' on BOTH route-policy and workspace-config calls!
+  assert.ok(panelCalls.some(c => c.url === '/api/mission-pilot/route-policy' && c.credentials === 'same-origin'))
+  const wsCalls0 = panelCalls.filter(c => c.url === '/api/mission-pilot/workspace-config')
+  assert.equal(wsCalls0.at(-1).body.sessionId, 'sess-blank-1')
+  assert.equal(wsCalls0.at(-1).credentials, 'same-origin')
+
+  // Host returned 404 with mission-workspace-config/no-workspace -> This Project stays ACTIVE and NOT disabled!
+  assert.equal(panel.tree.props['data-mission-models-panel'], 'project')
+  const projTab = findAll(panel.tree, n => n.props?.['data-mission-models-scope'] === 'project')[0]
+  assert.notEqual(projTab.props.disabled, true, 'This Project tab must NEVER be disabled on no-workspace')
+  assert.equal(findAll(panel.tree, n => n.props?.['data-mission-models-fallback'] !== undefined).length, 0)
+  assert.equal(findAll(panel.tree, n => n.props?.['data-mission-models-error'] === 'mission-workspace-config/no-workspace').length, 1)
+  assert.ok(textOf(panel.tree).includes('No workspace directory is bound to this session yet'))
+  assert.equal(findAll(panel.tree, n => n.props?.['data-mission-models-retry'] !== undefined).length, 1)
+  assert.equal(findAll(panel.tree, n => n.props?.['data-mission-models-open-global'] !== undefined).length, 1)
+
+  // Hydrate workspaces.list with a real workspaceId for 'sess-blank-1' -> auto-reprobes with workspaceId and unlocks This Project!
+  workspacesList.set({
+    items: [{
+      workspaceId: '550e8400-e29b-41d4-a716-446655440000',
+      path: '/repos/hydrated-app',
+      title: 'hydrated-app',
+      sessionIds: ['sess-blank-1'],
+    }],
+    archivedSessionIds: [],
+    pinnedSessionIds: [],
+    state: 'idle',
+    phase: 'ready',
+    error: null,
+  })
+  panel.rerender()
+  await flush()
+  panel.rerender()
+
+  const wsCalls1 = panelCalls.filter(c => c.url === '/api/mission-pilot/workspace-config')
+  assert.equal(wsCalls1.at(-1).body.workspaceId, '550e8400-e29b-41d4-a716-446655440000')
+  assert.equal(panel.tree.props['data-mission-models-panel'], 'project')
+  assert.ok(textOf(panel.tree).includes('This Project (hydrated-app)'))
+
+  // Switch active session via uiSession -> MissionModelsPanel reactively fetches for the new session!
+  uiSessionCurrent.set({ key: 'sess-blank-2' })
+  workspacesList.set({
+    items: [{
+      workspaceId: '660e8400-e29b-41d4-a716-446655440001',
+      path: '/repos/second-app',
+      title: 'second-app',
+      sessionIds: ['sess-blank-2'],
+    }],
+    archivedSessionIds: [],
+    pinnedSessionIds: [],
+    state: 'idle',
+    phase: 'ready',
+    error: null,
+  })
+  panel.rerender()
+  await flush()
+  panel.rerender()
+  const wsCalls2 = panelCalls.filter(c => c.url === '/api/mission-pilot/workspace-config')
+  assert.equal(wsCalls2.at(-1).body.sessionId, 'sess-blank-2')
+  assert.equal(wsCalls2.at(-1).body.workspaceId, '660e8400-e29b-41d4-a716-446655440001')
+  panel.unmount()
+
+  // 3. Even on true route-404 (unavailable), This Project tab stays clickable + fallback has Retry; when server recovers, clicking This Project loads project config!
+  mode = 'route-404'
+  const board = mount(MissionBoardTab, { ctx, missionFace: createObservable(null) })
+  await flush()
+  board.rerender()
+  findAll(board.tree, n => n.props?.['data-mission-board-view-tab'] === 'models')[0].props.onClick()
+  board.rerender()
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-models-fallback'] !== undefined).length, 1)
+  const unavailableProjTab = findAll(board.tree, n => n.props?.['data-mission-models-scope'] === 'project')[0]
+  assert.notEqual(unavailableProjTab.props.disabled, true, 'This Project tab remains clickable to re-probe even when unavailable')
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-models-retry'] !== undefined).length, 1)
+
+  mode = 'ok'
+  unavailableProjTab.props.onClick()
+  await flush()
+  board.rerender()
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-models-fallback'] !== undefined).length, 0)
+  assert.ok(textOf(board.tree).includes('This Project (hydrated-app)'))
+  board.unmount()
+
+  // 4. Regression: if workspaceId hydrates WHILE the initial workspace-less GET is still in-flight
+  //    (status === 'loading'), settling to no-workspace MUST still trigger the bounded auto-reprobe
+  //    once per workspaceId (and not loop if the hydrated workspaceId also fails).
+  let resolveInitialGet = null
+  const inflightCalls = []
+  let failHydratedOnce = false
+  const { mod: inflightMod } = loadClient(React, {
+    fetch: async (url, init) => {
+      if (url !== '/api/mission-pilot/workspace-config') {
+        return { ok: false, status: 404, json: async () => ({ ok: false }) }
+      }
+      const body = JSON.parse(init.body)
+      inflightCalls.push(body)
+      if (!body.workspaceId) {
+        return await new Promise(resolve => {
+          resolveInitialGet = () => resolve({
+            ok: false,
+            status: 404,
+            json: async () => ({
+              ok: false,
+              error: { code: 'mission-workspace-config/no-workspace', message: 'workspace root is unavailable for this session' },
+            }),
+          })
+        })
+      }
+      if (failHydratedOnce) {
+        return {
+          ok: false,
+          status: 404,
+          json: async () => ({
+            ok: false,
+            error: { code: 'mission-workspace-config/no-workspace', message: 'still missing' },
+          }),
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          sessionId: body.sessionId,
+          workspaceRoot: '/repos/inflight-app',
+          workspaceName: 'inflight-app',
+          hasWorkspaceProfile: false,
+          updatedAt: null,
+          globalConfig: { maxWorkers: 2, planningDepth: 'auto' },
+          workspaceOverrides: {},
+          effectiveConfig: { maxWorkers: 2, planningDepth: 'auto' },
+          environment: {
+            platform: 'linux',
+            arch: 'x64',
+            checkedAt: '2026-12-11T10:45:00.000Z',
+            overall: 'ok',
+            gitState: 'ready',
+            shellTool: 'bash',
+            fsFallbackActive: false,
+            checks: [],
+          },
+        }),
+      }
+    },
+    AbortController,
+  })
+  const inflightWsList = createObservable({ items: [], archivedSessionIds: [], pinnedSessionIds: [], state: 'idle', phase: 'pending', error: null })
+  const inflightCtx = createMockCtx({
+    form: createMockForm({ maxWorkers: 2 }, 1),
+    localeActive: 'en',
+    catalogFn: async () => ({ ok: true, value: { groups: SAMPLE_GROUPS, failures: [] } }),
+  })
+  inflightCtx.workspaces = { list: inflightWsList }
+
+  const inflightPanel = mount(inflightMod.__internals.MissionModelsPanel, { ctx: inflightCtx, sessionId: 'sess-inflight' })
+  assert.equal(inflightCalls.length, 1)
+  assert.equal('workspaceId' in inflightCalls[0], false)
+
+  // Hydrate workspaces.list WHILE the initial workspace-less GET is still pending (loading).
+  inflightWsList.set({
+    items: [{
+      workspaceId: '770e8400-e29b-41d4-a716-446655440002',
+      path: '/repos/inflight-app',
+      title: 'inflight-app',
+      sessionIds: ['sess-inflight'],
+    }],
+    archivedSessionIds: [],
+    pinnedSessionIds: [],
+    state: 'idle',
+    phase: 'ready',
+    error: null,
+  })
+  inflightPanel.rerender()
+  assert.equal(inflightCalls.length, 1, 'should not duplicate GET while initial request is still loading')
+
+  // Now the initial GET settles to 404 no-workspace -> effect fires on state.status transition and auto-reprobes with workspaceId!
+  resolveInitialGet?.()
+  await flush()
+  inflightPanel.rerender()
+  await flush()
+  inflightPanel.rerender()
+  assert.equal(inflightCalls.length, 2)
+  assert.equal(inflightCalls[1].workspaceId, '770e8400-e29b-41d4-a716-446655440002')
+  assert.ok(textOf(inflightPanel.tree).includes('This Project (inflight-app)'))
+  inflightPanel.unmount()
+
+  // Also verify boundedness: if the hydrated workspaceId also fails, it re-probes strictly once (no loop).
+  inflightCalls.length = 0
+  failHydratedOnce = true
+  const boundedWsList = createObservable({ items: [], archivedSessionIds: [], pinnedSessionIds: [], state: 'idle', phase: 'pending', error: null })
+  inflightCtx.workspaces = { list: boundedWsList }
+  const boundedPanel = mount(inflightMod.__internals.MissionModelsPanel, { ctx: inflightCtx, sessionId: 'sess-bounded' })
+  boundedWsList.set({
+    items: [{
+      workspaceId: '880e8400-e29b-41d4-a716-446655440003',
+      path: '/repos/bounded-app',
+      title: 'bounded-app',
+      sessionIds: ['sess-bounded'],
+    }],
+    archivedSessionIds: [],
+    pinnedSessionIds: [],
+    state: 'idle',
+    phase: 'ready',
+    error: null,
+  })
+  boundedPanel.rerender()
+  resolveInitialGet?.()
+  await flush()
+  boundedPanel.rerender()
+  await flush()
+  boundedPanel.rerender()
+  await flush()
+  boundedPanel.rerender()
+  assert.equal(inflightCalls.length, 2, 'must re-probe at most once per workspaceId even when reprobe fails')
+  boundedPanel.unmount()
 })

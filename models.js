@@ -30,6 +30,7 @@ const CONFIG_FIELDS = [
   'repoMirrorMode',
   'repoMirrorMaxKeep',
   'fsInspectFallback',
+  'planningDepth',
 ]
 
 export const DEFAULT_WORKERS = 2
@@ -59,6 +60,8 @@ export const MIN_REPO_MIRROR_MAX_KEEP = 1
 export const MAX_REPO_MIRROR_MAX_KEEP = 50
 export const DEFAULT_FS_INSPECT_FALLBACK = 'auto'
 export const FS_INSPECT_FALLBACK_MODES = Object.freeze(['auto', 'always', 'off'])
+export const DEFAULT_PLANNING_DEPTH = 'auto'
+export const PLANNING_DEPTH_MODES = Object.freeze(['auto', 'deep'])
 
 const MIN_TIMEOUT_MS = 60_000
 const MAX_TIMEOUT_MS = 7_200_000
@@ -163,6 +166,10 @@ export const Config = z.object({
   fsInspectFallback: z.union([z.const('auto'), z.const('always'), z.const('off')])
     .default(DEFAULT_FS_INSPECT_FALLBACK)
     .description('Công cụ đọc/tìm tệp dự phòng mission_fs_inspect (thuần Node.js, không cần shell/ripgrep): "auto" (mặc định, tự bật khi Environment Doctor phát hiện thiếu FS tool/ripgrep), "always" (luôn bật), "off" (tắt).')
+    .volatile(),
+  planningDepth: z.union([z.const('auto'), z.const('deep')])
+    .default(DEFAULT_PLANNING_DEPTH)
+    .description('Độ sâu lập kế hoạch của Lead: "auto" (mặc định, thích ứng theo quy mô) hoặc "deep" (luôn bật lập kế hoạch chuyên sâu như --deep: khảo sát song song, phương án thiết kế, rủi ro và kiểm định chất lượng kế hoạch nghiêm ngặt).')
     .volatile(),
 })
 
@@ -326,6 +333,15 @@ function readFsInspectFallback(raw) {
   return value
 }
 
+function readPlanningDepth(raw) {
+  const value = unwrap(raw)
+  if (value === undefined || value === null || value === '') return DEFAULT_PLANNING_DEPTH
+  if (typeof value !== 'string' || !PLANNING_DEPTH_MODES.includes(value)) {
+    throw new Error(`planningDepth must be one of: ${PLANNING_DEPTH_MODES.join(', ')}`)
+  }
+  return value
+}
+
 /** Snapshot the live form, including unfinished routes, for read-only display. */
 export function inspectConfig(config = {}) {
   fields(config, CONFIG_FIELDS, 'Mission configuration')
@@ -383,6 +399,7 @@ export function inspectConfig(config = {}) {
     'repoMirrorMaxKeep',
   )
   const fsInspectFallback = readFsInspectFallback(config.fsInspectFallback)
+  const planningDepth = readPlanningDepth(config.planningDepth)
   return {
     ...result,
     workerPool,
@@ -404,6 +421,7 @@ export function inspectConfig(config = {}) {
     repoMirrorMode,
     repoMirrorMaxKeep,
     fsInspectFallback,
+    planningDepth,
   }
 }
 
@@ -434,6 +452,7 @@ export function normalizeConfig(config = {}) {
     repoMirrorMode,
     repoMirrorMaxKeep,
     fsInspectFallback,
+    planningDepth,
   } = inspectConfig(config)
   return {
     lead: Object.keys(lead).length ? readRoute(lead, 'lead') : undefined,
@@ -460,6 +479,7 @@ export function normalizeConfig(config = {}) {
     repoMirrorMode,
     repoMirrorMaxKeep,
     fsInspectFallback,
+    planningDepth,
   }
 }
 

@@ -5,10 +5,16 @@
         disposers.push(injectStyles())
 
         const sessionsOf = () => readService(ctx, 'sessions')
+        const resolveSessionIdOf = sessionId => (
+          typeof sessionId === 'string' && sessionId.trim()
+            ? sessionId.trim()
+            : (readCurrentUiSessionId(ctx) || undefined)
+        )
         const missionFaceOf = sessionId => {
+          const sid = resolveSessionIdOf(sessionId)
           const sessions = sessionsOf()
-          if (!sessionId || typeof sessions?.binding !== 'function') return null
-          return sessions.binding(sessionId)?.session?.projections?.faceOf?.('mission') ?? null
+          if (!sid || typeof sessions?.binding !== 'function') return null
+          return sessions.binding(sid)?.session?.projections?.faceOf?.('mission') ?? null
         }
 
         // Optional i18n dictionary registration (`en` + `vi`).
@@ -151,13 +157,16 @@
           name: 'sidebar.right.pane.tab',
           key: BOARD_TAB_ID,
           locale: NS,
-          inject: sessionId => ({
-            missionFace: missionFaceOf(sessionId),
-            sessions: sessionsOf(),
-            onRunCommand: line => executeMissionCommand(ctx, sessionId, line),
-            onOpenArtifact: (kind, name, tabInfo) => openMissionArtifact(ctx, sessionId, kind, name, tabInfo),
-            onOpenSubagent: (childId, tabInfo, mode) => openSubagentChat(ctx, sessionId, childId, tabInfo, mode),
-          }),
+          inject: sessionId => {
+            const sidOf = () => resolveSessionIdOf(sessionId)
+            return {
+              missionFace: missionFaceOf(sessionId),
+              sessions: sessionsOf(),
+              onRunCommand: line => executeMissionCommand(ctx, sidOf(), line),
+              onOpenArtifact: (kind, name, tabInfo) => openMissionArtifact(ctx, sidOf(), kind, name, tabInfo),
+              onOpenSubagent: (childId, tabInfo, mode) => openSubagentChat(ctx, sidOf(), childId, tabInfo, mode),
+            }
+          },
         }, props => h(MissionBoardTab, { ...props, ctx })))
 
         addSlot(ctx, disposers, 'sidebar.right.pane.tab.title', () => ctx.slots.register({
@@ -235,8 +244,15 @@
         ARTIFACT_TAB_ID,
         ARTIFACT_TAB_KIND,
         ARTIFACT_PROTOCOL,
+        ARTIFACT_ROUTE,
         LIVE_ACTIVITY_ROUTE,
         WORKSPACE_CONFIG_ROUTE,
+        ROUTE_POLICY_ROUTE,
+        resolveMissionApiUrl,
+        sanitizeWorkspaceId,
+        useActiveSessionId,
+        useActiveWorkspaceId,
+        extractWorkspaceIdFromStores,
         missionArtifactAddress,
         parseMissionArtifactAddress,
         buildArtifactFetchBody,
@@ -281,6 +297,7 @@
         CAPABILITY_CURATOR_MODES,
         REPO_MIRROR_MODES,
         FS_INSPECT_FALLBACK_MODES,
+        PLANNING_DEPTH_MODES,
         PROJECT_OVERRIDE_KEYS,
         ROLES,
         S,

@@ -376,6 +376,7 @@ export function createController(
         repoMirrorMode: 'on-approve',
         repoMirrorMaxKeep: 10,
         fsInspectFallback: 'auto',
+        planningDepth: 'auto',
       }
     }
   }
@@ -390,7 +391,7 @@ export function createController(
       const childPlan = findPlanForTrackedChild(tracked)
       const rootFromSession = resolveRootCwdForSession(tracked.sessionId, childPlan)
       if (rootFromSession) return rootFromSession
-      const rootFromHost = resolveSessionWorkspaceRoot(tracked.sessionId)
+      const rootFromHost = resolveSessionWorkspaceRootSync(tracked.sessionId)
       if (rootFromHost) return rootFromHost
       if (typeof tracked.cwd === 'string' && tracked.cwd.trim()) return tracked.cwd.trim()
     }
@@ -469,16 +470,20 @@ export function createController(
 
   function renderMissionPolicy(agent) {
     const plan = getPlan(agent)
+    const cfg = safeConfigSnapshot(agent)
     const cwd = cwdOf(agent) || ''
     const cachedDoctor = getCachedEnvironmentDoctor({ cwd })
     const gitState = plan?.repoFingerprint?.gitState ?? cachedDoctor?.gitState ?? 'ready'
     const shellTool = cachedDoctor?.shellTool ?? (process.platform === 'win32' ? 'pwsh' : 'bash')
     const fsFallbackActive = isFsInspectActiveFor(agent)
+    const planningDepth = plan?.deepPlanning || cfg.planningDepth === 'deep' ? 'deep' : 'auto'
     return buildMissionPolicy({
+      phase: plan?.phase ?? null,
       platform: process.platform,
       shellTool,
       gitState,
       fsFallbackActive,
+      planningDepth,
     })
   }
 
@@ -2642,7 +2647,9 @@ export function createController(
   function renderPromptContext(agent) {
     const plan = getPlan(agent)
     if (!plan || plan.phase === 'completed') return ''
-    const { maxWorkers } = safeConfigSnapshot(agent)
+    const cfg = safeConfigSnapshot(agent)
+    const { maxWorkers } = cfg
+    const planningDepth = plan.deepPlanning || cfg.planningDepth === 'deep' ? 'deep' : 'auto'
     const cwd = cwdOf(agent) || ''
     const cachedDoctor = getCachedEnvironmentDoctor({ cwd })
     const platform = process.platform
@@ -2772,17 +2779,46 @@ export function createController(
     const envLine = (platform === 'win32' || gitState !== 'ready' || fsFallbackActive)
       ? `Môi trường: platform=${platform}, shell=${cachedDoctor?.shellTool ?? (platform === 'win32' ? 'pwsh' : 'bash')}, gitState=${gitState}${fsFallbackActive ? ', fsFallback=mission_fs_inspect' : ''}`
       : null
+    const isPlanningPhase = plan.phase === 'planning'
+    const planningStats = {
+      researchRuns: Number.isInteger(plan.planningStats?.researchRuns) ? plan.planningStats.researchRuns : 0,
+      catalogSearches: Number.isInteger(plan.planningStats?.catalogSearches) ? plan.planningStats.catalogSearches : 0,
+      researchArtifact: typeof plan.planningStats?.researchArtifact === 'string' && plan.planningStats.researchArtifact
+        ? plan.planningStats.researchArtifact
+        : null,
+      qualityRetries: Number.isInteger(plan.planningStats?.qualityRetries) ? plan.planningStats.qualityRetries : 0,
+    }
+    const planningProgressLine = isPlanningPhase
+      ? `Tiến độ lập kế hoạch: planningDepth=${planningDepth} · researchRuns=${planningStats.researchRuns} · catalogSearches=${planningStats.catalogSearches}`
+        + `${planningStats.researchArtifact ? ` · researchArtifact=${planningStats.researchArtifact}` : ''}`
+        + `${planningStats.qualityRetries > 0 ? ` · qualityRetries=${planningStats.qualityRetries}` : ''}`
+      : null
+    const planningStageLine = isPlanningPhase
+      ? (planningStats.researchRuns === 0 && planningDepth === 'deep'
+        ? 'Giai đoạn: Khảo sát chuyên sâu (chưa chạy mission_planning_research — hãy đọc mã nguồn thực tế, chạy khảo sát song song & kiểm chứng bằng chứng trước khi đề xuất kế hoạch)'
+        : (planningStats.researchRuns === 0
+          ? 'Giai đoạn: Khảo sát & Phân tích kiến trúc (đọc tệp/symbol/caller/test thực tế, đánh giá 6 chiều & hỏi làm rõ nếu có đánh đổi trước khi đề xuất kế hoạch)'
+          : `Giai đoạn: Tổng hợp & Hoàn thiện kế hoạch (đã có bằng chứng khảo sát tại ${planningStats.researchArtifact || 'research.md'}; hãy khóa Cross-Task Interface Contracts, design_options, risks & assertions có verify_hint trước khi đề xuất kế hoạch)`))
+      : null
+    const runningLine = (!isPlanningPhase || running.length > 0)
+      ? `Đang chạy (${runningWorkers} worker / trần ${maxWorkers}, ${runningValidators} validator${stoppingUnconfirmed ? `, ${stoppingUnconfirmed} stopping-unconfirmed` : ''}): ${running.length ? running.join(', ') : 'không có'}`
+      : null
+    const tasksBlock = taskLines.length
+      ? `Tasks (${plan.tasks.length}):\n${taskLines.join('\n')}`
+      : (isPlanningPhase ? null : 'Tasks: chưa có task nào')
     return [
-      `<mission-state id="${plan.id}" phase="${plan.phase}" paused="${plan.paused}" platform="${platform}" gitState="${gitState}" fsFallbackActive="${fsFallbackActive}" maxWorkers="${maxWorkers}" runningJobs="${plan.jobs.size}" runningWorkers="${runningWorkers}" runningValidators="${runningValidators}" stoppingUnconfirmed="${stoppingUnconfirmed}" roundsUsed="${roundsUsed}" attemptsRun="${attemptsRun}" maxValidationRounds="${maxRounds}" validationBudgetScope="${budgetScope}" budgetUsed="${Math.max(budgetView.attempts, budgetView.rounds)}" budgetMax="${budgetView.max}" budgetExhausted="${budgetView.exhausted}">`,
+      `<mission-state id="${plan.id}" phase="${plan.phase}" planningDepth="${planningDepth}" paused="${plan.paused}" platform="${platform}" gitState="${gitState}" fsFallbackActive="${fsFallbackActive}" maxWorkers="${maxWorkers}" runningJobs="${plan.jobs.size}" runningWorkers="${runningWorkers}" runningValidators="${runningValidators}" stoppingUnconfirmed="${stoppingUnconfirmed}" roundsUsed="${roundsUsed}" attemptsRun="${attemptsRun}" maxValidationRounds="${maxRounds}" validationBudgetScope="${budgetScope}" budgetUsed="${Math.max(budgetView.attempts, budgetView.rounds)}" budgetMax="${budgetView.max}" budgetExhausted="${budgetView.exhausted}">`,
       `Mục tiêu: ${objectiveLine}`,
       envLine,
       fingerprintLine,
+      planningProgressLine,
+      planningStageLine,
       capabilitiesLine,
-      `Đang chạy (${runningWorkers} worker / trần ${maxWorkers}, ${runningValidators} validator${stoppingUnconfirmed ? `, ${stoppingUnconfirmed} stopping-unconfirmed` : ''}): ${running.length ? running.join(', ') : 'không có'}`,
-      taskLines.length ? `Tasks (${plan.tasks.length}):\n${taskLines.join('\n')}` : 'Tasks: chưa lập kế hoạch (hãy gọi mission_propose_plan)',
+      runningLine,
+      tasksBlock,
       milestoneLines.length ? `Milestones (${milestoneLines.length}):\n${milestoneLines.join('\n')}` : null,
       assertionLine,
-      validationLine,
+      isPlanningPhase ? null : validationLine,
       integrationLine,
       blockedLine,
       limitAlert,
@@ -4025,29 +4061,273 @@ export function createController(
     }
   }
 
-  function resolveSessionWorkspaceRoot(sessionId, routeCtx = null) {
-    if (typeof sessionId !== 'string' || !sessionId) return null
+  const firstCleanPath = (...candidates) => {
+    for (const val of candidates) {
+      if (typeof val === 'string' && val.trim()) return val.trim()
+    }
+    return null
+  }
+
+  const safeWdGet = (wdSvc, session) => {
+    if (!session || typeof wdSvc?.get !== 'function') return null
+    try {
+      const val = wdSvc.get(session)
+      return typeof val === 'string' && val.trim() ? val.trim() : null
+    } catch {
+      return null
+    }
+  }
+
+  const extractWorkspaceEntityPath = entity => firstCleanPath(entity?.path, entity?.record?.path)
+
+  const workspaceOwnsSession = (entity, sid) => {
+    if (!entity || typeof entity !== 'object' || !sid) return false
+    const ids = Array.isArray(entity.sessionIds)
+      ? entity.sessionIds
+      : (Array.isArray(entity.sessions) ? entity.sessions : null)
+    if (!ids) return false
+    return ids.some(entry => (typeof entry === 'string' ? entry === sid : entry?.id === sid))
+  }
+
+  function resolveSessionWorkspaceRootSync(sessionId, routeCtx = null, { workspaceId = null } = {}) {
+    const sid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null
+    const wsId = typeof workspaceId === 'string' && workspaceId.trim() ? workspaceId.trim() : null
+    if (!sid && !wsId) return null
     const agentsSvc = routeCtx?.agents ?? ctx.get('agents')
     const sessionsSvc = routeCtx?.sessions ?? ctx.get('sessions')
     const wdSvc = routeCtx?.workingDirectory ?? ctx.get('workingDirectory')
+    const wsReg = routeCtx?.workspaceRegistry ?? ctx.get('workspaceRegistry')
 
-    const liveAgent = typeof agentsSvc?.get === 'function' ? agentsSvc.get(sessionId) : null
-    if (liveAgent) {
-      const fromAgent = wdSvc?.get?.(liveAgent.session) ?? cwdOf(liveAgent)
-      if (typeof fromAgent === 'string' && fromAgent.trim()) return fromAgent.trim()
+    if (sid) {
+      const liveAgent = typeof agentsSvc?.get === 'function' ? agentsSvc.get(sid) : null
+      if (liveAgent) {
+        const fromAgent = firstCleanPath(
+          safeWdGet(wdSvc, liveAgent.session),
+          liveAgent.session?.header?.cwd,
+          liveAgent.session?.cwd,
+          cwdOf(liveAgent),
+        )
+        if (fromAgent) return fromAgent
+      }
+      const liveSession = typeof sessionsSvc?.get === 'function' ? sessionsSvc.get(sid) : null
+      if (liveSession) {
+        const fromSession = firstCleanPath(
+          safeWdGet(wdSvc, liveSession),
+          liveSession.header?.cwd,
+          liveSession.cwd,
+          liveSession.workingDirectory,
+        )
+        if (fromSession) return fromSession
+      }
+      const snapById = sessionsSvc?.list?.getSnapshot?.()?.byId
+      const entry = snapById && Object.hasOwn(snapById, sid) ? snapById[sid] : null
+      if (entry && typeof entry === 'object') {
+        const fromSnap = firstCleanPath(
+          entry.header?.cwd,
+          entry.cwd,
+          entry.workingDirectory,
+          entry.workspaceRoot,
+          entry.directory,
+        )
+        if (fromSnap) return fromSnap
+      }
+      if (typeof sessionsSvc?.list === 'function') {
+        try {
+          const listed = sessionsSvc.list()
+          const found = Array.isArray(listed) ? listed.find(s => s?.id === sid) : null
+          if (found) {
+            const fromListed = firstCleanPath(
+              safeWdGet(wdSvc, found),
+              found.header?.cwd,
+              found.cwd,
+              found.workingDirectory,
+            )
+            if (fromListed) return fromListed
+          }
+        } catch { /* ignore */ }
+      }
     }
-    const liveSession = typeof sessionsSvc?.get === 'function' ? sessionsSvc.get(sessionId) : null
-    if (liveSession) {
-      const fromSession = wdSvc?.get?.(liveSession) ?? liveSession.cwd ?? liveSession.workingDirectory
-      if (typeof fromSession === 'string' && fromSession.trim()) return fromSession.trim()
+    if (wsReg && wsId) {
+      let wsEntity = null
+      if (typeof wsReg.get === 'function') {
+        try { wsEntity = wsReg.get(wsId) } catch { wsEntity = null }
+      }
+      if (!wsEntity && typeof wsReg.list === 'function') {
+        try {
+          const all = wsReg.list()
+          wsEntity = Array.isArray(all) ? (all.find(w => w?.id === wsId) ?? null) : null
+        } catch { /* ignore */ }
+      }
+      const fromWsId = extractWorkspaceEntityPath(wsEntity)
+      if (fromWsId) return fromWsId
     }
-    const snapById = sessionsSvc?.list?.getSnapshot?.()?.byId
-    const entry = snapById && Object.hasOwn(snapById, sessionId) ? snapById[sessionId] : null
-    if (entry && typeof entry === 'object') {
-      const fromSnap = entry.cwd ?? entry.workingDirectory ?? entry.workspaceRoot ?? entry.directory
-      if (typeof fromSnap === 'string' && fromSnap.trim()) return fromSnap.trim()
+    if (wsReg && sid && typeof wsReg.list === 'function') {
+      try {
+        const allWs = wsReg.list()
+        const owner = Array.isArray(allWs) ? allWs.find(w => workspaceOwnsSession(w, sid)) : null
+        const fromOwner = extractWorkspaceEntityPath(owner)
+        if (fromOwner) return fromOwner
+      } catch { /* ignore */ }
     }
-    return resolveRootCwdForSession(sessionId)
+    return sid ? resolveRootCwdForSession(sid) : null
+  }
+
+  async function resolveSessionWorkspaceRoot(sessionId, routeCtx = null, { workspaceId = null } = {}) {
+    const sid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null
+    const wsId = typeof workspaceId === 'string' && workspaceId.trim() ? workspaceId.trim() : null
+    if (!sid && !wsId) return null
+
+    const agentsSvc = routeCtx?.agents ?? ctx.get('agents')
+    const sessionsSvc = routeCtx?.sessions ?? ctx.get('sessions')
+    const wdSvc = routeCtx?.workingDirectory ?? ctx.get('workingDirectory')
+    const persistenceSvc = routeCtx?.sessionPersistence ?? ctx.get('sessionPersistence')
+    const wsReg = routeCtx?.workspaceRegistry ?? ctx.get('workspaceRegistry')
+
+    let sessionKnownToHost = false
+
+    // (a) Live agent
+    if (sid) {
+      const liveAgent = typeof agentsSvc?.get === 'function' ? agentsSvc.get(sid) : null
+      if (liveAgent) {
+        sessionKnownToHost = true
+        const fromWd = safeWdGet(wdSvc, liveAgent.session)
+        const wdIsOnlyDefault = Boolean(
+          fromWd && wsId && !liveAgent.session?.header?.cwd && !liveAgent.session?.cwd
+          && wdSvc?.defaultDirectory && fromWd === wdSvc.defaultDirectory,
+        )
+        const fromAgent = firstCleanPath(
+          wdIsOnlyDefault ? null : fromWd,
+          liveAgent.session?.header?.cwd,
+          liveAgent.session?.cwd,
+          wdIsOnlyDefault ? null : cwdOf(liveAgent),
+        )
+        if (fromAgent) return fromAgent
+      }
+
+      // (b) Live session
+      const liveSession = typeof sessionsSvc?.get === 'function' ? sessionsSvc.get(sid) : null
+      if (liveSession) {
+        sessionKnownToHost = true
+        const fromWd = safeWdGet(wdSvc, liveSession)
+        const wdIsOnlyDefault = Boolean(
+          fromWd && wsId && !liveSession.header?.cwd && !liveSession.cwd && !liveSession.workingDirectory
+          && wdSvc?.defaultDirectory && fromWd === wdSvc.defaultDirectory,
+        )
+        const fromSession = firstCleanPath(
+          wdIsOnlyDefault ? null : fromWd,
+          liveSession.header?.cwd,
+          liveSession.cwd,
+          liveSession.workingDirectory,
+        )
+        if (fromSession) return fromSession
+      }
+
+      // (c) Mock/store snapshot OR live `sessions.list()` array
+      const snapById = sessionsSvc?.list?.getSnapshot?.()?.byId
+      const entry = snapById && Object.hasOwn(snapById, sid) ? snapById[sid] : null
+      if (entry && typeof entry === 'object') {
+        sessionKnownToHost = true
+        const fromSnap = firstCleanPath(
+          entry.header?.cwd,
+          entry.cwd,
+          entry.workingDirectory,
+          entry.workspaceRoot,
+          entry.directory,
+        )
+        if (fromSnap) return fromSnap
+      }
+      if (typeof sessionsSvc?.list === 'function') {
+        try {
+          const listed = sessionsSvc.list()
+          const found = Array.isArray(listed) ? listed.find(s => s?.id === sid) : null
+          if (found) {
+            sessionKnownToHost = true
+            const fromWd = safeWdGet(wdSvc, found)
+            const wdIsOnlyDefault = Boolean(
+              fromWd && wsId && !found.header?.cwd && !found.cwd && !found.workingDirectory
+              && wdSvc?.defaultDirectory && fromWd === wdSvc.defaultDirectory,
+            )
+            const fromListed = firstCleanPath(
+              wdIsOnlyDefault ? null : fromWd,
+              found.header?.cwd,
+              found.cwd,
+              found.workingDirectory,
+            )
+            if (fromListed) return fromListed
+          }
+        } catch { /* ignore */ }
+      }
+
+      // (d) Persisted session header (`sessionPersistence.stat(sessionId)`)
+      if (typeof persistenceSvc?.stat === 'function') {
+        try {
+          const stored = await persistenceSvc.stat(sid)
+          if (stored && typeof stored === 'object') {
+            sessionKnownToHost = true
+            const fromStored = firstCleanPath(stored.header?.cwd, stored.meta?.cwd, stored.cwd)
+            if (fromStored) return fromStored
+          }
+        } catch { /* best-effort persistence lookup */ }
+      }
+    }
+
+    // (e) Host WorkspaceRegistry (strictly server-side lookup by DSH WorkspaceId or session ownership)
+    let cachedWorkspaces = null
+    const listWorkspaces = () => {
+      if (cachedWorkspaces !== null) return cachedWorkspaces
+      if (typeof wsReg?.list === 'function') {
+        try {
+          const listed = wsReg.list()
+          cachedWorkspaces = Array.isArray(listed) ? listed : []
+        } catch {
+          cachedWorkspaces = []
+        }
+      } else {
+        cachedWorkspaces = []
+      }
+      return cachedWorkspaces
+    }
+    if (wsReg) {
+      if (wsId) {
+        let wsEntity = null
+        if (typeof wsReg.get === 'function') {
+          try { wsEntity = wsReg.get(wsId) } catch { wsEntity = null }
+        }
+        if (!wsEntity) {
+          wsEntity = listWorkspaces().find(w => w?.id === wsId) ?? null
+        }
+        const fromWsId = extractWorkspaceEntityPath(wsEntity)
+        if (fromWsId) return fromWsId
+      }
+      if (sid) {
+        const owner = listWorkspaces().find(w => workspaceOwnsSession(w, sid)) ?? null
+        if (owner) {
+          sessionKnownToHost = true
+          const fromOwner = extractWorkspaceEntityPath(owner)
+          if (fromOwner) return fromOwner
+        }
+      }
+    }
+
+    // (f) In-memory active / hydrated Mission plan cwd
+    if (sid) {
+      const fromPlan = resolveRootCwdForSession(sid)
+      if (fromPlan) return fromPlan
+    }
+
+    // (g) Safe server-configured fallback:
+    //     - brand-new blank session with no workspaceId on a single-workspace Host
+    //     - known Host session that still has no recorded cwd
+    const singleWorkspace = !wsId && wsReg && listWorkspaces().length === 1 ? listWorkspaces()[0] : null
+    if (singleWorkspace) {
+      const fromSingle = firstCleanPath(extractWorkspaceEntityPath(singleWorkspace), wdSvc?.defaultDirectory)
+      if (fromSingle) return fromSingle
+    }
+    if (sessionKnownToHost) {
+      const fromDefault = firstCleanPath(wdSvc?.defaultDirectory)
+      if (fromDefault) return fromDefault
+    }
+    return null
   }
 
   async function handleWorkspaceConfig(body, routeCtx = null) {
@@ -4068,14 +4348,16 @@ export function createController(
       }
     }
     const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : null
-    if (!sessionId) {
+    const workspaceId = typeof body.workspaceId === 'string' && body.workspaceId.trim() ? body.workspaceId.trim() : null
+    if (!sessionId && !workspaceId) {
       return {
         status: 400,
         body: { ok: false, error: { code: 'mission-workspace-config/bad-request', message: 'sessionId is required' } },
       }
     }
-    // Security boundary: NEVER accept a client-supplied host path; derive strictly from sessionId.
-    const rawRoot = resolveSessionWorkspaceRoot(sessionId, routeCtx)
+    // Security boundary: NEVER accept a client-supplied host path; derive strictly server-side
+    // from sessionId and/or a verified Host WorkspaceRegistry ID.
+    const rawRoot = await resolveSessionWorkspaceRoot(sessionId, routeCtx, { workspaceId })
     const workspaceRoot = rawRoot ? canonicalizeWorkspaceRoot(rawRoot) : null
     if (!workspaceRoot) {
       return {
@@ -4184,10 +4466,10 @@ export function createController(
       if (!resolvedName) {
         throw new Error('kind="plan_version" yêu cầu name dạng "plan-v1.md" (kế hoạch chưa có phiên bản đã duyệt).')
       }
-    } else if (kind === 'plan' || kind === 'contract' || kind === 'tasks' || kind === 'knowledge') {
+    } else if (kind === 'plan' || kind === 'contract' || kind === 'tasks' || kind === 'knowledge' || kind === 'research') {
       resolvedName = undefined
     } else {
-      throw new Error(`Loại artifact "${kind}" không hợp lệ; hỗ trợ: plan, plan_version, contract, tasks, knowledge, worker_report, validator_report.`)
+      throw new Error(`Loại artifact "${kind}" không hợp lệ; hỗ trợ: plan, plan_version, contract, tasks, knowledge, research, worker_report, validator_report.`)
     }
 
     const res = readArtifact(store.stateDir, {
@@ -4218,6 +4500,43 @@ export function createController(
     }
   }
 
+  function ensurePlanningStats(plan) {
+    if (!plan || typeof plan !== 'object') return null
+    if (!isPlainObject(plan.planningStats)) {
+      plan.planningStats = {
+        researchRuns: 0,
+        catalogSearches: 0,
+        researchArtifact: null,
+        qualityRetries: 0,
+      }
+    }
+    return plan.planningStats
+  }
+
+  function recordPlanningResearch(agent, plan, { fullEntries = [], at = now() } = {}) {
+    if (!plan || !agent?.session?.id) return null
+    const stats = ensurePlanningStats(plan)
+    stats.researchRuns = (Number.isInteger(stats.researchRuns) ? stats.researchRuns : 0) + 1
+    let artifactName = null
+    const artifacts = artifactsFor(agent.session.id)
+    if (artifacts && typeof artifacts.appendResearch === 'function') {
+      artifactName = artifacts.appendResearch({
+        runNumber: stats.researchRuns,
+        objective: plan.objective,
+        entries: fullEntries,
+        at,
+      })
+      if (artifactName) {
+        if (!plan.artifactsDir && artifacts.dir) plan.artifactsDir = artifacts.dir
+        stats.researchArtifact = artifactName
+      }
+    }
+    if (isCurrentPlan(agent, plan)) {
+      persist(agent, plan)
+    }
+    return artifactName
+  }
+
   async function searchCatalog(agent, args = {}, signal = undefined) {
     const isLead = isMissionLead(agent)
     const tracked = isLead ? null : findMissionChild(agent)
@@ -4225,7 +4544,17 @@ export function createController(
       throw new Error('Chỉ phiên Lead hoặc capability_curator trong Mission mới được gọi mission_catalog_search.')
     }
     const cwd = (isLead ? cwdOf(agent) : tracked?.cwd) ?? resolveRootCwdForSession(tracked?.sessionId)
-    return searchCapabilitiesCatalog(ctx, args, { cwd, signal, scope: agent })
+    const res = await searchCapabilitiesCatalog(ctx, args, { cwd, signal, scope: agent })
+    const ownerPlan = isLead ? getPlan(agent) : (tracked ? findPlanForTrackedChild(tracked) : null)
+    if (ownerPlan && ownerPlan.phase === 'planning') {
+      const stats = ensurePlanningStats(ownerPlan)
+      stats.catalogSearches = (Number.isInteger(stats.catalogSearches) ? stats.catalogSearches : 0) + 1
+      const ownerAgent = isLead ? agent : findAgentForPlan(ownerPlan)
+      if (ownerAgent && isCurrentPlan(ownerAgent, ownerPlan)) {
+        persist(ownerAgent, ownerPlan)
+      }
+    }
+    return res
   }
 
   async function runPlanningResearch(agent, args = {}, signal = undefined) {
@@ -4545,6 +4874,7 @@ export function createController(
     resolveWorktreeRoot,
     maybeRunLazyGc,
     artifactsFor,
+    recordPlanningResearch,
     syncMissionArtifacts,
     syncRepoMirrorForPlan,
     publishProjection,
@@ -4632,6 +4962,7 @@ export function createController(
     runPlanningResearch,
     grantCapabilities,
     getLiveActivity,
+    resolveSessionWorkspaceRoot,
     handleWorkspaceConfig,
     workspaceConfigStore,
     safeConfigSnapshot,

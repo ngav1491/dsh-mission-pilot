@@ -46,6 +46,7 @@ window.__ModuleLoader__.load({
       repoMirrorMode: 'on-approve',
       repoMirrorMaxKeep: 10,
       fsInspectFallback: 'auto',
+      planningDepth: 'auto',
     })
 
     const MIN_TIMEOUT_MS = 60_000
@@ -62,6 +63,7 @@ window.__ModuleLoader__.load({
     const CAPABILITY_CURATOR_MODES = Object.freeze(['auto', 'always', 'inline'])
     const REPO_MIRROR_MODES = Object.freeze(['on-approve', 'on-seal', 'off'])
     const FS_INSPECT_FALLBACK_MODES = Object.freeze(['auto', 'always', 'off'])
+    const PLANNING_DEPTH_MODES = Object.freeze(['auto', 'deep'])
     const PROJECT_OVERRIDE_KEYS = Object.freeze([
       'lead',
       'worker',
@@ -81,6 +83,7 @@ window.__ModuleLoader__.load({
       'repoMirrorMode',
       'repoMirrorMaxKeep',
       'fsInspectFallback',
+      'planningDepth',
     ])
     const MIN_REPO_MIRROR_MAX_KEEP = 1
     const MAX_REPO_MIRROR_MAX_KEEP = 50
@@ -166,7 +169,7 @@ window.__ModuleLoader__.load({
       'error.unsupportedPoolEffort': 'Worker Pool priority #{priority}: reasoning effort "{effort}" is not supported by {provider}/{model}. Reset Reasoning to default before saving.',
       'advanced.toggle': 'Advanced',
       'advanced.hint': 'Runtime timeouts, shutdown grace period, Agent Teams automation, capability isolation, repo mirror, and persisted state retention.',
-      'advanced.projectHint': 'Capability isolation, curator, repo mirror, and FS inspect fallback overrides for this project (timeouts and state retention live in Global Default).',
+      'advanced.projectHint': 'Planning depth, capability isolation, curator, repo mirror, and FS inspect fallback overrides for this project (timeouts and state retention live in Global Default).',
       'advanced.workerTimeoutMs.label': 'Worker timeout (ms)',
       'advanced.workerTimeoutMs.hint': 'Per-Worker timeout in milliseconds (60,000–7,200,000; default 1,200,000 = 20m; 0 disables).',
       'advanced.validatorTimeoutMs.label': 'Validator timeout (ms)',
@@ -203,6 +206,10 @@ window.__ModuleLoader__.load({
       'advanced.fsInspectFallback.auto': 'Auto — admit only when shell/Git needs fallback (default)',
       'advanced.fsInspectFallback.always': 'Always — always admit mission_fs_inspect',
       'advanced.fsInspectFallback.off': 'Off — never admit mission_fs_inspect',
+      'advanced.planningDepth.label': 'Planning depth',
+      'advanced.planningDepth.hint': 'Controls how deeply Lead researches the codebase and audits trade-offs before proposing a plan (default auto).',
+      'advanced.planningDepth.auto': 'Adaptive (standard)',
+      'advanced.planningDepth.deep': 'Deep planning (research + trade-offs + strict gate)',
       'budget.title': 'Validation budget',
       'budget.maxRounds.label': 'Rounds per budget unit',
       'budget.maxRounds.hint': 'Maximum validation rounds for each budget unit (1–12, default 3). A dual round still counts as one attempt.',
@@ -572,6 +579,9 @@ window.__ModuleLoader__.load({
       'models.scopeGlobal': 'Global Default',
       'models.loading': 'Loading project configuration…',
       'models.projectUnavailableFallback': 'Per-project configuration is unavailable in this environment; showing Global Default settings.',
+      'models.errorNoWorkspace': 'No workspace directory is bound to this session yet. Open or start a chat inside a project workspace, then click Retry — or configure Global Default.',
+      'models.errorSessionInactive': 'This session is not active on the Host yet. Send a message or click Retry — or configure Global Default.',
+      'models.switchGlobal': 'Open Global Default',
       'models.statusCustom': 'Custom project config',
       'models.statusInheriting': 'Inheriting global defaults',
       'models.effectiveStripHeading': 'Effective routes',
@@ -679,7 +689,7 @@ window.__ModuleLoader__.load({
       'error.unsupportedPoolEffort': 'Worker Pool ưu tiên #{priority}: mức suy luận "{effort}" không được model {provider}/{model} hỗ trợ. Hãy đặt lại Reasoning về mặc định trước khi lưu.',
       'advanced.toggle': 'Nâng cao',
       'advanced.hint': 'Thời gian chờ tối đa, dừng êm, tự động bật Agent Teams, cô lập năng lực, bản sao .mission/ và thời hạn lưu trạng thái.',
-      'advanced.projectHint': 'Ghi đè cô lập công cụ, curator, bản sao .mission/ và dự phòng FS cho dự án này (timeout và thời hạn lưu trạng thái nằm ở Mặc định toàn cục).',
+      'advanced.projectHint': 'Ghi đè độ sâu lập kế hoạch, cô lập công cụ, curator, bản sao .mission/ và dự phòng FS cho dự án này (timeout và thời hạn lưu trạng thái nằm ở Mặc định toàn cục).',
       'advanced.workerTimeoutMs.label': 'Timeout Worker (ms)',
       'advanced.workerTimeoutMs.hint': 'Thời gian chờ tối đa mỗi lượt Worker (60.000–7.200.000 ms; mặc định 1.200.000 = 20 phút; 0 để tắt).',
       'advanced.validatorTimeoutMs.label': 'Timeout Validator (ms)',
@@ -716,6 +726,10 @@ window.__ModuleLoader__.load({
       'advanced.fsInspectFallback.auto': 'Tự động — chỉ nạp khi thiếu shell/Git (mặc định)',
       'advanced.fsInspectFallback.always': 'Luôn bật — luôn nạp mission_fs_inspect',
       'advanced.fsInspectFallback.off': 'Tắt — không nạp mission_fs_inspect',
+      'advanced.planningDepth.label': 'Độ sâu lập kế hoạch',
+      'advanced.planningDepth.hint': 'Điều khiển mức độ Lead khảo sát mã nguồn và phân tích đánh đổi trước khi đề xuất kế hoạch (mặc định auto).',
+      'advanced.planningDepth.auto': 'Thích ứng (mặc định)',
+      'advanced.planningDepth.deep': 'Lập kế hoạch chuyên sâu (khảo sát + đánh đổi + cổng kiểm soát chặt)',
       'budget.title': 'Ngân sách kiểm định',
       'budget.maxRounds.label': 'Số vòng mỗi đơn vị ngân sách',
       'budget.maxRounds.hint': 'Số vòng kiểm định tối đa cho mỗi đơn vị ngân sách (1–12, mặc định 3). Một vòng dual vẫn chỉ tính một lượt.',
@@ -1085,6 +1099,9 @@ window.__ModuleLoader__.load({
       'models.scopeGlobal': 'Mặc định toàn cục',
       'models.loading': 'Đang tải cấu hình dự án…',
       'models.projectUnavailableFallback': 'Cấu hình riêng theo dự án không khả dụng trong môi trường này; đang hiển thị Mặc định toàn cục.',
+      'models.errorNoWorkspace': 'Phiên này chưa gắn với thư mục dự án nào. Hãy mở hoặc bắt đầu hội thoại trong một workspace dự án rồi nhấn Thử lại — hoặc chỉnh Mặc định toàn cục.',
+      'models.errorSessionInactive': 'Phiên này chưa hoạt động trên Host. Hãy gửi một tin nhắn hoặc nhấn Thử lại — hoặc chỉnh Mặc định toàn cục.',
+      'models.switchGlobal': 'Mở Mặc định toàn cục',
       'models.statusCustom': 'Cấu hình riêng của dự án',
       'models.statusInheriting': 'Đang kế thừa mặc định toàn cục',
       'models.effectiveStripHeading': 'Route đang có hiệu lực',
@@ -1145,6 +1162,42 @@ window.__ModuleLoader__.load({
       } catch {
         return undefined
       }
+    }
+
+    /**
+     * Resolve a Mission API route against `document.baseURI` when deployed under a
+     * non-root subpath / reverse-proxy `<base href>` or cross-origin Electron host,
+     * while preserving canonical `/api/mission-pilot/...` on root deployments and Node tests.
+     */
+    function resolveMissionApiUrl(route) {
+      const normalized = typeof route === 'string' ? route : ''
+      if (!normalized) return normalized
+      if (typeof document !== 'undefined' && typeof document.baseURI === 'string' && document.baseURI) {
+        const rel = normalized.replace(/^\/+/, '')
+        if (typeof URL === 'function') {
+          try {
+            const base = new URL(document.baseURI)
+            const nonRootBase = Boolean(base.pathname && base.pathname !== '/' && base.pathname !== '/index.html')
+            const differentOrigin = typeof location !== 'undefined'
+              && typeof location?.origin === 'string'
+              && base.origin !== location.origin
+            if (nonRootBase || differentOrigin) {
+              return new URL(rel, base).toString()
+            }
+          } catch { /* keep canonical root-relative route */ }
+        } else {
+          const match = /^([a-z][a-z0-9+.-]*:\/\/[^/?#]+)(\/[^?#]*)?/i.exec(document.baseURI)
+          if (match) {
+            const origin = match[1]
+            const pathname = match[2] || '/'
+            if (pathname !== '/' && pathname !== '/index.html') {
+              const dir = pathname.endsWith('/') ? pathname : pathname.slice(0, pathname.lastIndexOf('/') + 1)
+              return `${origin}${dir}${rel}`
+            }
+          }
+        }
+      }
+      return normalized
     }
 
     function activeLocaleOf(ctx) {
@@ -1482,6 +1535,9 @@ window.__ModuleLoader__.load({
       draft.fsInspectFallback = value && FS_INSPECT_FALLBACK_MODES.includes(value.fsInspectFallback)
         ? value.fsInspectFallback
         : DEFAULTS.fsInspectFallback
+      draft.planningDepth = value && PLANNING_DEPTH_MODES.includes(value.planningDepth)
+        ? value.planningDepth
+        : DEFAULTS.planningDepth
       return draft
     }
 
@@ -1890,6 +1946,18 @@ window.__ModuleLoader__.load({
         ops.push({ op: 'set', path: ['fsInspectFallback'], value: fsInspectFallback })
       }
 
+      const planningDepth = PLANNING_DEPTH_MODES.includes(draft.planningDepth)
+        ? draft.planningDepth
+        : DEFAULTS.planningDepth
+      const basePlanningDepth = PLANNING_DEPTH_MODES.includes(baseDraft?.planningDepth)
+        ? baseDraft.planningDepth
+        : DEFAULTS.planningDepth
+      if (baseDraft
+        ? planningDepth !== basePlanningDepth
+        : planningDepth !== DEFAULTS.planningDepth) {
+        ops.push({ op: 'set', path: ['planningDepth'], value: planningDepth })
+      }
+
       return ops
     }
 
@@ -1898,7 +1966,7 @@ window.__ModuleLoader__.load({
     /**
      * Build minimal per-project overrides object relative to Global Default draft.
      * Reuses `operations()` so route, pool, range, and boolean validation stay single-sourced,
-     * while restricting output strictly to `PROJECT_OVERRIDE_KEYS` (18 allowed project fields).
+     * while restricting output strictly to `PROJECT_OVERRIDE_KEYS` (19 allowed project fields).
      */
     function buildWorkspaceOverrides(draft, globalDraft = null, t = createLocalTranslator('en')) {
       const reference = globalDraft ?? toDraft({})
@@ -2035,8 +2103,9 @@ window.__ModuleLoader__.load({
             if (mountedRef.current && reqIdRef.current === reqId) setState(empty)
             return
           }
-          const response = await fetch(ROUTE_POLICY_ROUTE, {
+          const response = await fetch(resolveMissionApiUrl(ROUTE_POLICY_ROUTE), {
             method: 'POST',
+            credentials: 'same-origin',
             ...(controller ? { signal: controller.signal } : {}),
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(activeSessionId ? { sessionId: activeSessionId } : {}),
@@ -2855,7 +2924,18 @@ window.__ModuleLoader__.load({
             },
               h('option', { value: 'auto' }, t('advanced.fsInspectFallback.auto')),
               h('option', { value: 'always' }, t('advanced.fsInspectFallback.always')),
-              h('option', { value: 'off' }, t('advanced.fsInspectFallback.off')))) : null))
+              h('option', { value: 'off' }, t('advanced.fsInspectFallback.off'))),
+            h(Choice, {
+              id: `${idPrefix}-planning-depth`,
+              label: t('advanced.planningDepth.label'),
+              hint: t('advanced.planningDepth.hint'),
+              value: draft.planningDepth,
+              disabled: readonly,
+              gridStyle,
+              onChange: value => onStageEdit(current => ({ ...current, planningDepth: value })),
+            },
+              h('option', { value: 'auto' }, t('advanced.planningDepth.auto')),
+              h('option', { value: 'deep' }, t('advanced.planningDepth.deep')))) : null))
     }
 
     function MissionForm({ ctx, form: propForm, t: propT, embedded = false }) {
@@ -3561,8 +3641,9 @@ window.__ModuleLoader__.load({
         return { ok: false, error: { message: 'artifact unavailable' } }
       }
       try {
-        const response = await fetch(ARTIFACT_ROUTE, {
+        const response = await fetch(resolveMissionApiUrl(ARTIFACT_ROUTE), {
           method: 'POST',
+          credentials: 'same-origin',
           ...(signal ? { signal } : {}),
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(body),
@@ -4373,8 +4454,9 @@ window.__ModuleLoader__.load({
           try { controller?.abort?.() } catch { /* ignore */ }
           controller = typeof AbortController === 'function' ? new AbortController() : null
           try {
-            const response = await fetch(LIVE_ACTIVITY_ROUTE, {
+            const response = await fetch(resolveMissionApiUrl(LIVE_ACTIVITY_ROUTE), {
               method: 'POST',
+              credentials: 'same-origin',
               ...(controller ? { signal: controller.signal } : {}),
               headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ sessionId }),
@@ -5617,32 +5699,213 @@ window.__ModuleLoader__.load({
               : null)))
     }
 
+    const WORKSPACE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
+
+    /**
+     * Validate a DSH WorkspaceId (UUID / opaque identifier).
+     * Rejects filesystem paths (POSIX/Windows slashes, drive colons, dots, whitespace)
+     * so the client NEVER sends a host path over the wire.
+     */
+    function sanitizeWorkspaceId(raw) {
+      if (typeof raw !== 'string') return null
+      const trimmed = raw.trim()
+      if (!trimmed || !WORKSPACE_ID_RE.test(trimmed)) return null
+      return trimmed
+    }
+
+    function readCurrentUiSessionId(ctx) {
+      const uiSession = readService(ctx, 'uiSession')
+      const raw = uiSession?.adapter?.current?.getSnapshot?.()?.key
+      return typeof raw === 'string' && raw.trim() ? raw.trim() : null
+    }
+
+    function useActiveSessionId(ctx, propSessionId) {
+      const normalizedProp = typeof propSessionId === 'string' && propSessionId.trim()
+        ? propSessionId.trim()
+        : null
+      const currentStore = readService(ctx, 'uiSession')?.adapter?.current
+      const subscribe = React.useCallback(listener => {
+        if (typeof currentStore?.subscribe === 'function') {
+          try {
+            const unsub = currentStore.subscribe(listener)
+            if (typeof unsub === 'function') return unsub
+          } catch { /* ignore */ }
+        }
+        return () => {}
+      }, [currentStore])
+      const getSnapshot = React.useCallback(() => {
+        if (normalizedProp) return normalizedProp
+        const raw = typeof currentStore?.getSnapshot === 'function'
+          ? currentStore.getSnapshot()?.key
+          : undefined
+        return typeof raw === 'string' && raw.trim() ? raw.trim() : null
+      }, [normalizedProp, currentStore])
+      return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+    }
+
+    function extractWorkspaceIdFromStores(ctx, sessionId) {
+      const sid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null
+      if (!ctx || !sid) return null
+
+      const workspacesSvc = readService(ctx, 'workspaces')
+      const uiWorkspaceSvc = readService(ctx, 'uiWorkspace')
+      const sessionsSvc = readService(ctx, 'sessions')
+
+      const readSnapshotSafe = store => {
+        if (typeof store?.getSnapshot !== 'function') return null
+        try { return store.getSnapshot() } catch { return null }
+      }
+
+      const wsItems = [
+        readSnapshotSafe(workspacesSvc?.list)?.items,
+        readSnapshotSafe(uiWorkspaceSvc?.workspaces?.list)?.items,
+        readSnapshotSafe(uiWorkspaceSvc?.list)?.items,
+      ].find(arr => Array.isArray(arr) && arr.length > 0) || null
+
+      // 1. Authoritative DSH WorkspaceView membership (`workspaces.list.getSnapshot().items`).
+      if (wsItems) {
+        for (const item of wsItems) {
+          if (item && Array.isArray(item.sessionIds) && item.sessionIds.includes(sid)) {
+            const valid = sanitizeWorkspaceId(item.workspaceId ?? item.id)
+            if (valid) return valid
+          }
+        }
+      }
+
+      // 2. Session entry direct workspaceId or matching `cwd` against known WorkspaceView.path
+      //    (strictly returning the workspace UUID, NEVER the path itself).
+      const sessionsSnap = readSnapshotSafe(sessionsSvc?.list)
+      const sessionEntry = sessionsSnap?.byId?.[sid]
+      if (sessionEntry && typeof sessionEntry === 'object') {
+        const direct = sanitizeWorkspaceId(sessionEntry.workspaceId ?? sessionEntry.header?.workspaceId)
+        if (direct) return direct
+        if (wsItems && typeof sessionEntry.cwd === 'string' && sessionEntry.cwd.trim()) {
+          for (const item of wsItems) {
+            if (item && typeof item.path === 'string' && item.path === sessionEntry.cwd) {
+              const matched = sanitizeWorkspaceId(item.workspaceId ?? item.id)
+              if (matched) return matched
+            }
+          }
+        }
+      }
+
+      // 3. Active session binding if it exposes a workspaceId.
+      if (typeof sessionsSvc?.binding === 'function') {
+        try {
+          const binding = sessionsSvc.binding(sid)
+          const fromBinding = sanitizeWorkspaceId(binding?.workspaceId ?? binding?.session?.workspaceId)
+          if (fromBinding) return fromBinding
+        } catch { /* ignore */ }
+      }
+
+      // 4. Optional `uiWorkspace` selection / helper lookup (only when scoped to this session).
+      if (uiWorkspaceSvc) {
+        if (typeof uiWorkspaceSvc.workspaceIdForSession === 'function') {
+          try {
+            const found = sanitizeWorkspaceId(uiWorkspaceSvc.workspaceIdForSession(sid))
+            if (found) return found
+          } catch { /* ignore */ }
+        }
+        for (const store of [uiWorkspaceSvc.selection, uiWorkspaceSvc.current, uiWorkspaceSvc]) {
+          const snap = readSnapshotSafe(store)
+          if (!snap || typeof snap !== 'object') continue
+          if (snap.sessionId && snap.sessionId !== sid) continue
+          const found = sanitizeWorkspaceId(snap.workspaceId)
+          if (found) return found
+        }
+      }
+
+      return null
+    }
+
+    function useActiveWorkspaceId(ctx, sessionId) {
+      const sid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null
+      const workspacesSvc = readService(ctx, 'workspaces')
+      const sessionsSvc = readService(ctx, 'sessions')
+      const uiWorkspaceSvc = readService(ctx, 'uiWorkspace')
+
+      const subscribe = React.useCallback(listener => {
+        const unsubs = []
+        const add = store => {
+          if (typeof store?.subscribe === 'function') {
+            try {
+              const unsub = store.subscribe(listener)
+              if (typeof unsub === 'function') unsubs.push(unsub)
+            } catch { /* ignore */ }
+          }
+        }
+        add(workspacesSvc?.list)
+        add(sessionsSvc?.list)
+        add(uiWorkspaceSvc?.selection)
+        add(uiWorkspaceSvc?.current)
+        add(uiWorkspaceSvc?.list)
+        add(uiWorkspaceSvc?.workspaces?.list)
+        return () => {
+          for (const unsub of unsubs) {
+            try { unsub() } catch { /* ignore */ }
+          }
+        }
+      }, [workspacesSvc, sessionsSvc, uiWorkspaceSvc])
+
+      const getSnapshot = React.useCallback(() => {
+        if (!sid) return null
+        return extractWorkspaceIdFromStores(ctx, sid)
+      }, [ctx, sid])
+
+      return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+    }
+
     async function fetchWorkspaceConfig(payload, { signal } = {}) {
       if (!payload || typeof payload !== 'object' || !payload.sessionId || typeof fetch !== 'function') {
-        return { ok: false, unavailable: true, error: { message: 'workspace config unavailable' } }
+        return {
+          ok: false,
+          unavailable: true,
+          error: { code: 'mission-workspace-config/client-unavailable', message: 'workspace config unavailable' },
+        }
+      }
+      const sanitizedWorkspaceId = sanitizeWorkspaceId(payload.workspaceId)
+      const wirePayload = { ...payload }
+      if (sanitizedWorkspaceId) {
+        wirePayload.workspaceId = sanitizedWorkspaceId
+      } else {
+        delete wirePayload.workspaceId
       }
       try {
-        const response = await fetch(WORKSPACE_CONFIG_ROUTE, {
+        const response = await fetch(resolveMissionApiUrl(WORKSPACE_CONFIG_ROUTE), {
           method: 'POST',
+          credentials: 'same-origin',
           ...(signal ? { signal } : {}),
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(payload),
+          body: JSON.stringify(wirePayload),
         })
-        if (response.status === 404 || response.status === 405 || response.status === 501) {
-          return { ok: false, unavailable: true, status: response.status, error: { message: String(response.status) } }
-        }
         let result = null
         try {
           result = await response.json()
         } catch {
-          return { ok: false, unavailable: !response.ok, status: response.status, error: { message: String(response.status || 'invalid response') } }
+          result = null
         }
-        if (!response.ok || !result?.ok) {
+        const isRouteMissingStatus = response.status === 404 || response.status === 405 || response.status === 501
+        if (!result || typeof result !== 'object') {
           return {
             ok: false,
-            unavailable: response.status === 404,
+            unavailable: isRouteMissingStatus,
             status: response.status,
-            error: { message: extractApiError(result, response.status) },
+            error: { code: null, message: String(response.status || 'invalid response') },
+          }
+        }
+        const errorCode = typeof result?.error?.code === 'string' && result.error.code.trim()
+          ? result.error.code.trim()
+          : null
+        const isMissionWorkspaceError = Boolean(errorCode && errorCode.startsWith('mission-workspace-config/'))
+        if (!response.ok || !result.ok) {
+          return {
+            ok: false,
+            unavailable: isRouteMissingStatus && !isMissionWorkspaceError,
+            status: response.status,
+            error: {
+              code: errorCode,
+              message: extractApiError(result, response.status),
+            },
           }
         }
         const data = (result.value && typeof result.value === 'object'
@@ -5658,30 +5921,42 @@ window.__ModuleLoader__.load({
           || typeof data.workspaceRoot === 'string'
         ))
         if (!hasContractFields) {
-          return { ok: false, unavailable: true, status: response.status, error: { message: 'workspace config unavailable' } }
+          return {
+            ok: false,
+            unavailable: true,
+            status: response.status,
+            error: { code: null, message: 'workspace config unavailable' },
+          }
         }
         return { ok: true, data }
       } catch (error) {
         if (signal?.aborted || error?.name === 'AbortError') {
-          return { ok: false, aborted: true, error: { message: 'aborted' } }
+          return { ok: false, aborted: true, error: { code: null, message: 'aborted' } }
         }
-        return { ok: false, unavailable: true, error: { message: error?.message || String(error) } }
+        return { ok: false, unavailable: true, error: { code: null, message: error?.message || String(error) } }
       }
     }
 
-    function useWorkspaceConfig(sessionId) {
+    function useWorkspaceConfig(sessionId, workspaceIdOrOpts = null) {
+      const normalizedWorkspaceId = sanitizeWorkspaceId(
+        typeof workspaceIdOrOpts === 'string' ? workspaceIdOrOpts : workspaceIdOrOpts?.workspaceId,
+      )
       const [state, setState] = React.useState(() => ({
         status: sessionId && typeof fetch === 'function' ? 'loading' : 'unavailable',
         data: null,
         error: null,
+        errorCode: null,
         doctorError: null,
         busyAction: null,
       }))
       const reqIdRef = React.useRef(0)
       const mountedRef = React.useRef(true)
       const activeSessionRef = React.useRef(sessionId)
+      const activeWorkspaceRef = React.useRef(normalizedWorkspaceId)
+      const lastFetchedWorkspaceRef = React.useRef(null)
       const controllersRef = React.useRef(new Set())
       activeSessionRef.current = sessionId
+      activeWorkspaceRef.current = normalizedWorkspaceId
 
       const abortAll = React.useCallback(() => {
         for (const controller of [...controllersRef.current]) {
@@ -5702,10 +5977,12 @@ window.__ModuleLoader__.load({
         const targetSession = sessionId
         if (!targetSession || typeof fetch !== 'function') {
           if (mountedRef.current && activeSessionRef.current === targetSession) {
-            setState({ status: 'unavailable', data: null, error: null, doctorError: null, busyAction: null })
+            setState({ status: 'unavailable', data: null, error: null, errorCode: null, doctorError: null, busyAction: null })
           }
-          return { ok: false, unavailable: true, error: { message: 'workspace config unavailable' } }
+          return { ok: false, unavailable: true, error: { code: null, message: 'workspace config unavailable' } }
         }
+        const targetWorkspace = sanitizeWorkspaceId(extra?.workspaceId) || activeWorkspaceRef.current
+        if (action === 'get') lastFetchedWorkspaceRef.current = targetWorkspace
         const reqId = ++reqIdRef.current
         if (action === 'get') abortAll()
         const controller = typeof AbortController === 'function' ? new AbortController() : null
@@ -5719,11 +5996,19 @@ window.__ModuleLoader__.load({
             status: sameSessionData ? current.status : 'loading',
             data: sameSessionData,
             error: action === 'doctor' ? current.error : null,
+            errorCode: action === 'doctor' ? current.errorCode : null,
             doctorError: action === 'doctor' ? null : current.doctorError,
             busyAction: action,
           }
         })
-        const res = await fetchWorkspaceConfig({ action, sessionId: targetSession, ...extra }, { signal: controller?.signal })
+        const { workspaceId: _ignoredExtraWs, ...restExtra } = extra && typeof extra === 'object' ? extra : {}
+        const payload = {
+          action,
+          sessionId: targetSession,
+          ...(targetWorkspace ? { workspaceId: targetWorkspace } : {}),
+          ...restExtra,
+        }
+        const res = await fetchWorkspaceConfig(payload, { signal: controller?.signal })
         if (controller) controllersRef.current.delete(controller)
         if (!mountedRef.current || res.aborted || activeSessionRef.current !== targetSession) return res
         if (reqIdRef.current !== reqId) return res
@@ -5740,6 +6025,7 @@ window.__ModuleLoader__.load({
               status: 'ready',
               data: merged,
               error: action === 'doctor' ? current.error : null,
+              errorCode: action === 'doctor' ? current.errorCode : null,
               doctorError: action === 'doctor' ? null : current.doctorError,
               busyAction: null,
             }
@@ -5747,7 +6033,14 @@ window.__ModuleLoader__.load({
           return res
         }
         if (res.unavailable && action === 'get') {
-          setState({ status: 'unavailable', data: null, error: null, doctorError: null, busyAction: null })
+          setState({
+            status: 'unavailable',
+            data: null,
+            error: null,
+            errorCode: res.error?.code || null,
+            doctorError: null,
+            busyAction: null,
+          })
           return res
         }
         setState(current => {
@@ -5755,6 +6048,7 @@ window.__ModuleLoader__.load({
             ? current.data
             : null
           const errMsg = res.error?.message || 'error'
+          const errCode = res.error?.code || null
           if (action === 'doctor') {
             return {
               ...current,
@@ -5769,6 +6063,7 @@ window.__ModuleLoader__.load({
             status: prevSame ? 'ready' : (res.unavailable ? 'unavailable' : 'error'),
             data: prevSame,
             error: errMsg,
+            errorCode: errCode,
             busyAction: null,
           }
         })
@@ -5778,13 +6073,25 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         abortAll()
         reqIdRef.current += 1
+        lastFetchedWorkspaceRef.current = null
         if (!sessionId || typeof fetch !== 'function') {
-          setState({ status: 'unavailable', data: null, error: null, doctorError: null, busyAction: null })
+          setState({ status: 'unavailable', data: null, error: null, errorCode: null, doctorError: null, busyAction: null })
           return
         }
-        setState({ status: 'loading', data: null, error: null, doctorError: null, busyAction: 'get' })
+        setState({ status: 'loading', data: null, error: null, errorCode: null, doctorError: null, busyAction: 'get' })
         void request('get')
       }, [sessionId, request, abortAll])
+
+      // If `workspaceId` resolves before or after an initial workspace-less probe settles to
+      // error/unavailable (e.g. blank session whose workspace list finished hydrating while
+      // the first GET was in-flight or after it failed), automatically re-probe once per workspaceId.
+      React.useEffect(() => {
+        if (!sessionId || !normalizedWorkspaceId) return
+        if (lastFetchedWorkspaceRef.current === normalizedWorkspaceId) return
+        if (state.status === 'error' || state.status === 'unavailable') {
+          void request('get')
+        }
+      }, [sessionId, normalizedWorkspaceId, state.status, request])
 
       const refresh = React.useCallback(() => request('get'), [request])
       const saveOverrides = React.useCallback(overrides => request('set', { overrides }), [request])
@@ -5982,11 +6289,13 @@ window.__ModuleLoader__.load({
             })))
     }
 
-    function MissionModelsPanel({ ctx, sessionId, mission = null, form: propForm, workspaceState = null, t: propT }) {
+    function MissionModelsPanel({ ctx, sessionId: propSessionId, mission = null, form: propForm, workspaceState = null, t: propT }) {
       const t = useMissionT(ctx, propT)
+      const sessionId = useActiveSessionId(ctx, propSessionId)
+      const workspaceId = useActiveWorkspaceId(ctx, sessionId)
       const catalog = useCatalog(ctx)
       const policy = useRoutePolicy(ctx)
-      const internalWs = useWorkspaceConfig(workspaceState ? null : sessionId)
+      const internalWs = useWorkspaceConfig(workspaceState ? null : sessionId, workspaceState ? null : workspaceId)
       const ws = workspaceState ?? internalWs
       const advancedPanelId = usePanelId('mp-ws-advanced-panel', sessionId)
 
@@ -6184,6 +6493,12 @@ window.__ModuleLoader__.load({
           h('span', { style: S.pill }, `${t('planView.routingValidator')}: ${validatorText} (${currentDraft.validatorMode})`))
       }
 
+      const projectErrorText = ws.errorCode === 'mission-workspace-config/no-workspace'
+        ? t('models.errorNoWorkspace')
+        : ws.errorCode === 'mission-workspace-config/session'
+          ? t('models.errorSessionInactive')
+          : (ws.error || t('form.unavailable'))
+
       return h('div', { style: S.boardInner, 'data-mission-models-panel': effectiveScope, 'aria-busy': projectBusy || doctorBusy },
         h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
           h('div', {
@@ -6196,13 +6511,13 @@ window.__ModuleLoader__.load({
               type: 'button',
               role: 'tab',
               className: 'mp-control',
-              disabled: projectUnavailable,
               'aria-selected': effectiveScope === 'project',
               'data-mission-models-scope': 'project',
               style: effectiveScope === 'project' ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
               onClick: () => {
-                if (scope !== 'project' && !projectUnavailable) void ws.refresh()
+                const shouldRefresh = scope !== 'project' || projectUnavailable || ws.status === 'error'
                 setScope('project')
+                if (shouldRefresh) void ws.refresh()
               },
             }, projectTabLabel),
             h('button', {
@@ -6215,8 +6530,18 @@ window.__ModuleLoader__.load({
               onClick: () => setScope('global'),
             }, t('models.scopeGlobal')))),
         projectUnavailable
-          ? h('p', { style: S.note, role: 'status', 'aria-live': 'polite', 'data-mission-models-fallback': '' },
-            t('models.projectUnavailableFallback'))
+          ? h('div', { style: S.row, role: 'status', 'aria-live': 'polite', 'data-mission-models-fallback': '' },
+            h('span', { style: S.note }, t('models.projectUnavailableFallback')),
+            h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.buttonCompact,
+              'data-mission-models-retry': '',
+              onClick: () => {
+                setScope('project')
+                void ws.refresh()
+              },
+            }, t('actions.retry')))
           : null,
         envAlertFirst ? doctorCard : null,
         effectiveScope === 'global'
@@ -6225,15 +6550,23 @@ window.__ModuleLoader__.load({
           : (ws.status === 'loading' && !draft
             ? h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('models.loading'))
             : ws.status === 'error' && !draft
-              ? h('div', { style: S.row },
-                h('p', { style: S.error, role: 'alert' }, ws.error || t('form.unavailable')),
-                h('button', {
-                  type: 'button',
-                  className: 'mp-control',
-                  style: S.buttonCompact,
-                  'data-mission-models-retry': '',
-                  onClick: () => { void ws.refresh() },
-                }, t('actions.retry')))
+              ? h('div', { style: S.wrapCompact, 'data-mission-models-error': ws.errorCode || 'error' },
+                h('p', { style: S.error, role: 'alert' }, projectErrorText),
+                h('div', { style: S.row },
+                  h('button', {
+                    type: 'button',
+                    className: 'mp-control',
+                    style: S.buttonCompact,
+                    'data-mission-models-retry': '',
+                    onClick: () => { void ws.refresh() },
+                  }, t('actions.retry')),
+                  h('button', {
+                    type: 'button',
+                    className: 'mp-control',
+                    style: S.buttonCompact,
+                    'data-mission-models-open-global': '',
+                    onClick: () => setScope('global'),
+                  }, t('models.switchGlobal'))))
               : !draft
                 ? h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('form.empty'))
                 : h('div', { style: S.wrapCompact, 'data-mission-models-project': '' },
@@ -6315,13 +6648,15 @@ window.__ModuleLoader__.load({
         !envAlertFirst ? doctorCard : null)
     }
 
-    function MissionBoardTab({ ctx, sessionId, onOpenArtifact, onOpenSubagent, useProjection, useTabInfo, missionFace, sessions, onRunCommand, t: propT }) {
+    function MissionBoardTab({ ctx, sessionId: propSessionId, onOpenArtifact, onOpenSubagent, useProjection, useTabInfo, missionFace, sessions, onRunCommand, t: propT }) {
       const t = useMissionT(ctx, propT)
+      const sessionId = useActiveSessionId(ctx, propSessionId)
+      const workspaceId = useActiveWorkspaceId(ctx, sessionId)
       const tabInfo = typeof useTabInfo === 'function' ? useTabInfo() : null
       const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
       const resolvedSessions = sessions ?? readService(ctx, 'sessions')
       const viewIntent = React.useSyncExternalStore(subscribeBoardViewIntent, getBoardViewIntent, getBoardViewIntent)
-      const workspaceState = useWorkspaceConfig(sessionId)
+      const workspaceState = useWorkspaceConfig(sessionId, workspaceId)
       const [pending, setPending] = React.useState(false)
       const [actionError, setActionError] = React.useState(null)
       const [activeView, setActiveView] = React.useState(() => {
@@ -7379,8 +7714,9 @@ window.__ModuleLoader__.load({
             : null))
     }
 
-    function MissionBoardTabTitle({ ctx, sessionId, useProjection, missionFace, sessions, t: propT }) {
+    function MissionBoardTabTitle({ ctx, sessionId: propSessionId, useProjection, missionFace, sessions, t: propT }) {
       const t = useMissionT(ctx, propT)
+      const sessionId = useActiveSessionId(ctx, propSessionId)
       const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
       if (!mission) return h('span', null, t('board.title'))
       const { done, total } = missionTaskStats(mission)
@@ -7558,10 +7894,16 @@ window.__ModuleLoader__.load({
         disposers.push(injectStyles())
 
         const sessionsOf = () => readService(ctx, 'sessions')
+        const resolveSessionIdOf = sessionId => (
+          typeof sessionId === 'string' && sessionId.trim()
+            ? sessionId.trim()
+            : (readCurrentUiSessionId(ctx) || undefined)
+        )
         const missionFaceOf = sessionId => {
+          const sid = resolveSessionIdOf(sessionId)
           const sessions = sessionsOf()
-          if (!sessionId || typeof sessions?.binding !== 'function') return null
-          return sessions.binding(sessionId)?.session?.projections?.faceOf?.('mission') ?? null
+          if (!sid || typeof sessions?.binding !== 'function') return null
+          return sessions.binding(sid)?.session?.projections?.faceOf?.('mission') ?? null
         }
 
         // Optional i18n dictionary registration (`en` + `vi`).
@@ -7704,13 +8046,16 @@ window.__ModuleLoader__.load({
           name: 'sidebar.right.pane.tab',
           key: BOARD_TAB_ID,
           locale: NS,
-          inject: sessionId => ({
-            missionFace: missionFaceOf(sessionId),
-            sessions: sessionsOf(),
-            onRunCommand: line => executeMissionCommand(ctx, sessionId, line),
-            onOpenArtifact: (kind, name, tabInfo) => openMissionArtifact(ctx, sessionId, kind, name, tabInfo),
-            onOpenSubagent: (childId, tabInfo, mode) => openSubagentChat(ctx, sessionId, childId, tabInfo, mode),
-          }),
+          inject: sessionId => {
+            const sidOf = () => resolveSessionIdOf(sessionId)
+            return {
+              missionFace: missionFaceOf(sessionId),
+              sessions: sessionsOf(),
+              onRunCommand: line => executeMissionCommand(ctx, sidOf(), line),
+              onOpenArtifact: (kind, name, tabInfo) => openMissionArtifact(ctx, sidOf(), kind, name, tabInfo),
+              onOpenSubagent: (childId, tabInfo, mode) => openSubagentChat(ctx, sidOf(), childId, tabInfo, mode),
+            }
+          },
         }, props => h(MissionBoardTab, { ...props, ctx })))
 
         addSlot(ctx, disposers, 'sidebar.right.pane.tab.title', () => ctx.slots.register({
@@ -7788,8 +8133,15 @@ window.__ModuleLoader__.load({
         ARTIFACT_TAB_ID,
         ARTIFACT_TAB_KIND,
         ARTIFACT_PROTOCOL,
+        ARTIFACT_ROUTE,
         LIVE_ACTIVITY_ROUTE,
         WORKSPACE_CONFIG_ROUTE,
+        ROUTE_POLICY_ROUTE,
+        resolveMissionApiUrl,
+        sanitizeWorkspaceId,
+        useActiveSessionId,
+        useActiveWorkspaceId,
+        extractWorkspaceIdFromStores,
         missionArtifactAddress,
         parseMissionArtifactAddress,
         buildArtifactFetchBody,
@@ -7834,6 +8186,7 @@ window.__ModuleLoader__.load({
         CAPABILITY_CURATOR_MODES,
         REPO_MIRROR_MODES,
         FS_INSPECT_FALLBACK_MODES,
+        PLANNING_DEPTH_MODES,
         PROJECT_OVERRIDE_KEYS,
         ROLES,
         S,

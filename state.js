@@ -555,6 +555,24 @@ function normalizeRepoMirrorState(raw) {
   }
 }
 
+function normalizePlanningStatsState(raw) {
+  if (!isPlainObject(raw)) return null
+  const researchRuns = Number.isInteger(raw.researchRuns) && raw.researchRuns >= 0 ? raw.researchRuns : 0
+  const catalogSearches = Number.isInteger(raw.catalogSearches) && raw.catalogSearches >= 0 ? raw.catalogSearches : 0
+  const qualityRetries = Number.isInteger(raw.qualityRetries) && raw.qualityRetries >= 0 ? raw.qualityRetries : 0
+  const researchArtifact = typeof raw.researchArtifact === 'string' && raw.researchArtifact.trim()
+    ? raw.researchArtifact.trim().slice(0, 120)
+    : null
+  const qualityNudged = Boolean(raw.qualityNudged)
+  return {
+    researchRuns,
+    catalogSearches,
+    researchArtifact,
+    qualityRetries,
+    ...(qualityNudged ? { qualityNudged: true } : {}),
+  }
+}
+
 function normalizeMilestoneEntry(raw, index) {
   if (!isPlainObject(raw)) return null
   const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : null
@@ -1102,6 +1120,9 @@ export function migrateSnapshot(raw, { now = Date.now } = {}) {
     capabilityGrants: normalizeCapabilityGrantsState(current.capabilityGrants),
     repoMirror: normalizeRepoMirrorState(current.repoMirror),
     ...(current.deepPlanning === true ? { deepPlanning: true } : {}),
+    ...(normalizePlanningStatsState(current.planningStats)
+      ? { planningStats: normalizePlanningStatsState(current.planningStats) }
+      : {}),
     validatedHeadSha: typeof current.validatedHeadSha === 'string' ? current.validatedHeadSha : null,
     validatedPlanHash: typeof current.validatedPlanHash === 'string' ? current.validatedPlanHash : null,
     validationCycle: Number.isInteger(current.validationCycle) ? current.validationCycle : 0,
@@ -1229,6 +1250,9 @@ export function serializePlan(plan, { now = Date.now } = {}) {
     capabilityGrants: normalizeCapabilityGrantsState(plan.capabilityGrants),
     repoMirror: normalizeRepoMirrorState(plan.repoMirror),
     ...(plan.deepPlanning === true ? { deepPlanning: true } : {}),
+    ...(normalizePlanningStatsState(plan.planningStats)
+      ? { planningStats: normalizePlanningStatsState(plan.planningStats) }
+      : {}),
     validatedHeadSha: typeof plan.validatedHeadSha === 'string' ? plan.validatedHeadSha : null,
     validatedPlanHash: typeof plan.validatedPlanHash === 'string' ? plan.validatedPlanHash : null,
     validationCycle: Number.isInteger(plan.validationCycle) ? plan.validationCycle : 0,
@@ -1382,6 +1406,9 @@ export function hydratePlan(snapshot, { now = Date.now } = {}) {
     capabilityGrants: normalizeCapabilityGrantsState(migrated.capabilityGrants),
     repoMirror: normalizeRepoMirrorState(migrated.repoMirror),
     ...(migrated.deepPlanning === true ? { deepPlanning: true } : {}),
+    ...(normalizePlanningStatsState(migrated.planningStats)
+      ? { planningStats: normalizePlanningStatsState(migrated.planningStats) }
+      : {}),
     validatedHeadSha: migrated.validatedHeadSha ?? null,
     validatedPlanHash: migrated.validatedPlanHash ?? null,
     epoch: 0,

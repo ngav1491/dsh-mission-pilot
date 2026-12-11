@@ -1284,4 +1284,104 @@ export function appendFixTasks(plan, rawTasks, { at = Date.now() } = {}) {
   return added
 }
 
+export const PLAN_QUALITY_MIN_DESC_STANDARD = 80
+export const PLAN_QUALITY_MIN_DESC_DEEP = 120
+
+/**
+ * Calibrated Plan Quality Gate (pure).
+ *
+ * - Keeps small `readonly`-only missions (and single-worktree standard missions)
+ *   lightweight with zero extra friction.
+ * - In `deepPlanning` (`--deep` or `planningDepth === 'deep'`):
+ *   * One-time non-deadlocking research nudge when `worktree` tasks exist and
+ *     `mission_planning_research` has not been run yet (`!qualityNudged`).
+ *   * Requires non-empty `assertions` (with >= 1 `verifyHint`) when any
+ *     `worktree` task exists, `risks.length >= 1`, `designOptions.length >= 2`
+ *     with >= 1 `chosen: true`, and `worktree` task descriptions >= 120 chars.
+ * - In standard (`!deepPlanning`) multi-worktree plans (`worktreeTasks >= 2`):
+ *   * Requires `assertions.length >= 1`, `risks.length >= 1`, and `worktree`
+ *     task descriptions >= 80 chars so parallel edits always carry a concrete
+ *     contract, risk mitigation, and verification criteria.
+ */
+export function evaluatePlanQuality({
+  tasks = [],
+  validationContract = [],
+  designOptions = [],
+  risks = [],
+  deepPlanning = false,
+  planningStats = null,
+} = {}) {
+  const taskList = Array.isArray(tasks) ? tasks : []
+  const worktreeTasks = taskList.filter(t => t?.mode === 'worktree')
+  const assertions = Array.isArray(validationContract) ? validationContract : []
+  const options = Array.isArray(designOptions) ? designOptions : []
+  const riskList = Array.isArray(risks) ? risks : []
+  const researchRuns = Number.isInteger(planningStats?.researchRuns) ? planningStats.researchRuns : 0
+  const qualityNudged = Boolean(planningStats?.qualityNudged)
+
+  // Small readonly-only or single-worktree standard plans stay lightweight.
+  if (!deepPlanning && worktreeTasks.length < 2) {
+    return { ok: true, issues: [], researchNudge: false }
+  }
+
+  // Deep planning one-time research nudge (never deadlocks on retry).
+  if (deepPlanning && worktreeTasks.length >= 1 && researchRuns === 0 && !qualityNudged) {
+    return {
+      ok: false,
+      researchNudge: true,
+      issues: [
+        'Chế độ Deep Planning đang BẬT nhưng chưa chạy `mission_planning_research` trước khi đề xuất kế hoạch có task `worktree`. '
+        + 'Hãy chạy ít nhất 1 đợt khảo sát song song (`codebase_scout` và/hoặc `capability_curator`, `web_researcher`) để xác minh mã nguồn thực tế, callers, test và `write_scopes`. '
+        + '(Nếu môi trường offline hoặc đã đọc trực tiếp đủ tệp liên quan, hãy gọi lại `mission_propose_plan` lần nữa để tiếp tục.)',
+      ],
+    }
+  }
+
+  const issues = []
+  if (deepPlanning) {
+    if (worktreeTasks.length >= 1) {
+      if (assertions.length === 0) {
+        issues.push('Thiếu `assertions` (validation contract): kế hoạch Deep Planning có task `worktree` bắt buộc có ít nhất 1 assertion kiểm chứng được.')
+      } else if (!assertions.some(a => typeof a?.verifyHint === 'string' && a.verifyHint.trim().length > 0)) {
+        issues.push('Thiếu `verify_hint` trong `assertions`: ít nhất 1 assertion phải nêu rõ lệnh kiểm thử hoặc kịch bản xác minh cụ thể trong `verify_hint`.')
+      }
+    }
+    if (riskList.length < 1) {
+      issues.push('Thiếu `risks`: kế hoạch Deep Planning bắt buộc khai báo ít nhất 1 rủi ro và biện pháp giảm thiểu (`[{ risk, mitigation }]`).')
+    }
+    if (options.length < 2 || !options.some(o => o?.chosen === true)) {
+      issues.push('Thiếu `design_options` đạt chuẩn: kế hoạch Deep Planning bắt buộc cân nhắc ít nhất 2 phương án thiết kế (`[{ title, summary, pros?, cons?, chosen? }]`) và đánh dấu ít nhất 1 phương án `chosen: true`.')
+    }
+    const shallowWorktrees = worktreeTasks.filter(t => String(t?.description ?? '').trim().length < PLAN_QUALITY_MIN_DESC_DEEP)
+    if (shallowWorktrees.length > 0) {
+      issues.push(
+        `Mô tả quá sơ sài (<${PLAN_QUALITY_MIN_DESC_DEEP} ký tự) ở task worktree: ${shallowWorktrees.map(t => `"${t.id}"`).join(', ')}. `
+        + 'Hãy viết đủ 5 phần: tệp/symbol đã xác minh, thay đổi + Cross-Task Interface Contract, edge cases/guardrails, lệnh kiểm thử & tiêu chí nghiệm thu, và non-goals.',
+      )
+    }
+  } else {
+    // Standard multi-worktree plan (`worktreeTasks.length >= 2`).
+    if (assertions.length === 0) {
+      issues.push('Kế hoạch đa worktree (≥2 task `worktree`) bắt buộc khai báo ít nhất 1 assertion trong `assertions` để Validator kiểm chứng thay đổi.')
+    }
+    if (riskList.length < 1) {
+      issues.push('Kế hoạch đa worktree (≥2 task `worktree`) bắt buộc khai báo ít nhất 1 rủi ro và biện pháp giảm thiểu trong `risks` (`[{ risk, mitigation }]`).')
+    }
+    const shallowWorktrees = worktreeTasks.filter(t => String(t?.description ?? '').trim().length < PLAN_QUALITY_MIN_DESC_STANDARD)
+    if (shallowWorktrees.length > 0) {
+      issues.push(
+        `Mô tả task worktree quá ngắn (<${PLAN_QUALITY_MIN_DESC_STANDARD} ký tự): ${shallowWorktrees.map(t => `"${t.id}"`).join(', ')}. `
+        + 'Với kế hoạch đa worktree, mỗi task `worktree` cần nêu rõ tệp/symbol, thay đổi + Cross-Task Interface Contract và tiêu chí/lệnh kiểm thử.',
+      )
+    }
+  }
+
+  return {
+    ok: issues.length === 0,
+    issues,
+    researchNudge: false,
+  }
+}
+
+
 
