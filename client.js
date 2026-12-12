@@ -47,6 +47,7 @@ window.__ModuleLoader__.load({
       repoMirrorMaxKeep: 10,
       fsInspectFallback: 'auto',
       planningDepth: 'auto',
+      stallAutoAbortMs: 0,
     })
 
     const MIN_TIMEOUT_MS = 60_000
@@ -210,6 +211,8 @@ window.__ModuleLoader__.load({
       'advanced.planningDepth.hint': 'Controls how deeply Lead researches the codebase and audits trade-offs before proposing a plan (default auto).',
       'advanced.planningDepth.auto': 'Adaptive (standard)',
       'advanced.planningDepth.deep': 'Deep planning (research + trade-offs + strict gate)',
+      'advanced.stallAutoAbortMs.label': 'Stall watchdog auto-abort (ms)',
+      'advanced.stallAutoAbortMs.hint': 'Optional auto-abort threshold for stalled Workers/Validators in milliseconds (60,000–7,200,000; default 0 = alert & Rescue button only, never auto-kill).',
       'budget.title': 'Validation budget',
       'budget.maxRounds.label': 'Rounds per budget unit',
       'budget.maxRounds.hint': 'Maximum validation rounds for each budget unit (1–12, default 3). A dual round still counts as one attempt.',
@@ -265,6 +268,7 @@ window.__ModuleLoader__.load({
       'error.disposeGraceMs': 'disposeGraceMs must be an integer from 5,000 to 120,000.',
       'error.autoEnableTeams': 'autoEnableTeams must be a boolean.',
       'error.stateTtlDays': 'stateTtlDays must be an integer from 0 to 365.',
+      'error.stallAutoAbortMs': 'stallAutoAbortMs must be 0 or an integer from 60,000 to 7,200,000.',
       'error.unsupportedEffort': 'Role {role}: reasoning effort "{effort}" is not supported by {provider}/{model}. Reset Reasoning to default before saving.',
       'phase.planning': 'Planning',
       'phase.executing': 'Executing',
@@ -292,6 +296,9 @@ window.__ModuleLoader__.load({
       'dock.models': 'Models',
       'dock.modelsAria': 'Configure Mission models & environment',
       'dock.blocked': 'Blocked: {reason}',
+      'dock.stalledCount': '{count} stalled',
+      'dock.blockedTasks': '{count} blocked',
+      'dock.awaitingClarification': 'Awaiting clarification',
       'dock.pendingReapproval': 'Plan re-approval required',
       'dock.dismiss': 'Dismiss completed Mission summary',
       'dock.expand': 'Show mission details',
@@ -315,6 +322,7 @@ window.__ModuleLoader__.load({
       'board.openPlanSplit': 'Open plan in split pane',
       'board.finalSummaryHeading': 'Final summary',
       'board.blockedBanner': 'Mission blocked: {reason}',
+      'board.awaitingClarificationBanner': 'Planning is awaiting your clarification response.',
       'board.pendingReapprovalBanner': 'Mission objective changed — plan re-approval is required before continuing.',
       'board.artifactOpenFailed': 'Unable to open artifact pane in this session.',
       'board.subagentOpenFailed': 'Unable to open subagent chat in this session.',
@@ -340,6 +348,9 @@ window.__ModuleLoader__.load({
       'board.validationBlockers': 'Blockers',
       'board.validationNotes': 'Notes',
       'board.validationAssertionResults': 'Assertion results',
+      'board.validationAdversarialChecks': 'Adversarial checks',
+      'board.validationSameModelWarn': 'Same model as Worker — independence warning',
+      'board.validationSameModelTooltip': 'Validator ran on the same model route as Workers; strict falsification mode was enabled, but an independent Validator model is recommended.',
       'board.openVerdictReport': 'Open verdict report',
       'board.milestonesHeading': 'Milestones ({count})',
       'board.noMilestones': 'No milestones recorded yet.',
@@ -449,6 +460,26 @@ window.__ModuleLoader__.load({
       'planView.riskMitigation': 'Mitigation',
       'planView.taskSkills': 'Skills',
       'planView.taskToolGroups': 'Tool groups',
+      'planView.planningGovernanceHeading': 'Interview & Plan Critic',
+      'planView.deepPlanningBadge': 'Deep planning',
+      'planView.interviewAsked': 'Interview: {count} asked',
+      'planView.interviewStatus.clarified': 'Clarified',
+      'planView.interviewStatus.locked_spec': 'Locked spec',
+      'planView.interviewStatus.skipped_by_user': 'Skipped by user',
+      'planView.interviewDismissed': 'Interview dismissed',
+      'planView.interviewDecisions': 'Confirmed decisions',
+      'planView.interviewAssumptions': 'Assumptions',
+      'planView.criticBadge': 'Plan Critic: {verdict}',
+      'planView.criticRuns': '{count} critic run(s)',
+      'planView.criticFindings': '{count} finding(s)',
+      'planView.criticWarnings': '{count} warning(s)',
+      'planView.assertionSynthesized': 'synthesized',
+      'task.status.blocked': 'blocked',
+      'task.blockReason.needs_scope': 'Needs write scope',
+      'task.blockReason.needs_capability': 'Needs capability',
+      'task.blockReason.missing_dependency': 'Missing dependency',
+      'task.blockReason.ambiguous_contract': 'Ambiguous contract',
+      'task.blockReason.external_blocker': 'External blocker',
       'agents.heading': 'Active agents ({count})',
       'agents.headingIdle': 'Agents ({count} recent)',
       'agents.runningCount': '{count} running',
@@ -479,6 +510,16 @@ window.__ModuleLoader__.load({
       'agents.recentGuardDenials': 'Recent guard denials ({count})',
       'agents.survivedHmr': 'resumed',
       'agents.rescueStuck': 'Rescue',
+      'agents.rescueAgentAria': 'Rescue agent {target}',
+      'agents.stall.warning': 'Slow · warning',
+      'agents.stall.stalled': 'Stalled',
+      'agents.stallReason.idle_no_stream': 'No stream/activity',
+      'agents.stallReason.shell_tool_hang': 'Long shell command',
+      'agents.stallReason.tool_hang': 'Tool call hung',
+      'agents.stallReason.repeat_tool_errors': 'Repeated tool errors',
+      'agents.idleDuration': 'Idle {duration}',
+      'agents.repeatErrors': '{count} repeat err',
+      'agents.warmRetry': 'Warm Retry',
       'agents.targetTask': 'Task {id}',
       'agents.targetMilestone': 'Milestone {id}',
       'drawer.back': 'Back',
@@ -512,6 +553,17 @@ window.__ModuleLoader__.load({
       'drawer.inspectWorkerChat': 'Inspect Live Chat',
       'drawer.openWorkerReport': 'Worker report',
       'drawer.openValidatorReport': 'Validator report',
+      'drawer.blockInfoHeading': 'Escalation & blocker details',
+      'drawer.blockReasonCode': 'Reason',
+      'drawer.blockRequestedScopes': 'Requested write scopes',
+      'drawer.blockRequestedGroups': 'Requested tool groups',
+      'drawer.blockRequestedSkills': 'Requested skills',
+      'drawer.blockBlockingDep': 'Blocking dependency',
+      'drawer.blockPartialProgress': 'Partial progress',
+      'drawer.scopeExpansionsHeading': 'Scope expansions ({count})',
+      'drawer.warmRetry': 'Warm Retry',
+      'drawer.cleanReset': 'Clean Reset',
+      'drawer.stallAlertHeading': 'Stall watchdog alert',
       'board.noAssertions': 'No contract assertions declared (Validator confirms task criteria).',
       'board.assertionRequired': 'required',
       'board.assertionEvidence': 'Evidence',
@@ -730,6 +782,8 @@ window.__ModuleLoader__.load({
       'advanced.planningDepth.hint': 'Điều khiển mức độ Lead khảo sát mã nguồn và phân tích đánh đổi trước khi đề xuất kế hoạch (mặc định auto).',
       'advanced.planningDepth.auto': 'Thích ứng (mặc định)',
       'advanced.planningDepth.deep': 'Lập kế hoạch chuyên sâu (khảo sát + đánh đổi + cổng kiểm soát chặt)',
+      'advanced.stallAutoAbortMs.label': 'Tự ngắt agent treo (ms)',
+      'advanced.stallAutoAbortMs.hint': 'Ngưỡng tự động ngắt Worker/Validator bị đánh dấu treo theo mili-giây (60.000–7.200.000; mặc định 0 = chỉ cảnh báo & nút Cứu hộ, không tự ngắt).',
       'budget.title': 'Ngân sách kiểm định',
       'budget.maxRounds.label': 'Số vòng mỗi đơn vị ngân sách',
       'budget.maxRounds.hint': 'Số vòng kiểm định tối đa cho mỗi đơn vị ngân sách (1–12, mặc định 3). Một vòng dual vẫn chỉ tính một lượt.',
@@ -785,6 +839,7 @@ window.__ModuleLoader__.load({
       'error.disposeGraceMs': 'disposeGraceMs phải là số nguyên từ 5.000 đến 120.000.',
       'error.autoEnableTeams': 'autoEnableTeams phải là kiểu boolean.',
       'error.stateTtlDays': 'stateTtlDays phải là số nguyên từ 0 đến 365.',
+      'error.stallAutoAbortMs': 'stallAutoAbortMs phải là 0 hoặc số nguyên từ 60.000 đến 7.200.000.',
       'error.unsupportedEffort': 'Vai trò {role}: mức suy luận "{effort}" không được model {provider}/{model} hỗ trợ. Hãy đặt lại Reasoning về mặc định trước khi lưu.',
       'phase.planning': 'Lập kế hoạch',
       'phase.executing': 'Đang thực thi',
@@ -812,6 +867,9 @@ window.__ModuleLoader__.load({
       'dock.models': 'Model',
       'dock.modelsAria': 'Cấu hình model Mission & môi trường',
       'dock.blocked': 'Đang bị chặn: {reason}',
+      'dock.stalledCount': '{count} treo',
+      'dock.blockedTasks': '{count} bị chặn',
+      'dock.awaitingClarification': 'Chờ làm rõ',
       'dock.pendingReapproval': 'Cần duyệt lại kế hoạch',
       'dock.dismiss': 'Đóng tóm tắt Mission đã hoàn tất',
       'dock.expand': 'Hiện chi tiết Mission',
@@ -835,6 +893,7 @@ window.__ModuleLoader__.load({
       'board.openPlanSplit': 'Mở kế hoạch ở khung riêng',
       'board.finalSummaryHeading': 'Tổng kết Mission',
       'board.blockedBanner': 'Mission đang bị chặn: {reason}',
+      'board.awaitingClarificationBanner': 'Giai đoạn lập kế hoạch đang chờ bạn trả lời làm rõ.',
       'board.pendingReapprovalBanner': 'Mục tiêu Mission đã thay đổi — cần duyệt lại kế hoạch trước khi tiếp tục.',
       'board.artifactOpenFailed': 'Không mở được khung artifact trên phiên này.',
       'board.subagentOpenFailed': 'Không mở được khung chat subagent trên phiên này.',
@@ -860,6 +919,9 @@ window.__ModuleLoader__.load({
       'board.validationBlockers': 'Điểm chặn',
       'board.validationNotes': 'Ghi chú',
       'board.validationAssertionResults': 'Kết quả assertion',
+      'board.validationAdversarialChecks': 'Kiểm chứng phản biện',
+      'board.validationSameModelWarn': 'Cùng model với Worker — cảnh báo độc lập',
+      'board.validationSameModelTooltip': 'Validator chạy trên cùng route model với Worker; chế độ phản biện nghiêm ngặt đã bật, nhưng vẫn khuyến nghị chọn model Validator độc lập.',
       'board.openVerdictReport': 'Mở báo cáo kiểm định',
       'board.milestonesHeading': 'Milestones ({count})',
       'board.noMilestones': 'Chưa ghi nhận milestone nào.',
@@ -969,6 +1031,26 @@ window.__ModuleLoader__.load({
       'planView.riskMitigation': 'Giảm thiểu',
       'planView.taskSkills': 'Kỹ năng',
       'planView.taskToolGroups': 'Nhóm công cụ',
+      'planView.planningGovernanceHeading': 'Phỏng vấn & Thẩm định kế hoạch',
+      'planView.deepPlanningBadge': 'Lập kế hoạch chuyên sâu',
+      'planView.interviewAsked': 'Phỏng vấn: {count} lượt',
+      'planView.interviewStatus.clarified': 'Đã làm rõ',
+      'planView.interviewStatus.locked_spec': 'Đặc tả đã khóa',
+      'planView.interviewStatus.skipped_by_user': 'Người dùng bỏ qua',
+      'planView.interviewDismissed': 'Đã đóng bảng hỏi',
+      'planView.interviewDecisions': 'Quyết định đã chốt',
+      'planView.interviewAssumptions': 'Giả định áp dụng',
+      'planView.criticBadge': 'Thẩm định: {verdict}',
+      'planView.criticRuns': '{count} lượt thẩm định',
+      'planView.criticFindings': '{count} phát hiện',
+      'planView.criticWarnings': '{count} cảnh báo',
+      'planView.assertionSynthesized': 'tự tổng hợp',
+      'task.status.blocked': 'bị chặn',
+      'task.blockReason.needs_scope': 'Cần mở rộng phạm vi tệp',
+      'task.blockReason.needs_capability': 'Cần cấp thêm năng lực',
+      'task.blockReason.missing_dependency': 'Thiếu phụ thuộc',
+      'task.blockReason.ambiguous_contract': 'Hợp đồng chưa rõ ràng',
+      'task.blockReason.external_blocker': 'Trở ngại bên ngoài',
       'agents.heading': 'Agent đang chạy ({count})',
       'agents.headingIdle': 'Agent ({count} gần đây)',
       'agents.runningCount': '{count} đang chạy',
@@ -999,6 +1081,16 @@ window.__ModuleLoader__.load({
       'agents.recentGuardDenials': 'Chặn guard gần đây ({count})',
       'agents.survivedHmr': 'phục hồi',
       'agents.rescueStuck': 'Cứu hộ',
+      'agents.rescueAgentAria': 'Cứu hộ agent {target}',
+      'agents.stall.warning': 'Chậm · cảnh báo',
+      'agents.stall.stalled': 'Bị treo',
+      'agents.stallReason.idle_no_stream': 'Không có luồng phản hồi',
+      'agents.stallReason.shell_tool_hang': 'Lệnh shell chạy quá lâu',
+      'agents.stallReason.tool_hang': 'Công cụ bị treo',
+      'agents.stallReason.repeat_tool_errors': 'Lặp lỗi công cụ liên tiếp',
+      'agents.idleDuration': 'Im lặng {duration}',
+      'agents.repeatErrors': '{count} lỗi lặp',
+      'agents.warmRetry': 'Thử lại ấm',
       'agents.targetTask': 'Task {id}',
       'agents.targetMilestone': 'Milestone {id}',
       'drawer.back': 'Quay lại',
@@ -1032,6 +1124,17 @@ window.__ModuleLoader__.load({
       'drawer.inspectWorkerChat': 'Xem Chat trực tiếp',
       'drawer.openWorkerReport': 'Báo cáo Worker',
       'drawer.openValidatorReport': 'Báo cáo Validator',
+      'drawer.blockInfoHeading': 'Chi tiết báo kẹt & điểm chặn',
+      'drawer.blockReasonCode': 'Lý do',
+      'drawer.blockRequestedScopes': 'Phạm vi tệp đề xuất',
+      'drawer.blockRequestedGroups': 'Nhóm công cụ đề xuất',
+      'drawer.blockRequestedSkills': 'Kỹ năng đề xuất',
+      'drawer.blockBlockingDep': 'Phụ thuộc đang chặn',
+      'drawer.blockPartialProgress': 'Tiến độ đã làm',
+      'drawer.scopeExpansionsHeading': 'Mở rộng phạm vi tệp ({count})',
+      'drawer.warmRetry': 'Thử lại ấm',
+      'drawer.cleanReset': 'Đặt lại sạch',
+      'drawer.stallAlertHeading': 'Cảnh báo treo (Stall Watchdog)',
       'board.noAssertions': 'Mission không khai báo assertion; Validator xác nhận tiêu chí task.',
       'board.assertionRequired': 'bắt buộc',
       'board.assertionEvidence': 'Bằng chứng',
@@ -1540,6 +1643,7 @@ window.__ModuleLoader__.load({
       draft.planningDepth = value && PLANNING_DEPTH_MODES.includes(value.planningDepth)
         ? value.planningDepth
         : DEFAULTS.planningDepth
+      draft.stallAutoAbortMs = String(readInt(value, 'stallAutoAbortMs', DEFAULTS.stallAutoAbortMs))
       return draft
     }
 
@@ -1960,6 +2064,19 @@ window.__ModuleLoader__.load({
         ops.push({ op: 'set', path: ['planningDepth'], value: planningDepth })
       }
 
+      const stallAutoAbortMs = draft.stallAutoAbortMs === undefined
+        ? DEFAULTS.stallAutoAbortMs
+        : parseStrictInt(draft.stallAutoAbortMs)
+      if (!Number.isSafeInteger(stallAutoAbortMs)
+        || (stallAutoAbortMs !== 0 && (stallAutoAbortMs < MIN_TIMEOUT_MS || stallAutoAbortMs > MAX_TIMEOUT_MS))) {
+        throw new Error(t('error.stallAutoAbortMs'))
+      }
+      if (baseDraft
+        ? String(draft.stallAutoAbortMs) !== String(baseDraft.stallAutoAbortMs)
+        : stallAutoAbortMs !== DEFAULTS.stallAutoAbortMs) {
+        ops.push({ op: 'set', path: ['stallAutoAbortMs'], value: stallAutoAbortMs })
+      }
+
       return ops
     }
 
@@ -1980,6 +2097,7 @@ window.__ModuleLoader__.load({
         disposeGraceMs: reference.disposeGraceMs,
         autoEnableTeams: reference.autoEnableTeams,
         stateTtlDays: reference.stateTtlDays,
+        stallAutoAbortMs: reference.stallAutoAbortMs,
       }
       const ops = operations(scopedDraft, reference, t)
       const overrides = {}
@@ -2862,6 +2980,20 @@ window.__ModuleLoader__.load({
                 onChange: value => onStageEdit(current => ({ ...current, stateTtlDays: value })),
               })
               : null,
+            !projectScope
+              ? h(NumberField, {
+                id: `${idPrefix}-stall-auto-abort-ms`,
+                label: t('advanced.stallAutoAbortMs.label'),
+                hint: t('advanced.stallAutoAbortMs.hint'),
+                value: draft.stallAutoAbortMs,
+                min: 0,
+                max: MAX_TIMEOUT_MS,
+                step: 1000,
+                disabled: readonly,
+                gridStyle,
+                onChange: value => onStageEdit(current => ({ ...current, stallAutoAbortMs: value })),
+              })
+              : null,
             h(Choice, {
               id: `${idPrefix}-tool-isolation`,
               label: t('advanced.toolIsolation.label'),
@@ -3447,14 +3579,135 @@ window.__ModuleLoader__.load({
 
     function taskStatusStyle(status) {
       if (status === 'in_progress') return { ...S.pill, ...S.pillActive }
+      if (status === 'blocked') return { ...S.pill, ...S.pillWarn }
       if (status === 'completed') return { ...S.pill, ...S.pillSuccess }
-      if (status === 'failed') return { ...S.pill, ...S.pillError }
+      if (status === 'failed' || status === 'stalled') return { ...S.pill, ...S.pillError }
       return S.pill
+    }
+
+    function taskStatusLabel(status, t) {
+      if (status === 'blocked') return typeof t === 'function' ? t('task.status.blocked') : 'blocked'
+      if (status === 'stalled') return typeof t === 'function' ? t('agents.stall.stalled') : 'Stalled'
+      return String(status || 'pending')
+    }
+
+    function blockReasonLabel(reasonCode, t) {
+      const code = String(reasonCode ?? '').trim()
+      if (!code) return ''
+      const key = `task.blockReason.${code}`
+      if (typeof t === 'function' && Object.prototype.hasOwnProperty.call(DICT_EN, key)) {
+        return t(key)
+      }
+      return code
+    }
+
+    function stallStateStyle(stallState) {
+      if (stallState === 'stalled') return { ...S.pill, ...S.pillError }
+      if (stallState === 'warning') return { ...S.pill, ...S.pillWarn }
+      return S.pill
+    }
+
+    function stallStateLabel(stallState, t) {
+      if (stallState === 'stalled') return typeof t === 'function' ? t('agents.stall.stalled') : 'Stalled'
+      if (stallState === 'warning') return typeof t === 'function' ? t('agents.stall.warning') : 'Slow · warning'
+      return null
+    }
+
+    function stallReasonLabel(stallReason, t) {
+      const code = String(stallReason ?? '').trim()
+      if (!code) return ''
+      const key = `agents.stallReason.${code}`
+      if (typeof t === 'function' && Object.prototype.hasOwnProperty.call(DICT_EN, key)) {
+        return t(key)
+      }
+      return code
+    }
+
+    function resolveIdleMs(job, nowMs = Date.now()) {
+      if (!job || typeof job !== 'object') return null
+      if (typeof job.idleMs === 'number' && Number.isFinite(job.idleMs) && job.idleMs >= 0) {
+        return job.idleMs
+      }
+      const streamTs = typeof job.lastStreamAt === 'number' && Number.isFinite(job.lastStreamAt) ? job.lastStreamAt : 0
+      const actTs = typeof job.lastActivityAt === 'number' && Number.isFinite(job.lastActivityAt) ? job.lastActivityAt : 0
+      const lastPulse = Math.max(streamTs, actTs)
+      if (lastPulse > 0) {
+        return Math.max(0, nowMs - lastPulse)
+      }
+      return null
+    }
+
+    function formatIdleAge(job, nowMs = Date.now()) {
+      const ms = resolveIdleMs(job, nowMs)
+      if (ms === null) return null
+      return formatWireDuration(ms)
+    }
+
+    function warmRetryBadgeInfo(reusedWorktree, t) {
+      if (reusedWorktree === true) {
+        return {
+          kind: 'warm',
+          label: typeof t === 'function' ? t('drawer.warmRetry') : 'Warm Retry',
+          style: { ...S.pill, ...S.pillActive },
+        }
+      }
+      if (reusedWorktree === false) {
+        return {
+          kind: 'clean',
+          label: typeof t === 'function' ? t('drawer.cleanReset') : 'Clean Reset',
+          style: S.pill,
+        }
+      }
+      return null
+    }
+
+    function sameModelWarningBadge(sameModelAsWorker, t) {
+      if (sameModelAsWorker !== true) return null
+      return {
+        label: typeof t === 'function' ? t('board.validationSameModelWarn') : 'Same model as Worker — independence warning',
+        title: typeof t === 'function' ? t('board.validationSameModelTooltip') : '',
+        style: { ...S.pill, ...S.pillWarn },
+      }
+    }
+
+    function criticVerdictStyle(verdict) {
+      if (verdict === 'APPROVE' || verdict === 'APPROVE_WITH_NOTES') return { ...S.pill, ...S.pillSuccess }
+      if (verdict === 'REVISE') return { ...S.pill, ...S.pillWarn }
+      if (verdict === 'ERROR') return { ...S.pill, ...S.pillError }
+      return S.pill
+    }
+
+    function missionBlockedTasksCount(mission) {
+      if (!mission || typeof mission !== 'object') return 0
+      if (Number.isInteger(mission.blockedTasksCount) && mission.blockedTasksCount >= 0) {
+        return mission.blockedTasksCount
+      }
+      const tasks = Array.isArray(mission.tasks) ? mission.tasks : []
+      return tasks.filter(task => task?.status === 'blocked' && !task?.supersededBy).length
+    }
+
+    function missionStalledCount(liveActivity) {
+      if (!liveActivity || typeof liveActivity !== 'object') return 0
+      if (Number.isInteger(liveActivity.stalledCount) && liveActivity.stalledCount >= 0) {
+        return liveActivity.stalledCount
+      }
+      const jobs = Array.isArray(liveActivity.activeJobs) ? liveActivity.activeJobs : []
+      return jobs.filter(job => job?.stallState === 'stalled').length
+    }
+
+    function isAwaitingClarification(mission) {
+      return Boolean(
+        mission
+        && mission.phase === 'planning'
+        && !mission.approved
+        && mission.planningStats?.pendingAskInFlight === true,
+      )
     }
 
     function isProblemTask(task) {
       if (!task || typeof task !== 'object') return false
       return task.status === 'failed'
+        || task.status === 'blocked'
         || task.integrationStatus === 'failed'
         || task.integrationStatus === 'conflict'
         || task.integrationStatus === 'out_of_scope'
@@ -3876,9 +4129,12 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function MissionDock({ ctx, sessionId, useProjection, missionFace, sessions, onRunCommand, onOpenBoard, onOpenPlan, onOpenModels, t: propT }) {
+    function MissionDock({ ctx, sessionId, useProjection, missionFace, sessions, liveActivity: propLiveActivity, onRunCommand, onOpenBoard, onOpenPlan, onOpenModels, t: propT }) {
       const t = useMissionT(ctx, propT)
       const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
+      const runningActive = isMissionRunning(mission)
+      const polledLiveActivity = useLiveActivity(sessionId, !propLiveActivity && runningActive)
+      const liveActivity = propLiveActivity ?? polledLiveActivity
       const [pending, setPending] = React.useState(false)
       const [actionError, setActionError] = React.useState(null)
       const [expanded, setExpanded] = React.useState(false)
@@ -4052,6 +4308,9 @@ window.__ModuleLoader__.load({
       const runningValidators = Number(mission.runningValidators ?? 0)
       const val = validationMeta(mission, t)
       const keptCount = Number(mission.keptWorktreesCount ?? 0)
+      const stalledCount = missionStalledCount(liveActivity)
+      const blockedTasksCount = missionBlockedTasksCount(mission)
+      const awaitingClarification = isAwaitingClarification(mission)
       const objectiveText = mission.objective && mission.objective !== titleText ? mission.objective : ''
       const previewTasks = tasks.length > 0
         ? [
@@ -4081,10 +4340,24 @@ window.__ModuleLoader__.load({
         h('div', { style: S.dockHeader },
           h('div', { style: S.dockMain },
             h('span', { style: { ...phasePillStyle(mission), ...S.dockPill }, role: 'status', 'aria-live': 'polite' }, missionPhaseText(mission, t)),
+            awaitingClarification
+              ? h('span', {
+                style: { ...S.pill, ...S.pillWarn, ...S.dockPill },
+                role: 'status',
+                'data-mission-dock-clarification': '',
+              }, t('dock.awaitingClarification'))
+              : null,
             h('span', { style: S.dockTitle, title: mission.objective || mission.title || '' }, titleText),
             mission.lastValidation?.verdict
               ? h('span', { style: { ...verdictPillStyle(mission.lastValidation.verdict), ...S.dockPill } },
                 mission.lastValidation.verdict)
+              : null,
+            stalledCount > 0
+              ? h('span', {
+                style: { ...S.pill, ...S.pillError, ...S.dockPill },
+                role: 'alert',
+                'data-mission-dock-stalled': String(stalledCount),
+              }, t('dock.stalledCount', { count: stalledCount }))
               : null),
           h('div', { style: S.dockActions },
             h('button', {
@@ -4150,6 +4423,12 @@ window.__ModuleLoader__.load({
               : null)),
         h('div', { style: S.dockMeta },
           h('span', { style: { ...S.pill, ...S.dockPill } }, t('dock.tasks', { done, total })),
+          blockedTasksCount > 0
+            ? h('span', {
+              style: { ...S.pill, ...S.pillWarn, ...S.dockPill },
+              'data-mission-dock-blocked-tasks': String(blockedTasksCount),
+            }, t('dock.blockedTasks', { count: blockedTasksCount }))
+            : null,
           h('span', { style: { ...S.pill, ...S.dockPill } }, t('dock.workers', { running: runningWorkers, max: maxWorkers })),
           runningValidators > 0
             ? h('span', { style: { ...S.pill, ...S.pillActive, ...S.dockPill } }, t('dock.validators', { running: runningValidators }))
@@ -4193,7 +4472,7 @@ window.__ModuleLoader__.load({
                     `${task.id} — ${task.subject || ''}`),
                   h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', flexShrink: 0 } },
                     h(ElapsedTime, { task, active: isMissionRunning(mission), style: { ...S.pill, ...S.dockPill } }),
-                    h('span', { style: { ...taskStatusStyle(task.status), ...S.dockPill } }, String(task.status || 'pending'))))))
+                    h('span', { style: { ...taskStatusStyle(task.status), ...S.dockPill } }, taskStatusLabel(task.status, t))))))
               : null)
           : null)
     }
@@ -4444,6 +4723,10 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // Shared ref-counted live-activity polling channels per sessionId so MissionDock and
+    // MissionBoardTab never duplicate HTTP polls or intervals when both are mounted.
+    const liveActivityChannels = new Map()
+
     function useLiveActivity(sessionId, active) {
       const [activity, setActivity] = React.useState(null)
 
@@ -4452,39 +4735,62 @@ window.__ModuleLoader__.load({
           setActivity(null)
           return undefined
         }
-        let disposed = false
-        let controller = null
-
-        const poll = async () => {
-          if (disposed) return
-          try { controller?.abort?.() } catch { /* ignore */ }
-          controller = typeof AbortController === 'function' ? new AbortController() : null
-          try {
-            const response = await fetch(resolveMissionApiUrl(LIVE_ACTIVITY_ROUTE), {
-              method: 'POST',
-              credentials: 'same-origin',
-              ...(controller ? { signal: controller.signal } : {}),
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ sessionId }),
-            })
-            if (disposed || controller?.signal?.aborted) return
-            if (!response.ok) return
-            const result = await response.json()
-            if (disposed || controller?.signal?.aborted) return
-            if (result && result.ok) {
-              setActivity(result)
-            }
-          } catch {
-            // Graceful degradation on 404/network/abort.
+        let channel = liveActivityChannels.get(sessionId)
+        if (!channel) {
+          channel = {
+            sessionId,
+            listeners: new Set(),
+            data: null,
+            timer: null,
+            controller: null,
+            disposed: false,
           }
+          liveActivityChannels.set(sessionId, channel)
+          const poll = async () => {
+            if (channel.disposed) return
+            try { channel.controller?.abort?.() } catch { /* ignore */ }
+            const controller = typeof AbortController === 'function' ? new AbortController() : null
+            channel.controller = controller
+            try {
+              const response = await fetch(resolveMissionApiUrl(LIVE_ACTIVITY_ROUTE), {
+                method: 'POST',
+                credentials: 'same-origin',
+                ...(controller ? { signal: controller.signal } : {}),
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ sessionId }),
+              })
+              if (channel.disposed || controller?.signal?.aborted) return
+              if (!response.ok) return
+              const result = await response.json()
+              if (channel.disposed || controller?.signal?.aborted) return
+              if (result && result.ok) {
+                channel.data = result
+                for (const notify of [...channel.listeners]) notify(result)
+              }
+            } catch {
+              // Graceful degradation on 404/network/abort.
+            }
+          }
+          void poll()
+          channel.timer = setTickInterval ? setTickInterval(() => { void poll() }, 2000) : null
         }
 
-        void poll()
-        const handle = setTickInterval ? setTickInterval(() => { void poll() }, 2000) : null
+        const listener = next => { setActivity(next) }
+        channel.listeners.add(listener)
+        if (channel.data) setActivity(channel.data)
+
         return () => {
-          disposed = true
-          if (handle !== null && clearTickInterval) clearTickInterval(handle)
-          try { controller?.abort?.() } catch { /* ignore */ }
+          channel.listeners.delete(listener)
+          if (channel.listeners.size === 0) {
+            channel.disposed = true
+            if (channel.timer !== null && clearTickInterval) clearTickInterval(channel.timer)
+            channel.timer = null
+            try { channel.controller?.abort?.() } catch { /* ignore */ }
+            channel.controller = null
+            if (liveActivityChannels.get(sessionId) === channel) {
+              liveActivityChannels.delete(sessionId)
+            }
+          }
         }
       }, [sessionId, active])
 
@@ -4561,6 +4867,7 @@ window.__ModuleLoader__.load({
             personaName: item.personaName ?? existing.personaName,
             personaEmoji: item.personaEmoji ?? existing.personaEmoji,
             survivedHmr: existing.survivedHmr ?? item.survivedHmr,
+            reusedWorktree: item.reusedWorktree ?? existing.reusedWorktree,
           })
         } else {
           merged.push({ ...item })
@@ -4580,27 +4887,29 @@ window.__ModuleLoader__.load({
 
     function agentStateStyle(state) {
       if (state === 'running') return { ...S.pill, ...S.pillActive }
-      if (state === 'retrying' || state === 'stopping-unconfirmed' || state === 'stopping') return { ...S.pill, ...S.pillWarn }
+      if (state === 'retrying' || state === 'blocked' || state === 'stopping-unconfirmed' || state === 'stopping') return { ...S.pill, ...S.pillWarn }
       if (state === 'completed') return { ...S.pill, ...S.pillSuccess }
-      if (state === 'failed' || state === 'timeout' || state === 'error') return { ...S.pill, ...S.pillError }
+      if (state === 'failed' || state === 'timeout' || state === 'stalled' || state === 'error') return { ...S.pill, ...S.pillError }
       return S.pill
     }
 
     function agentStateDotColor(state) {
       if (state === 'running') return 'var(--dsw-alias-state-business-primary)'
-      if (state === 'retrying' || state === 'stopping-unconfirmed' || state === 'stopping') return 'var(--dsw-alias-state-warn-primary)'
+      if (state === 'retrying' || state === 'blocked' || state === 'stopping-unconfirmed' || state === 'stopping') return 'var(--dsw-alias-state-warn-primary)'
       if (state === 'completed') return 'var(--dsw-alias-state-done-primary)'
-      if (state === 'failed' || state === 'timeout' || state === 'error') return 'var(--dsw-alias-state-error-primary)'
+      if (state === 'failed' || state === 'timeout' || state === 'stalled' || state === 'error') return 'var(--dsw-alias-state-error-primary)'
       return 'var(--dsw-alias-state-idle-primary)'
     }
 
     function agentStateText(state, t) {
       if (state === 'running') return t('agents.state.running')
       if (state === 'retrying') return t('agents.state.retrying')
+      if (state === 'blocked') return t('task.status.blocked')
       if (state === 'stopping-unconfirmed' || state === 'stopping') return t('agents.state.stopping')
       if (state === 'completed') return t('agents.state.completed')
       if (state === 'failed' || state === 'error') return t('agents.state.failed')
       if (state === 'timeout') return t('agents.state.timeout')
+      if (state === 'stalled') return t('agents.stall.stalled')
       if (state === 'stopped') return t('agents.state.stopped')
       return String(state || 'running')
     }
@@ -4713,7 +5022,8 @@ window.__ModuleLoader__.load({
       if (assertions.length > 0) {
         lines.push('## Validation Contract', '')
         for (const a of assertions) {
-          lines.push(`- **${a.id}** (\`${a.milestoneId || 'M1'}\`, ${a.verifier || 'both'}, ${a.status || 'pending'}): ${a.description || ''}`)
+          const synthTag = a.synthesized === true ? ', synthesized' : ''
+          lines.push(`- **${a.id}** (\`${a.milestoneId || 'M1'}\`, ${a.verifier || 'both'}, ${a.status || 'pending'}${synthTag}): ${a.description || ''}`)
         }
       }
       return `${lines.join('\n').trim()}\n`
@@ -4820,6 +5130,46 @@ window.__ModuleLoader__.load({
       const risks = Array.isArray(mission.risks)
         ? mission.risks.filter(item => item && typeof item === 'object')
         : []
+      const planningStats = mission.planningStats && typeof mission.planningStats === 'object' ? mission.planningStats : null
+      const clarifications = mission.clarifications && typeof mission.clarifications === 'object' ? mission.clarifications : null
+      const lastCritic = planningStats?.lastCritic && typeof planningStats.lastCritic === 'object' ? planningStats.lastCritic : null
+      const clarificationsAsked = Number.isInteger(planningStats?.clarificationsAsked) && planningStats.clarificationsAsked > 0
+        ? planningStats.clarificationsAsked
+        : 0
+      const clarificationStatus = typeof clarifications?.status === 'string' && clarifications.status.trim()
+        ? clarifications.status.trim()
+        : (typeof planningStats?.lastClarifications?.status === 'string' && planningStats.lastClarifications.status.trim()
+          ? planningStats.lastClarifications.status.trim()
+          : null)
+      const clarificationDecisions = Array.isArray(clarifications?.decisions) && clarifications.decisions.length > 0
+        ? clarifications.decisions.filter(Boolean)
+        : (Array.isArray(planningStats?.lastClarifications?.decisions) ? planningStats.lastClarifications.decisions.filter(Boolean) : [])
+      const clarificationAssumptions = Array.isArray(clarifications?.assumptions) && clarifications.assumptions.length > 0
+        ? clarifications.assumptions.filter(Boolean)
+        : (Array.isArray(planningStats?.lastClarifications?.assumptions) ? planningStats.lastClarifications.assumptions.filter(Boolean) : [])
+      const criticRuns = Number.isInteger(planningStats?.criticRuns) && planningStats.criticRuns > 0 ? planningStats.criticRuns : 0
+      const criticFindingsCount = Array.isArray(lastCritic?.criticalFindings) ? lastCritic.criticalFindings.length : 0
+      const criticWarningsCount = Array.isArray(lastCritic?.warnings) ? lastCritic.warnings.length : 0
+      const showPlanningGovernance = Boolean(
+        mission.deepPlanning
+        || clarificationsAsked > 0
+        || clarificationStatus
+        || planningStats?.interviewDismissed
+        || criticRuns > 0
+        || lastCritic?.verdict
+        || clarificationDecisions.length > 0
+        || clarificationAssumptions.length > 0,
+      )
+      const clarificationStatusLabel = clarificationStatus
+        ? (Object.prototype.hasOwnProperty.call(DICT_EN, `planView.interviewStatus.${clarificationStatus}`)
+          ? t(`planView.interviewStatus.${clarificationStatus}`)
+          : clarificationStatus)
+        : null
+      const clarificationStatusStyle = clarificationStatus === 'clarified'
+        ? { ...S.pill, ...S.pillSuccess }
+        : clarificationStatus === 'skipped_by_user'
+          ? { ...S.pill, ...S.pillWarn }
+          : S.pill
       const capToolGroups = Array.isArray(capabilities?.toolGroups) ? capabilities.toolGroups.filter(Boolean) : []
       const capExtraTools = Array.isArray(capabilities?.extraTools) ? capabilities.extraTools.filter(Boolean) : []
       const capSkills = Array.isArray(capabilities?.skills) ? capabilities.skills.filter(Boolean) : []
@@ -4909,6 +5259,9 @@ window.__ModuleLoader__.load({
             mission.validationMode
               ? h('span', { style: S.pill }, t('planView.validationMode', { mode: mission.validationMode }))
               : null,
+            mission.deepPlanning
+              ? h('span', { style: { ...S.pill, ...S.pillActive }, 'data-mission-plan-deep': '' }, t('planView.deepPlanningBadge'))
+              : null,
             activeApprovedAt
               ? h('span', { style: S.note }, t('planView.approvedAt', { time: activeApprovedAt }))
               : null),
@@ -4983,6 +5336,72 @@ window.__ModuleLoader__.load({
               mission.summary
                 ? renderMarkdownBlock({ text: mission.summary, raw: false, t })
                 : h('p', { style: S.note }, t('planView.noStrategy'))),
+            showPlanningGovernance
+              ? h('section', { style: S.section, 'data-mission-plan-governance': '' },
+                h('p', { style: S.title }, t('planView.planningGovernanceHeading')),
+                h('div', { style: S.row },
+                  mission.deepPlanning
+                    ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('planView.deepPlanningBadge'))
+                    : null,
+                  clarificationsAsked > 0
+                    ? h('span', {
+                      style: { ...S.pill, ...S.pillActive },
+                      'data-mission-interview-asked': String(clarificationsAsked),
+                    }, t('planView.interviewAsked', { count: clarificationsAsked }))
+                    : null,
+                  clarificationStatusLabel
+                    ? h('span', {
+                      style: clarificationStatusStyle,
+                      'data-mission-clarification-status': clarificationStatus,
+                    }, clarificationStatusLabel)
+                    : null,
+                  planningStats?.interviewDismissed
+                    ? h('span', { style: { ...S.pill, ...S.pillWarn }, 'data-mission-interview-dismissed': '' }, t('planView.interviewDismissed'))
+                    : null,
+                  criticRuns > 0
+                    ? h('span', {
+                      style: S.pill,
+                      'data-mission-critic-runs': String(criticRuns),
+                    }, t('planView.criticRuns', { count: criticRuns }))
+                    : null,
+                  lastCritic?.verdict
+                    ? h('span', {
+                      style: criticVerdictStyle(lastCritic.verdict),
+                      'data-mission-critic-verdict': String(lastCritic.verdict),
+                    }, t('planView.criticBadge', { verdict: String(lastCritic.verdict) }))
+                    : null,
+                  criticFindingsCount > 0
+                    ? h('span', {
+                      style: { ...S.pill, ...S.pillError },
+                      'data-mission-critic-findings': String(criticFindingsCount),
+                    }, t('planView.criticFindings', { count: criticFindingsCount }))
+                    : null,
+                  criticWarningsCount > 0
+                    ? h('span', {
+                      style: { ...S.pill, ...S.pillWarn },
+                      'data-mission-critic-warnings': String(criticWarningsCount),
+                    }, t('planView.criticWarnings', { count: criticWarningsCount }))
+                    : null),
+                lastCritic?.summary
+                  ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, String(lastCritic.summary))
+                  : null,
+                clarificationDecisions.length > 0
+                  ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+                    h('span', { style: { ...S.label, fontWeight: 600 } }, t('planView.interviewDecisions')),
+                    ...clarificationDecisions.map((item, idx) => h('span', {
+                      key: `clar-dec-${idx}`,
+                      style: { ...S.note, overflowWrap: 'anywhere' },
+                    }, `• ${item}`)))
+                  : null,
+                clarificationAssumptions.length > 0
+                  ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+                    h('span', { style: { ...S.label, fontWeight: 600 } }, t('planView.interviewAssumptions')),
+                    ...clarificationAssumptions.map((item, idx) => h('span', {
+                      key: `clar-asm-${idx}`,
+                      style: { ...S.note, overflowWrap: 'anywhere' },
+                    }, `• ${item}`)))
+                  : null)
+              : null,
             routing
               ? h('section', { style: S.section, 'data-mission-plan-routing': '' },
                 h('p', { style: S.title }, t('planView.routingHeading')),
@@ -5128,7 +5547,7 @@ window.__ModuleLoader__.load({
                       h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
                         h('strong', { style: { fontSize: '12px' } }, `${task.id} — ${task.subject || ''}`),
                         h('div', { style: S.row },
-                          h('span', { style: taskStatusStyle(task.status) }, String(task.status || 'pending')),
+                          h('span', { style: taskStatusStyle(task.status) }, taskStatusLabel(task.status, t)),
                           typeof onInspectTask === 'function'
                             ? h('button', {
                               type: 'button',
@@ -5183,7 +5602,13 @@ window.__ModuleLoader__.load({
                     h('div', { style: S.row },
                       h('span', { style: S.pill }, String(a.milestoneId || 'M1')),
                       h('span', { style: S.pill }, String(a.verifier || 'both')),
-                      a.required !== false ? h('span', { style: S.pill }, t('board.assertionRequired')) : null),
+                      a.required !== false ? h('span', { style: S.pill }, t('board.assertionRequired')) : null,
+                      a.synthesized === true
+                        ? h('span', {
+                          style: { ...S.pill, ...S.pillWarn },
+                          'data-mission-assertion-synthesized': a.id,
+                        }, t('planView.assertionSynthesized'))
+                        : null),
                     a.verifyHint ? h('p', { style: S.note }, `${t('planView.verifyHint')}: ${a.verifyHint}`) : null,
                     a.evidence ? h('p', { style: S.note }, `${t('board.assertionEvidence')}: ${a.evidence}`) : null))))
               : null))
@@ -5213,6 +5638,7 @@ window.__ModuleLoader__.load({
       const activeJobs = mergeActiveJobs(mission, liveActivity)
       const recentJobs = Array.isArray(mission?.recentJobs) ? mission.recentJobs : []
       const denials = Array.isArray(liveActivity?.recentGuardDenials) ? liveActivity.recentGuardDenials : []
+      const stalledCount = missionStalledCount(liveActivity)
       const taskById = new Map((Array.isArray(mission?.tasks) ? mission.tasks : []).map(item => [item.id, item]))
 
       if (activeJobs.length === 0 && recentJobs.length === 0 && Number(mission?.runningWorkers ?? 0) === 0 && Number(mission?.runningValidators ?? 0) === 0) {
@@ -5238,14 +5664,35 @@ window.__ModuleLoader__.load({
         const toolTarget = job.currentTool?.target ? String(job.currentTool.target) : null
         const recentTools = Array.isArray(job.recentTools) ? job.recentTools : []
         const toolsOpen = expandedToolsFor === key
-        const jobPersona = formatPersonaBadge(job, job.taskId ? taskById.get(job.taskId)?.personaEmoji : null)
+        const taskObj = job.taskId ? taskById.get(job.taskId) : null
+        const jobPersona = formatPersonaBadge(job, taskObj?.personaEmoji ?? null)
+        const matchingRun = taskObj && Array.isArray(taskObj.runHistory) && job.childId
+          ? taskObj.runHistory.find(entry => entry?.childId === job.childId) ?? null
+          : null
+        const isWarmRetry = job.reusedWorktree === true || matchingRun?.reusedWorktree === true
+        const stallState = isActiveJob && (job.stallState === 'warning' || job.stallState === 'stalled') ? job.stallState : null
+        const stallReasonText = stallState && job.stallReason ? stallReasonLabel(job.stallReason, t) : null
+        const idleMsVal = isActiveJob ? resolveIdleMs(job) : null
+        const idleDuration = idleMsVal !== null ? formatWireDuration(idleMsVal) : null
+        const showIdleAge = Boolean(idleDuration && (stallState || (idleMsVal !== null && idleMsVal >= 1_000)))
+        const repeatErrors = isActiveJob && Number.isInteger(job.repeatErrorStreak) && job.repeatErrorStreak > 0
+          ? job.repeatErrorStreak
+          : 0
+        const rescueTarget = job.runId || job.taskId || job.childId || null
+        const showRescueBtn = Boolean((isStopping || stallState === 'warning' || stallState === 'stalled') && typeof onRescue === 'function')
+        const cardStyle = stallState === 'stalled'
+          ? { ...S.taskCard, borderColor: 'var(--dsw-alias-state-error-primary)' }
+          : stallState === 'warning'
+            ? { ...S.taskCard, borderColor: 'var(--dsw-alias-state-warn-primary)' }
+            : S.taskCard
 
         return h('li', {
           key,
           className: 'mp-interactive-card',
           'data-mission-agent-card': key,
           'data-highlighted': highlighted ? 'true' : undefined,
-          style: S.taskCard,
+          'data-stall-state': stallState || undefined,
+          style: cardStyle,
           onMouseEnter: () => { if (job.taskId) onHoverTask?.(job.taskId) },
           onMouseLeave: () => { if (job.taskId) onHoverTask?.(null) },
         },
@@ -5261,8 +5708,22 @@ window.__ModuleLoader__.load({
                   'data-mission-persona-badge': jobPersona.slug || jobPersona.label,
                 }, jobPersona.text)
                 : null,
+              isWarmRetry
+                ? h('span', {
+                  style: { ...S.pill, ...S.pillActive },
+                  'data-mission-agent-warm-retry': '',
+                }, t('agents.warmRetry'))
+                : null,
               job.survivedHmr ? h('span', { style: S.pill }, t('agents.survivedHmr')) : null),
-            h('span', { style: agentStateStyle(job.state || (isActiveJob ? 'running' : 'completed')) }, agentStateText(job.state || (isActiveJob ? 'running' : 'completed'), t))),
+            h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' } },
+              stallState
+                ? h('span', {
+                  style: stallStateStyle(stallState),
+                  'data-mission-agent-stall': stallState,
+                  title: stallReasonText || undefined,
+                }, stallStateLabel(stallState, t))
+                : null,
+              h('span', { style: agentStateStyle(job.state || (isActiveJob ? 'running' : 'completed')) }, agentStateText(job.state || (isActiveJob ? 'running' : 'completed'), t)))),
           h('div', { style: S.row },
             job.taskId
               ? h('button', {
@@ -5289,9 +5750,21 @@ window.__ModuleLoader__.load({
               active: isRunning || isRetrying,
               style: S.pill,
             }),
+            showIdleAge
+              ? h('span', {
+                style: stallState ? stallStateStyle(stallState) : S.pill,
+                'data-mission-agent-idle': '',
+              }, t('agents.idleDuration', { duration: idleDuration }))
+              : null,
             liveTokens ? h('span', { style: S.pill, 'data-mission-agent-tokens': '' }, liveTokens) : null,
             typeof job.toolCallsCount === 'number'
               ? h('span', { style: S.pill }, t('agents.toolStats', { calls: job.toolCallsCount, errors: Number(job.toolErrorsCount ?? 0) }))
+              : null,
+            repeatErrors >= 2
+              ? h('span', {
+                style: { ...S.pill, ...S.pillError },
+                'data-mission-agent-repeat-errors': String(repeatErrors),
+              }, t('agents.repeatErrors', { count: repeatErrors }))
               : null,
             retryAttempt > 0
               ? h('span', {
@@ -5303,6 +5776,15 @@ window.__ModuleLoader__.load({
             Number(job.guardDenialsCount ?? 0) > 0
               ? h('span', { style: { ...S.pill, ...S.pillWarn } }, t('agents.guardDenials', { count: job.guardDenialsCount }))
               : null),
+          stallState && stallReasonText
+            ? h('p', {
+              style: stallState === 'stalled'
+                ? { ...S.error, overflowWrap: 'anywhere' }
+                : { ...S.warnNotice, padding: '4px 8px', fontSize: '11px', overflowWrap: 'anywhere' },
+              role: stallState === 'stalled' ? 'alert' : 'status',
+              'data-mission-agent-stall-reason': job.stallReason || '',
+            }, `${stallStateLabel(stallState, t)}: ${stallReasonText}${idleDuration ? ` (${t('agents.idleDuration', { duration: idleDuration })})` : ''}`)
+            : null,
           isRetrying && lastTransientError
             ? h('p', {
               style: { ...S.note, overflowWrap: 'anywhere' },
@@ -5345,13 +5827,15 @@ window.__ModuleLoader__.load({
                 onClick: () => setExpandedToolsFor(cur => (cur === key ? null : key)),
               }, `${t('agents.recentTools')} (${recentTools.length})`)
               : null,
-            isStopping && typeof onRescue === 'function'
+            showRescueBtn
               ? h('button', {
                 type: 'button',
                 className: 'mp-control',
-                style: { ...S.buttonCompact, ...S.pillWarn },
+                style: stallState === 'stalled' ? { ...S.buttonCompact, ...S.pillError } : { ...S.buttonCompact, ...S.pillWarn },
                 disabled: pending,
-                onClick: onRescue,
+                'data-mission-agent-rescue': rescueTarget || '',
+                'aria-label': rescueTarget ? t('agents.rescueAgentAria', { target: rescueTarget }) : t('agents.rescueStuck'),
+                onClick: () => onRescue(rescueTarget || undefined),
               }, t('agents.rescueStuck'))
               : null),
           toolsOpen && recentTools.length > 0
@@ -5367,7 +5851,11 @@ window.__ModuleLoader__.load({
         sessionId,
         title: heading,
         badge: activeJobs.length > 0
-          ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('agents.runningCount', { count: activeJobs.length }))
+          ? h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' } },
+            h('span', { style: { ...S.pill, ...S.pillActive } }, t('agents.runningCount', { count: activeJobs.length })),
+            stalledCount > 0
+              ? h('span', { style: { ...S.pill, ...S.pillError }, 'data-mission-agents-stalled-count': String(stalledCount) }, t('dock.stalledCount', { count: stalledCount }))
+              : null)
           : null,
         open,
         onToggle,
@@ -5410,6 +5898,8 @@ window.__ModuleLoader__.load({
       onFilterMilestone,
       onOpenArtifact,
       onOpenSubagent,
+      onRescue,
+      pending = false,
       t,
     }) {
       React.useEffect(() => {
@@ -5439,6 +5929,15 @@ window.__ModuleLoader__.load({
       const conflictFiles = Array.isArray(task.conflictFiles) ? task.conflictFiles.filter(Boolean) : []
       const violatingPaths = Array.isArray(task.scopeViolation?.violatingPaths) ? task.scopeViolation.violatingPaths.filter(Boolean) : []
       const runHistory = Array.isArray(task.runHistory) ? task.runHistory : []
+      const blockInfo = task.blockInfo && typeof task.blockInfo === 'object' ? task.blockInfo : null
+      const blockRequestedScopes = Array.isArray(blockInfo?.requestedWriteScopes) ? blockInfo.requestedWriteScopes.filter(Boolean) : []
+      const blockRequestedGroups = Array.isArray(blockInfo?.requestedToolGroups) ? blockInfo.requestedToolGroups.filter(Boolean) : []
+      const blockRequestedSkills = Array.isArray(blockInfo?.requestedSkills) ? blockInfo.requestedSkills.filter(Boolean) : []
+      const scopeExpansions = Array.isArray(task.scopeExpansions) ? task.scopeExpansions.filter(item => item && typeof item === 'object') : []
+      const liveStallState = liveJob && (liveJob.stallState === 'warning' || liveJob.stallState === 'stalled') ? liveJob.stallState : null
+      const liveStallReasonText = liveStallState && liveJob?.stallReason ? stallReasonLabel(liveJob.stallReason, t) : null
+      const liveIdleAge = liveJob ? formatIdleAge(liveJob) : null
+      const drawerRescueTarget = liveJob?.runId || task.id || liveJob?.childId || null
 
       const linkedAssertionIds = new Set([
         ...(Array.isArray(task.assertionIds) ? task.assertionIds : []),
@@ -5488,7 +5987,7 @@ window.__ModuleLoader__.load({
               onClick: onClose,
             }, `← ${t('drawer.back')}`),
             h('strong', { style: { fontSize: '12px', fontFamily: 'monospace' } }, task.id),
-            h('span', { style: taskStatusStyle(task.status) }, String(task.status || 'pending')),
+            h('span', { style: taskStatusStyle(task.status) }, taskStatusLabel(task.status, t)),
             h('span', { style: S.pill }, String(task.mode || 'readonly')),
             task.milestoneId
               ? h('button', {
@@ -5532,6 +6031,40 @@ window.__ModuleLoader__.load({
                 ? h('p', { style: { ...S.note, fontFamily: 'monospace' } },
                   `${t('agents.currentTool', { name: liveJob.currentTool.name })}${liveJob.currentTool.target ? ` · ${liveJob.currentTool.target}` : ''}`)
                 : null,
+              liveStallState
+                ? h('div', {
+                  style: {
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '6px',
+                    padding: '8px 10px',
+                    borderRadius: '6px',
+                    border: `1px solid ${liveStallState === 'stalled' ? 'var(--dsw-alias-state-error-primary)' : 'var(--dsw-alias-state-warn-primary)'}`,
+                    background: liveStallState === 'stalled' ? 'var(--dsw-alias-bg-layer-2)' : 'var(--dsw-alias-state-warn-tertiary)',
+                  },
+                  role: liveStallState === 'stalled' ? 'alert' : 'status',
+                  'data-mission-drawer-stall': liveStallState,
+                },
+                  h('div', { style: S.row },
+                    h('strong', { style: { fontSize: '11px' } }, t('drawer.stallAlertHeading')),
+                    h('span', { style: stallStateStyle(liveStallState) }, stallStateLabel(liveStallState, t)),
+                    liveIdleAge ? h('span', { style: S.pill }, t('agents.idleDuration', { duration: liveIdleAge })) : null),
+                  liveStallReasonText
+                    ? h('p', { style: { ...(liveStallState === 'stalled' ? S.error : S.note), overflowWrap: 'anywhere' } }, liveStallReasonText)
+                    : null,
+                  typeof onRescue === 'function' && drawerRescueTarget
+                    ? h('div', { style: S.row },
+                      h('button', {
+                        type: 'button',
+                        className: 'mp-control',
+                        style: liveStallState === 'stalled' ? { ...S.buttonCompact, ...S.pillError } : { ...S.buttonCompact, ...S.pillWarn },
+                        disabled: pending,
+                        'data-mission-drawer-rescue': drawerRescueTarget,
+                        'aria-label': t('agents.rescueAgentAria', { target: drawerRescueTarget }),
+                        onClick: () => onRescue(drawerRescueTarget),
+                      }, t('agents.rescueStuck')))
+                    : null)
+                : null,
               h('div', { style: S.row },
                 childId
                   ? h('button', {
@@ -5562,6 +6095,56 @@ window.__ModuleLoader__.load({
                     onClick: () => onOpenArtifact?.('report', milestoneValidationReport, tabInfo),
                   }, t('drawer.openValidatorReport'))
                   : null)),
+            blockInfo
+              ? h('section', {
+                style: { ...S.section, borderColor: 'var(--dsw-alias-state-warn-primary)' },
+                'data-mission-drawer-block-info': blockInfo.reasonCode || 'blocked',
+              },
+                h('p', { style: S.title }, t('drawer.blockInfoHeading')),
+                h('div', { style: S.row },
+                  h('span', { style: { ...S.pill, ...S.pillWarn }, 'data-mission-block-reason-code': blockInfo.reasonCode || '' },
+                    blockReasonLabel(blockInfo.reasonCode || 'external_blocker', t)),
+                  blockInfo.reasonCode
+                    ? h('code', { style: S.codeChip }, String(blockInfo.reasonCode))
+                    : null,
+                  blockInfo.at ? h('span', { style: S.note }, String(blockInfo.at)) : null),
+                blockInfo.summary
+                  ? h('p', { style: { ...S.note, color: 'var(--dsw-alias-label-primary)', overflowWrap: 'anywhere' } }, String(blockInfo.summary))
+                  : null,
+                blockInfo.blockingDep
+                  ? h('div', { style: S.row },
+                    h('span', { style: S.label }, `${t('drawer.blockBlockingDep')}:`),
+                    taskById.has(blockInfo.blockingDep)
+                      ? h('button', {
+                        type: 'button',
+                        className: 'mp-control',
+                        style: S.chipBtn,
+                        'data-mission-block-jump-dep': blockInfo.blockingDep,
+                        onClick: () => onSelectTask?.(blockInfo.blockingDep),
+                      }, blockInfo.blockingDep)
+                      : h('code', { style: S.codeChip }, String(blockInfo.blockingDep)))
+                  : null,
+                blockRequestedScopes.length > 0
+                  ? h('div', { style: S.row, 'data-mission-block-requested-scopes': '' },
+                    h('span', { style: S.label }, `${t('drawer.blockRequestedScopes')}:`),
+                    ...blockRequestedScopes.map((scope, idx) => h('code', { key: `brs-${idx}`, style: S.codeChip }, scope)))
+                  : null,
+                blockRequestedGroups.length > 0
+                  ? h('div', { style: S.row, 'data-mission-block-requested-groups': '' },
+                    h('span', { style: S.label }, `${t('drawer.blockRequestedGroups')}:`),
+                    ...blockRequestedGroups.map((group, idx) => h('code', { key: `brg-${idx}`, style: S.codeChip }, group)))
+                  : null,
+                blockRequestedSkills.length > 0
+                  ? h('div', { style: S.row, 'data-mission-block-requested-skills': '' },
+                    h('span', { style: S.label }, `${t('drawer.blockRequestedSkills')}:`),
+                    ...blockRequestedSkills.map((skill, idx) => h('span', { key: `brsk-${idx}`, style: { ...S.pill, ...S.pillActive } }, skill)))
+                  : null,
+                blockInfo.partialProgress
+                  ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+                    h('span', { style: S.label }, t('drawer.blockPartialProgress')),
+                    h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, String(blockInfo.partialProgress)))
+                  : null)
+              : null,
             h('section', { style: S.section },
               h('p', { style: S.title }, t('drawer.descriptionHeading')),
               task.description
@@ -5619,11 +6202,32 @@ window.__ModuleLoader__.load({
                     ...taskToolGroups.map((tg, idx) => h('code', { key: `dtg-${idx}`, style: S.codeChip }, String(tg))))
                   : null)
               : null,
-            writeScopes.length > 0
+            (writeScopes.length > 0 || scopeExpansions.length > 0)
               ? h('section', { style: S.section },
                 h('p', { style: S.title }, t('drawer.writeScopesHeading')),
-                h('div', { style: S.row },
-                  ...writeScopes.map((scope, idx) => h('code', { key: `ws-${idx}`, style: S.codeChip }, scope))))
+                writeScopes.length > 0
+                  ? h('div', { style: S.row },
+                    ...writeScopes.map((scope, idx) => h('code', { key: `ws-${idx}`, style: S.codeChip }, scope)))
+                  : null,
+                scopeExpansions.length > 0
+                  ? h('div', {
+                    style: { display: 'flex', flexDirection: 'column', gap: '4px', marginTop: writeScopes.length > 0 ? '4px' : 0 },
+                    'data-mission-drawer-scope-expansions': String(scopeExpansions.length),
+                  },
+                    h('span', { style: { ...S.label, fontWeight: 600 } }, t('drawer.scopeExpansionsHeading', { count: scopeExpansions.length })),
+                    ...scopeExpansions.map((exp, idx) => {
+                      const added = Array.isArray(exp.addedScopes) ? exp.addedScopes.filter(Boolean) : []
+                      return h('div', { key: `se-${idx}`, style: { display: 'flex', flexDirection: 'column', gap: '2px', padding: '6px 8px', borderRadius: '6px', background: 'var(--dsw-alias-bg-layer-2)' } },
+                        added.length > 0
+                          ? h('div', { style: S.row },
+                            ...added.map((sc, sIdx) => h('code', { key: `se-${idx}-${sIdx}`, style: S.codeChip }, `+ ${sc}`)))
+                          : null,
+                        (exp.reason || exp.at)
+                          ? h('span', { style: { ...S.note, overflowWrap: 'anywhere' } },
+                            [exp.reason ? String(exp.reason) : null, exp.at ? String(exp.at) : null].filter(Boolean).join(' · '))
+                          : null)
+                    }))
+                  : null)
               : null,
             hasDiagnostics
               ? h('section', { style: S.section },
@@ -5670,38 +6274,53 @@ window.__ModuleLoader__.load({
                       h('span', { style: assertionStatusStyle(a.status) }, String(a.status || 'pending').toUpperCase())),
                     h('div', { style: S.row },
                       h('span', { style: S.pill }, String(a.verifier || 'both')),
-                      a.required !== false ? h('span', { style: S.pill }, t('board.assertionRequired')) : null),
+                      a.required !== false ? h('span', { style: S.pill }, t('board.assertionRequired')) : null,
+                      a.synthesized === true
+                        ? h('span', {
+                          style: { ...S.pill, ...S.pillWarn },
+                          'data-mission-assertion-synthesized': a.id,
+                        }, t('planView.assertionSynthesized'))
+                        : null),
                     a.verifyHint ? h('p', { style: S.note }, `${t('board.assertionVerifyHint')}: ${a.verifyHint}`) : null,
                     a.evidence ? h('p', { style: S.note }, `${t('board.assertionEvidence')}: ${a.evidence}`) : null)))),
             runHistory.length > 0
               ? h('section', { style: S.section },
                 h('p', { style: S.title }, t('drawer.runHistoryHeading', { count: runHistory.length })),
                 h('ul', { style: S.taskList },
-                  ...runHistory.slice().reverse().map((run, idx) => h('li', { key: `rh-${run.attempt ?? idx}-${idx}`, style: S.taskCard },
-                    h('div', { style: S.row },
-                      h('span', { style: S.pill }, t('drawer.attempt', { count: run.attempt ?? idx + 1 })),
-                      run.workerName ? h('span', { style: S.pill }, `@${run.workerName}`) : null,
-                      h('span', { style: taskStatusStyle(run.status) }, String(run.status || 'completed')),
-                      run.route ? h('span', { style: S.pill }, formatRouteLabel(run.route)) : null,
-                      h(ElapsedTime, { startedAt: run.startedAt, finishedAt: run.finishedAt, active: false, style: S.pill }),
-                      run.childId
-                        ? h('button', {
-                          type: 'button',
-                          className: 'mp-control',
-                          style: S.buttonCompact,
-                          onClick: () => onOpenSubagent?.(run.childId, 'one-shot'),
-                        }, t('agents.inspectChat'))
-                        : null,
-                      run.reportName
-                        ? h('button', {
-                          type: 'button',
-                          className: 'mp-control',
-                          style: S.buttonCompact,
-                          disabled: typeof onOpenArtifact !== 'function',
-                          title: run.reportName,
-                          onClick: () => onOpenArtifact?.('report', run.reportName, tabInfo),
-                        }, t('board.taskReport'))
-                        : null)))))
+                  ...runHistory.slice().reverse().map((run, idx) => {
+                    const retryBadge = warmRetryBadgeInfo(run.reusedWorktree, t)
+                    return h('li', { key: `rh-${run.attempt ?? idx}-${idx}`, style: S.taskCard },
+                      h('div', { style: S.row },
+                        h('span', { style: S.pill }, t('drawer.attempt', { count: run.attempt ?? idx + 1 })),
+                        run.workerName ? h('span', { style: S.pill }, `@${run.workerName}`) : null,
+                        h('span', { style: taskStatusStyle(run.status) }, taskStatusLabel(run.status, t)),
+                        retryBadge
+                          ? h('span', {
+                            style: retryBadge.style,
+                            'data-mission-run-retry-mode': retryBadge.kind,
+                          }, retryBadge.label)
+                          : null,
+                        run.route ? h('span', { style: S.pill }, formatRouteLabel(run.route)) : null,
+                        h(ElapsedTime, { startedAt: run.startedAt, finishedAt: run.finishedAt, active: false, style: S.pill }),
+                        run.childId
+                          ? h('button', {
+                            type: 'button',
+                            className: 'mp-control',
+                            style: S.buttonCompact,
+                            onClick: () => onOpenSubagent?.(run.childId, 'one-shot'),
+                          }, t('agents.inspectChat'))
+                          : null,
+                        run.reportName
+                          ? h('button', {
+                            type: 'button',
+                            className: 'mp-control',
+                            style: S.buttonCompact,
+                            disabled: typeof onOpenArtifact !== 'function',
+                            title: run.reportName,
+                            onClick: () => onOpenArtifact?.('report', run.reportName, tabInfo),
+                          }, t('board.taskReport'))
+                          : null))
+                  })))
               : null)))
     }
 
@@ -6767,6 +7386,16 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const handleRescue = targetId => {
+        const id = typeof targetId === 'string' ? targetId.trim() : ''
+        if (id) {
+          rescue.clear()
+          void run(`/mission rescue ${id}`)
+          return
+        }
+        rescue.trigger(() => { void run('/mission rescue') })
+      }
+
       const handleOpenArtifact = (kind, name, info = tabInfo) => {
         rescue.clear()
         setActionError(null)
@@ -6895,6 +7524,26 @@ window.__ModuleLoader__.load({
       const runningValidators = Number(mission.runningValidators ?? 0)
       const val = validationMeta(mission, t)
       const keptCount = Number(mission.keptWorktreesCount ?? 0)
+      const stalledCount = missionStalledCount(liveActivity)
+      const blockedTasksCount = missionBlockedTasksCount(mission)
+      const awaitingClarification = isAwaitingClarification(mission)
+      const boardPlanningStats = mission.planningStats && typeof mission.planningStats === 'object' ? mission.planningStats : null
+      const boardLastCritic = boardPlanningStats?.lastCritic && typeof boardPlanningStats.lastCritic === 'object'
+        ? boardPlanningStats.lastCritic
+        : null
+      const boardClarificationStatus = typeof mission.clarifications?.status === 'string' && mission.clarifications.status.trim()
+        ? mission.clarifications.status.trim()
+        : (typeof boardPlanningStats?.lastClarifications?.status === 'string' && boardPlanningStats.lastClarifications.status.trim()
+          ? boardPlanningStats.lastClarifications.status.trim()
+          : null)
+      const showBoardPlanningSummary = Boolean(
+        mission.phase === 'planning'
+        && (mission.deepPlanning
+          || Number(boardPlanningStats?.clarificationsAsked ?? 0) > 0
+          || boardClarificationStatus
+          || Number(boardPlanningStats?.criticRuns ?? 0) > 0
+          || boardLastCritic?.verdict),
+      )
       const milestones = Array.isArray(mission.milestones) ? mission.milestones : []
       const assertions = Array.isArray(mission.validationContract) ? mission.validationContract : []
       const validationHistory = Array.isArray(mission.validationHistory) ? mission.validationHistory : []
@@ -6935,6 +7584,10 @@ window.__ModuleLoader__.load({
       const lastAssertionResults = Array.isArray(mission.lastValidation?.assertionResults)
         ? mission.lastValidation.assertionResults
         : []
+      const adversarialChecks = Array.isArray(mission.lastValidation?.adversarialChecks)
+        ? mission.lastValidation.adversarialChecks.map(item => String(item ?? '').trim()).filter(Boolean)
+        : []
+      const sameModelWarn = sameModelWarningBadge(mission.lastValidation?.sameModelAsWorker, t)
       const integrationBranch = typeof mission.integration?.branch === 'string' && mission.integration.branch.trim()
         ? mission.integration.branch.trim()
         : null
@@ -6994,7 +7647,14 @@ window.__ModuleLoader__.load({
         },
           h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
             h('strong', { style: { fontSize: '12px' } }, `${task.id} — ${task.subject || ''}`),
-            h('span', { style: taskStatusStyle(task.status) }, String(task.status || 'pending'))),
+            h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' } },
+              task.status === 'blocked' && task.blockInfo?.reasonCode
+                ? h('span', {
+                  style: { ...S.pill, ...S.pillWarn },
+                  'data-mission-task-block-reason': String(task.blockInfo.reasonCode),
+                }, blockReasonLabel(task.blockInfo.reasonCode, t))
+                : null,
+              h('span', { style: taskStatusStyle(task.status) }, taskStatusLabel(task.status, t)))),
           secondary
             ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, secondary)
             : null,
@@ -7147,9 +7807,29 @@ window.__ModuleLoader__.load({
             : null,
           h('div', { style: S.row },
             h('span', { style: S.pill }, t('dock.tasks', { done, total })),
+            blockedTasksCount > 0
+              ? h('span', {
+                style: { ...S.pill, ...S.pillWarn },
+                'data-mission-board-blocked-tasks': String(blockedTasksCount),
+              }, t('dock.blockedTasks', { count: blockedTasksCount }))
+              : null,
             h('span', { style: S.pill }, t('dock.workers', { running: runningWorkers, max: maxWorkers })),
             runningValidators > 0
               ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('dock.validators', { running: runningValidators }))
+              : null,
+            stalledCount > 0
+              ? h('span', {
+                style: { ...S.pill, ...S.pillError },
+                role: 'alert',
+                'data-mission-board-stalled': String(stalledCount),
+              }, t('dock.stalledCount', { count: stalledCount }))
+              : null,
+            awaitingClarification
+              ? h('span', {
+                style: { ...S.pill, ...S.pillWarn },
+                role: 'status',
+                'data-mission-board-clarification': '',
+              }, t('dock.awaitingClarification'))
               : null,
             h('span', { style: S.pill, title: val.tooltip }, val.validationLabel),
             val.hasAttemptMismatch
@@ -7172,6 +7852,36 @@ window.__ModuleLoader__.load({
                   title: `${t('board.repoMirrorTooltip', { mode: repoMirror.mode || 'on-approve', dir: repoMirror.dir })}${repoMirrorSyncedAt ? ` · ${repoMirrorSyncedAt}` : ''}`,
                 }, repoMirrorShortDir))
               : null),
+          showBoardPlanningSummary
+            ? h('div', { style: S.row, 'data-mission-board-planning-summary': '' },
+              mission.deepPlanning
+                ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('planView.deepPlanningBadge'))
+                : null,
+              Number(boardPlanningStats?.clarificationsAsked ?? 0) > 0
+                ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('planView.interviewAsked', { count: boardPlanningStats.clarificationsAsked }))
+                : null,
+              boardClarificationStatus
+                ? h('span', { style: boardClarificationStatus === 'clarified' ? { ...S.pill, ...S.pillSuccess } : S.pill },
+                  Object.prototype.hasOwnProperty.call(DICT_EN, `planView.interviewStatus.${boardClarificationStatus}`)
+                    ? t(`planView.interviewStatus.${boardClarificationStatus}`)
+                    : boardClarificationStatus)
+                : null,
+              Number(boardPlanningStats?.criticRuns ?? 0) > 0
+                ? h('span', { style: S.pill }, t('planView.criticRuns', { count: boardPlanningStats.criticRuns }))
+                : null,
+              boardLastCritic?.verdict
+                ? h('span', { style: criticVerdictStyle(boardLastCritic.verdict) }, t('planView.criticBadge', { verdict: String(boardLastCritic.verdict) }))
+                : null,
+              Array.isArray(boardLastCritic?.criticalFindings) && boardLastCritic.criticalFindings.length > 0
+                ? h('span', { style: { ...S.pill, ...S.pillError } }, t('planView.criticFindings', { count: boardLastCritic.criticalFindings.length }))
+                : null,
+              Array.isArray(boardLastCritic?.warnings) && boardLastCritic.warnings.length > 0
+                ? h('span', { style: { ...S.pill, ...S.pillWarn } }, t('planView.criticWarnings', { count: boardLastCritic.warnings.length }))
+                : null)
+            : null,
+          awaitingClarification
+            ? h('p', { style: S.warnNotice, role: 'status', 'data-mission-board-clarification-banner': '' }, t('board.awaitingClarificationBanner'))
+            : null,
           mission.stoppingUnconfirmed
             ? h('p', { style: S.warnNotice, role: 'alert' }, t('board.stoppingWarning'))
             : null,
@@ -7260,7 +7970,7 @@ window.__ModuleLoader__.load({
                   },
                   onOpenArtifact: handleOpenArtifact,
                   onOpenSubagent: handleOpenSubagent,
-                  onRescue: () => { rescue.trigger(() => { void run('/mission rescue') }) },
+                  onRescue: handleRescue,
                   pending,
                   t,
                 }),
@@ -7429,7 +8139,13 @@ window.__ModuleLoader__.load({
                           h('div', { style: S.row },
                             h('span', { style: S.pill }, `${assertion.milestoneId || 'M1'}`),
                             h('span', { style: S.pill }, String(assertion.verifier || 'both')),
-                            assertion.required !== false ? h('span', { style: S.pill }, t('board.assertionRequired')) : null),
+                            assertion.required !== false ? h('span', { style: S.pill }, t('board.assertionRequired')) : null,
+                            assertion.synthesized === true
+                              ? h('span', {
+                                style: { ...S.pill, ...S.pillWarn },
+                                'data-mission-assertion-synthesized': assertion.id,
+                              }, t('planView.assertionSynthesized'))
+                              : null),
                           assertion.verifyHint
                             ? h('p', { style: S.note }, `${t('board.assertionVerifyHint')}: ${assertion.verifyHint}`)
                             : null,
@@ -7592,6 +8308,14 @@ window.__ModuleLoader__.load({
                           h('span', { style: verdictPillStyle(mission.userTestingValidation?.verdict) },
                             `${t('board.validator.userTesting')}: ${mission.userTestingValidation?.verdict || (mission.userTestingValidation?.skipped ? t('board.validator.skipped') : t('board.validator.pending'))}`))
                         : null,
+                      sameModelWarn
+                        ? h('p', {
+                          style: { ...S.warnNotice, padding: '6px 8px', fontSize: '11px' },
+                          role: 'alert',
+                          title: sameModelWarn.title,
+                          'data-mission-validation-same-model': 'true',
+                        }, `⚠ ${sameModelWarn.label}`)
+                        : null,
                       mission.lastValidation.summary
                         ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, mission.lastValidation.summary)
                         : null,
@@ -7620,6 +8344,21 @@ window.__ModuleLoader__.load({
                           ...lastAssertionResults.map((ar, idx) => h('div', { key: `lar-${ar.id || idx}`, style: S.row },
                             h('span', { style: assertionStatusStyle(ar.status) }, `${ar.id || '?'} · ${String(ar.status || 'pending').toUpperCase()}`),
                             ar.evidence ? h('span', { style: { ...S.note, overflowWrap: 'anywhere' } }, ar.evidence) : null)))
+                        : null,
+                      adversarialChecks.length > 0
+                        ? h('div', {
+                          style: { display: 'flex', flexDirection: 'column', gap: '3px' },
+                          'data-mission-validation-adversarial-checks': String(adversarialChecks.length),
+                        },
+                          h('span', { style: { ...S.label, fontWeight: 600 } }, `${t('board.validationAdversarialChecks')} (${adversarialChecks.length})`),
+                          h('ul', {
+                            style: { listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: '3px' },
+                            'aria-label': t('board.validationAdversarialChecks'),
+                          },
+                            ...adversarialChecks.map((item, idx) => h('li', {
+                              key: `adv-${idx}`,
+                              style: { ...S.note, overflowWrap: 'anywhere', wordBreak: 'break-word' },
+                            }, `• ${item}`))))
                         : null)
                     : h('p', { style: S.note }, t('board.noValidation'))),
                 h(BoardSection, {
@@ -7715,6 +8454,8 @@ window.__ModuleLoader__.load({
               onFilterMilestone: id => setMilestoneFilter(id),
               onOpenArtifact: handleOpenArtifact,
               onOpenSubagent: handleOpenSubagent,
+              onRescue: handleRescue,
+              pending,
               t,
             })
             : null))
@@ -8163,6 +8904,9 @@ window.__ModuleLoader__.load({
         FinalizedPlanView,
         buildClientPlanMarkdownFallback,
         ActiveAgentsStrip,
+        agentStateStyle,
+        agentStateDotColor,
+        agentStateText,
         TaskDetailDrawer,
         fetchWorkspaceConfig,
         useWorkspaceConfig,
@@ -8182,6 +8926,19 @@ window.__ModuleLoader__.load({
         consumeMissionBoardView,
         isReactComponent,
         taskStatusStyle,
+        taskStatusLabel,
+        blockReasonLabel,
+        stallStateStyle,
+        stallStateLabel,
+        stallReasonLabel,
+        resolveIdleMs,
+        formatIdleAge,
+        warmRetryBadgeInfo,
+        sameModelWarningBadge,
+        criticVerdictStyle,
+        missionBlockedTasksCount,
+        missionStalledCount,
+        isAwaitingClarification,
         isProblemTask,
         filterMissionTasks,
         taskSecondaryText,

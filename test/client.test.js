@@ -2046,7 +2046,7 @@ test('taskStatusStyle, taskSecondaryText, task filters, and live elapsed ticker 
   assert.deepEqual(plain(taskStatusStyle('completed')), plain({ ...S.pill, ...S.pillSuccess }))
   assert.deepEqual(plain(taskStatusStyle('failed')), plain({ ...S.pill, ...S.pillError }))
   assert.equal(taskStatusStyle('pending'), S.pill)
-  assert.equal(taskStatusStyle('blocked'), S.pill)
+  assert.deepEqual(plain(taskStatusStyle('blocked')), plain({ ...S.pill, ...S.pillWarn }))
   assert.equal(taskStatusStyle(undefined), S.pill)
 
   const tEn = createLocalTranslator('en')
@@ -5560,4 +5560,809 @@ test('0.4.6 buildWorkspaceOverrides always emits complete { provider, model, rea
   const ovClearRole = plain(buildWorkspaceOverrides(clearRole, globalDraft))
   assert.deepEqual(ovClearRole, { validator: {} })
   assert.deepEqual(validateWorkspaceOverrides(ovClearRole), ovClearRole)
+})
+
+test('0.5.0 stallAutoAbortMs global-only setting, 100% EN/VI parity, package.json version & Rule R7 inject check', async () => {
+  const { validateWorkspaceOverrides, ALLOWED_WORKSPACE_OVERRIDE_KEYS } = await import('../workspace-config.js')
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(pkg.version, '0.5.0')
+  assert.equal(
+    pkg.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-primitives'),
+    false,
+    'Rule R7: @deepseek-ai/dsh-client-ui-primitives must NEVER be added to dsh.client.inject',
+  )
+
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React, {
+    fetch: async (url, init) => {
+      const body = JSON.parse(init?.body || '{}')
+      if (url === '/api/mission-pilot/route-policy') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, value: { sessionId: body.sessionId } }) }
+      }
+      if (url === '/api/mission-pilot/workspace-config') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            sessionId: body.sessionId,
+            workspaceRoot: '/repos/v05-proj',
+            workspaceName: 'v05-proj',
+            hasWorkspaceProfile: false,
+            updatedAt: null,
+            globalConfig: { maxWorkers: 2, stallAutoAbortMs: 180_000 },
+            workspaceOverrides: {},
+            effectiveConfig: { maxWorkers: 2, stallAutoAbortMs: 180_000 },
+            environment: { platform: 'linux', arch: 'x64', overall: 'ok', gitState: 'ready', shellTool: 'bash', fsFallbackActive: false, checks: [] },
+          }),
+        }
+      }
+      return { ok: false, status: 404, json: async () => ({ ok: false }) }
+    },
+    AbortController,
+  })
+  const {
+    DEFAULTS,
+    PROJECT_OVERRIDE_KEYS,
+    DICT_EN,
+    DICT_VI,
+    toDraft,
+    operations,
+    buildWorkspaceOverrides,
+    MissionForm,
+    MissionModelsPanel,
+  } = mod.__internals
+
+  // 1. 100% EN/VI key parity + DEFAULTS + 19-key global-only boundary.
+  assert.deepEqual(Object.keys(DICT_EN).sort(), Object.keys(DICT_VI).sort())
+  for (const key of Object.keys(DICT_EN)) {
+    assert.ok(String(DICT_EN[key]).trim().length > 0, `DICT_EN[${key}] must be non-empty`)
+    assert.ok(String(DICT_VI[key]).trim().length > 0, `DICT_VI[${key}] must be non-empty`)
+  }
+  assert.equal(DEFAULTS.stallAutoAbortMs, 0)
+  assert.equal(PROJECT_OVERRIDE_KEYS.length, 19)
+  assert.deepEqual([...PROJECT_OVERRIDE_KEYS].sort(), [...ALLOWED_WORKSPACE_OVERRIDE_KEYS].sort())
+  assert.equal(PROJECT_OVERRIDE_KEYS.includes('stallAutoAbortMs'), false)
+
+  // 2. toDraft & operations validation bounds (0 or 60_000..7_200_000).
+  const base = toDraft({})
+  assert.equal(base.stallAutoAbortMs, '0')
+  assert.equal(toDraft({ stallAutoAbortMs: 240_000 }).stallAutoAbortMs, '240000')
+  assert.deepEqual(
+    plain(operations({ ...base, stallAutoAbortMs: '240000' }, base)),
+    [{ op: 'set', path: ['stallAutoAbortMs'], value: 240_000 }],
+  )
+  assert.deepEqual(
+    plain(operations({ ...base, stallAutoAbortMs: '0' }, toDraft({ stallAutoAbortMs: 240_000 }))),
+    [{ op: 'set', path: ['stallAutoAbortMs'], value: 0 }],
+  )
+  for (const bad of ['1000', '59999', '7200001', '-1', 'abc']) {
+    assert.throws(() => operations({ ...base, stallAutoAbortMs: bad }, base), /60,000/)
+  }
+
+  // 3. buildWorkspaceOverrides NEVER emits stallAutoAbortMs (even if dirty or invalid in draft).
+  const overrides = plain(buildWorkspaceOverrides(
+    { ...base, stallAutoAbortMs: '300000', maxWorkers: '4' },
+    base,
+  ))
+  assert.deepEqual(overrides, { maxWorkers: 4 })
+  assert.equal(Object.hasOwn(overrides, 'stallAutoAbortMs'), false)
+  assert.deepEqual(validateWorkspaceOverrides(overrides), overrides)
+
+  // 4. MissionForm (Global Defaults) exposes stallAutoAbortMs in Advanced (EN + VI) and saves cleanly.
+  const form = createMockForm({ maxWorkers: 2, stallAutoAbortMs: 0 }, 1)
+  const ctx = createMockCtx({
+    form,
+    localeActive: 'en',
+    catalogFn: async () => ({ ok: true, value: { groups: SAMPLE_GROUPS, failures: [] } }),
+  })
+  const view = mount(MissionForm, { ctx, form })
+  await flush()
+  view.rerender()
+  findAll(view.tree, n => n.type === 'button' && n.props?.id === 'mp-advanced-toggle')[0].props.onClick()
+  view.rerender()
+
+  const stallInput = findAll(view.tree, n => n.type === 'input' && n.props?.id === 'mp-stall-auto-abort-ms')[0]
+  assert.ok(stallInput, 'Global Defaults Advanced pane must render stallAutoAbortMs input')
+  assert.equal(stallInput.props.value, '0')
+  assert.ok(textOf(view.tree).includes(DICT_EN['advanced.stallAutoAbortMs.label']))
+
+  stallInput.props.onChange({ target: { value: '180000' } })
+  view.rerender()
+  const saveBtn = findAll(view.tree, n => n.type === 'button' && textOf(n) === DICT_EN['actions.save'])[0]
+  await saveBtn.props.onClick()
+  await flush()
+  view.rerender()
+  assert.equal(form.mutateCalls.length, 1)
+  assert.deepEqual(plain(form.mutateCalls[0].ops), [{ op: 'set', path: ['stallAutoAbortMs'], value: 180_000 }])
+
+  ctx.locale.setActive('vi')
+  view.rerender()
+  assert.ok(textOf(view.tree).includes(DICT_VI['advanced.stallAutoAbortMs.label']))
+  view.unmount()
+
+  // 5. MissionModelsPanel (Project scope) NEVER renders stallAutoAbortMs in Advanced.
+  const wsPanel = mount(MissionModelsPanel, { ctx, sessionId: 's-v05-proj', form })
+  await flush()
+  wsPanel.rerender()
+  const projAdvToggle = findAll(wsPanel.tree, n => n.type === 'button' && n.props?.id === 'mp-ws-advanced-toggle')[0]
+  assert.ok(projAdvToggle)
+  projAdvToggle.props.onClick()
+  wsPanel.rerender()
+  assert.equal(
+    findAll(wsPanel.tree, n => n.type === 'input' && String(n.props?.id || '').includes('stall-auto-abort')).length,
+    0,
+    'Project workspace override form must NEVER render global-only stallAutoAbortMs',
+  )
+  wsPanel.unmount()
+})
+
+test('0.5.0 blocked status styling, isProblemTask, and MissionDock stalledCount / blockedTasksCount / pendingAskInFlight badges + 2-click Rescue', async () => {
+  const { React, mount } = createReactHarness()
+  const livePolls = []
+  const intervals = []
+  const { mod } = loadClient(React, {
+    fetch: async (url, init) => {
+      if (url === '/api/mission-pilot/live-activity') {
+        livePolls.push(JSON.parse(init?.body || '{}'))
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            sessionId: 's-dock-v05',
+            timestamp: Date.now(),
+            stalledCount: 2,
+            activeJobs: [
+              { runId: 'run-1', childId: 'c1', name: 'mw-t1', role: 'worker', taskId: 't1', state: 'running', stallState: 'stalled', stallReason: 'idle_no_stream', idleMs: 200_000 },
+              { runId: 'run-2', childId: 'c2', name: 'mw-t2', role: 'worker', taskId: 't2', state: 'running', stallState: 'stalled', stallReason: 'tool_hang', idleMs: 130_000 },
+            ],
+            recentGuardDenials: [],
+          }),
+        }
+      }
+      return { ok: false, status: 404, json: async () => ({ ok: false }) }
+    },
+    setInterval(fn, ms) {
+      const entry = { fn, ms, cleared: false }
+      intervals.push(entry)
+      return entry
+    },
+    clearInterval(entry) {
+      if (entry) entry.cleared = true
+    },
+    AbortController,
+  })
+  const {
+    S,
+    taskStatusStyle,
+    taskStatusLabel,
+    isProblemTask,
+    filterMissionTasks,
+    MissionDock,
+    MissionBoardTab,
+    createLocalTranslator,
+  } = mod.__internals
+
+  // 1. blocked pill styling, isProblemTask, and localized label.
+  assert.deepEqual(plain(taskStatusStyle('blocked')), plain({ ...S.pill, ...S.pillWarn }))
+  assert.equal(isProblemTask({ id: 't-blk', status: 'blocked' }), true)
+  assert.equal(isProblemTask({ id: 't-ok', status: 'completed' }), false)
+  assert.equal(taskStatusLabel('blocked', createLocalTranslator('en')), 'blocked')
+  assert.equal(taskStatusLabel('blocked', createLocalTranslator('vi')), 'bị chặn')
+  assert.deepEqual(
+    filterMissionTasks([{ id: 't1', status: 'blocked' }, { id: 't2', status: 'completed' }], 'problems').map(t => t.id),
+    ['t1'],
+  )
+
+  // 2. MissionDock during planning + pendingAskInFlight shows "Awaiting clarification" (EN & VI).
+  const planningFace = createObservable({
+    id: 'm-plan-ask',
+    title: 'Clarify API design',
+    phase: 'planning',
+    paused: false,
+    approved: false,
+    maxWorkers: 2,
+    runningWorkers: 0,
+    runningValidators: 0,
+    stoppingUnconfirmed: 0,
+    roundsUsed: 0,
+    attemptsRun: 0,
+    maxValidationRounds: 3,
+    deepPlanning: true,
+    planningStats: { pendingAskInFlight: true, clarificationsAsked: 0 },
+    tasks: [],
+  })
+  const ctxEn = createMockCtx({ localeActive: 'en' })
+  const planDock = mount(MissionDock, { ctx: ctxEn, sessionId: 's-plan-ask', missionFace: planningFace })
+  assert.equal(findAll(planDock.tree, n => n.props?.['data-mission-dock-clarification'] !== undefined).length, 1)
+  assert.ok(textOf(planDock.tree).includes('Awaiting clarification'))
+  ctxEn.locale.setActive('vi')
+  planDock.rerender()
+  assert.ok(textOf(planDock.tree).includes('Chờ làm rõ'))
+  planDock.unmount()
+
+  // 3. MissionDock + MissionBoardTab share a single live-activity poll channel, surface stalledCount & blockedTasksCount,
+  //    and keep existing 2-click confirm on Dock global Rescue intact.
+  const execFace = createObservable({
+    id: 'm-exec-v05',
+    title: 'Execute with stall & blocked',
+    phase: 'executing',
+    paused: false,
+    approved: true,
+    maxWorkers: 3,
+    runningWorkers: 2,
+    runningValidators: 0,
+    stoppingUnconfirmed: 0,
+    roundsUsed: 0,
+    attemptsRun: 0,
+    maxValidationRounds: 3,
+    blockedTasksCount: 1,
+    activeJobs: [
+      { runId: 'run-1', childId: 'c1', name: 'mw-t1', role: 'worker', taskId: 't1', state: 'running' },
+      { runId: 'run-2', childId: 'c2', name: 'mw-t2', role: 'worker', taskId: 't2', state: 'running' },
+    ],
+    tasks: [
+      { id: 't1', subject: 'Running task', status: 'in_progress' },
+      { id: 't2', subject: 'Another running task', status: 'in_progress' },
+      { id: 't3', subject: 'Escalated blocked task', status: 'blocked', blockInfo: { reasonCode: 'needs_scope', summary: 'Need extra file' } },
+    ],
+  })
+  const cmds = []
+  const ctx = createMockCtx({ localeActive: 'en' })
+  const dock = mount(MissionDock, {
+    ctx,
+    sessionId: 's-dock-v05',
+    missionFace: execFace,
+    onRunCommand: async line => { cmds.push(line); return { ok: true } },
+  })
+  const board = mount(MissionBoardTab, {
+    ctx,
+    sessionId: 's-dock-v05',
+    missionFace: execFace,
+    onRunCommand: async line => { cmds.push(line); return { ok: true } },
+  })
+  await flush()
+  dock.rerender()
+  board.rerender()
+
+  // Shared live-activity channel: exactly 1 live-activity poll & 1 2000ms interval across Dock + Board.
+  assert.equal(livePolls.length, 1, 'MissionDock and MissionBoardTab should share a single live-activity poll')
+  assert.equal(intervals.filter(i => i.ms === 2000 && !i.cleared).length, 1)
+
+  assert.equal(findAll(dock.tree, n => n.props?.['data-mission-dock-stalled'] === '2').length, 1)
+  assert.ok(textOf(dock.tree).includes('2 stalled'))
+  assert.equal(findAll(dock.tree, n => n.props?.['data-mission-dock-blocked-tasks'] === '1').length, 1)
+  assert.ok(textOf(dock.tree).includes('1 blocked'))
+
+  // 2-click confirm on Dock global Rescue stays intact.
+  const dockRescueBtn = () => findAll(dock.tree, n => n.type === 'button' && (textOf(n) === 'Rescue' || textOf(n) === 'Confirm rescue'))[0]
+  dockRescueBtn().props.onClick()
+  dock.rerender()
+  assert.equal(cmds.length, 0, 'First click on Dock Rescue must only arm confirmation while workers run')
+  assert.equal(textOf(dockRescueBtn()), 'Confirm rescue')
+  dockRescueBtn().props.onClick()
+  await flush()
+  assert.deepEqual(cmds, ['/mission rescue'])
+
+  dock.unmount()
+  board.unmount()
+  assert.equal(intervals.filter(i => !i.cleared).length, 0, 'Unmounting Dock and Board clears all timers')
+})
+
+test('0.5.0 ActiveAgentsStrip stallState (warning & stalled), idle duration, Warm Retry, and single-click targeted onRescue(targetId)', async () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React, {
+    fetch: async url => {
+      if (url === '/api/mission-pilot/live-activity') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            sessionId: 's-strip-v05',
+            timestamp: 500_000,
+            stalledCount: 1,
+            activeJobs: [
+              {
+                runId: 'run-healthy',
+                childId: 'child-h',
+                name: 'mw-healthy',
+                role: 'worker',
+                taskId: 't-healthy',
+                state: 'running',
+                startedAt: 480_000,
+                idleMs: 15_000,
+                stallState: 'healthy',
+                stallReason: null,
+              },
+              {
+                runId: 'run-warn',
+                childId: 'child-w',
+                name: 'mw-warn',
+                role: 'worker',
+                taskId: 't-warn',
+                state: 'running',
+                startedAt: 350_000,
+                idleMs: 95_000,
+                stallState: 'warning',
+                stallReason: 'idle_no_stream',
+                reusedWorktree: true,
+              },
+              {
+                runId: null,
+                childId: 'child-s',
+                name: 'mw-stalled',
+                role: 'worker',
+                taskId: 't-stalled',
+                state: 'running',
+                startedAt: 200_000,
+                idleMs: 185_000,
+                stallState: 'stalled',
+                stallReason: 'repeat_tool_errors',
+                repeatErrorStreak: 5,
+              },
+            ],
+            recentGuardDenials: [],
+          }),
+        }
+      }
+      return { ok: false, status: 404, json: async () => ({ ok: false }) }
+    },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    AbortController,
+  })
+  const { MissionBoardTab, DICT_VI } = mod.__internals
+
+  const face = createObservable({
+    id: 'm-strip-v05',
+    title: 'Watchdog strip test',
+    phase: 'executing',
+    paused: false,
+    approved: true,
+    maxWorkers: 3,
+    runningWorkers: 3,
+    runningValidators: 0,
+    stoppingUnconfirmed: 0,
+    roundsUsed: 0,
+    attemptsRun: 0,
+    maxValidationRounds: 3,
+    activeJobs: [
+      { runId: 'run-healthy', childId: 'child-h', name: 'mw-healthy', role: 'worker', taskId: 't-healthy', state: 'running', startedAt: 480_000 },
+      { runId: 'run-warn', childId: 'child-w', name: 'mw-warn', role: 'worker', taskId: 't-warn', state: 'running', startedAt: 350_000 },
+      { runId: null, childId: 'child-s', name: 'mw-stalled', role: 'worker', taskId: 't-stalled', state: 'running', startedAt: 200_000 },
+    ],
+    tasks: [
+      { id: 't-healthy', subject: 'Healthy', status: 'in_progress' },
+      { id: 't-warn', subject: 'Warning', status: 'in_progress' },
+      { id: 't-stalled', subject: 'Stalled', status: 'in_progress' },
+    ],
+  })
+
+  const cmds = []
+  const ctx = createMockCtx({ localeActive: 'en' })
+  const board = mount(MissionBoardTab, {
+    ctx,
+    sessionId: 's-strip-v05',
+    missionFace: face,
+    onRunCommand: async line => { cmds.push(line); return { ok: true } },
+  })
+  await flush()
+  board.rerender()
+
+  const text = textOf(board.tree)
+  // Healthy card has idle age but no stall badge & no inline Rescue button.
+  assert.ok(text.includes('Idle 15s'))
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-agent-rescue'] === 'run-healthy').length, 0)
+
+  // Warning card renders warning badge, idle_no_stream reason, idle duration, Warm Retry, and inline targeted Rescue.
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-agent-stall'] === 'warning').length, 1)
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-agent-warm-retry'] !== undefined).length, 1)
+  assert.ok(text.includes('Slow · warning'))
+  assert.ok(text.includes('No stream/activity'))
+  assert.ok(text.includes('Idle 1m 35s'))
+  assert.ok(text.includes('Warm Retry'))
+
+  // Stalled card renders stalled badge, repeat_tool_errors reason, repeat error streak, idle duration, and targeted Rescue falling back to taskId.
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-agent-stall'] === 'stalled').length, 1)
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-agent-repeat-errors'] === '5').length, 1)
+  assert.ok(text.includes('Stalled'))
+  assert.ok(text.includes('Repeated tool errors'))
+  assert.ok(text.includes('5 repeat err'))
+  assert.ok(text.includes('Idle 3m 5s'))
+
+  // Single-click targeted Rescue emits `/mission rescue <targetId>` immediately (no 2-click confirm!).
+  const warnRescueBtn = findAll(board.tree, n => n.type === 'button' && n.props?.['data-mission-agent-rescue'] === 'run-warn')[0]
+  assert.ok(warnRescueBtn)
+  warnRescueBtn.props.onClick()
+  await flush()
+  assert.deepEqual(cmds, ['/mission rescue run-warn'])
+
+  const stalledRescueBtn = findAll(board.tree, n => n.type === 'button' && n.props?.['data-mission-agent-rescue'] === 't-stalled')[0]
+  assert.ok(stalledRescueBtn)
+  stalledRescueBtn.props.onClick()
+  await flush()
+  assert.deepEqual(cmds, ['/mission rescue run-warn', '/mission rescue t-stalled'])
+
+  // Global Board Rescue button (no target) still requires 2-click confirm while workers run.
+  const globalRescueBtn = findAll(board.tree, n => n.type === 'button' && textOf(n) === 'Rescue' && !n.props?.['data-mission-agent-rescue'])[0]
+  assert.ok(globalRescueBtn)
+  globalRescueBtn.props.onClick()
+  board.rerender()
+  assert.equal(cmds.length, 2, 'Global Rescue must still require 2-click confirm')
+  const confirmBtn = findAll(board.tree, n => n.type === 'button' && textOf(n) === 'Confirm rescue')[0]
+  assert.ok(confirmBtn)
+  confirmBtn.props.onClick()
+  await flush()
+  assert.deepEqual(cmds, ['/mission rescue run-warn', '/mission rescue t-stalled', '/mission rescue'])
+
+  // VI localization check.
+  ctx.locale.setActive('vi')
+  board.rerender()
+  const viText = textOf(board.tree)
+  assert.ok(viText.includes(DICT_VI['agents.stall.warning']))
+  assert.ok(viText.includes(DICT_VI['agents.stall.stalled']))
+  assert.ok(viText.includes(DICT_VI['agents.warmRetry']))
+  board.unmount()
+
+  // Recent-job & runHistory `'blocked'` and `'stalled'` styling, dot color, and EN/VI localization.
+  const {
+    S,
+    agentStateStyle,
+    agentStateDotColor,
+    agentStateText,
+    taskStatusStyle,
+    taskStatusLabel,
+    ActiveAgentsStrip,
+    createLocalTranslator,
+  } = mod.__internals
+  const tEn = createLocalTranslator('en')
+  const tVi = createLocalTranslator('vi')
+  assert.deepEqual(plain(agentStateStyle('blocked')), plain({ ...S.pill, ...S.pillWarn }))
+  assert.deepEqual(plain(agentStateStyle('stalled')), plain({ ...S.pill, ...S.pillError }))
+  assert.equal(agentStateDotColor('blocked'), 'var(--dsw-alias-state-warn-primary)')
+  assert.equal(agentStateDotColor('stalled'), 'var(--dsw-alias-state-error-primary)')
+  assert.equal(agentStateText('blocked', tEn), 'blocked')
+  assert.equal(agentStateText('blocked', tVi), 'bị chặn')
+  assert.equal(agentStateText('stalled', tEn), 'Stalled')
+  assert.equal(agentStateText('stalled', tVi), 'Bị treo')
+  assert.deepEqual(plain(taskStatusStyle('stalled')), plain({ ...S.pill, ...S.pillError }))
+  assert.equal(taskStatusLabel('stalled', tEn), 'Stalled')
+  assert.equal(taskStatusLabel('stalled', tVi), 'Bị treo')
+
+  const recentStrip = mount(ActiveAgentsStrip, {
+    sessionId: 's-recent-v05',
+    mission: {
+      activeJobs: [],
+      recentJobs: [
+        { runId: 'r-blk', name: 'mw-blk', role: 'worker', taskId: 't1', state: 'blocked' },
+        { runId: 'r-stl', name: 'mw-stl', role: 'worker', taskId: 't2', state: 'stalled', reusedWorktree: true },
+      ],
+      tasks: [],
+    },
+    liveActivity: null,
+    open: true,
+    onToggle: () => {},
+    t: tVi,
+  })
+  findAll(recentStrip.tree, n => n.type === 'button' && n.props?.['data-mission-agents-recent-toggle'] !== undefined)[0].props.onClick()
+  recentStrip.rerender()
+  const recentViText = textOf(recentStrip.tree)
+  assert.ok(recentViText.includes('bị chặn'))
+  assert.ok(recentViText.includes('Bị treo'))
+  assert.ok(recentViText.includes('Thử lại ấm'))
+  recentStrip.unmount()
+})
+
+test('0.5.0 TaskDetailDrawer renders blockInfo, scopeExpansions, Warm Retry vs Clean Reset, and stalled task Rescue', async () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { TaskDetailDrawer, createLocalTranslator } = mod.__internals
+  const tEn = createLocalTranslator('en')
+  const tVi = createLocalTranslator('vi')
+
+  const mission = {
+    id: 'm-drawer-v05',
+    phase: 'executing',
+    runningWorkers: 1,
+    tasks: [
+      {
+        id: 't-dep',
+        subject: 'Base schema',
+        status: 'in_progress',
+      },
+      {
+        id: 't-blk',
+        subject: 'Update API controller',
+        status: 'blocked',
+        mode: 'worktree',
+        milestoneId: 'M1',
+        writeScopes: ['src/api.js', 'src/types.js'],
+        blockInfo: {
+          reasonCode: 'needs_scope',
+          summary: 'Need write access to shared router registration file.',
+          requestedWriteScopes: ['src/router.js'],
+          requestedToolGroups: ['core-dev'],
+          requestedSkills: ['api-schema'],
+          blockingDep: 't-dep',
+          partialProgress: 'Controller handler updated and unit tested locally.',
+          at: '2026-12-12T07:30:00Z',
+        },
+        scopeExpansions: [
+          {
+            addedScopes: ['src/types.js'],
+            reason: 'Approved shared type export expansion',
+            at: '2026-12-12T07:15:00Z',
+          },
+        ],
+        runHistory: [
+          { attempt: 1, workerName: 'mw-1', status: 'failed', reusedWorktree: false, startedAt: 1000, finishedAt: 5000 },
+          { attempt: 2, workerName: 'mw-2', status: 'blocked', reusedWorktree: true, startedAt: 6000, finishedAt: 12000 },
+          { attempt: 3, workerName: 'mw-3', status: 'completed', startedAt: 13000, finishedAt: 15000 },
+        ],
+      },
+    ],
+    validationContract: [],
+  }
+
+  const jumped = []
+  const rescued = []
+  const drawer = mount(TaskDetailDrawer, {
+    sessionId: 's-drawer',
+    mission,
+    task: mission.tasks[1],
+    liveJob: {
+      runId: 'run-stall-9',
+      taskId: 't-blk',
+      state: 'running',
+      stallState: 'stalled',
+      stallReason: 'shell_tool_hang',
+      idleMs: 365_000,
+    },
+    onClose: () => {},
+    onSelectTask: id => jumped.push(id),
+    onRescue: targetId => rescued.push(targetId),
+    t: tEn,
+  })
+
+  const text = textOf(drawer.tree)
+  assert.equal(findAll(drawer.tree, n => n.props?.['data-mission-drawer-block-info'] === 'needs_scope').length, 1)
+  assert.ok(text.includes('Escalation & blocker details'))
+  assert.ok(text.includes('Needs write scope'))
+  assert.ok(text.includes('Need write access to shared router registration file.'))
+  assert.ok(text.includes('src/router.js'))
+  assert.ok(text.includes('core-dev'))
+  assert.ok(text.includes('api-schema'))
+  assert.ok(text.includes('Controller handler updated and unit tested locally.'))
+
+  // Clicking blockingDep chip selects the blocking dependency task.
+  const depBtn = findAll(drawer.tree, n => n.type === 'button' && n.props?.['data-mission-block-jump-dep'] === 't-dep')[0]
+  assert.ok(depBtn)
+  depBtn.props.onClick()
+  assert.deepEqual(jumped, ['t-dep'])
+
+  // Scope expansions rendered with + prefix and reason.
+  assert.equal(findAll(drawer.tree, n => n.props?.['data-mission-drawer-scope-expansions'] === '1').length, 1)
+  assert.ok(text.includes('Scope expansions (1)'))
+  assert.ok(text.includes('+ src/types.js'))
+  assert.ok(text.includes('Approved shared type export expansion'))
+
+  // Run history Warm Retry vs Clean Reset (and omitted when reusedWorktree is undefined).
+  assert.equal(findAll(drawer.tree, n => n.props?.['data-mission-run-retry-mode'] === 'warm').length, 1)
+  assert.equal(findAll(drawer.tree, n => n.props?.['data-mission-run-retry-mode'] === 'clean').length, 1)
+  assert.ok(text.includes('Warm Retry'))
+  assert.ok(text.includes('Clean Reset'))
+
+  // Active stall alert + targeted Rescue button inside drawer.
+  assert.equal(findAll(drawer.tree, n => n.props?.['data-mission-drawer-stall'] === 'stalled').length, 1)
+  assert.ok(text.includes('Long shell command'))
+  assert.ok(text.includes('Idle 6m 5s'))
+  const drawerRescueBtn = findAll(drawer.tree, n => n.type === 'button' && n.props?.['data-mission-drawer-rescue'] === 'run-stall-9')[0]
+  assert.ok(drawerRescueBtn)
+  drawerRescueBtn.props.onClick()
+  assert.deepEqual(rescued, ['run-stall-9'])
+
+  // VI rendering check.
+  drawer.rerender({
+    sessionId: 's-drawer',
+    mission,
+    task: mission.tasks[1],
+    liveJob: null,
+    onClose: () => {},
+    onSelectTask: () => {},
+    t: tVi,
+  })
+  const viText = textOf(drawer.tree)
+  assert.ok(viText.includes('Chi tiết báo kẹt & điểm chặn'))
+  assert.ok(viText.includes('Thử lại ấm'))
+  assert.ok(viText.includes('Đặt lại sạch'))
+  drawer.unmount()
+})
+
+test('0.5.0 FinalizedPlanView & Board Validation render Interview/Critic badges, synthesized tag, adversarialChecks, sameModelAsWorker & preserve R3/R8', () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { FinalizedPlanView, MissionBoardTab, S, createLocalTranslator } = mod.__internals
+  const tEn = createLocalTranslator('en')
+  const tVi = createLocalTranslator('vi')
+  const ctx = createMockCtx({ localeActive: 'en' })
+
+  // 1. Planning-phase Board renders Interview/Critic planning summary + awaiting clarification banner.
+  const planningFace = createObservable({
+    id: 'm-plan-gov',
+    title: 'Deep plan in progress',
+    phase: 'planning',
+    paused: false,
+    approved: false,
+    maxWorkers: 2,
+    runningWorkers: 0,
+    runningValidators: 0,
+    stoppingUnconfirmed: 0,
+    roundsUsed: 0,
+    attemptsRun: 0,
+    maxValidationRounds: 3,
+    deepPlanning: true,
+    planningStats: {
+      pendingAskInFlight: true,
+      clarificationsAsked: 2,
+      criticRuns: 1,
+      lastCritic: {
+        verdict: 'APPROVE_WITH_NOTES',
+        summary: 'Verified all target paths.',
+        criticalFindings: [],
+        warnings: ['Watch long test runtime'],
+      },
+    },
+    tasks: [],
+  })
+  const planBoard = mount(MissionBoardTab, { ctx, sessionId: 's-plan-gov', missionFace: planningFace })
+  assert.equal(findAll(planBoard.tree, n => n.props?.['data-mission-board-planning-summary'] !== undefined).length, 1)
+  assert.equal(findAll(planBoard.tree, n => n.props?.['data-mission-board-clarification-banner'] !== undefined).length, 1)
+  const planBoardText = textOf(planBoard.tree)
+  assert.ok(planBoardText.includes('Interview: 2 asked'))
+  assert.ok(planBoardText.includes('Plan Critic: APPROVE_WITH_NOTES'))
+  assert.ok(planBoardText.includes('1 warning(s)'))
+  assert.ok(planBoardText.includes('Planning is awaiting your clarification response.'))
+  planBoard.unmount()
+
+  // 2. FinalizedPlanView renders Interview & Plan Critic governance card + synthesized assertion tag (EN & VI).
+  const richMission = {
+    id: 'm-v05-full',
+    title: 'Mission v0.5.0',
+    objective: 'Ship hardened validation & planning',
+    phase: 'validating',
+    paused: false,
+    approved: true,
+    planVersion: 1,
+    planHash: 'abcdef1234567890',
+    maxWorkers: 2,
+    runningWorkers: 0,
+    runningValidators: 0,
+    stoppingUnconfirmed: 0,
+    roundsUsed: 1,
+    attemptsRun: 1,
+    maxValidationRounds: 3,
+    deepPlanning: true,
+    clarifications: {
+      status: 'clarified',
+      decisions: ['Keep SQLite storage format'],
+      assumptions: ['Single-user workspace'],
+    },
+    planningStats: {
+      clarificationsAsked: 2,
+      criticRuns: 2,
+      criticLoopsUsed: 1,
+      lastCritic: {
+        verdict: 'REVISE',
+        summary: 'Caller signature mismatch detected in one module.',
+        criticalFindings: [{ area: 'interface', message: 'Missing param in caller' }],
+        warnings: ['Consider larger timeout'],
+      },
+    },
+    milestones: [{ id: 'M1', title: 'Core', status: 'active', total: 1, completed: 1 }],
+    tasks: [{ id: 't1', subject: 'Implement change', status: 'completed', mode: 'worktree', milestoneId: 'M1', assertionIds: ['OBJ-AUTO-01'] }],
+    validationContract: [
+      {
+        id: 'OBJ-AUTO-01',
+        description: 'Verify deliverables satisfy the Mission objective.',
+        milestoneId: 'M1',
+        verifier: 'both',
+        required: true,
+        synthesized: true,
+        status: 'pass',
+      },
+    ],
+    lastValidation: {
+      verdict: 'PASS',
+      validatorName: 'val-1',
+      milestoneId: 'M1',
+      summary: 'Checks passed under strict falsification.',
+      blockers: [],
+      notes: [],
+      assertionResults: [{ id: 'OBJ-AUTO-01', status: 'pass', evidence: 'npm test 100% pass' }],
+      adversarialChecks: [
+        'Audited net diff: zero skipped or weakened test assertions',
+        'Verified empty payload returns HTTP 400 error code',
+      ],
+      sameModelAsWorker: true,
+    },
+    integration: {
+      branch: 'mission/v05-integration',
+      baseHead: 'aaaa1111bbbb2222',
+      headSha: 'cccc3333dddd4444',
+      conflictTaskIds: [],
+    },
+  }
+
+  const planView = mount(FinalizedPlanView, { ctx, sessionId: 's-v05', mission: richMission, t: tEn })
+  assert.equal(findAll(planView.tree, n => n.props?.['data-mission-plan-governance'] !== undefined).length, 1)
+  assert.equal(findAll(planView.tree, n => n.props?.['data-mission-interview-asked'] === '2').length, 1)
+  assert.equal(findAll(planView.tree, n => n.props?.['data-mission-clarification-status'] === 'clarified').length, 1)
+  assert.equal(findAll(planView.tree, n => n.props?.['data-mission-critic-runs'] === '2').length, 1)
+  assert.equal(findAll(planView.tree, n => n.props?.['data-mission-critic-verdict'] === 'REVISE').length, 1)
+  assert.equal(findAll(planView.tree, n => n.props?.['data-mission-critic-findings'] === '1').length, 1)
+  assert.equal(findAll(planView.tree, n => n.props?.['data-mission-critic-warnings'] === '1').length, 1)
+  assert.equal(findAll(planView.tree, n => n.props?.['data-mission-assertion-synthesized'] === 'OBJ-AUTO-01').length, 1)
+  const pvText = textOf(planView.tree)
+  assert.ok(pvText.includes('Interview & Plan Critic'))
+  assert.ok(pvText.includes('Clarified'))
+  assert.ok(pvText.includes('Keep SQLite storage format'))
+  assert.ok(pvText.includes('Single-user workspace'))
+  assert.ok(pvText.includes('Plan Critic: REVISE'))
+  assert.ok(pvText.includes('synthesized'))
+
+  planView.rerender({ ctx, sessionId: 's-v05', mission: richMission, t: tVi })
+  const pvViText = textOf(planView.tree)
+  assert.ok(pvViText.includes('Phỏng vấn & Thẩm định kế hoạch'))
+  assert.ok(pvViText.includes('tự tổng hợp'))
+  planView.unmount()
+
+  // 3. MissionBoardTab Validation section renders adversarialChecks & sameModelAsWorker warning,
+  //    Contract section renders synthesized tag, and R3 + R8 invariants hold.
+  const board = mount(MissionBoardTab, { ctx, sessionId: 's-v05', missionFace: createObservable(richMission) })
+  // R8 scrollport containment check.
+  assert.equal(board.tree.props.style.flex, S.boardShell.flex)
+  assert.equal(board.tree.props.style.minHeight, 0)
+  assert.equal(board.tree.props.style.overflow, 'hidden')
+  const scrollNode = findAll(board.tree, n => n.props?.['data-mission-board-scroll'] !== undefined)[0]
+  assert.ok(scrollNode)
+  assert.equal(scrollNode.props.style.overflowY, 'auto')
+
+  // Validation section sameModelAsWorker warning & adversarialChecks list.
+  const sameModelEl = findAll(board.tree, n => n.props?.['data-mission-validation-same-model'] === 'true')[0]
+  assert.ok(sameModelEl, 'Validation section must render prominent sameModelAsWorker independence warning')
+  assert.equal(sameModelEl.props.role, 'alert')
+  assert.ok(textOf(sameModelEl).includes('Same model as Worker — independence warning'))
+
+  const advEl = findAll(board.tree, n => n.props?.['data-mission-validation-adversarial-checks'] === '2')[0]
+  assert.ok(advEl, 'Validation section must render adversarialChecks list')
+  assert.ok(textOf(advEl).includes('Adversarial checks (2)'))
+  assert.ok(textOf(advEl).includes('Audited net diff: zero skipped or weakened test assertions'))
+  assert.ok(textOf(advEl).includes('Verified empty payload returns HTTP 400 error code'))
+
+  // Open Contract section -> synthesized assertion tag appears.
+  findAll(board.tree, n => n.type === 'button' && n.props?.['data-mission-board-toggle'] === 'contract')[0].props.onClick()
+  board.rerender()
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-assertion-synthesized'] === 'OBJ-AUTO-01').length, 1)
+
+  // R3 Integration Panel Scope Lock: only 1 toggle button inside integration section, no diff/git-copy controls.
+  findAll(board.tree, n => n.type === 'button' && n.props?.['data-mission-board-toggle'] === 'integration')[0].props.onClick()
+  board.rerender()
+  const intSection = findAll(board.tree, n => n.props?.['data-mission-board-section'] === 'integration')[0]
+  assert.equal(findAll(intSection, n => n.type === 'button').length, 1)
+  board.unmount()
+
+  // Legacy mission without v0.5.0 fields stays clean (zero governance card, zero sameModel warning, zero adversarial list).
+  const legacyMission = {
+    ...richMission,
+    deepPlanning: false,
+    clarifications: null,
+    planningStats: null,
+    lastValidation: { verdict: 'PASS', summary: 'Clean pass', blockers: [], notes: [], assertionResults: [] },
+  }
+  const legBoard = mount(MissionBoardTab, { ctx, sessionId: 's-leg', missionFace: createObservable(legacyMission) })
+  assert.equal(findAll(legBoard.tree, n => n.props?.['data-mission-validation-same-model'] !== undefined).length, 0)
+  assert.equal(findAll(legBoard.tree, n => n.props?.['data-mission-validation-adversarial-checks'] !== undefined).length, 0)
+  legBoard.unmount()
 })

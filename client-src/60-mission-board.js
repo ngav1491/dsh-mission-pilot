@@ -111,6 +111,16 @@
         }
       }
 
+      const handleRescue = targetId => {
+        const id = typeof targetId === 'string' ? targetId.trim() : ''
+        if (id) {
+          rescue.clear()
+          void run(`/mission rescue ${id}`)
+          return
+        }
+        rescue.trigger(() => { void run('/mission rescue') })
+      }
+
       const handleOpenArtifact = (kind, name, info = tabInfo) => {
         rescue.clear()
         setActionError(null)
@@ -239,6 +249,26 @@
       const runningValidators = Number(mission.runningValidators ?? 0)
       const val = validationMeta(mission, t)
       const keptCount = Number(mission.keptWorktreesCount ?? 0)
+      const stalledCount = missionStalledCount(liveActivity)
+      const blockedTasksCount = missionBlockedTasksCount(mission)
+      const awaitingClarification = isAwaitingClarification(mission)
+      const boardPlanningStats = mission.planningStats && typeof mission.planningStats === 'object' ? mission.planningStats : null
+      const boardLastCritic = boardPlanningStats?.lastCritic && typeof boardPlanningStats.lastCritic === 'object'
+        ? boardPlanningStats.lastCritic
+        : null
+      const boardClarificationStatus = typeof mission.clarifications?.status === 'string' && mission.clarifications.status.trim()
+        ? mission.clarifications.status.trim()
+        : (typeof boardPlanningStats?.lastClarifications?.status === 'string' && boardPlanningStats.lastClarifications.status.trim()
+          ? boardPlanningStats.lastClarifications.status.trim()
+          : null)
+      const showBoardPlanningSummary = Boolean(
+        mission.phase === 'planning'
+        && (mission.deepPlanning
+          || Number(boardPlanningStats?.clarificationsAsked ?? 0) > 0
+          || boardClarificationStatus
+          || Number(boardPlanningStats?.criticRuns ?? 0) > 0
+          || boardLastCritic?.verdict),
+      )
       const milestones = Array.isArray(mission.milestones) ? mission.milestones : []
       const assertions = Array.isArray(mission.validationContract) ? mission.validationContract : []
       const validationHistory = Array.isArray(mission.validationHistory) ? mission.validationHistory : []
@@ -279,6 +309,10 @@
       const lastAssertionResults = Array.isArray(mission.lastValidation?.assertionResults)
         ? mission.lastValidation.assertionResults
         : []
+      const adversarialChecks = Array.isArray(mission.lastValidation?.adversarialChecks)
+        ? mission.lastValidation.adversarialChecks.map(item => String(item ?? '').trim()).filter(Boolean)
+        : []
+      const sameModelWarn = sameModelWarningBadge(mission.lastValidation?.sameModelAsWorker, t)
       const integrationBranch = typeof mission.integration?.branch === 'string' && mission.integration.branch.trim()
         ? mission.integration.branch.trim()
         : null
@@ -338,7 +372,14 @@
         },
           h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
             h('strong', { style: { fontSize: '12px' } }, `${task.id} — ${task.subject || ''}`),
-            h('span', { style: taskStatusStyle(task.status) }, String(task.status || 'pending'))),
+            h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' } },
+              task.status === 'blocked' && task.blockInfo?.reasonCode
+                ? h('span', {
+                  style: { ...S.pill, ...S.pillWarn },
+                  'data-mission-task-block-reason': String(task.blockInfo.reasonCode),
+                }, blockReasonLabel(task.blockInfo.reasonCode, t))
+                : null,
+              h('span', { style: taskStatusStyle(task.status) }, taskStatusLabel(task.status, t)))),
           secondary
             ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, secondary)
             : null,
@@ -491,9 +532,29 @@
             : null,
           h('div', { style: S.row },
             h('span', { style: S.pill }, t('dock.tasks', { done, total })),
+            blockedTasksCount > 0
+              ? h('span', {
+                style: { ...S.pill, ...S.pillWarn },
+                'data-mission-board-blocked-tasks': String(blockedTasksCount),
+              }, t('dock.blockedTasks', { count: blockedTasksCount }))
+              : null,
             h('span', { style: S.pill }, t('dock.workers', { running: runningWorkers, max: maxWorkers })),
             runningValidators > 0
               ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('dock.validators', { running: runningValidators }))
+              : null,
+            stalledCount > 0
+              ? h('span', {
+                style: { ...S.pill, ...S.pillError },
+                role: 'alert',
+                'data-mission-board-stalled': String(stalledCount),
+              }, t('dock.stalledCount', { count: stalledCount }))
+              : null,
+            awaitingClarification
+              ? h('span', {
+                style: { ...S.pill, ...S.pillWarn },
+                role: 'status',
+                'data-mission-board-clarification': '',
+              }, t('dock.awaitingClarification'))
               : null,
             h('span', { style: S.pill, title: val.tooltip }, val.validationLabel),
             val.hasAttemptMismatch
@@ -516,6 +577,36 @@
                   title: `${t('board.repoMirrorTooltip', { mode: repoMirror.mode || 'on-approve', dir: repoMirror.dir })}${repoMirrorSyncedAt ? ` · ${repoMirrorSyncedAt}` : ''}`,
                 }, repoMirrorShortDir))
               : null),
+          showBoardPlanningSummary
+            ? h('div', { style: S.row, 'data-mission-board-planning-summary': '' },
+              mission.deepPlanning
+                ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('planView.deepPlanningBadge'))
+                : null,
+              Number(boardPlanningStats?.clarificationsAsked ?? 0) > 0
+                ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('planView.interviewAsked', { count: boardPlanningStats.clarificationsAsked }))
+                : null,
+              boardClarificationStatus
+                ? h('span', { style: boardClarificationStatus === 'clarified' ? { ...S.pill, ...S.pillSuccess } : S.pill },
+                  Object.prototype.hasOwnProperty.call(DICT_EN, `planView.interviewStatus.${boardClarificationStatus}`)
+                    ? t(`planView.interviewStatus.${boardClarificationStatus}`)
+                    : boardClarificationStatus)
+                : null,
+              Number(boardPlanningStats?.criticRuns ?? 0) > 0
+                ? h('span', { style: S.pill }, t('planView.criticRuns', { count: boardPlanningStats.criticRuns }))
+                : null,
+              boardLastCritic?.verdict
+                ? h('span', { style: criticVerdictStyle(boardLastCritic.verdict) }, t('planView.criticBadge', { verdict: String(boardLastCritic.verdict) }))
+                : null,
+              Array.isArray(boardLastCritic?.criticalFindings) && boardLastCritic.criticalFindings.length > 0
+                ? h('span', { style: { ...S.pill, ...S.pillError } }, t('planView.criticFindings', { count: boardLastCritic.criticalFindings.length }))
+                : null,
+              Array.isArray(boardLastCritic?.warnings) && boardLastCritic.warnings.length > 0
+                ? h('span', { style: { ...S.pill, ...S.pillWarn } }, t('planView.criticWarnings', { count: boardLastCritic.warnings.length }))
+                : null)
+            : null,
+          awaitingClarification
+            ? h('p', { style: S.warnNotice, role: 'status', 'data-mission-board-clarification-banner': '' }, t('board.awaitingClarificationBanner'))
+            : null,
           mission.stoppingUnconfirmed
             ? h('p', { style: S.warnNotice, role: 'alert' }, t('board.stoppingWarning'))
             : null,
@@ -604,7 +695,7 @@
                   },
                   onOpenArtifact: handleOpenArtifact,
                   onOpenSubagent: handleOpenSubagent,
-                  onRescue: () => { rescue.trigger(() => { void run('/mission rescue') }) },
+                  onRescue: handleRescue,
                   pending,
                   t,
                 }),
@@ -773,7 +864,13 @@
                           h('div', { style: S.row },
                             h('span', { style: S.pill }, `${assertion.milestoneId || 'M1'}`),
                             h('span', { style: S.pill }, String(assertion.verifier || 'both')),
-                            assertion.required !== false ? h('span', { style: S.pill }, t('board.assertionRequired')) : null),
+                            assertion.required !== false ? h('span', { style: S.pill }, t('board.assertionRequired')) : null,
+                            assertion.synthesized === true
+                              ? h('span', {
+                                style: { ...S.pill, ...S.pillWarn },
+                                'data-mission-assertion-synthesized': assertion.id,
+                              }, t('planView.assertionSynthesized'))
+                              : null),
                           assertion.verifyHint
                             ? h('p', { style: S.note }, `${t('board.assertionVerifyHint')}: ${assertion.verifyHint}`)
                             : null,
@@ -936,6 +1033,14 @@
                           h('span', { style: verdictPillStyle(mission.userTestingValidation?.verdict) },
                             `${t('board.validator.userTesting')}: ${mission.userTestingValidation?.verdict || (mission.userTestingValidation?.skipped ? t('board.validator.skipped') : t('board.validator.pending'))}`))
                         : null,
+                      sameModelWarn
+                        ? h('p', {
+                          style: { ...S.warnNotice, padding: '6px 8px', fontSize: '11px' },
+                          role: 'alert',
+                          title: sameModelWarn.title,
+                          'data-mission-validation-same-model': 'true',
+                        }, `⚠ ${sameModelWarn.label}`)
+                        : null,
                       mission.lastValidation.summary
                         ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, mission.lastValidation.summary)
                         : null,
@@ -964,6 +1069,21 @@
                           ...lastAssertionResults.map((ar, idx) => h('div', { key: `lar-${ar.id || idx}`, style: S.row },
                             h('span', { style: assertionStatusStyle(ar.status) }, `${ar.id || '?'} · ${String(ar.status || 'pending').toUpperCase()}`),
                             ar.evidence ? h('span', { style: { ...S.note, overflowWrap: 'anywhere' } }, ar.evidence) : null)))
+                        : null,
+                      adversarialChecks.length > 0
+                        ? h('div', {
+                          style: { display: 'flex', flexDirection: 'column', gap: '3px' },
+                          'data-mission-validation-adversarial-checks': String(adversarialChecks.length),
+                        },
+                          h('span', { style: { ...S.label, fontWeight: 600 } }, `${t('board.validationAdversarialChecks')} (${adversarialChecks.length})`),
+                          h('ul', {
+                            style: { listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: '3px' },
+                            'aria-label': t('board.validationAdversarialChecks'),
+                          },
+                            ...adversarialChecks.map((item, idx) => h('li', {
+                              key: `adv-${idx}`,
+                              style: { ...S.note, overflowWrap: 'anywhere', wordBreak: 'break-word' },
+                            }, `• ${item}`))))
                         : null)
                     : h('p', { style: S.note }, t('board.noValidation'))),
                 h(BoardSection, {
@@ -1059,6 +1179,8 @@
               onFilterMilestone: id => setMilestoneFilter(id),
               onOpenArtifact: handleOpenArtifact,
               onOpenSubagent: handleOpenSubagent,
+              onRescue: handleRescue,
+              pending,
               t,
             })
             : null))

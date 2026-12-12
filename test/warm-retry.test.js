@@ -356,7 +356,14 @@ test('E2E Warm Retry hydrates bounded git/report/validation/scope context onto f
       assert.match(spec2.prompt, /A1/, 'failed assertion ID must be hydrated')
       assert.ok(spec2.prompt.length <= 64_000)
 
-      // Complete attempt 2 cleanly
+      // Complete attempt 2 cleanly — first verify live activeJobs[] projects reusedWorktree:true
+      const liveAttempt2 = h.control.getLiveActivity(h.leadAgent.session.id)
+      assert.equal(liveAttempt2.activeJobs.length, 1)
+      assert.equal(liveAttempt2.activeJobs[0].reusedWorktree, true, 'live-activity activeJobs[] must expose reusedWorktree:true during Warm Retry')
+      const wireAttempt2 = buildMissionWireView(plan, { maxWorkers: 2, maxValidationRounds: 3 })
+      assert.equal(wireAttempt2.activeJobs.length, 1)
+      assert.equal(wireAttempt2.activeJobs[0].reusedWorktree, true, 'projection activeJobs[] must expose reusedWorktree:true during Warm Retry')
+
       const job2 = [...plan.jobs][0]
       writeFileSync(join(wtPath, 'src', 'a.js'), 'export const a = 42\n', 'utf8')
       writeFileSync(join(wtPath, 'src', 'outside.js'), 'export const outside = 0\n', 'utf8')
@@ -371,6 +378,8 @@ test('E2E Warm Retry hydrates bounded git/report/validation/scope context onto f
       assert.equal(t1.status, 'completed')
       assert.equal(t1.runHistory.length, 2)
       assert.equal(t1.runHistory[1].reusedWorktree, true)
+      const wireAfterAttempt2 = buildMissionWireView(plan, { maxWorkers: 2, maxValidationRounds: 3 })
+      assert.equal(wireAfterAttempt2.recentJobs.at(-1)?.reusedWorktree, true, 'projection recentJobs[] must preserve reusedWorktree:true')
 
       // ADR-0001 invariant: Warm Retry consumes ZERO validationBudget
       assert.equal(JSON.stringify(plan.validationBudget), budgetSnapshotBefore, 'Warm Retry must never mutate validationBudget')

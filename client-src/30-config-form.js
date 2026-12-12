@@ -449,6 +449,20 @@
                 onChange: value => onStageEdit(current => ({ ...current, stateTtlDays: value })),
               })
               : null,
+            !projectScope
+              ? h(NumberField, {
+                id: `${idPrefix}-stall-auto-abort-ms`,
+                label: t('advanced.stallAutoAbortMs.label'),
+                hint: t('advanced.stallAutoAbortMs.hint'),
+                value: draft.stallAutoAbortMs,
+                min: 0,
+                max: MAX_TIMEOUT_MS,
+                step: 1000,
+                disabled: readonly,
+                gridStyle,
+                onChange: value => onStageEdit(current => ({ ...current, stallAutoAbortMs: value })),
+              })
+              : null,
             h(Choice, {
               id: `${idPrefix}-tool-isolation`,
               label: t('advanced.toolIsolation.label'),

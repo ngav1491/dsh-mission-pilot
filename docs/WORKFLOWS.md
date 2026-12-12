@@ -1,4 +1,4 @@
-# Mission Pilot Workflows (`0.4.5`)
+# Mission Pilot Workflows (`0.5.0`)
 
 End-to-end operational workflows and non-negotiable invariants for `@local/dsh-mission-pilot`. Companion to [ARCHITECTURE.md](ARCHITECTURE.md) and [FEATURE-REGISTRY.md](FEATURE-REGISTRY.md).
 
@@ -16,121 +16,135 @@ flowchart TD
   Triage -- "Standard / Multi-domain / Deep" --> Research["Parallel mission_planning_research (1..3 readonly subagents)\n• capability_curator (tools/skills/332 Agency personas)\n• codebase_scout (5-section arch/callers/tests/risks/scopes)\n• web_researcher (4-section authoritative API/compat)\n• Persist full outputs → $DSH_HOME/.../mission/research.md"]
   Research --> Synthesize["Lead synthesizes evidence\n(6-Dimension Charter + Cross-Task Interface Contracts)"]
   DirectScan --> ClarifyCheck
-  Synthesize --> ClarifyCheck{"Open scope or major\narchitecture/UX/security trade-offs?"}
-  ClarifyCheck -- "Yes (MUST ask)" --> AskUser["Clarify via ask_user_question\n(Skip ONLY for tightly scoped bugfix\nor fully locked spec)"]
-  ClarifyCheck -- "No (locked spec)" --> Propose
-  AskUser --> Propose["mission_propose_plan\n• milestones & assertions (with verify_hint)\n• design_options (≥2 with chosen:true in deep) & risks\n• capabilities (toolGroups, skills, hiddenGroups)\n• tasks (mode, write_scopes, blocked_by, persona_slug,\n  5-part worktree description + Interface Contracts)"]
-  Propose --> ValidatePlan["Plan Validation & Calibrated Plan Quality Gate\n(plan-review.js + contract.js evaluatePlanQuality)\n• Milestone DAG, assertion refs & write_scopes overlap\n• Quality Gate (deep + multi-worktree ≥2; 1-time research nudge;\n  lightweight passthrough for small readonly / single-worktree)\n• Live model preflight & Hard-Denylist check"]
+  Synthesize --> ClarifyCheck{"5-Axis Ambiguity Check\n(Scope, Acceptance, Trade-offs,\nUX/Edge Cases, Constraints)"}
+  ClarifyCheck -- "Open trade-offs" --> AskUser["Structured Leader Interviewer (ADR-0005)\n• 1–2 batched ask_user_question calls (1–4 options)\n• Sync pendingAskInFlight · onToolResult → research.md\n• Skip / ASK_CANCELLED → safe assumptions (no loops)\n• Blocked if inFlightReview (MISSION_PLANNING_REVIEW_LOCKED)"]
+  ClarifyCheck -- "Locked spec" --> Propose
+  AskUser --> Propose["mission_propose_plan\n• milestones & assertions (OBJ-AUTO-01 synthesized if\n  !deepPlanning && worktree >= 1 && assertions == 0)\n• clarifications ({ status, decisions, assumptions })\n• design_options, risks, capabilities, personas/skills\n• 5-part worktree descriptions + Interface Contracts"]
+  Propose --> ValidatePlan["Plan Validation & Calibrated Plan Quality Gate\n(plan-review.js + contract.js evaluatePlanQuality)\n• Milestone DAG, assertion refs & write_scopes overlap\n• Quality Gate (deep + multi-worktree ≥2; 1-time research\n  nudge & 1-time interviewNudge; synthesized excluded)\n• Live model preflight & Hard-Denylist check"]
   ValidatePlan -- "Quality Gate rejected" --> RevisePlan["Return actionable issues to Lead\n(planningStats.qualityRetries++ · no Review Card yet)"]
   RevisePlan --> Propose
-  ValidatePlan -- "Passed" --> GitGate{"Any worktree task on\nno_git / unborn_head?"}
+  ValidatePlan -- "Passed" --> CriticCheck{"deepPlanning &&\n(worktree >= 1 || tasks >= 3)?"}
+  CriticCheck -- "Yes" --> PlanCritic["Adversarial Plan Critic (curator.js · ADR-0005)\n• Spawn readonly planning_critic (120s, delivery: caller)\n• Verify paths, symbols, callers, scopes & contracts\n• computePlanHash cache · persist → research.md"]
+  PlanCritic -- "REVISE & loops < 1" --> RevisePlan
+  PlanCritic -- "APPROVE / cap (1) / error fail-open" --> GitGate
+  CriticCheck -- "No (standard / small readonly)" --> GitGate{"Any worktree task on\nno_git / unborn_head?"}
   GitGate -- "no_git_binary" --> GitErr["Abort with OS-specific\nGit install hint (winget / pkg)"]
   GitGate -- "no_git / unborn_head" --> BootAsk["userQuestions.ask (mission-git-bootstrap)\n1-Click Git Baseline Bootstrap?"]
   BootAsk -- "Cancel" --> BootCancel["Abort proposePlan\n(suggest readonly or manual git init)"]
   BootAsk -- "Confirm" --> BootRun["bootstrapGitBaseline(rootCwd)\ngit init (if needed) + commit --allow-empty\n(NEVER git add -A)"]
   BootRun --> ReviewCard
-  GitGate -- "ready / readonly-only" --> ReviewCard["Native PlanReviewPanel\n(userQuestions intent='plan-review', reviewTimeoutMs)"]
+  GitGate -- "ready / readonly-only" --> ReviewCard["Native PlanReviewPanel\n(userQuestions intent='plan-review', reviewTimeoutMs;\nrenders Decisions/Assumptions & Critic findings)"]
   ReviewCard -- "Request changes / Timeout" --> Revise["Stay in phase='planning'\nLead re-inspects affected files/callers/tests\n& updates plan before re-proposing"]
   Revise --> Propose
   ReviewCard -- "Approve" --> Approved["Immutable Approval Binding\n• planHash (SHA-256) · approvedAt · planVersion++\n• phase = 'executing' (switch to MISSION_EXECUTION_POLICY\n  & lead_executing tools)\n• Save plan.md + plan-v<N>.md\n• Best-effort Agent Teams sync\n• Start <repo>/.mission/ mirror (if on-approve)"]
 ```
 
 ### Planning Invariants
-1. **Strict planning lock & phase-split policy (`0.4.5`)**: While `phase === 'planning'` (or `pendingReapproval === true`), `buildMissionPolicy` injects `MISSION_PLANNING_POLICY` (6-Dimension Evidence-First Charter, 2-way `ask_user_question` rules, 5-part `worktree` `task.description`), `<mission-state>` emits planning progress (`planningDepth`, `researchRuns`, `catalogSearches`, `researchArtifact`, `qualityRetries`) without rushing Turn-1 `mission_propose_plan`, `buildRoleAllowlist('lead_planning')` restricts Lead to `MISSION_LEAD_PLANNING_TOOLS` (hiding execution-only tools from the schema), and `checkPlanningTool` denies every file mutation, shell execution, raw subagent spawn, `mission_dispatch`, `mission_integrate`, `mission_validate`, `mission_add_fix_tasks`, `mission_grant_capabilities`, and `mission_complete`.
-2. **Read-only research ceiling & `$DSH_HOME` `research.md` artifact (`0.4.2` / `0.4.5`)**: `mission_planning_research` is admitted to Lead **only** in `phase === 'planning'`, spawns 1–3 parallel strictly read-only subagents (`capability_curator`, `codebase_scout`, `web_researcher`) with 180s timeout, OS/`isGitReady`/`fsInspectActive`/`deep`-aware prompts (`3,500–4,500` chars standard / `3,500–6,000` chars deep; `MAX_RESEARCH_SUMMARY_CHARS = 6_000`), Worker Pool routing + failover (Lead fallback), and tight per-role `tools.restrict` allowlists:
-   - `capability_curator`: `mission_catalog_search`, `read`, `glob`, `working_directory`, `structured_output`
-   - `codebase_scout`: `read`, `glob`, `grep`, `mission_git_inspect` *(omitted when `!isGitReady`)*, `mnemon_recall`, `mnemon_document_search`, `working_directory` *(+ `mission_fs_inspect` when fallback active)*
-   - `web_researcher`: `web_search`, `web_fetch`, `read`, `working_directory`
-   Full outputs append to `$DSH_HOME/storages/mission-pilot/sessions/<key>/mission/research.md` (`MAX_RESEARCH_BYTES = 192 KB`, FIFO-trimmed by run section, readable via `mission_inspect_artifact` `kind: 'research'` and `POST /api/mission-pilot/artifact`), and are **never** mirrored to `<repo>/.mission/` during `planning` (ADR-0003).
-3. **Calibrated Plan Quality Gate (`0.4.5`)**: `evaluatePlanQuality` (`contract.js`) runs before `userQuestions.ask()` in `proposePlan`:
-   - Small `readonly`-only and single-worktree standard (`!deepPlanning`) plans pass with zero friction.
-   - Deep plans (`--deep` or `planningDepth: 'deep'`): one-time non-deadlocking `mission_planning_research` nudge when `worktreeTasks >= 1 && researchRuns === 0 && !qualityNudged`; requires `assertions >= 1` (with `>= 1` non-empty `verifyHint`) when `worktreeTasks >= 1`, `risks >= 1`, `designOptions >= 2` (with `>= 1` `chosen: true`), and `worktree` descriptions `>= 120` chars (`PLAN_QUALITY_MIN_DESC_DEEP`).
-   - Standard multi-worktree plans (`!deepPlanning && worktreeTasks >= 2`): requires `assertions >= 1`, `risks >= 1`, and `worktree` descriptions `>= 80` chars (`PLAN_QUALITY_MIN_DESC_STANDARD`).
-4. **Zero repo pollution before approval**: `<repo>/.mission/` is NEVER created or written while `phase === 'planning'` (including `research.md`).
-5. **Immutable approval binding**: `planHash` hashes canonical objective, milestones, validation contract assertions, and tasks. Editing the Mission objective via Goal UI after approval revokes approval (`approved = false`, `phase = 'planning'`, `pendingReapproval = true`, `planHash = null`) while preserving worktrees and evidence.
-6. **No legacy bypass**: `/mission start` and `/mission confirm` are retired and always return an explanatory error.
+1. **Strict planning lock, code-first grounding & phase-split policy (`0.4.5` / `0.5.0`)**: While `phase === 'planning'` (or `pendingReapproval === true`), `buildMissionPolicy` injects `MISSION_PLANNING_POLICY` (Code-First Grounding, 5-axis Leader Interviewer protocol, 6-Dimension Charter, 5-part `worktree` `task.description`), `<mission-state>` emits planning progress (`planningDepth`, `researchRuns`, `catalogSearches`, `researchArtifact`, `qualityRetries`, `clarificationsAsked`, `interviewDismissed`, `pendingAskInFlight`, `criticRuns`, `lastCritic`) without rushing Turn-1 `mission_propose_plan`, `buildRoleAllowlist('lead_planning')` restricts Lead to `MISSION_LEAD_PLANNING_TOOLS`, and `checkPlanningTool` denies every file mutation, shell execution, raw subagent spawn, execution tool, and concurrent `ask_user_question` when `inFlightReview === true` (`MISSION_PLANNING_REVIEW_LOCKED`, ADR-0005).
+2. **Structured Leader Interviewer & `$DSH_HOME` `research.md` artifact (`0.4.2` / `0.4.5` / `0.5.0`)**: Lead grounds itself in repo code (or runs `mission_planning_research` in `deep` mode) *before* interviewing the user in 1–2 batched `ask_user_question` calls. `controller.js` sets `plan.pendingAskInFlight = true` synchronously in `checkToolGuard` (zero async `tools/pre-execute` waterfall, Rule R6) and intercepts Lead `ask_user_question` in `onToolResult` before the child-only branch (ignoring `MISSION_*` denials and `timed`-mode `{ pending: true }`), recording `clarificationsAsked`, `interviewDismissed` (`ASK_CANCELLED`), and structured `lastClarifications` while appending `[user_clarifications]` to `$DSH_HOME/.../mission/research.md` (`MAX_RESEARCH_BYTES = 192 KB`, never written to `<repo>/.mission/` during `planning`, Rule R5). Skipped items (`{ selected: [] }`) adopt safe defaults recorded in `clarifications.assumptions[]` and never loop.
+3. **Read-only research ceiling (`mission_planning_research`)**: Admitted to Lead **only** in `phase === 'planning'`, spawns 1–3 parallel strictly read-only subagents (`capability_curator`, `codebase_scout`, `web_researcher`; 180s timeout; `MAX_RESEARCH_SUMMARY_CHARS = 6_000`; Worker Pool routing + failover) with tight per-role `tools.restrict` allowlists (`capability_curator`, `codebase_scout` [omitting `mission_git_inspect` when `!isGitReady`], `web_researcher`).
+4. **Calibrated Plan Quality Gate & baseline assertion synthesis (`0.4.5` / `0.5.0`)**: `evaluatePlanQuality` (`contract.js`) runs before Plan Critic and `userQuestions.ask()`:
+   - Small `readonly`-only and single-worktree standard (`!deepPlanning`) plans pass with zero friction, while `normalizePlanContract` automatically synthesizes required baseline assertion `OBJ-AUTO-01` (`synthesized: true`) whenever `!deepPlanning && worktreeTasks.length >= 1 && validationContract.length === 0` so code-mutating plans never validate with an empty contract (ADR-0007).
+   - Deep plans (`--deep` or `planningDepth: 'deep'`): one-time non-deadlocking `mission_planning_research` nudge (`worktreeTasks >= 1 && researchRuns === 0 && !qualityNudged`) and one-time non-deadlocking `interviewNudge` (`(worktreeTasks >= 1 || tasks >= 3) && hasUserQuestions && clarificationsAsked === 0 && !clarifications?.status && !interviewNudged && !interviewDismissed`); requires Lead-declared `assertions >= 1` (excluding `synthesized: true`, with `>= 1` non-empty `verifyHint`) when `worktreeTasks >= 1`, `risks >= 1`, `designOptions >= 2` (with `>= 1` `chosen: true`), and `worktree` descriptions `>= 120` chars (`PLAN_QUALITY_MIN_DESC_DEEP`).
+   - Standard multi-worktree plans (`!deepPlanning && worktreeTasks >= 2`): requires Lead-declared `assertions >= 1`, `risks >= 1`, and `worktree` descriptions `>= 80` chars (`PLAN_QUALITY_MIN_DESC_STANDARD`).
+5. **Deep-mode Adversarial Plan Critic (`0.5.0` · ADR-0005)**: When `deepPlanning === true && (worktreeTasks.length >= 1 || tasks.length >= 3)`, `proposePlan` invokes `svc.runPlanCritic` (`curator.js`, Option-B seam clean) strictly **after** `evaluatePlanQuality` passes and **before** Git Bootstrap / `PlanReviewPanel`:
+   - Spawns strictly read-only role `planning_critic` (`read`, `glob`, `grep`, `working_directory`, `structured_output`, `mnemon_recall`, `mnemon_document_search`, conditional `mission_git_inspect`/`mission_fs_inspect`; excludes `mission_inspect_artifact`, `ask_user_question`, write/shell, and Hard-Denylist tools) under `requireGuardForReadonly` + `checkReadonlyTool`, route failover `scrutinyValidator ?? validator → workerPool[0..N] → lead`, 120s bounded timeout + 1 transient retry.
+   - Caches by `computePlanHash`, appends `[plan_critic]` to `$DSH_HOME/.../mission/research.md`, caps blocking `REVISE` rejections at `MAX_CRITIC_LOOPS = 1`, fails open with visible warnings in `PlanReviewPanel` on loop cap or transient error/timeout (never deadlocks, never consumes ADR-0001 validation budget), verifies `usable`/`generation`/`epoch` post-await, and releases `inFlightReview` in `finally`.
+6. **Zero repo pollution before approval & immutable approval binding**: `<repo>/.mission/` is NEVER created or written while `phase === 'planning'` (including `research.md`). `planHash` hashes canonical objective, milestones, validation contract assertions, and tasks; editing the Mission objective via Goal UI revokes approval (`pendingReapproval = true`). Legacy `/mission start` and `/mission confirm` remain retired.
 
 ---
 
-## 2. Execution & Capability Provisioning Workflow
+## 2. Execution, Early Escalation, Warm Retry & Capability Provisioning Workflow (`0.5.0`)
 
 ```mermaid
 flowchart TD
-  Dispatch["Lead calls mission_dispatch\n({ task_ids?, limit?, retry_notes?, reset_worktree? })"] --> Gate["Admission Gates\n• Approved & !pendingReapproval & !paused\n• Milestone progression gate (earlier milestones validated)\n• blocked_by satisfied · running < maxWorkers"]
+  Dispatch["Lead calls mission_dispatch\n({ task_ids?, limit?, retry_notes?, reset_worktree?,\n  inherit_retry_context?, expand_write_scopes? })"] --> Gate["Admission Gates\n• Approved & !pendingReapproval & !paused\n• Milestone progression & isTaskResolved(blocked_by)\n• expand_write_scopes: blocked needs_scope + findOverlaps\n• running < maxWorkers"]
   Gate --> Route["Worker Pool Scheduler (pool.js)\nweighted (Largest Remainder) or priority quota\nSkip weight=0 & degraded tiers"]
   Route --> WT{"task.mode"}
-  WT -- "readonly" --> ReadonlyPrep["Workspace CWD (no Git worktree)\nFail-closed if tools.guard absent"]
-  WT -- "worktree" --> WtPrep["ensureTaskWorktree (worktree.js)\nLinked worktree branched from integrated HEAD\n(or reset clean if reset_worktree=true)"]
-  ReadonlyPrep & WtPrep --> PreAlloc["Pre-allocate childId & register\nisolation profile + Agency persona"]
-  PreAlloc --> Spawn["subagents.startActivation"]
-  Spawn --> Hook["agent/created hook (BEFORE Turn 1)\n1. tools.restrict({ allow: intersected })\n2. system-prompt/assemble filter\n3. suppressRuntimeContext()\n4. Approved skills section\n5. Agency persona section (sanitized, ≤6000 chars,\n   placed AFTER Mission safety/scope rules)"]
-  Hook --> Run["Worker executes\n• tools.guard enforces path/scope/runtime safety\n• Live tool activity recorded in RAM (Tier 2)\n• Soft steer() wrap-up at max(80%, T-120s)\n• Hard deadline → partial timeout report"]
-  Run --> GrantCheck{"Need extra tool/skill\nmid-execution?"}
-  GrantCheck -- "Yes (Lead calls mission_grant_capabilities)" --> GrantFlow["Emergency Valve (capabilities.js + controller.js)\n1. Reject Hard-Denylist unconditionally\n2. Reject write tools on readonly/Scrutiny\n3. Sensitive Group (mcp:frida, mcp:windows, android)\n   & !planApproved & !leadAutoApproveSensitive?\n   → Gate via userQuestions.ask()\n   → Else auto-approve immediately\n4. Update active restrict() + plan.capabilityGrants[]\n   + plan.md + projection + .mission/ mirror"]
-  GrantCheck -- "Settled" --> Settle["Single-Shot Settlement\n• Write worker-<taskId>-a<attempt>.md\n• Update task status/gitSummary/runHistory\n• Coalesce Lead wake via agent.inbox.remove\n• syncGoalDisarm when idle/waiting"]
+  WT -- "readonly" --> ReadonlyPrep["Workspace CWD (no Git worktree)\nFail-closed if tools.guard absent\nextraAllowedTools: ['mission_worker_escalate']"]
+  WT -- "worktree" --> WtPrep["ensureTaskWorktree (worktree.js)\nLinked worktree branched from integrated HEAD\n(reused for Warm Retry unless reset_worktree=true)"]
+  WtPrep --> WarmCheck{"Reused worktree &\ninherit_retry_context !== false?"}
+  WarmCheck -- "Yes" --> WarmCtx["Artifact-Hydrated Warm Retry (ADR-0006)\nHydrate ≤8 KB: gitSummary + git diff --stat +\nreadWorkerReportExcerpt + lastValidation.blockers +\nfailed assertions (fresh childId, 0 budget cost)"]
+  WarmCheck -- "No" --> PreAlloc
+  ReadonlyPrep & WarmCtx --> PreAlloc["Pre-allocate fresh childId & register\nisolation profile + Agency persona"]
+  PreAlloc --> Spawn["subagents.startActivation (delivery: 'caller')"]
+  Spawn --> Hook["agent/created hook (BEFORE Turn 1)\n1. tools.restrict({ allow: intersected })\n2. system-prompt/assemble filter + suppressRuntimeContext\n3. Approved skills + Agency persona (≤6000 chars)\n4. Attach RAM Stall Watchdog hooks (assistant-stream, status)"]
+  Hook --> Run["Worker executes\n• tools.guard enforces path/scope/runtime safety\n• RAM Tier-2 telemetry + Stall Watchdog (15s unref interval)\n• Stage 1 non-shell steer / Stage 2 stalled + targeted rescue\n• Soft steer() wrap-up at max(80%, T-120s)"]
+  Run --> Outcome{"Outcome"}
+  Outcome -- "Blocked (mission_worker_escalate)" --> EscalateBlk["Early Blocked Settlement (ADR-0006)\n• Reject Hard-Denylist · stash RAM · exec.concludeTurn()\n• Preserve commits/dirty files · [BLOCKED — ESCALATED] report\n• task.status='blocked' + blockInfo\n• Await lockReleasePromise → immediate Lead wake"]
+  EscalateBlk --> Unblock["Lead Remediation\n• needs_capability → mission_grant_capabilities\n• needs_scope → expand_write_scopes or supersedes_task_ids\n• ambiguous_contract → clarify & re-dispatch Warm Retry"]
+  Unblock --> Dispatch
+  Outcome -- "Need mid-run capability" --> GrantFlow["Emergency Valve (mission_grant_capabilities)\n1. Reject Hard-Denylist & readonly write-ban\n2. Sensitive Groups gate via userQuestions.ask()\n3. Update restrict() + capabilityGrants[] + .mission/"]
+  Outcome -- "Settled" --> Settle["Single-Shot Settlement (claimTerminalSettlement)\n• Write worker-<taskId>-a<attempt>.md\n• Update task status/gitSummary/runHistory (reusedWorktree)\n• Await lockReleasePromise · coalesce Lead wake · syncGoalDisarm"]
 ```
 
-### Execution & Provisioning Invariants
+### Execution, Escalation & Watchdog Invariants
 1. **Dual-layer isolation**: `tools.restrict({ allow })` shrinks the tool schema visible to the LLM (eliminating ~120+ irrelevant tools and ~22 KB `<available_skills>` when `skill` is excluded), while `tools.guard` enforces hard security boundaries synchronously on every call.
 2. **Role-specific isolation profiles**:
-   - **Lead**: When `toolIsolation === 'strict'`, `lead_planning` restricts Lead to `MISSION_LEAD_PLANNING_TOOLS` + `core-read` + `web` + `mnemon-read` (hiding execution-only tools during `planning`), then `lead_executing` switches to `MISSION_LEAD_TOOLS` (`mission-lead`) + `core-read` + `mnemon-core` (when Mnemon enabled) + plan-approved safe groups (plus `ask_user_question`) alongside `MISSION_EXECUTION_POLICY`. Restored unconditionally on seal, clear, cancel, or dispose. When `toolIsolation === 'workers-only'`, Lead keeps its global tools while children remain isolated. When `'off'`, `tools.restrict` is skipped (security `tools.guard` STILL runs!).
-   - **Worktree Worker**: `core-read` + `core-dev` + `mnemon-read` + task/plan-approved `toolGroups`/`skills` + Agency persona overlay.
-   - **Readonly Worker / Scrutiny Validator**: Strict `READONLY_ALLOWED_TOOLS` subset + `mnemon-read` (never write/shell/delegation tools); `mission_git_inspect` is excluded when `!isGitReady`.
-   - **User Testing Validator**: Read-only tools + bounded `bash`/`pwsh` (`checkUserTestingTool` PowerShell/POSIX quote, backtick, here-string, `$var=cmd` assignment & `$null`/`NUL`-aware scanner + `realpath.native` Windows 8.3 containment) **only** when running inside an isolated `integrationWorktree` (`allowShell: true`); on non-Git or readonly-only Missions (`allowShell: false`), shell tools are hidden from `tools.restrict` and blocked fail-closed by `guard.js` (Rule R10).
-   - **Mission-scoped read-only DSH spill reads (`0.4.4`)**: `read`, `read_image`, `grep`, and `mission_fs_inspect` (`op: 'read' | 'grep'` only) permit reading single regular spill files (`<tmpdir>/dsh-spill-*/session-<12hex>/<file>` or configured `<spillRoot>`) belonging to the active Mission tree's session IDs (Lead, Workers, Validators, Planning Researchers, including `session.header.id`), while rejecting `list`/`glob`/write/shell/symlinks/raw `..` traversal/foreign sessions.
-   - **Anti-blinding safety (`capabilities.js`)**: `applyAgentIsolation` never intersects an agent down to zero file-reading tools when the host exposes readable FS tools or `mission_fs_inspect` is active.
-3. **Hard-Denylist (NEVER grantable via plan or `mission_grant_capabilities`)**:
-   `subagent`, `spawn_subagent`, `create_agent`, `summon_expert`, `summon_experts`, `summon_expert_team`, `get_expert_team`, `list_expert_teams`, `team_task_create`, `team_task_update`, `create_goal`, `update_goal`, `complete_goal`, `clear_goal`, `disarm_goal`, `undo_*` (plus groups `agency` and `undo`).
-4. **Tier failover & transient upstream retry boundary (`0.4.4`)**: Provider/model/route rejections mark the pool tier `degraded` for the current Mission and fail over to the next healthy tier. Worktree errors, guard denials, and user aborts NEVER trigger tier failover. Retryable upstream gateway/transport errors (e.g., Cloudflare HTTP `524 origin_response_timeout`, `502`/`503`/`504`/`429`, `ECONNRESET`/`ETIMEDOUT`, `retryable: true`) do **not** permanently degrade Worker Pool tiers; instead they auto-retry with strictly bounded attempts (`maxRetries: 2`, in-step `agent/request-error` fallback `inStepMaxRetries: 2`), backoff capped at `15s` (respecting `retry_after` and remaining job deadline), immediate abort on `/mission pause`, `forget()`, or `dispose()`, and Tier-2 live-activity `retrying` telemetry (re-registering child isolation on pre-activation retries).
-5. **Wake coalescing & `syncGoalDisarm`**: Rapid Worker completions coalesce unread Lead wake notices via `agent.inbox.remove(oldId)` so Lead receives one combined wake turn with zero lost events; post-seal wakes are suppressed; `syncGoalDisarm` prevents Goal auto-arm loops when no jobs are pending or after review dismissal/settlement.
-6. **Single-shot terminal settlement**: `claimTerminalSettlement(job)` guarantees a late subagent callback arriving after timeout or abort cannot overwrite settled task state, phase, or validation attempts.
+   - **Lead**: When `toolIsolation === 'strict'`, `lead_planning` restricts Lead to `MISSION_LEAD_PLANNING_TOOLS` + `core-read` + `web` + `mnemon-read` (hiding execution-only tools during `planning`), then `lead_executing` switches to `MISSION_LEAD_TOOLS` (`mission-lead`) + `core-read` + `mnemon-core` (when Mnemon enabled) + plan-approved safe groups (plus `ask_user_question`) alongside `MISSION_EXECUTION_POLICY`. Restored unconditionally on seal, clear, cancel, or dispose.
+   - **Worktree Worker**: `core-read` + `core-dev` + `mnemon-read` + `mission_worker_escalate` + task/plan-approved `toolGroups`/`skills` + Agency persona overlay.
+   - **Readonly Worker**: Strict `READONLY_ALLOWED_TOOLS` subset + `mnemon-read` + `mission_worker_escalate` (admitted strictly via `extraAllowedTools`, never in shared `READONLY_ALLOWED_TOOLS`).
+   - **Scrutiny Validator / `planning_critic`**: Strict `READONLY_ALLOWED_TOOLS` subset + `mnemon-read` (never `mission_worker_escalate`, write, shell, or delegation tools); `mission_git_inspect` excluded when `!isGitReady`.
+   - **User Testing Validator**: Read-only tools + bounded `bash`/`pwsh` (`checkUserTestingTool` PowerShell/POSIX scanner + `realpath.native` Windows 8.3 containment) **only** when running inside an isolated `integrationWorktree` (`allowShell: true`); on non-Git or readonly-only Missions (`allowShell: false`), shell tools are hidden and blocked fail-closed (Rule R10).
+   - **Mission-scoped read-only DSH spill reads (`0.4.4`)** & **anti-blinding safety (`capabilities.js`)** remain intact.
+3. **Artifact-Hydrated Warm Retry (`0.5.0` · ADR-0006)**: Always allocates a fresh `childId` (`delivery: 'caller'`, avoiding DSH `DUPLICATE_CHILD` / `restoreTarget()` limits) while reusing the task worktree (`reset_worktree: false`, `inherit_retry_context !== false`), automatically hydrating bounded `≤ 8 KB` context (`summarizeWorktreeState`, `git diff --stat`, path-contained `$DSH_HOME` `readWorkerReportExcerpt`, `lastValidation.blockers`, failed assertions, and prior `out_of_scope`/`conflict` warnings) within `MAX_DISPATCH_PROMPT_CHARS = 64_000`, recording `runHistory[].reusedWorktree`, and consuming **zero** ADR-0001 validation budget (Rule R9).
+4. **Early Escalation (`mission_worker_escalate`), `'blocked'` State & `expand_write_scopes` (`0.5.0` · ADR-0006)**:
+   - `mission_worker_escalate` is strictly Worker-only (`when: !isMissionLead && isMissionWorkerChild`), enforces Hard-Denylist (`checkEscalationCapabilities`, Rule R2), stores payload in RAM (`pendingChildEscalations`), and invokes `exec.concludeTurn()` to end the Worker turn in one step.
+   - Settlement checks `consumeChildEscalation(childId)` inside `claimTerminalSettlement` **before** `okRun`/`checkTaskScopeDiff`/`noChanges`, writes `# [BLOCKED — ESCALATED] Worker report`, preserves commits/dirty files on disk, awaits `job.lockReleasePromise`, and wakes Lead immediately (`immediate: true`).
+   - Lead may expand scopes via `mission_dispatch({ task_ids: [id], expand_write_scopes })` strictly for a `'blocked'` `needs_scope` task when `findOverlaps` against all non-superseded siblings is clean (deferring `scopeExpansions`/`planHash`/milestone invalidation/`plan.md`/`persist` until spawn succeeds, with full atomic rollback on spawn or persist failure), or supersede via `mission_add_fix_tasks({ supersedes_task_ids })`.
+5. **Zero-LLM RAM Stall Watchdog & Targeted Rescue (`0.5.0` · ADR-0007)**:
+   - Pure-RAM `agent/assistant-stream` (`lastStreamAt`, `streamFramesCount`, zero chunk text), `agent/status`, and `repeatErrorStreak` tracking writes **0 bytes** to `session.v4.jsonl` (Rule R6) and runs one `unref()`ed `15_000` ms interval only while `missionChildren.size > 0`.
+   - Phase-aware thresholds (`90s`/`180s` idle, `180s`/`360s` shell, `60s`/`120s` non-shell, `>= 5` consecutive failing/denied identical tool calls) exempt non-`running`, `paused`, `inFlightReview`, and `grantPromptInFlight` states. Stage 1 sends at most 1 non-shell cooperative `steer()`; Stage 2 flags `stalled` in `live-activity` and never auto-kills under default `stallAutoAbortMs = 0` (opt-in global-only `stallAutoAbortMs > 0` aborts cleanly). `/mission rescue [taskId|runId]` interrupts only the targeted job while leaving healthy parallel siblings running.
+6. **Hard-Denylist, Tier Failover, Wake Coalescing & Single-Shot Settlement**: Hard-Denylist tools (`subagent`, `summon_expert*`, `team_task_*`, `*_goal`, `undo_*`) are never grantable; transient upstream retries (`524`/`502`/`503`/`504`/`429`) stay bounded without degrading pool tiers; `claimTerminalSettlement` arbitrates timeout vs. escalation vs. settlement; `agent.inbox.remove` coalesces unread Lead wakes; `syncGoalDisarm` prevents idle Goal loops.
 
 ---
 
-## 3. Integration, Validation, Recovery & Seal Workflow
+## 3. Integration, Adversarial Validation, Recovery & Seal Workflow (`0.5.0`)
 
 ```mermaid
 flowchart TD
-  DoneWorkers["All milestone tasks settled\n(runningJobs == 0)"] --> IntCall["Lead calls mission_integrate"]
-  IntCall --> Topo["Serial topological merge (blocked_by order)\ninto mission/<slug>/integration worktree\n(Lead checkout NEVER touched)"]
+  DoneWorkers["All milestone tasks resolved via isTaskResolved\n(runningJobs == 0 · zero unresolved 'blocked' tasks)"] --> IntCall["Lead calls mission_integrate"]
+  IntCall --> Topo["Serial topological merge (blocked_by order)\ninto mission/<slug>/integration worktree\n(skip superseded tasks · Lead checkout NEVER touched)"]
   Topo --> ScopeCheck["Net-diff write_scopes check\ngit diff --name-status -M -C base..head"]
   ScopeCheck -- "Violation" --> OOS["Mark task out_of_scope\nHold out of integration · block validation"]
   ScopeCheck -- "Clean" --> Merge{"git merge --ff-only\nelse --no-ff"}
   Merge -- "Conflict" --> Conflict["git merge --abort immediately\nPreserve Worker branch/worktree\nSurface conflictFiles"]
   Merge -- "Merged" --> Merged["Advance integrationHead\n(next dependent tasks branch from here)"]
 
-  OOS & Conflict --> Recover["Recovery Paths (no Mission restart)\n• Retry task with reset_worktree: true\n• Or mission_add_fix_tasks with supersedes_task_ids\n  (replacing failed/out_of_scope/conflict task)"]
+  OOS & Conflict --> Recover["Recovery Paths (no Mission restart)\n• Warm Retry (or reset_worktree: true)\n• Or mission_add_fix_tasks with supersedes_task_ids\n  (replacing failed/blocked/out_of_scope/conflict task)"]
   Recover --> DoneWorkers
 
-  Merged --> ValCall["Lead calls mission_validate\n(candidate_report or contained report_path)"]
+  Merged --> ValCall["Lead calls mission_validate\n(candidate_report or contained report_path;\nOBJ-AUTO-01 guarantees ≥1 assertion on worktree plans)"]
   ValCall --> Reserve["Write-ahead ADR-0001 Budget Reservation\n1 attempt reserved in active bucket\n(milestoneId | __final__ | __mission__)"]
-  Reserve --> Scrutiny["Stage 1: Scrutiny Validator (readonly)\non integration worktree (or workspace)"]
+  Reserve --> Scrutiny["Stage 1: Adversarial Scrutiny (readonly · ADR-0007)\nDiff Integrity Audit (or non-Git direct inspection),\nContract/Callers, Edge Paths, adversarial_checks[]\n(+ INDEPENDENCE WARNING if validatorSameAsWorker)"]
   Scrutiny -- "RETRY / ERROR" --> SkipUT["Skip User Testing (save tokens)\n(unless validator_kind='user_testing')"]
   Scrutiny -- "PASS / PASS_WITH_NOTES" --> UTCheck{"validatorMode == 'dual'?"}
   UTCheck -- "single" --> Receipt
-  UTCheck -- "dual" --> UserTest["Stage 2: User Testing Validator (black-box)\nIsolated integration worktree\nPost-run git status --porcelain check"]
+  UTCheck -- "dual" --> UserTest["Stage 2: Adversarial User Testing (black-box · ADR-0007)\nIsolated integration worktree: tests + ≥1 negative/boundary probe\nPost-run git status --porcelain check"]
   UserTest -- "Tracked mutation" --> Restore["Restore worktree to validated HEAD\nFail closed → RETRY"]
-  UserTest -- "PASS / PASS_WITH_NOTES" --> Receipt["Evaluate assertion_results (fail-closed)\nBind validatedHeadSha + validatedPlanHash\nUnlock milestone / cumulative acceptance"]
+  UserTest -- "PASS / PASS_WITH_NOTES" --> Receipt["Fail-Closed Evaluator (contract.js + validation.js)\nReject missing/failing/empty/tautological evidence → RETRY\nRecord adversarialChecks & sameModelAsWorker\nBind validatedHeadSha + validatedPlanHash"]
 
   SkipUT & Restore --> FixOrEsc{"Budget exhausted\nin blocking bucket?"}
-  FixOrEsc -- "No" --> FixTasks["Lead calls mission_add_fix_tasks\n(bound to failing assertion_ids, ≤32 total)\nResets milestone receipt → dispatch → re-validate"]
+  FixOrEsc -- "No" --> FixTasks["Lead calls mission_add_fix_tasks (or Warm Retry dispatch)\n(bound to failing assertion_ids, ≤32 total)\nResets milestone receipt → dispatch → re-validate"]
   FixTasks --> DoneWorkers
   FixOrEsc -- "Yes" --> Escalate["Lead calls mission_complete → Escalation Card\n• Seal with warning\n• Grant 1 extra round (absolute ceiling)\n• Pause"]
 
   Receipt --> MoreM{"More milestones or\ncumulative final needed?"}
   MoreM -- "Yes" --> DoneWorkers
-  MoreM -- "All required assertions PASS\non latest headSha & planHash" --> Seal["Lead calls mission_complete\n• Remove clean/merged worktrees (preserve unmerged/unknownIgnored)\n• Remove integration checkout, keep integration branch ref\n• Complete synced Goal UI & restore Lead tools.restrict\n• Write summary.md & final <repo>/.mission/ mirror\n• Emit exact git merge <integration-branch> handoff"]
+  MoreM -- "All tasks isTaskResolved &\nall required assertions PASS" --> Seal["Lead calls mission_complete\n• Remove clean/merged worktrees (preserve unmerged/unknownIgnored)\n• Remove integration checkout, keep integration branch ref\n• Complete synced Goal UI & restore Lead tools.restrict\n• Write summary.md & final <repo>/.mission/ mirror\n• Emit exact git merge <integration-branch> handoff"]
 ```
 
 ### Integration, Validation & Recovery Invariants
-1. **Net-diff `write_scopes` enforcement**: Checked against the net range diff (`git diff --name-status -M -C -z base..head`)—what actually merges into integration—so a Worker retry that cleanly reverts an accidental out-of-scope edit passes without destructive history rewrites.
+1. **Net-diff `write_scopes` enforcement & `isTaskResolved` consistency (ADR-0006)**: Scope enforcement checks the net range diff (`git diff --name-status -M -C -z base..head`). Pure cycle-safe `isTaskResolved` governs `milestoneProgress`, `defaultValidationMilestoneId`, `readyTasksOf`, `dispatchTasks`, `integrateTaskSet` (marking superseded `'blocked'` tasks `superseded`), `validateMission`, and `completeMission` (blocking seal while any unresolved `'blocked'` task remains).
 2. **Clean recovery without Mission restart**:
-   - `mission_dispatch({ task_ids, reset_worktree: true })` resets a failed or `out_of_scope` task's branch back to a clean base before re-running.
-   - `mission_add_fix_tasks` supports `supersedes_task_ids` so a fix task in the same milestone can cleanly replace a broken/conflicting/`out_of_scope` task once integrated.
-3. **Soft `steer()` wrap-up & partial timeout reports**: For Workers with `timeoutMs >= 300_000`, Mission sends a soft `childAgent.steer(...)` warning at `max(80% of timeout, timeout - 120s)` instructing the Worker to wrap up and commit cleanly. If the hard timeout still fires, Mission inspects partial commits/dirty files, writes a partial `worker-<taskId>-a<attempt>.md` report, and wakes Lead with actionable progress evidence.
-4. **Dual validation lock, Windows junctions & non-Git adaptation**: `validatingStarting` stays held across the Scrutiny → User Testing handoff so concurrent dispatches cannot slip in. `ensureIntegrationNodeModules` links `node_modules` ONLY into the read-only integration worktree (using unprivileged `'junction'` on `win32` and `'dir'` on POSIX, unlinked cleanly via `samePathCrossPlatform` + `stripWinExtendedPrefix`). After User Testing in Git mode, any tracked file mutation fails closed (`RETRY`) and resets the integration worktree. When `!integration && !isGitReady`, `mission_git_inspect` is omitted from Validator allowlists and Validator prompts drop all Git/integration instructions in favor of direct workspace verification (`read`/`glob`/`grep` or `mission_fs_inspect`).
-5. **Per-milestone validation budget (ADR-0001)**: Each `mission_validate` reserves 1 write-ahead attempt in the active bucket (`<milestoneId>`, `__final__`, or `__mission__`). Bounded transient upstream retries (e.g., Cloudflare 524) inside `startKind` reuse that same reserved attempt without burning extra validation budget. Terminal `ERROR`/timeout consumes the reserved attempt but not a verdict round. Diagnostic runs (`allow_unmerged: true`) NEVER mint milestone or cumulative receipts and NEVER authorize an ordinary seal.
-6. **Cumulative final acceptance**: Earlier milestone receipts are historical, never waivers for regressions. `mission_complete` verifies every required assertion across all milestones passed on the latest `integrationHead` and current `planHash`.
+   - `mission_dispatch({ task_ids })` runs Artifact-Hydrated Warm Retry on reused worktrees (or `reset_worktree: true` to wipe clean), and accepts `expand_write_scopes` for conflict-free `'blocked'` `needs_scope` tasks.
+   - `mission_add_fix_tasks` excludes `supersedes_task_ids` (including `'blocked'` tasks) before `findOverlaps` so fix tasks never self-conflict on `write_scopes`.
+3. **Adversarial Verifier Hardening (`0.5.0` · ADR-0007)**:
+   - Code-mutating standard plans without explicit assertions automatically receive synthesized baseline assertion `OBJ-AUTO-01` (`synthesized: true`), closing the zero-assertion validation bypass.
+   - Scrutiny audits `git diff` for deleted/skipped/weakened tests, loosened constants/timeouts, stubbed paths, or swallowed `catch {}` (or performs Direct File & Test Inspection without `mission_git_inspect` when non-Git); User Testing runs existing tests plus `≥ 1` negative/boundary probe in isolated worktrees while tracked files remain immutable (Rule R10).
+   - `VALIDATOR_OUTPUT_SCHEMA` adds `adversarial_checks[]` (backward-compatible parser), `validatorSameAsWorker === true` triggers `[INDEPENDENCE WARNING — STRICT FALSIFICATION]` (`≥ 2` checks, `sameModelAsWorker: true`), `isTautologicalAssertionEvidence` fails closed to `'RETRY'` on empty/rubber-stamp/description-echoing evidence, and `validator-r<R>-a<A>.md` renders `## Adversarial Checks`.
+4. **Dual validation lock, Windows junctions, non-Git adaptation & accurate abort attribution**: `validatingStarting` stays held across the Scrutiny → User Testing handoff; `ensureIntegrationNodeModules` uses unprivileged `'junction'` on `win32`; Stall Watchdog auto-abort (`stallAutoAbortMs > 0`) and `/mission rescue` pass explicit `{ stopReason, summaryText, blocker }` via `job.onTimeout(override)` so `lastValidation` records the exact cause instead of a false timeout message while still booking `ERROR` per ADR-0001.
+5. **Per-milestone validation budget (ADR-0001) & cumulative final acceptance**: Each `mission_validate` reserves 1 write-ahead attempt in the active bucket (`<milestoneId>`, `__final__`, or `__mission__`). Bounded transient upstream retries reuse that reserved attempt; Warm Retry never touches validation budget; terminal `ERROR`/timeout/watchdog-abort consumes the attempt but not a verdict round; diagnostic runs (`allow_unmerged: true`) never mint receipts; `mission_complete` verifies every required assertion passed on the latest `integrationHead` and current `planHash`.
 
 ---
 
@@ -194,4 +208,4 @@ flowchart LR
    - Verify `journalctl -u dsh-web.service -n 50 --no-pager` shows clean mount with no schema/projection/client errors.
 5. **Instant rollback path**:
    - Repoint `@local/dsh-mission-pilot` in `/root/.dsh/profiles/web/package.json` back to `file:/root/.dsh/bundles/dsh-mission-pilot-<prev>`, reinstall the profile dependency, and run `systemctl restart dsh-web.service`.
-   - Because state schema v4 is strictly additive, active sessions created under `0.4.5` remain loadable on earlier `0.4.x` releases without manual migration.
+   - Because state schema v4 is strictly additive, active sessions created under `0.5.0` remain loadable on earlier `0.4.x` releases without manual migration.

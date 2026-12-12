@@ -1499,6 +1499,7 @@ export function createController(
       error: typeof error === 'string' && error.trim() ? clipText(error.trim(), 400) : null,
       personaSlug: job.personaSlug ?? null,
       personaName: job.personaName ?? null,
+      ...(job.reusedWorktree === true ? { reusedWorktree: true } : {}),
     }
     plan.recentJobs = [
       ...plan.recentJobs.filter(item => !entry.runId || item?.runId !== entry.runId),
@@ -1590,6 +1591,7 @@ export function createController(
       route: job.route ?? existing?.route ?? null,
       cwd: job.cwd ?? existing?.cwd ?? null,
       worktreeTop: job.worktreeTop ?? existing?.worktreeTop ?? null,
+      reusedWorktree: Boolean(job.reusedWorktree ?? existing?.reusedWorktree),
       integrationWorktree: job.integrationWorktree ?? existing?.integrationWorktree ?? null,
       targetHeadSource: job.targetHeadSource ?? existing?.targetHeadSource ?? null,
       startedAt: job.startedAt ?? existing?.startedAt ?? now(),
@@ -2322,6 +2324,7 @@ export function createController(
         stallReason: entry.stallReason ?? null,
         stalledAt: entry.stalledAt ?? null,
         repeatErrorStreak: entry.repeatErrorStreak ?? 0,
+        ...(Boolean(liveJob?.reusedWorktree ?? entry.reusedWorktree) ? { reusedWorktree: true } : {}),
         recentTools: entry.recentTools.map(item => ({ ...item })),
         ...(Number.isInteger(liveJob?.retryAttempt ?? entry.retryAttempt) && (liveJob?.retryAttempt ?? entry.retryAttempt) > 0
           ? {

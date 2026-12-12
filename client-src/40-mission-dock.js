@@ -1,6 +1,9 @@
-    function MissionDock({ ctx, sessionId, useProjection, missionFace, sessions, onRunCommand, onOpenBoard, onOpenPlan, onOpenModels, t: propT }) {
+    function MissionDock({ ctx, sessionId, useProjection, missionFace, sessions, liveActivity: propLiveActivity, onRunCommand, onOpenBoard, onOpenPlan, onOpenModels, t: propT }) {
       const t = useMissionT(ctx, propT)
       const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
+      const runningActive = isMissionRunning(mission)
+      const polledLiveActivity = useLiveActivity(sessionId, !propLiveActivity && runningActive)
+      const liveActivity = propLiveActivity ?? polledLiveActivity
       const [pending, setPending] = React.useState(false)
       const [actionError, setActionError] = React.useState(null)
       const [expanded, setExpanded] = React.useState(false)
@@ -174,6 +177,9 @@
       const runningValidators = Number(mission.runningValidators ?? 0)
       const val = validationMeta(mission, t)
       const keptCount = Number(mission.keptWorktreesCount ?? 0)
+      const stalledCount = missionStalledCount(liveActivity)
+      const blockedTasksCount = missionBlockedTasksCount(mission)
+      const awaitingClarification = isAwaitingClarification(mission)
       const objectiveText = mission.objective && mission.objective !== titleText ? mission.objective : ''
       const previewTasks = tasks.length > 0
         ? [
@@ -203,10 +209,24 @@
         h('div', { style: S.dockHeader },
           h('div', { style: S.dockMain },
             h('span', { style: { ...phasePillStyle(mission), ...S.dockPill }, role: 'status', 'aria-live': 'polite' }, missionPhaseText(mission, t)),
+            awaitingClarification
+              ? h('span', {
+                style: { ...S.pill, ...S.pillWarn, ...S.dockPill },
+                role: 'status',
+                'data-mission-dock-clarification': '',
+              }, t('dock.awaitingClarification'))
+              : null,
             h('span', { style: S.dockTitle, title: mission.objective || mission.title || '' }, titleText),
             mission.lastValidation?.verdict
               ? h('span', { style: { ...verdictPillStyle(mission.lastValidation.verdict), ...S.dockPill } },
                 mission.lastValidation.verdict)
+              : null,
+            stalledCount > 0
+              ? h('span', {
+                style: { ...S.pill, ...S.pillError, ...S.dockPill },
+                role: 'alert',
+                'data-mission-dock-stalled': String(stalledCount),
+              }, t('dock.stalledCount', { count: stalledCount }))
               : null),
           h('div', { style: S.dockActions },
             h('button', {
@@ -272,6 +292,12 @@
               : null)),
         h('div', { style: S.dockMeta },
           h('span', { style: { ...S.pill, ...S.dockPill } }, t('dock.tasks', { done, total })),
+          blockedTasksCount > 0
+            ? h('span', {
+              style: { ...S.pill, ...S.pillWarn, ...S.dockPill },
+              'data-mission-dock-blocked-tasks': String(blockedTasksCount),
+            }, t('dock.blockedTasks', { count: blockedTasksCount }))
+            : null,
           h('span', { style: { ...S.pill, ...S.dockPill } }, t('dock.workers', { running: runningWorkers, max: maxWorkers })),
           runningValidators > 0
             ? h('span', { style: { ...S.pill, ...S.pillActive, ...S.dockPill } }, t('dock.validators', { running: runningValidators }))
@@ -315,7 +341,7 @@
                     `${task.id} — ${task.subject || ''}`),
                   h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', flexShrink: 0 } },
                     h(ElapsedTime, { task, active: isMissionRunning(mission), style: { ...S.pill, ...S.dockPill } }),
-                    h('span', { style: { ...taskStatusStyle(task.status), ...S.dockPill } }, String(task.status || 'pending'))))))
+                    h('span', { style: { ...taskStatusStyle(task.status), ...S.dockPill } }, taskStatusLabel(task.status, t))))))
               : null)
           : null)
     }

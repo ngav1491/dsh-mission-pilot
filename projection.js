@@ -232,6 +232,7 @@ function projectActiveJobs(plan) {
     startedAt: typeof job?.startedAt === 'number' && Number.isFinite(job.startedAt) ? job.startedAt : null,
     deadlineMs: Number.isFinite(job?.deadlineMs) && job.deadlineMs >= 0 ? job.deadlineMs : 0,
     survivedHmr: Boolean(job?.survivedHmr),
+    ...(job?.reusedWorktree === true ? { reusedWorktree: true } : {}),
     personaSlug: typeof job?.personaSlug === 'string' && job.personaSlug ? job.personaSlug : null,
     personaName: typeof job?.personaName === 'string' && job.personaName ? job.personaName : null,
   }))
@@ -257,6 +258,7 @@ function projectRecentJobs(plan) {
       error: typeof job?.error === 'string' && job.error ? clipText(job.error, 400) : null,
       personaSlug: typeof job?.personaSlug === 'string' && job.personaSlug ? job.personaSlug : null,
       personaName: typeof job?.personaName === 'string' && job.personaName ? job.personaName : null,
+      ...(job?.reusedWorktree === true ? { reusedWorktree: true } : {}),
     }))
 }
 

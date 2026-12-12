@@ -71,6 +71,7 @@
       draft.planningDepth = value && PLANNING_DEPTH_MODES.includes(value.planningDepth)
         ? value.planningDepth
         : DEFAULTS.planningDepth
+      draft.stallAutoAbortMs = String(readInt(value, 'stallAutoAbortMs', DEFAULTS.stallAutoAbortMs))
       return draft
     }
 
@@ -491,6 +492,19 @@
         ops.push({ op: 'set', path: ['planningDepth'], value: planningDepth })
       }
 
+      const stallAutoAbortMs = draft.stallAutoAbortMs === undefined
+        ? DEFAULTS.stallAutoAbortMs
+        : parseStrictInt(draft.stallAutoAbortMs)
+      if (!Number.isSafeInteger(stallAutoAbortMs)
+        || (stallAutoAbortMs !== 0 && (stallAutoAbortMs < MIN_TIMEOUT_MS || stallAutoAbortMs > MAX_TIMEOUT_MS))) {
+        throw new Error(t('error.stallAutoAbortMs'))
+      }
+      if (baseDraft
+        ? String(draft.stallAutoAbortMs) !== String(baseDraft.stallAutoAbortMs)
+        : stallAutoAbortMs !== DEFAULTS.stallAutoAbortMs) {
+        ops.push({ op: 'set', path: ['stallAutoAbortMs'], value: stallAutoAbortMs })
+      }
+
       return ops
     }
 
@@ -511,6 +525,7 @@
         disposeGraceMs: reference.disposeGraceMs,
         autoEnableTeams: reference.autoEnableTeams,
         stateTtlDays: reference.stateTtlDays,
+        stallAutoAbortMs: reference.stallAutoAbortMs,
       }
       const ops = operations(scopedDraft, reference, t)
       const overrides = {}

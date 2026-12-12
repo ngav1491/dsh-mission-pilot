@@ -24,6 +24,10 @@
       }
     }
 
+    // Shared ref-counted live-activity polling channels per sessionId so MissionDock and
+    // MissionBoardTab never duplicate HTTP polls or intervals when both are mounted.
+    const liveActivityChannels = new Map()
+
     function useLiveActivity(sessionId, active) {
       const [activity, setActivity] = React.useState(null)
 
@@ -32,39 +36,62 @@
           setActivity(null)
           return undefined
         }
-        let disposed = false
-        let controller = null
-
-        const poll = async () => {
-          if (disposed) return
-          try { controller?.abort?.() } catch { /* ignore */ }
-          controller = typeof AbortController === 'function' ? new AbortController() : null
-          try {
-            const response = await fetch(resolveMissionApiUrl(LIVE_ACTIVITY_ROUTE), {
-              method: 'POST',
-              credentials: 'same-origin',
-              ...(controller ? { signal: controller.signal } : {}),
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ sessionId }),
-            })
-            if (disposed || controller?.signal?.aborted) return
-            if (!response.ok) return
-            const result = await response.json()
-            if (disposed || controller?.signal?.aborted) return
-            if (result && result.ok) {
-              setActivity(result)
-            }
-          } catch {
-            // Graceful degradation on 404/network/abort.
+        let channel = liveActivityChannels.get(sessionId)
+        if (!channel) {
+          channel = {
+            sessionId,
+            listeners: new Set(),
+            data: null,
+            timer: null,
+            controller: null,
+            disposed: false,
           }
+          liveActivityChannels.set(sessionId, channel)
+          const poll = async () => {
+            if (channel.disposed) return
+            try { channel.controller?.abort?.() } catch { /* ignore */ }
+            const controller = typeof AbortController === 'function' ? new AbortController() : null
+            channel.controller = controller
+            try {
+              const response = await fetch(resolveMissionApiUrl(LIVE_ACTIVITY_ROUTE), {
+                method: 'POST',
+                credentials: 'same-origin',
+                ...(controller ? { signal: controller.signal } : {}),
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ sessionId }),
+              })
+              if (channel.disposed || controller?.signal?.aborted) return
+              if (!response.ok) return
+              const result = await response.json()
+              if (channel.disposed || controller?.signal?.aborted) return
+              if (result && result.ok) {
+                channel.data = result
+                for (const notify of [...channel.listeners]) notify(result)
+              }
+            } catch {
+              // Graceful degradation on 404/network/abort.
+            }
+          }
+          void poll()
+          channel.timer = setTickInterval ? setTickInterval(() => { void poll() }, 2000) : null
         }
 
-        void poll()
-        const handle = setTickInterval ? setTickInterval(() => { void poll() }, 2000) : null
+        const listener = next => { setActivity(next) }
+        channel.listeners.add(listener)
+        if (channel.data) setActivity(channel.data)
+
         return () => {
-          disposed = true
-          if (handle !== null && clearTickInterval) clearTickInterval(handle)
-          try { controller?.abort?.() } catch { /* ignore */ }
+          channel.listeners.delete(listener)
+          if (channel.listeners.size === 0) {
+            channel.disposed = true
+            if (channel.timer !== null && clearTickInterval) clearTickInterval(channel.timer)
+            channel.timer = null
+            try { channel.controller?.abort?.() } catch { /* ignore */ }
+            channel.controller = null
+            if (liveActivityChannels.get(sessionId) === channel) {
+              liveActivityChannels.delete(sessionId)
+            }
+          }
         }
       }, [sessionId, active])
 
@@ -141,6 +168,7 @@
             personaName: item.personaName ?? existing.personaName,
             personaEmoji: item.personaEmoji ?? existing.personaEmoji,
             survivedHmr: existing.survivedHmr ?? item.survivedHmr,
+            reusedWorktree: item.reusedWorktree ?? existing.reusedWorktree,
           })
         } else {
           merged.push({ ...item })
@@ -160,27 +188,29 @@
 
     function agentStateStyle(state) {
       if (state === 'running') return { ...S.pill, ...S.pillActive }
-      if (state === 'retrying' || state === 'stopping-unconfirmed' || state === 'stopping') return { ...S.pill, ...S.pillWarn }
+      if (state === 'retrying' || state === 'blocked' || state === 'stopping-unconfirmed' || state === 'stopping') return { ...S.pill, ...S.pillWarn }
       if (state === 'completed') return { ...S.pill, ...S.pillSuccess }
-      if (state === 'failed' || state === 'timeout' || state === 'error') return { ...S.pill, ...S.pillError }
+      if (state === 'failed' || state === 'timeout' || state === 'stalled' || state === 'error') return { ...S.pill, ...S.pillError }
       return S.pill
     }
 
     function agentStateDotColor(state) {
       if (state === 'running') return 'var(--dsw-alias-state-business-primary)'
-      if (state === 'retrying' || state === 'stopping-unconfirmed' || state === 'stopping') return 'var(--dsw-alias-state-warn-primary)'
+      if (state === 'retrying' || state === 'blocked' || state === 'stopping-unconfirmed' || state === 'stopping') return 'var(--dsw-alias-state-warn-primary)'
       if (state === 'completed') return 'var(--dsw-alias-state-done-primary)'
-      if (state === 'failed' || state === 'timeout' || state === 'error') return 'var(--dsw-alias-state-error-primary)'
+      if (state === 'failed' || state === 'timeout' || state === 'stalled' || state === 'error') return 'var(--dsw-alias-state-error-primary)'
       return 'var(--dsw-alias-state-idle-primary)'
     }
 
     function agentStateText(state, t) {
       if (state === 'running') return t('agents.state.running')
       if (state === 'retrying') return t('agents.state.retrying')
+      if (state === 'blocked') return t('task.status.blocked')
       if (state === 'stopping-unconfirmed' || state === 'stopping') return t('agents.state.stopping')
       if (state === 'completed') return t('agents.state.completed')
       if (state === 'failed' || state === 'error') return t('agents.state.failed')
       if (state === 'timeout') return t('agents.state.timeout')
+      if (state === 'stalled') return t('agents.stall.stalled')
       if (state === 'stopped') return t('agents.state.stopped')
       return String(state || 'running')
     }
@@ -293,7 +323,8 @@
       if (assertions.length > 0) {
         lines.push('## Validation Contract', '')
         for (const a of assertions) {
-          lines.push(`- **${a.id}** (\`${a.milestoneId || 'M1'}\`, ${a.verifier || 'both'}, ${a.status || 'pending'}): ${a.description || ''}`)
+          const synthTag = a.synthesized === true ? ', synthesized' : ''
+          lines.push(`- **${a.id}** (\`${a.milestoneId || 'M1'}\`, ${a.verifier || 'both'}, ${a.status || 'pending'}${synthTag}): ${a.description || ''}`)
         }
       }
       return `${lines.join('\n').trim()}\n`
@@ -400,6 +431,46 @@
       const risks = Array.isArray(mission.risks)
         ? mission.risks.filter(item => item && typeof item === 'object')
         : []
+      const planningStats = mission.planningStats && typeof mission.planningStats === 'object' ? mission.planningStats : null
+      const clarifications = mission.clarifications && typeof mission.clarifications === 'object' ? mission.clarifications : null
+      const lastCritic = planningStats?.lastCritic && typeof planningStats.lastCritic === 'object' ? planningStats.lastCritic : null
+      const clarificationsAsked = Number.isInteger(planningStats?.clarificationsAsked) && planningStats.clarificationsAsked > 0
+        ? planningStats.clarificationsAsked
+        : 0
+      const clarificationStatus = typeof clarifications?.status === 'string' && clarifications.status.trim()
+        ? clarifications.status.trim()
+        : (typeof planningStats?.lastClarifications?.status === 'string' && planningStats.lastClarifications.status.trim()
+          ? planningStats.lastClarifications.status.trim()
+          : null)
+      const clarificationDecisions = Array.isArray(clarifications?.decisions) && clarifications.decisions.length > 0
+        ? clarifications.decisions.filter(Boolean)
+        : (Array.isArray(planningStats?.lastClarifications?.decisions) ? planningStats.lastClarifications.decisions.filter(Boolean) : [])
+      const clarificationAssumptions = Array.isArray(clarifications?.assumptions) && clarifications.assumptions.length > 0
+        ? clarifications.assumptions.filter(Boolean)
+        : (Array.isArray(planningStats?.lastClarifications?.assumptions) ? planningStats.lastClarifications.assumptions.filter(Boolean) : [])
+      const criticRuns = Number.isInteger(planningStats?.criticRuns) && planningStats.criticRuns > 0 ? planningStats.criticRuns : 0
+      const criticFindingsCount = Array.isArray(lastCritic?.criticalFindings) ? lastCritic.criticalFindings.length : 0
+      const criticWarningsCount = Array.isArray(lastCritic?.warnings) ? lastCritic.warnings.length : 0
+      const showPlanningGovernance = Boolean(
+        mission.deepPlanning
+        || clarificationsAsked > 0
+        || clarificationStatus
+        || planningStats?.interviewDismissed
+        || criticRuns > 0
+        || lastCritic?.verdict
+        || clarificationDecisions.length > 0
+        || clarificationAssumptions.length > 0,
+      )
+      const clarificationStatusLabel = clarificationStatus
+        ? (Object.prototype.hasOwnProperty.call(DICT_EN, `planView.interviewStatus.${clarificationStatus}`)
+          ? t(`planView.interviewStatus.${clarificationStatus}`)
+          : clarificationStatus)
+        : null
+      const clarificationStatusStyle = clarificationStatus === 'clarified'
+        ? { ...S.pill, ...S.pillSuccess }
+        : clarificationStatus === 'skipped_by_user'
+          ? { ...S.pill, ...S.pillWarn }
+          : S.pill
       const capToolGroups = Array.isArray(capabilities?.toolGroups) ? capabilities.toolGroups.filter(Boolean) : []
       const capExtraTools = Array.isArray(capabilities?.extraTools) ? capabilities.extraTools.filter(Boolean) : []
       const capSkills = Array.isArray(capabilities?.skills) ? capabilities.skills.filter(Boolean) : []
@@ -489,6 +560,9 @@
             mission.validationMode
               ? h('span', { style: S.pill }, t('planView.validationMode', { mode: mission.validationMode }))
               : null,
+            mission.deepPlanning
+              ? h('span', { style: { ...S.pill, ...S.pillActive }, 'data-mission-plan-deep': '' }, t('planView.deepPlanningBadge'))
+              : null,
             activeApprovedAt
               ? h('span', { style: S.note }, t('planView.approvedAt', { time: activeApprovedAt }))
               : null),
@@ -563,6 +637,72 @@
               mission.summary
                 ? renderMarkdownBlock({ text: mission.summary, raw: false, t })
                 : h('p', { style: S.note }, t('planView.noStrategy'))),
+            showPlanningGovernance
+              ? h('section', { style: S.section, 'data-mission-plan-governance': '' },
+                h('p', { style: S.title }, t('planView.planningGovernanceHeading')),
+                h('div', { style: S.row },
+                  mission.deepPlanning
+                    ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('planView.deepPlanningBadge'))
+                    : null,
+                  clarificationsAsked > 0
+                    ? h('span', {
+                      style: { ...S.pill, ...S.pillActive },
+                      'data-mission-interview-asked': String(clarificationsAsked),
+                    }, t('planView.interviewAsked', { count: clarificationsAsked }))
+                    : null,
+                  clarificationStatusLabel
+                    ? h('span', {
+                      style: clarificationStatusStyle,
+                      'data-mission-clarification-status': clarificationStatus,
+                    }, clarificationStatusLabel)
+                    : null,
+                  planningStats?.interviewDismissed
+                    ? h('span', { style: { ...S.pill, ...S.pillWarn }, 'data-mission-interview-dismissed': '' }, t('planView.interviewDismissed'))
+                    : null,
+                  criticRuns > 0
+                    ? h('span', {
+                      style: S.pill,
+                      'data-mission-critic-runs': String(criticRuns),
+                    }, t('planView.criticRuns', { count: criticRuns }))
+                    : null,
+                  lastCritic?.verdict
+                    ? h('span', {
+                      style: criticVerdictStyle(lastCritic.verdict),
+                      'data-mission-critic-verdict': String(lastCritic.verdict),
+                    }, t('planView.criticBadge', { verdict: String(lastCritic.verdict) }))
+                    : null,
+                  criticFindingsCount > 0
+                    ? h('span', {
+                      style: { ...S.pill, ...S.pillError },
+                      'data-mission-critic-findings': String(criticFindingsCount),
+                    }, t('planView.criticFindings', { count: criticFindingsCount }))
+                    : null,
+                  criticWarningsCount > 0
+                    ? h('span', {
+                      style: { ...S.pill, ...S.pillWarn },
+                      'data-mission-critic-warnings': String(criticWarningsCount),
+                    }, t('planView.criticWarnings', { count: criticWarningsCount }))
+                    : null),
+                lastCritic?.summary
+                  ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, String(lastCritic.summary))
+                  : null,
+                clarificationDecisions.length > 0
+                  ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+                    h('span', { style: { ...S.label, fontWeight: 600 } }, t('planView.interviewDecisions')),
+                    ...clarificationDecisions.map((item, idx) => h('span', {
+                      key: `clar-dec-${idx}`,
+                      style: { ...S.note, overflowWrap: 'anywhere' },
+                    }, `• ${item}`)))
+                  : null,
+                clarificationAssumptions.length > 0
+                  ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+                    h('span', { style: { ...S.label, fontWeight: 600 } }, t('planView.interviewAssumptions')),
+                    ...clarificationAssumptions.map((item, idx) => h('span', {
+                      key: `clar-asm-${idx}`,
+                      style: { ...S.note, overflowWrap: 'anywhere' },
+                    }, `• ${item}`)))
+                  : null)
+              : null,
             routing
               ? h('section', { style: S.section, 'data-mission-plan-routing': '' },
                 h('p', { style: S.title }, t('planView.routingHeading')),
@@ -708,7 +848,7 @@
                       h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
                         h('strong', { style: { fontSize: '12px' } }, `${task.id} — ${task.subject || ''}`),
                         h('div', { style: S.row },
-                          h('span', { style: taskStatusStyle(task.status) }, String(task.status || 'pending')),
+                          h('span', { style: taskStatusStyle(task.status) }, taskStatusLabel(task.status, t)),
                           typeof onInspectTask === 'function'
                             ? h('button', {
                               type: 'button',
@@ -763,7 +903,13 @@
                     h('div', { style: S.row },
                       h('span', { style: S.pill }, String(a.milestoneId || 'M1')),
                       h('span', { style: S.pill }, String(a.verifier || 'both')),
-                      a.required !== false ? h('span', { style: S.pill }, t('board.assertionRequired')) : null),
+                      a.required !== false ? h('span', { style: S.pill }, t('board.assertionRequired')) : null,
+                      a.synthesized === true
+                        ? h('span', {
+                          style: { ...S.pill, ...S.pillWarn },
+                          'data-mission-assertion-synthesized': a.id,
+                        }, t('planView.assertionSynthesized'))
+                        : null),
                     a.verifyHint ? h('p', { style: S.note }, `${t('planView.verifyHint')}: ${a.verifyHint}`) : null,
                     a.evidence ? h('p', { style: S.note }, `${t('board.assertionEvidence')}: ${a.evidence}`) : null))))
               : null))
@@ -793,6 +939,7 @@
       const activeJobs = mergeActiveJobs(mission, liveActivity)
       const recentJobs = Array.isArray(mission?.recentJobs) ? mission.recentJobs : []
       const denials = Array.isArray(liveActivity?.recentGuardDenials) ? liveActivity.recentGuardDenials : []
+      const stalledCount = missionStalledCount(liveActivity)
       const taskById = new Map((Array.isArray(mission?.tasks) ? mission.tasks : []).map(item => [item.id, item]))
 
       if (activeJobs.length === 0 && recentJobs.length === 0 && Number(mission?.runningWorkers ?? 0) === 0 && Number(mission?.runningValidators ?? 0) === 0) {
@@ -818,14 +965,35 @@
         const toolTarget = job.currentTool?.target ? String(job.currentTool.target) : null
         const recentTools = Array.isArray(job.recentTools) ? job.recentTools : []
         const toolsOpen = expandedToolsFor === key
-        const jobPersona = formatPersonaBadge(job, job.taskId ? taskById.get(job.taskId)?.personaEmoji : null)
+        const taskObj = job.taskId ? taskById.get(job.taskId) : null
+        const jobPersona = formatPersonaBadge(job, taskObj?.personaEmoji ?? null)
+        const matchingRun = taskObj && Array.isArray(taskObj.runHistory) && job.childId
+          ? taskObj.runHistory.find(entry => entry?.childId === job.childId) ?? null
+          : null
+        const isWarmRetry = job.reusedWorktree === true || matchingRun?.reusedWorktree === true
+        const stallState = isActiveJob && (job.stallState === 'warning' || job.stallState === 'stalled') ? job.stallState : null
+        const stallReasonText = stallState && job.stallReason ? stallReasonLabel(job.stallReason, t) : null
+        const idleMsVal = isActiveJob ? resolveIdleMs(job) : null
+        const idleDuration = idleMsVal !== null ? formatWireDuration(idleMsVal) : null
+        const showIdleAge = Boolean(idleDuration && (stallState || (idleMsVal !== null && idleMsVal >= 1_000)))
+        const repeatErrors = isActiveJob && Number.isInteger(job.repeatErrorStreak) && job.repeatErrorStreak > 0
+          ? job.repeatErrorStreak
+          : 0
+        const rescueTarget = job.runId || job.taskId || job.childId || null
+        const showRescueBtn = Boolean((isStopping || stallState === 'warning' || stallState === 'stalled') && typeof onRescue === 'function')
+        const cardStyle = stallState === 'stalled'
+          ? { ...S.taskCard, borderColor: 'var(--dsw-alias-state-error-primary)' }
+          : stallState === 'warning'
+            ? { ...S.taskCard, borderColor: 'var(--dsw-alias-state-warn-primary)' }
+            : S.taskCard
 
         return h('li', {
           key,
           className: 'mp-interactive-card',
           'data-mission-agent-card': key,
           'data-highlighted': highlighted ? 'true' : undefined,
-          style: S.taskCard,
+          'data-stall-state': stallState || undefined,
+          style: cardStyle,
           onMouseEnter: () => { if (job.taskId) onHoverTask?.(job.taskId) },
           onMouseLeave: () => { if (job.taskId) onHoverTask?.(null) },
         },
@@ -841,8 +1009,22 @@
                   'data-mission-persona-badge': jobPersona.slug || jobPersona.label,
                 }, jobPersona.text)
                 : null,
+              isWarmRetry
+                ? h('span', {
+                  style: { ...S.pill, ...S.pillActive },
+                  'data-mission-agent-warm-retry': '',
+                }, t('agents.warmRetry'))
+                : null,
               job.survivedHmr ? h('span', { style: S.pill }, t('agents.survivedHmr')) : null),
-            h('span', { style: agentStateStyle(job.state || (isActiveJob ? 'running' : 'completed')) }, agentStateText(job.state || (isActiveJob ? 'running' : 'completed'), t))),
+            h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' } },
+              stallState
+                ? h('span', {
+                  style: stallStateStyle(stallState),
+                  'data-mission-agent-stall': stallState,
+                  title: stallReasonText || undefined,
+                }, stallStateLabel(stallState, t))
+                : null,
+              h('span', { style: agentStateStyle(job.state || (isActiveJob ? 'running' : 'completed')) }, agentStateText(job.state || (isActiveJob ? 'running' : 'completed'), t)))),
           h('div', { style: S.row },
             job.taskId
               ? h('button', {
@@ -869,9 +1051,21 @@
               active: isRunning || isRetrying,
               style: S.pill,
             }),
+            showIdleAge
+              ? h('span', {
+                style: stallState ? stallStateStyle(stallState) : S.pill,
+                'data-mission-agent-idle': '',
+              }, t('agents.idleDuration', { duration: idleDuration }))
+              : null,
             liveTokens ? h('span', { style: S.pill, 'data-mission-agent-tokens': '' }, liveTokens) : null,
             typeof job.toolCallsCount === 'number'
               ? h('span', { style: S.pill }, t('agents.toolStats', { calls: job.toolCallsCount, errors: Number(job.toolErrorsCount ?? 0) }))
+              : null,
+            repeatErrors >= 2
+              ? h('span', {
+                style: { ...S.pill, ...S.pillError },
+                'data-mission-agent-repeat-errors': String(repeatErrors),
+              }, t('agents.repeatErrors', { count: repeatErrors }))
               : null,
             retryAttempt > 0
               ? h('span', {
@@ -883,6 +1077,15 @@
             Number(job.guardDenialsCount ?? 0) > 0
               ? h('span', { style: { ...S.pill, ...S.pillWarn } }, t('agents.guardDenials', { count: job.guardDenialsCount }))
               : null),
+          stallState && stallReasonText
+            ? h('p', {
+              style: stallState === 'stalled'
+                ? { ...S.error, overflowWrap: 'anywhere' }
+                : { ...S.warnNotice, padding: '4px 8px', fontSize: '11px', overflowWrap: 'anywhere' },
+              role: stallState === 'stalled' ? 'alert' : 'status',
+              'data-mission-agent-stall-reason': job.stallReason || '',
+            }, `${stallStateLabel(stallState, t)}: ${stallReasonText}${idleDuration ? ` (${t('agents.idleDuration', { duration: idleDuration })})` : ''}`)
+            : null,
           isRetrying && lastTransientError
             ? h('p', {
               style: { ...S.note, overflowWrap: 'anywhere' },
@@ -925,13 +1128,15 @@
                 onClick: () => setExpandedToolsFor(cur => (cur === key ? null : key)),
               }, `${t('agents.recentTools')} (${recentTools.length})`)
               : null,
-            isStopping && typeof onRescue === 'function'
+            showRescueBtn
               ? h('button', {
                 type: 'button',
                 className: 'mp-control',
-                style: { ...S.buttonCompact, ...S.pillWarn },
+                style: stallState === 'stalled' ? { ...S.buttonCompact, ...S.pillError } : { ...S.buttonCompact, ...S.pillWarn },
                 disabled: pending,
-                onClick: onRescue,
+                'data-mission-agent-rescue': rescueTarget || '',
+                'aria-label': rescueTarget ? t('agents.rescueAgentAria', { target: rescueTarget }) : t('agents.rescueStuck'),
+                onClick: () => onRescue(rescueTarget || undefined),
               }, t('agents.rescueStuck'))
               : null),
           toolsOpen && recentTools.length > 0
@@ -947,7 +1152,11 @@
         sessionId,
         title: heading,
         badge: activeJobs.length > 0
-          ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('agents.runningCount', { count: activeJobs.length }))
+          ? h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' } },
+            h('span', { style: { ...S.pill, ...S.pillActive } }, t('agents.runningCount', { count: activeJobs.length })),
+            stalledCount > 0
+              ? h('span', { style: { ...S.pill, ...S.pillError }, 'data-mission-agents-stalled-count': String(stalledCount) }, t('dock.stalledCount', { count: stalledCount }))
+              : null)
           : null,
         open,
         onToggle,
@@ -990,6 +1199,8 @@
       onFilterMilestone,
       onOpenArtifact,
       onOpenSubagent,
+      onRescue,
+      pending = false,
       t,
     }) {
       React.useEffect(() => {
@@ -1019,6 +1230,15 @@
       const conflictFiles = Array.isArray(task.conflictFiles) ? task.conflictFiles.filter(Boolean) : []
       const violatingPaths = Array.isArray(task.scopeViolation?.violatingPaths) ? task.scopeViolation.violatingPaths.filter(Boolean) : []
       const runHistory = Array.isArray(task.runHistory) ? task.runHistory : []
+      const blockInfo = task.blockInfo && typeof task.blockInfo === 'object' ? task.blockInfo : null
+      const blockRequestedScopes = Array.isArray(blockInfo?.requestedWriteScopes) ? blockInfo.requestedWriteScopes.filter(Boolean) : []
+      const blockRequestedGroups = Array.isArray(blockInfo?.requestedToolGroups) ? blockInfo.requestedToolGroups.filter(Boolean) : []
+      const blockRequestedSkills = Array.isArray(blockInfo?.requestedSkills) ? blockInfo.requestedSkills.filter(Boolean) : []
+      const scopeExpansions = Array.isArray(task.scopeExpansions) ? task.scopeExpansions.filter(item => item && typeof item === 'object') : []
+      const liveStallState = liveJob && (liveJob.stallState === 'warning' || liveJob.stallState === 'stalled') ? liveJob.stallState : null
+      const liveStallReasonText = liveStallState && liveJob?.stallReason ? stallReasonLabel(liveJob.stallReason, t) : null
+      const liveIdleAge = liveJob ? formatIdleAge(liveJob) : null
+      const drawerRescueTarget = liveJob?.runId || task.id || liveJob?.childId || null
 
       const linkedAssertionIds = new Set([
         ...(Array.isArray(task.assertionIds) ? task.assertionIds : []),
@@ -1068,7 +1288,7 @@
               onClick: onClose,
             }, `← ${t('drawer.back')}`),
             h('strong', { style: { fontSize: '12px', fontFamily: 'monospace' } }, task.id),
-            h('span', { style: taskStatusStyle(task.status) }, String(task.status || 'pending')),
+            h('span', { style: taskStatusStyle(task.status) }, taskStatusLabel(task.status, t)),
             h('span', { style: S.pill }, String(task.mode || 'readonly')),
             task.milestoneId
               ? h('button', {
@@ -1112,6 +1332,40 @@
                 ? h('p', { style: { ...S.note, fontFamily: 'monospace' } },
                   `${t('agents.currentTool', { name: liveJob.currentTool.name })}${liveJob.currentTool.target ? ` · ${liveJob.currentTool.target}` : ''}`)
                 : null,
+              liveStallState
+                ? h('div', {
+                  style: {
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '6px',
+                    padding: '8px 10px',
+                    borderRadius: '6px',
+                    border: `1px solid ${liveStallState === 'stalled' ? 'var(--dsw-alias-state-error-primary)' : 'var(--dsw-alias-state-warn-primary)'}`,
+                    background: liveStallState === 'stalled' ? 'var(--dsw-alias-bg-layer-2)' : 'var(--dsw-alias-state-warn-tertiary)',
+                  },
+                  role: liveStallState === 'stalled' ? 'alert' : 'status',
+                  'data-mission-drawer-stall': liveStallState,
+                },
+                  h('div', { style: S.row },
+                    h('strong', { style: { fontSize: '11px' } }, t('drawer.stallAlertHeading')),
+                    h('span', { style: stallStateStyle(liveStallState) }, stallStateLabel(liveStallState, t)),
+                    liveIdleAge ? h('span', { style: S.pill }, t('agents.idleDuration', { duration: liveIdleAge })) : null),
+                  liveStallReasonText
+                    ? h('p', { style: { ...(liveStallState === 'stalled' ? S.error : S.note), overflowWrap: 'anywhere' } }, liveStallReasonText)
+                    : null,
+                  typeof onRescue === 'function' && drawerRescueTarget
+                    ? h('div', { style: S.row },
+                      h('button', {
+                        type: 'button',
+                        className: 'mp-control',
+                        style: liveStallState === 'stalled' ? { ...S.buttonCompact, ...S.pillError } : { ...S.buttonCompact, ...S.pillWarn },
+                        disabled: pending,
+                        'data-mission-drawer-rescue': drawerRescueTarget,
+                        'aria-label': t('agents.rescueAgentAria', { target: drawerRescueTarget }),
+                        onClick: () => onRescue(drawerRescueTarget),
+                      }, t('agents.rescueStuck')))
+                    : null)
+                : null,
               h('div', { style: S.row },
                 childId
                   ? h('button', {
@@ -1142,6 +1396,56 @@
                     onClick: () => onOpenArtifact?.('report', milestoneValidationReport, tabInfo),
                   }, t('drawer.openValidatorReport'))
                   : null)),
+            blockInfo
+              ? h('section', {
+                style: { ...S.section, borderColor: 'var(--dsw-alias-state-warn-primary)' },
+                'data-mission-drawer-block-info': blockInfo.reasonCode || 'blocked',
+              },
+                h('p', { style: S.title }, t('drawer.blockInfoHeading')),
+                h('div', { style: S.row },
+                  h('span', { style: { ...S.pill, ...S.pillWarn }, 'data-mission-block-reason-code': blockInfo.reasonCode || '' },
+                    blockReasonLabel(blockInfo.reasonCode || 'external_blocker', t)),
+                  blockInfo.reasonCode
+                    ? h('code', { style: S.codeChip }, String(blockInfo.reasonCode))
+                    : null,
+                  blockInfo.at ? h('span', { style: S.note }, String(blockInfo.at)) : null),
+                blockInfo.summary
+                  ? h('p', { style: { ...S.note, color: 'var(--dsw-alias-label-primary)', overflowWrap: 'anywhere' } }, String(blockInfo.summary))
+                  : null,
+                blockInfo.blockingDep
+                  ? h('div', { style: S.row },
+                    h('span', { style: S.label }, `${t('drawer.blockBlockingDep')}:`),
+                    taskById.has(blockInfo.blockingDep)
+                      ? h('button', {
+                        type: 'button',
+                        className: 'mp-control',
+                        style: S.chipBtn,
+                        'data-mission-block-jump-dep': blockInfo.blockingDep,
+                        onClick: () => onSelectTask?.(blockInfo.blockingDep),
+                      }, blockInfo.blockingDep)
+                      : h('code', { style: S.codeChip }, String(blockInfo.blockingDep)))
+                  : null,
+                blockRequestedScopes.length > 0
+                  ? h('div', { style: S.row, 'data-mission-block-requested-scopes': '' },
+                    h('span', { style: S.label }, `${t('drawer.blockRequestedScopes')}:`),
+                    ...blockRequestedScopes.map((scope, idx) => h('code', { key: `brs-${idx}`, style: S.codeChip }, scope)))
+                  : null,
+                blockRequestedGroups.length > 0
+                  ? h('div', { style: S.row, 'data-mission-block-requested-groups': '' },
+                    h('span', { style: S.label }, `${t('drawer.blockRequestedGroups')}:`),
+                    ...blockRequestedGroups.map((group, idx) => h('code', { key: `brg-${idx}`, style: S.codeChip }, group)))
+                  : null,
+                blockRequestedSkills.length > 0
+                  ? h('div', { style: S.row, 'data-mission-block-requested-skills': '' },
+                    h('span', { style: S.label }, `${t('drawer.blockRequestedSkills')}:`),
+                    ...blockRequestedSkills.map((skill, idx) => h('span', { key: `brsk-${idx}`, style: { ...S.pill, ...S.pillActive } }, skill)))
+                  : null,
+                blockInfo.partialProgress
+                  ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+                    h('span', { style: S.label }, t('drawer.blockPartialProgress')),
+                    h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, String(blockInfo.partialProgress)))
+                  : null)
+              : null,
             h('section', { style: S.section },
               h('p', { style: S.title }, t('drawer.descriptionHeading')),
               task.description
@@ -1199,11 +1503,32 @@
                     ...taskToolGroups.map((tg, idx) => h('code', { key: `dtg-${idx}`, style: S.codeChip }, String(tg))))
                   : null)
               : null,
-            writeScopes.length > 0
+            (writeScopes.length > 0 || scopeExpansions.length > 0)
               ? h('section', { style: S.section },
                 h('p', { style: S.title }, t('drawer.writeScopesHeading')),
-                h('div', { style: S.row },
-                  ...writeScopes.map((scope, idx) => h('code', { key: `ws-${idx}`, style: S.codeChip }, scope))))
+                writeScopes.length > 0
+                  ? h('div', { style: S.row },
+                    ...writeScopes.map((scope, idx) => h('code', { key: `ws-${idx}`, style: S.codeChip }, scope)))
+                  : null,
+                scopeExpansions.length > 0
+                  ? h('div', {
+                    style: { display: 'flex', flexDirection: 'column', gap: '4px', marginTop: writeScopes.length > 0 ? '4px' : 0 },
+                    'data-mission-drawer-scope-expansions': String(scopeExpansions.length),
+                  },
+                    h('span', { style: { ...S.label, fontWeight: 600 } }, t('drawer.scopeExpansionsHeading', { count: scopeExpansions.length })),
+                    ...scopeExpansions.map((exp, idx) => {
+                      const added = Array.isArray(exp.addedScopes) ? exp.addedScopes.filter(Boolean) : []
+                      return h('div', { key: `se-${idx}`, style: { display: 'flex', flexDirection: 'column', gap: '2px', padding: '6px 8px', borderRadius: '6px', background: 'var(--dsw-alias-bg-layer-2)' } },
+                        added.length > 0
+                          ? h('div', { style: S.row },
+                            ...added.map((sc, sIdx) => h('code', { key: `se-${idx}-${sIdx}`, style: S.codeChip }, `+ ${sc}`)))
+                          : null,
+                        (exp.reason || exp.at)
+                          ? h('span', { style: { ...S.note, overflowWrap: 'anywhere' } },
+                            [exp.reason ? String(exp.reason) : null, exp.at ? String(exp.at) : null].filter(Boolean).join(' · '))
+                          : null)
+                    }))
+                  : null)
               : null,
             hasDiagnostics
               ? h('section', { style: S.section },
@@ -1250,37 +1575,52 @@
                       h('span', { style: assertionStatusStyle(a.status) }, String(a.status || 'pending').toUpperCase())),
                     h('div', { style: S.row },
                       h('span', { style: S.pill }, String(a.verifier || 'both')),
-                      a.required !== false ? h('span', { style: S.pill }, t('board.assertionRequired')) : null),
+                      a.required !== false ? h('span', { style: S.pill }, t('board.assertionRequired')) : null,
+                      a.synthesized === true
+                        ? h('span', {
+                          style: { ...S.pill, ...S.pillWarn },
+                          'data-mission-assertion-synthesized': a.id,
+                        }, t('planView.assertionSynthesized'))
+                        : null),
                     a.verifyHint ? h('p', { style: S.note }, `${t('board.assertionVerifyHint')}: ${a.verifyHint}`) : null,
                     a.evidence ? h('p', { style: S.note }, `${t('board.assertionEvidence')}: ${a.evidence}`) : null)))),
             runHistory.length > 0
               ? h('section', { style: S.section },
                 h('p', { style: S.title }, t('drawer.runHistoryHeading', { count: runHistory.length })),
                 h('ul', { style: S.taskList },
-                  ...runHistory.slice().reverse().map((run, idx) => h('li', { key: `rh-${run.attempt ?? idx}-${idx}`, style: S.taskCard },
-                    h('div', { style: S.row },
-                      h('span', { style: S.pill }, t('drawer.attempt', { count: run.attempt ?? idx + 1 })),
-                      run.workerName ? h('span', { style: S.pill }, `@${run.workerName}`) : null,
-                      h('span', { style: taskStatusStyle(run.status) }, String(run.status || 'completed')),
-                      run.route ? h('span', { style: S.pill }, formatRouteLabel(run.route)) : null,
-                      h(ElapsedTime, { startedAt: run.startedAt, finishedAt: run.finishedAt, active: false, style: S.pill }),
-                      run.childId
-                        ? h('button', {
-                          type: 'button',
-                          className: 'mp-control',
-                          style: S.buttonCompact,
-                          onClick: () => onOpenSubagent?.(run.childId, 'one-shot'),
-                        }, t('agents.inspectChat'))
-                        : null,
-                      run.reportName
-                        ? h('button', {
-                          type: 'button',
-                          className: 'mp-control',
-                          style: S.buttonCompact,
-                          disabled: typeof onOpenArtifact !== 'function',
-                          title: run.reportName,
-                          onClick: () => onOpenArtifact?.('report', run.reportName, tabInfo),
-                        }, t('board.taskReport'))
-                        : null)))))
+                  ...runHistory.slice().reverse().map((run, idx) => {
+                    const retryBadge = warmRetryBadgeInfo(run.reusedWorktree, t)
+                    return h('li', { key: `rh-${run.attempt ?? idx}-${idx}`, style: S.taskCard },
+                      h('div', { style: S.row },
+                        h('span', { style: S.pill }, t('drawer.attempt', { count: run.attempt ?? idx + 1 })),
+                        run.workerName ? h('span', { style: S.pill }, `@${run.workerName}`) : null,
+                        h('span', { style: taskStatusStyle(run.status) }, taskStatusLabel(run.status, t)),
+                        retryBadge
+                          ? h('span', {
+                            style: retryBadge.style,
+                            'data-mission-run-retry-mode': retryBadge.kind,
+                          }, retryBadge.label)
+                          : null,
+                        run.route ? h('span', { style: S.pill }, formatRouteLabel(run.route)) : null,
+                        h(ElapsedTime, { startedAt: run.startedAt, finishedAt: run.finishedAt, active: false, style: S.pill }),
+                        run.childId
+                          ? h('button', {
+                            type: 'button',
+                            className: 'mp-control',
+                            style: S.buttonCompact,
+                            onClick: () => onOpenSubagent?.(run.childId, 'one-shot'),
+                          }, t('agents.inspectChat'))
+                          : null,
+                        run.reportName
+                          ? h('button', {
+                            type: 'button',
+                            className: 'mp-control',
+                            style: S.buttonCompact,
+                            disabled: typeof onOpenArtifact !== 'function',
+                            title: run.reportName,
+                            onClick: () => onOpenArtifact?.('report', run.reportName, tabInfo),
+                          }, t('board.taskReport'))
+                          : null))
+                  })))
               : null)))
     }

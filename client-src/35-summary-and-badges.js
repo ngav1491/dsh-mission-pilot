@@ -259,14 +259,135 @@
 
     function taskStatusStyle(status) {
       if (status === 'in_progress') return { ...S.pill, ...S.pillActive }
+      if (status === 'blocked') return { ...S.pill, ...S.pillWarn }
       if (status === 'completed') return { ...S.pill, ...S.pillSuccess }
-      if (status === 'failed') return { ...S.pill, ...S.pillError }
+      if (status === 'failed' || status === 'stalled') return { ...S.pill, ...S.pillError }
       return S.pill
+    }
+
+    function taskStatusLabel(status, t) {
+      if (status === 'blocked') return typeof t === 'function' ? t('task.status.blocked') : 'blocked'
+      if (status === 'stalled') return typeof t === 'function' ? t('agents.stall.stalled') : 'Stalled'
+      return String(status || 'pending')
+    }
+
+    function blockReasonLabel(reasonCode, t) {
+      const code = String(reasonCode ?? '').trim()
+      if (!code) return ''
+      const key = `task.blockReason.${code}`
+      if (typeof t === 'function' && Object.prototype.hasOwnProperty.call(DICT_EN, key)) {
+        return t(key)
+      }
+      return code
+    }
+
+    function stallStateStyle(stallState) {
+      if (stallState === 'stalled') return { ...S.pill, ...S.pillError }
+      if (stallState === 'warning') return { ...S.pill, ...S.pillWarn }
+      return S.pill
+    }
+
+    function stallStateLabel(stallState, t) {
+      if (stallState === 'stalled') return typeof t === 'function' ? t('agents.stall.stalled') : 'Stalled'
+      if (stallState === 'warning') return typeof t === 'function' ? t('agents.stall.warning') : 'Slow · warning'
+      return null
+    }
+
+    function stallReasonLabel(stallReason, t) {
+      const code = String(stallReason ?? '').trim()
+      if (!code) return ''
+      const key = `agents.stallReason.${code}`
+      if (typeof t === 'function' && Object.prototype.hasOwnProperty.call(DICT_EN, key)) {
+        return t(key)
+      }
+      return code
+    }
+
+    function resolveIdleMs(job, nowMs = Date.now()) {
+      if (!job || typeof job !== 'object') return null
+      if (typeof job.idleMs === 'number' && Number.isFinite(job.idleMs) && job.idleMs >= 0) {
+        return job.idleMs
+      }
+      const streamTs = typeof job.lastStreamAt === 'number' && Number.isFinite(job.lastStreamAt) ? job.lastStreamAt : 0
+      const actTs = typeof job.lastActivityAt === 'number' && Number.isFinite(job.lastActivityAt) ? job.lastActivityAt : 0
+      const lastPulse = Math.max(streamTs, actTs)
+      if (lastPulse > 0) {
+        return Math.max(0, nowMs - lastPulse)
+      }
+      return null
+    }
+
+    function formatIdleAge(job, nowMs = Date.now()) {
+      const ms = resolveIdleMs(job, nowMs)
+      if (ms === null) return null
+      return formatWireDuration(ms)
+    }
+
+    function warmRetryBadgeInfo(reusedWorktree, t) {
+      if (reusedWorktree === true) {
+        return {
+          kind: 'warm',
+          label: typeof t === 'function' ? t('drawer.warmRetry') : 'Warm Retry',
+          style: { ...S.pill, ...S.pillActive },
+        }
+      }
+      if (reusedWorktree === false) {
+        return {
+          kind: 'clean',
+          label: typeof t === 'function' ? t('drawer.cleanReset') : 'Clean Reset',
+          style: S.pill,
+        }
+      }
+      return null
+    }
+
+    function sameModelWarningBadge(sameModelAsWorker, t) {
+      if (sameModelAsWorker !== true) return null
+      return {
+        label: typeof t === 'function' ? t('board.validationSameModelWarn') : 'Same model as Worker — independence warning',
+        title: typeof t === 'function' ? t('board.validationSameModelTooltip') : '',
+        style: { ...S.pill, ...S.pillWarn },
+      }
+    }
+
+    function criticVerdictStyle(verdict) {
+      if (verdict === 'APPROVE' || verdict === 'APPROVE_WITH_NOTES') return { ...S.pill, ...S.pillSuccess }
+      if (verdict === 'REVISE') return { ...S.pill, ...S.pillWarn }
+      if (verdict === 'ERROR') return { ...S.pill, ...S.pillError }
+      return S.pill
+    }
+
+    function missionBlockedTasksCount(mission) {
+      if (!mission || typeof mission !== 'object') return 0
+      if (Number.isInteger(mission.blockedTasksCount) && mission.blockedTasksCount >= 0) {
+        return mission.blockedTasksCount
+      }
+      const tasks = Array.isArray(mission.tasks) ? mission.tasks : []
+      return tasks.filter(task => task?.status === 'blocked' && !task?.supersededBy).length
+    }
+
+    function missionStalledCount(liveActivity) {
+      if (!liveActivity || typeof liveActivity !== 'object') return 0
+      if (Number.isInteger(liveActivity.stalledCount) && liveActivity.stalledCount >= 0) {
+        return liveActivity.stalledCount
+      }
+      const jobs = Array.isArray(liveActivity.activeJobs) ? liveActivity.activeJobs : []
+      return jobs.filter(job => job?.stallState === 'stalled').length
+    }
+
+    function isAwaitingClarification(mission) {
+      return Boolean(
+        mission
+        && mission.phase === 'planning'
+        && !mission.approved
+        && mission.planningStats?.pendingAskInFlight === true,
+      )
     }
 
     function isProblemTask(task) {
       if (!task || typeof task !== 'object') return false
       return task.status === 'failed'
+        || task.status === 'blocked'
         || task.integrationStatus === 'failed'
         || task.integrationStatus === 'conflict'
         || task.integrationStatus === 'out_of_scope'
