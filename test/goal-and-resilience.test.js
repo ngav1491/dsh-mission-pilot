@@ -1127,7 +1127,13 @@ test('Validator timeout, HMR validator survival + stopJob interrupt, worker/vali
       h.pendingActivations.get(jobs[0].name).resolve({
         stopReason: 'completed',
         output: [{ type: 'text', text: 'All good' }],
-        structured: { verdict: 'PASS', summary: 'Kiểm định hoàn hảo', blockers: [], notes: [] },
+        structured: {
+          verdict: 'PASS',
+          summary: 'Kiểm định hoàn hảo',
+          blockers: [],
+          notes: [],
+          assertion_results: [{ id: 'OBJ-AUTO-01', status: 'pass', evidence: 'Verified README.md diff and readonly audit report' }],
+        },
       })
     })
     const wireView = h.control.getMissionView(h.agent)

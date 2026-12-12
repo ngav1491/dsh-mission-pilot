@@ -9,6 +9,7 @@ import {
   DEFAULT_MAX_VALIDATION_ROUNDS,
   DEFAULT_VALIDATION_BUDGET_SCOPE,
   DEFAULT_REVIEW_TIMEOUT_MS,
+  DEFAULT_STALL_AUTO_ABORT_MS,
   DEFAULT_STATE_TTL_DAYS,
   DEFAULT_VALIDATOR_TIMEOUT_MS,
   DEFAULT_WORKERS,
@@ -50,6 +51,7 @@ const DEFAULT_EXTRAS = {
   repoMirrorMaxKeep: 10,
   fsInspectFallback: 'auto',
   planningDepth: 'auto',
+  stallAutoAbortMs: DEFAULT_STALL_AUTO_ABORT_MS,
 }
 
 function context(policy = [worker, validator], resolve = async route => route, target = agent) {
@@ -83,7 +85,7 @@ test('actual DSH schema exposes editable volatile fields with safe defaults and 
     assert.deepEqual(Object.keys(Config.dict[key].dict), ['provider', 'model', 'reasoningEffort'])
     assert.deepEqual(value[key].get(), {})
   }
-  for (const key of ['maxWorkers', 'workerTimeoutMs', 'validatorTimeoutMs', 'reviewTimeoutMs', 'disposeGraceMs', 'autoEnableTeams', 'stateTtlDays', 'workerPool', 'workerPoolMode', 'validatorMode', 'scrutinyValidator', 'userTestingValidator', 'maxValidationRounds', 'validationBudgetScope', 'enforceSessionModelPolicy', 'toolIsolation', 'leadAutoApproveSensitive', 'capabilityCurator', 'repoMirrorMode', 'repoMirrorMaxKeep', 'fsInspectFallback', 'planningDepth']) {
+  for (const key of ['maxWorkers', 'workerTimeoutMs', 'validatorTimeoutMs', 'reviewTimeoutMs', 'disposeGraceMs', 'autoEnableTeams', 'stateTtlDays', 'workerPool', 'workerPoolMode', 'validatorMode', 'scrutinyValidator', 'userTestingValidator', 'maxValidationRounds', 'validationBudgetScope', 'enforceSessionModelPolicy', 'toolIsolation', 'leadAutoApproveSensitive', 'capabilityCurator', 'repoMirrorMode', 'repoMirrorMaxKeep', 'fsInspectFallback', 'planningDepth', 'stallAutoAbortMs']) {
     assert.equal(Config.dict[key].meta.volatile, true)
   }
   assert.deepEqual(value.workerPool.get(), [])

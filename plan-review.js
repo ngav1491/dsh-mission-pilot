@@ -505,6 +505,8 @@ export function buildValidatorPrompt(
     integration = null,
     isGitReady = true,
     fsInspectActive = false,
+    validatorSameAsWorker = false,
+    deepPlanning = false,
   },
   focusAreas,
 ) {
@@ -561,22 +563,37 @@ export function buildValidatorPrompt(
   const directReadTools = fsInspectActive
     ? '`mission_fs_inspect`, `read`, `glob`, `grep`'
     : '`read`, `glob`, `grep`'
-  const rule3 = (integration || isGitReady)
+  const minAdversarialChecks = validatorSameAsWorker ? 2 : 1
+  const gitAvailable = Boolean(integration || isGitReady)
+  const rule3 = gitAvailable
     ? '3. Tự mình đối chiếu trực tiếp mã nguồn, git diff/log, test hoặc bằng chứng thực tế trong workspace đối với từng tiêu chí nghiệm thu — không tin mù quáng vào lời tóm tắt của Worker/Lead.'
     : `3. Tự mình đối chiếu trực tiếp các tệp và bằng chứng thực tế trong workspace bằng ${directReadTools} (thư mục này không phải Git repository; KHÔNG gọi lệnh kiểm tra Git) đối với từng tiêu chí nghiệm thu — không tin mù quáng vào lời tóm tắt của Worker/Lead.`
+  const falsificationRule = gitAvailable
+    ? `4. TƯ DUY PHẢN CHỨNG (ADVERSARIAL FALSIFICATION): Giả định bản cài đặt vẫn có thể còn hồi quy, thiếu nối dây, test bị xóa/skip/làm yếu, hằng số/timeout bị nới lỏng để che lỗi, hoặc lỗi bị nuốt thầm (\`catch {}\`). Chủ động kiểm tra để BÁC BỎ nhận định đạt chuẩn thay vì chỉ xác nhận happy path; ghi ít nhất ${minAdversarialChecks} phép kiểm tra phản chứng cụ thể vào \`adversarial_checks[]\`${deepPlanning && !validatorSameAsWorker ? ' (khuyến nghị ≥2 ở chế độ Deep Planning)' : ''}.`
+    : `4. TƯ DUY PHẢN CHỨNG (ADVERSARIAL FALSIFICATION): Giả định kết quả vẫn có thể còn sai sót, thiếu bằng chứng, test bị làm yếu/bỏ qua, hoặc xử lý biên chưa đủ. Chủ động kiểm tra trực tiếp tệp trong workspace bằng ${directReadTools} để BÁC BỎ nhận định đạt chuẩn thay vì chỉ xác nhận happy path; ghi ít nhất ${minAdversarialChecks} phép kiểm tra phản chứng cụ thể vào \`adversarial_checks[]\`${deepPlanning && !validatorSameAsWorker ? ' (khuyến nghị ≥2 ở chế độ Deep Planning)' : ''}.`
+  const independenceBanner = validatorSameAsWorker
+    ? [
+      '',
+      '[INDEPENDENCE WARNING — STRICT FALSIFICATION]',
+      '- Validator hiện đang dùng CÙNG MODEL với một bậc Worker đã thực thi nhiệm vụ (nguy cơ thiên lệch tự đánh giá / confirmation bias cao).',
+      '- BẮT BUỘC áp dụng chế độ phản chứng nghiêm ngặt: đối chiếu độc lập từng tuyên bố bằng tệp/mã nguồn/kết quả chạy thực tế, không tự hợp thức hóa tóm tắt của Worker/Lead, và ghi tối thiểu 2 phép kiểm tra phản chứng độc lập trong `adversarial_checks[]`.',
+    ].join('\n')
+    : ''
 
   const header = [
     'Bạn là Mission Validator độc lập (cổng kiểm định chất lượng cuối cùng của DSH Mission).',
+    independenceBanner,
     '',
     'NGUYÊN TẮC BẮT BUỘC:',
     '1. TUYỆT ĐỐI KHÔNG sửa đổi, tạo mới hay xóa tệp mã nguồn của dự án (công cụ ghi/sửa bị chặn tự động).',
     '2. KHÔNG gửi tin nhắn tiến độ giữa chừng cho Lead (không dùng send_message để báo tạm); chỉ trả MỘT biên bản kiểm định hoàn chỉnh duy nhất khi kết thúc lượt.',
     rule3,
-    '4. Phân biệt rõ lỗi nghiêm trọng (blocker: sai sự thật/bằng chứng, thiếu tiêu chí cốt lõi, lỗi logic) với lưu ý diễn đạt nhỏ (minor note).',
-    '5. Trả kết quả theo đúng JSON Schema có cấu trúc (trường verdict nhận một trong ba giá trị "PASS", "PASS_WITH_NOTES", "RETRY" kèm summary, blockers, notes). Nếu môi trường trả về dạng văn bản thuần, dòng cuối cùng duy nhất của biên bản phải viết từ khóa MISSION_VERDICT theo sau là dấu hai chấm, một khoảng trắng và đúng một mã kết luận ("PASS", "PASS_WITH_NOTES" hoặc "RETRY"), không lặp lại từ khóa đó ở thân bài.',
+    falsificationRule,
+    '5. Phân biệt rõ lỗi nghiêm trọng (blocker: sai sự thật/bằng chứng, thiếu tiêu chí cốt lõi, lỗi logic — MỌI blocker phải nêu rõ `file:line`, symbol hoặc `command + exitCode/stderr`) với lưu ý diễn đạt nhỏ (minor note). Bằng chứng `assertion_results[].evidence` không được rỗng, không được là từ xác nhận chung chung ("ok"/"pass") và không được chỉ lặp lại mô tả assertion.',
+    '6. Trả kết quả theo đúng JSON Schema có cấu trúc (trường verdict nhận một trong ba giá trị "PASS", "PASS_WITH_NOTES", "RETRY" kèm summary, blockers, notes, assertion_results, adversarial_checks, knowledge_notes). Nếu môi trường trả về dạng văn bản thuần, dòng cuối cùng duy nhất của biên bản phải viết từ khóa MISSION_VERDICT theo sau là dấu hai chấm, một khoảng trắng và đúng một mã kết luận ("PASS", "PASS_WITH_NOTES" hoặc "RETRY"), không lặp lại từ khóa đó ở thân bài.',
     '   - PASS: đạt toàn bộ mục tiêu và tiêu chí nghiệm thu có bằng chứng xác thực, không còn lỗi đáng kể.',
     '   - PASS_WITH_NOTES: đã đạt toàn bộ tiêu chí cốt lõi và bằng chứng xác thực; chỉ còn lưu ý/chỉnh sửa diễn đạt rất nhỏ không cần mở thêm vòng kiểm định mới (ghi rõ các lưu ý để Lead phản ánh vào báo cáo cuối).',
-    '   - RETRY: còn lỗi nghiêm trọng (blocker), sai lệch số liệu/bằng chứng hoặc thiếu tiêu chí bắt buộc; liệt kê ngắn gọn, cụ thể các blocker cần khắc phục.',
+    '   - RETRY: còn lỗi nghiêm trọng (blocker), sai lệch số liệu/bằng chứng hoặc thiếu tiêu chí bắt buộc; liệt kê ngắn gọn, cụ thể các blocker kèm `file:line` hoặc `command + exitCode/stderr` để Worker sửa trúng đích.',
     '',
     `Mục tiêu gốc của Mission:\n${clipText(plan.objective, 6_000)}`,
     '',
@@ -712,6 +729,7 @@ export function createPlanReview(svc) {
         tasks: args?.tasks,
         milestones: args?.milestones,
         assertions: args?.assertions,
+        deepPlanning: Boolean(plan.deepPlanning),
       })
       const designOptions = normalizeDesignOptions(coerceDesignOptionsInput(args?.design_options, { strict: true }))
       const risks = normalizePlanRisks(args?.risks)

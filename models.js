@@ -31,6 +31,7 @@ const CONFIG_FIELDS = [
   'repoMirrorMaxKeep',
   'fsInspectFallback',
   'planningDepth',
+  'stallAutoAbortMs',
 ]
 
 export const DEFAULT_WORKERS = 2
@@ -62,6 +63,7 @@ export const DEFAULT_FS_INSPECT_FALLBACK = 'auto'
 export const FS_INSPECT_FALLBACK_MODES = Object.freeze(['auto', 'always', 'off'])
 export const DEFAULT_PLANNING_DEPTH = 'auto'
 export const PLANNING_DEPTH_MODES = Object.freeze(['auto', 'deep'])
+export const DEFAULT_STALL_AUTO_ABORT_MS = 0
 
 const MIN_TIMEOUT_MS = 60_000
 const MAX_TIMEOUT_MS = 7_200_000
@@ -171,6 +173,10 @@ export const Config = z.object({
     .default(DEFAULT_PLANNING_DEPTH)
     .description('Độ sâu lập kế hoạch của Lead: "auto" (mặc định, thích ứng theo quy mô) hoặc "deep" (luôn bật lập kế hoạch chuyên sâu như --deep: khảo sát song song, phương án thiết kế, rủi ro và kiểm định chất lượng kế hoạch nghiêm ngặt).')
     .volatile(),
+  stallAutoAbortMs: timeoutField(
+    DEFAULT_STALL_AUTO_ABORT_MS,
+    'Thời gian chờ tối đa (ms) trước khi Zero-LLM Stall Watchdog tự động ngắt Worker/Validator đã bị đánh dấu stalled (60.000–7.200.000 ms; mặc định 0 = chỉ cảnh báo & hiện nút Rescue, không tự ngắt).',
+  ),
 })
 
 function object(value, label) {
@@ -400,6 +406,7 @@ export function inspectConfig(config = {}) {
   )
   const fsInspectFallback = readFsInspectFallback(config.fsInspectFallback)
   const planningDepth = readPlanningDepth(config.planningDepth)
+  const stallAutoAbortMs = readTimeoutMs(unwrap(config.stallAutoAbortMs), DEFAULT_STALL_AUTO_ABORT_MS, 'stallAutoAbortMs')
   return {
     ...result,
     workerPool,
@@ -422,6 +429,7 @@ export function inspectConfig(config = {}) {
     repoMirrorMaxKeep,
     fsInspectFallback,
     planningDepth,
+    stallAutoAbortMs,
   }
 }
 
@@ -453,6 +461,7 @@ export function normalizeConfig(config = {}) {
     repoMirrorMaxKeep,
     fsInspectFallback,
     planningDepth,
+    stallAutoAbortMs,
   } = inspectConfig(config)
   return {
     lead: Object.keys(lead).length ? readRoute(lead, 'lead') : undefined,
@@ -480,6 +489,7 @@ export function normalizeConfig(config = {}) {
     repoMirrorMaxKeep,
     fsInspectFallback,
     planningDepth,
+    stallAutoAbortMs,
   }
 }
 
@@ -705,6 +715,7 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     repoMirrorMode,
     repoMirrorMaxKeep,
     fsInspectFallback,
+    stallAutoAbortMs,
   } = normalizeConfig(config)
   const sessionRoute = currentSessionRoute(agent)
   const policyInfo = readSessionModelPolicyInfo(ctx, agent)
@@ -962,6 +973,7 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     repoMirrorMode,
     repoMirrorMaxKeep,
     fsInspectFallback,
+    stallAutoAbortMs,
     sessionPolicy: sessionPolicy ?? null,
     sessionPolicyAvailable: policyInfo.available,
     policyRemediation: sessionPolicy ? policyRemediationHint({ allowed: sessionPolicy }) : null,

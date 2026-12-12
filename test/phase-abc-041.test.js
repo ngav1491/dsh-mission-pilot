@@ -1357,7 +1357,14 @@ test('Phase B.7/B.8: readonly task with worktree dep spawns in integration workt
       h.pendingActivations.get(jobs[0].name).resolve({
         stopReason: 'completed',
         output: [{ type: 'text', text: 'PASS' }],
-        structured: { verdict: 'PASS', summary: 'Clean', blockers: [], notes: [], assertion_results: [], knowledge_notes: [] },
+        structured: {
+          verdict: 'PASS',
+          summary: 'Clean',
+          blockers: [],
+          notes: [],
+          assertion_results: [{ id: 'OBJ-AUTO-01', status: 'pass', evidence: 'Verified a.txt updated by wt1 and audited cleanly by ro1' }],
+          knowledge_notes: [],
+        },
       })
     })
     const sealed = await h.control.completeMission(h.agent, { summary: 'All done' })

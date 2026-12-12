@@ -763,7 +763,27 @@ function normalizeAssertionEntry(raw) {
     verifyHint: typeof raw.verifyHint === 'string' ? raw.verifyHint.slice(0, 2_000) : '',
     required: raw.required !== false,
     verifier: ['scrutiny', 'user_testing', 'both'].includes(raw.verifier) ? raw.verifier : 'both',
+    ...(raw.synthesized === true ? { synthesized: true } : {}),
   }
+}
+
+function normalizeLastValidationState(raw) {
+  if (!isPlainObject(raw)) return null
+  const next = { ...raw }
+  if (Array.isArray(raw.adversarialChecks)) {
+    next.adversarialChecks = raw.adversarialChecks
+      .filter(s => typeof s === 'string' && s.trim())
+      .map(s => s.trim().slice(0, 600))
+      .slice(0, 24)
+  } else if (raw.adversarialChecks !== undefined) {
+    delete next.adversarialChecks
+  }
+  if (typeof raw.sameModelAsWorker === 'boolean') {
+    next.sameModelAsWorker = raw.sameModelAsWorker
+  } else if (raw.sameModelAsWorker !== undefined) {
+    delete next.sameModelAsWorker
+  }
+  return next
 }
 
 function normalizeAssertionResultEntry(raw) {
@@ -1309,7 +1329,7 @@ export function migrateSnapshot(raw, { now = Date.now } = {}) {
     }),
     validationInterrupted: Boolean(current.validationInterrupted),
     sealedWithWarning: Boolean(current.sealedWithWarning),
-    lastValidation: isPlainObject(current.lastValidation) ? { ...current.lastValidation } : null,
+    lastValidation: normalizeLastValidationState(current.lastValidation),
     tasks,
     worktrees,
     activeJobs,
@@ -1445,7 +1465,7 @@ export function serializePlan(plan, { now = Date.now } = {}) {
     }),
     validationInterrupted: Boolean(plan.validationInterrupted),
     sealedWithWarning: Boolean(plan.sealedWithWarning),
-    lastValidation: isPlainObject(plan.lastValidation) ? { ...plan.lastValidation } : null,
+    lastValidation: normalizeLastValidationState(plan.lastValidation),
     tasks: Array.isArray(plan.tasks)
       ? plan.tasks.map(task => {
         const blockInfo = normalizeTaskBlockInfo(task?.blockInfo)
@@ -1626,7 +1646,7 @@ export function hydratePlan(snapshot, { now = Date.now } = {}) {
     }),
     validationInterrupted,
     sealedWithWarning: migrated.sealedWithWarning,
-    lastValidation: migrated.lastValidation ? { ...migrated.lastValidation } : null,
+    lastValidation: normalizeLastValidationState(migrated.lastValidation),
     tasks,
     worktrees: Object.fromEntries(
       Object.entries(migrated.worktrees).map(([k, v]) => [k, isPlainObject(v) ? { ...v } : v]),

@@ -417,7 +417,7 @@ test('Bug 2: buildRoleAllowlist hides pwsh/bash for non-isolated user_testing an
                 summary: 'User testing isolated ok',
                 blockers: [],
                 notes: [],
-                assertion_results: [],
+                assertion_results: [{ id: 'OBJ-AUTO-01', status: 'pass', evidence: 'User testing verified updated README.md inside isolated integration worktree' }],
                 knowledge_notes: [],
               },
             }), 40)
@@ -436,7 +436,7 @@ test('Bug 2: buildRoleAllowlist hides pwsh/bash for non-isolated user_testing an
               summary: 'Scrutiny ok',
               blockers: [],
               notes: [],
-              assertion_results: [],
+              assertion_results: [{ id: 'OBJ-AUTO-01', status: 'pass', evidence: 'Scrutiny verified README.md git diff cleanly matches objective' }],
               knowledge_notes: [],
             },
           }),

@@ -63,6 +63,7 @@ export const VALIDATOR_REQUEST_KINDS = Object.freeze(['scrutiny', 'user_testing'
 export const VALIDATOR_VERDICTS = Object.freeze(['PASS', 'PASS_WITH_NOTES', 'RETRY'])
 export const MAX_VALIDATION_HISTORY = 30
 export const MAX_KNOWLEDGE_NOTES = 20
+export const MAX_ADVERSARIAL_CHECKS = 20
 
 export const VALIDATOR_OUTPUT_SCHEMA = Object.freeze({
   type: 'object',
@@ -84,14 +85,15 @@ export const VALIDATOR_OUTPUT_SCHEMA = Object.freeze({
         additionalProperties: false,
       },
     },
+    adversarial_checks: { type: 'array', items: { type: 'string' } },
     knowledge_notes: { type: 'array', items: { type: 'string' } },
   },
-  required: ['verdict', 'summary', 'blockers', 'notes', 'assertion_results', 'knowledge_notes'],
+  required: ['verdict', 'summary', 'blockers', 'notes', 'assertion_results', 'adversarial_checks', 'knowledge_notes'],
   additionalProperties: false,
 })
 
 const ALLOWED_STRUCTURED_KEYS = new Set([
-  'verdict', 'summary', 'blockers', 'notes', 'assertion_results', 'knowledge_notes',
+  'verdict', 'summary', 'blockers', 'notes', 'assertion_results', 'adversarial_checks', 'knowledge_notes',
 ])
 
 function isPlainObject(value) {
@@ -177,6 +179,12 @@ export function parseStructuredValidatorResult(structured) {
   }
   const parsedAssertions = parseAssertionResults(structured.assertion_results)
   if (!parsedAssertions.ok) return null
+  if (structured.adversarial_checks !== undefined) {
+    if (!Array.isArray(structured.adversarial_checks) || !structured.adversarial_checks.every(item => typeof item === 'string')) return null
+  }
+  const adversarialChecks = structured.adversarial_checks === undefined
+    ? []
+    : strings(structured.adversarial_checks, MAX_ADVERSARIAL_CHECKS)
   const knowledgeNotes = structured.knowledge_notes === undefined ? [] : strings(structured.knowledge_notes, MAX_KNOWLEDGE_NOTES)
   if (structured.knowledge_notes !== undefined && !Array.isArray(structured.knowledge_notes)) return null
   return {
@@ -185,6 +193,7 @@ export function parseStructuredValidatorResult(structured) {
     blockers: strings(structured.blockers),
     notes: strings(structured.notes),
     assertionResults: parsedAssertions.results,
+    adversarialChecks,
     knowledgeNotes,
   }
 }
@@ -418,6 +427,7 @@ export function extractValidatorOutcome(res) {
       blockers: [],
       notes: [],
       assertionResults: [],
+      adversarialChecks: [],
       knowledgeNotes: [],
     }
   }
@@ -442,6 +452,7 @@ export function extractValidatorOutcome(res) {
       blockers: structured.blockers,
       notes: structured.notes,
       assertionResults: structured.assertionResults,
+      adversarialChecks: structured.adversarialChecks,
       knowledgeNotes: structured.knowledgeNotes,
     }
   }
@@ -454,6 +465,7 @@ export function extractValidatorOutcome(res) {
     blockers: [],
     notes: [],
     assertionResults: [],
+    adversarialChecks: [],
     knowledgeNotes: [],
   }
 }
@@ -926,6 +938,7 @@ export function createValidatorRunner(svc) {
       const assertionScopeMilestoneId = isCumulativeRound ? null : targetMilestoneId
       const milestone = targetMilestoneId ? milestoneOf(plan, targetMilestoneId) : null
       const contractAssertions = requiredAssertionsFor(plan, { milestoneId: assertionScopeMilestoneId })
+      const sameModelAsWorker = Boolean(live.validatorSameAsWorker)
       const basePrompt = buildValidatorPrompt(
         plan,
         {
@@ -939,11 +952,14 @@ export function createValidatorRunner(svc) {
           integration: integrationPromptContext,
           isGitReady,
           fsInspectActive,
+          validatorSameAsWorker: sameModelAsWorker,
+          deepPlanning: Boolean(plan.deepPlanning),
         },
         focusAreas,
       )
 
       const artifactsDir = plan.artifactsDir ?? artifactsFor(sessionId)?.dir ?? null
+      const minAdversarialChecks = sameModelAsWorker ? 2 : 1
       const buildKindPrompt = kind => {
         const assertions = contractAssertions.filter(assertion =>
           assertion.verifier === kind || assertion.verifier === 'both')
@@ -955,58 +971,77 @@ export function createValidatorRunner(svc) {
             '',
             `ASSERTION EVIDENCE REQUIRED FOR ${kind.toUpperCase()} (${assertionScopeLabel}):`,
             ...assertions.map(assertion =>
-              `- \`${assertion.id}\`${assertion.required !== false ? ' [required]' : ''}: ${assertion.description}`
+              `- \`${assertion.id}\`${assertion.required !== false ? ' [required]' : ''}${assertion.synthesized === true ? ' [auto-baseline]' : ''}: ${assertion.description}`
               + `${assertion.verifyHint ? `\n  verify hint: ${assertion.verifyHint}` : ''}`),
-            'Return `assertion_results` = [{ id, status: "pass" | "fail" | "blocked", evidence }] with concrete observed evidence for every required assertion. Missing/duplicate/unknown IDs or empty evidence are rejected (fail-closed).',
+            'Return `assertion_results` = [{ id, status: "pass" | "fail" | "blocked", evidence }] with concrete observed evidence (file:line, command, exit code/output) for every required assertion. Missing/duplicate/unknown IDs, empty or tautological evidence (such as "ok"/"pass" or echoing the assertion description), or any required fail/blocked assertion under a passing verdict are rejected fail-closed.',
           ].join('\n')
-          : '\nThis mission/milestone declares no assertions for this validator; return `assertion_results: []` and still record concrete verification evidence in summary.'
+          : '\nThis mission/milestone declares no assertions for this validator; return `assertion_results: []` and still record concrete verification evidence in summary and `adversarial_checks`.'
         const fsToolsLabel = fsInspectActive
           ? '`mission_fs_inspect`, `read`, `glob`, `grep`'
           : '`read`, `glob`, `grep` (only `{ pattern, path?, include? }`)'
         const shellLabel = process.platform === 'win32' ? '`pwsh`' : '`bash`'
+        const strictIndependenceLine = sameModelAsWorker
+          ? `- [INDEPENDENCE WARNING — STRICT FALSIFICATION] Same model as Worker detected: you MUST record at least ${minAdversarialChecks} independent falsification checks in \`adversarial_checks[]\`.`
+          : `- Populate \`adversarial_checks[]\` with at least ${minAdversarialChecks} concrete falsification hypothesis/check you actively tried to disprove.`
         let kindBlock
         if (kind === 'scrutiny') {
           kindBlock = (integrationWorktree || isGitReady)
             ? [
               '',
-              'SCRUTINY VALIDATOR (read-only code/diff audit):',
-              '- You are the code-quality and contract-coverage reviewer. Inspect diffs, scope compliance, regressions, tests and the approved validation contract.',
+              'SCRUTINY VALIDATOR (adversarial read-only code/diff audit):',
+              '- You are the independent code-quality and contract-coverage reviewer. Actively attempt to falsify the candidate report rather than rubber-stamping Worker/Lead claims.',
               `- You may read the mission artifacts directory and the integrated worktree using ${fsToolsLabel}, and \`mission_git_inspect\` (for \`git status\`/\`log\`/\`diff\`/\`show\`/\`changed_files\`). Shell (${shellLabel}) and file mutations are blocked.`,
+              '- MANDATORY ADVERSARIAL FALSIFICATION CHECKLIST:',
+              '  1. Diff Integrity Audit: inspect `git diff` via `mission_git_inspect` for deleted, `.skip`/`.todo`, or weakened tests; loosened constants/timeouts/thresholds masking bugs; mocked/stubbed real logic; or swallowed exceptions (`catch {}`).',
+              '  2. Contract & Caller Cross-Check: verify cross-task interface contracts, exported signatures, and ALL callers/tests across the repository — do not read only the files listed by the Worker.',
+              '  3. Negative & Edge Path Inspection: inspect null/empty inputs, FS/network error handling, lock/race cleanup, and Windows/POSIX path containment.',
+              `  4. Anti-Self-Certification: record at least ${minAdversarialChecks} falsification hypothesis/check in \`adversarial_checks[]\` with concrete file/line or diff evidence. Every blocker MUST cite \`file:line\` or exact diff evidence.`,
+              strictIndependenceLine,
               '- Report optional durable `knowledge_notes` (architectural notes, pitfalls, conventions, verification tips) for knowledge.md.',
             ].join('\n')
             : [
               '',
-              'SCRUTINY VALIDATOR (read-only workspace audit):',
-              '- You are the quality and contract-coverage reviewer. Inspect workspace files directly, verify scope compliance, regressions, and the approved validation contract.',
+              'SCRUTINY VALIDATOR (adversarial read-only workspace audit):',
+              '- You are the independent quality and contract-coverage reviewer. Actively attempt to falsify the candidate report rather than rubber-stamping Worker/Lead claims.',
               `- This workspace is not a Git repository; inspect files directly using ${fsToolsLabel} and read the mission artifacts directory. Shell and file mutations are blocked.`,
+              '- MANDATORY ADVERSARIAL FALSIFICATION CHECKLIST (Direct File & Test Inspection):',
+              `  1. Direct File & Test Inspection: inspect deliverables and test files directly with ${fsToolsLabel} for deleted/skipped/weakened tests, loosened constants/timeouts, stubbed logic, or swallowed exceptions (\`catch {}\`).`,
+              '  2. Contract & Caller Cross-Check: verify cross-task interface contracts, signatures, and ALL callers/tests across the workspace — do not trust only the Worker summary.',
+              '  3. Negative & Edge Path Inspection: inspect null/empty inputs, FS/network error handling, lock/race cleanup, and Windows/POSIX path containment.',
+              `  4. Anti-Self-Certification: record at least ${minAdversarialChecks} falsification hypothesis/check in \`adversarial_checks[]\` with concrete file/line evidence. Every blocker MUST cite \`file:line\` or exact observed file evidence.`,
+              strictIndependenceLine,
               '- Report optional durable `knowledge_notes` (architectural notes, pitfalls, conventions, verification tips) for knowledge.md.',
             ].join('\n')
         } else {
           kindBlock = integrationWorktree
             ? [
               '',
-              'USER TESTING VALIDATOR (black-box behavioral verification):',
-              `- Verify behavior like a real user inside the isolated integration worktree \`${integrationWorktree}\`.`,
+              'USER TESTING VALIDATOR (adversarial black-box behavioral verification):',
+              `- Verify behavior like a skeptical real user inside the isolated integration worktree \`${integrationWorktree}\`.`,
               `- You may run bounded read-only verification commands (${shellLabel} only; \`git commit/push/reset/checkout/clean\`, file writes and remote commands are blocked).`,
               '- Never edit tracked source files. Host verifies `git status --porcelain` afterwards and fails the round if tracked files changed.',
-              '- Evidence must be concrete observed behavior (command + output, UI state, status codes), not a restatement of the claim.',
+              `- MANDATORY BEHAVIORAL FALSIFICATION: run the existing relevant test suite AND execute at least 1 negative/boundary probe (invalid input, error path, or edge condition) via real ${shellLabel} commands.`,
+              '- Evidence must be concrete observed behavior (`command + exitCode/output`, UI state, status codes), never empty or a restatement of the assertion. Every blocker MUST cite `command + exitCode/stderr` or `file:line`.',
+              strictIndependenceLine,
               '- Report optional durable `knowledge_notes` for knowledge.md.',
             ].join('\n')
             : (isGitReady
               ? [
                 '',
-                'USER TESTING VALIDATOR (read-only behavioral verification):',
-                '- Strict read-only verification applies directly on the workspace directory (no isolated writable test worktree is active).',
-                `- Verify deliverables and evidence using ${fsToolsLabel} and \`mission_git_inspect\`. Shell commands (${shellLabel}) and file mutations are blocked.`,
-                '- Evidence must be concrete observed file contents and criteria checks, not a restatement of claims.',
+                'USER TESTING VALIDATOR (adversarial read-only behavioral verification):',
+                '- Strict read-only verification applies directly on the workspace directory (no isolated writable test worktree is active; shell commands are unavailable).',
+                `- Verify deliverables, tests, and edge/error paths using ${fsToolsLabel} and \`mission_git_inspect\`. Shell commands (${shellLabel}) and file mutations are blocked.`,
+                '- Document this read-only/no-shell environment limitation explicitly in `notes[]` and cite concrete observed file contents/lines instead of speculating about runtime behavior.',
+                strictIndependenceLine,
                 '- Report optional durable `knowledge_notes` for knowledge.md.',
               ].join('\n')
               : [
                 '',
-                'USER TESTING VALIDATOR (read-only workspace verification):',
-                '- This workspace is not a Git repository; strict read-only verification applies directly on the workspace directory.',
-                `- Verify deliverables and evidence directly using ${fsToolsLabel} and the mission artifacts directory. Shell commands (${shellLabel}) and file mutations are blocked.`,
-                '- Evidence must be concrete observed file contents and criteria checks, not a restatement of claims.',
+                'USER TESTING VALIDATOR (adversarial read-only workspace verification):',
+                '- This workspace is not a Git repository; strict read-only verification applies directly on the workspace directory (shell commands are unavailable).',
+                `- Verify deliverables, tests, and edge/error paths directly using ${fsToolsLabel} and the mission artifacts directory. Shell commands (${shellLabel}) and file mutations are blocked.`,
+                '- Document this read-only/no-shell environment limitation explicitly in `notes[]` and cite concrete observed file contents/lines instead of speculating about runtime behavior.',
+                strictIndependenceLine,
                 '- Report optional durable `knowledge_notes` for knowledge.md.',
               ].join('\n'))
         }
@@ -1160,6 +1195,10 @@ export function createValidatorRunner(svc) {
             : sideSummaries.join('\n\n').slice(0, 2_000)
           const blockers = Object.values(roundState.results).flatMap(result => result.blockers ?? [])
           const notes = Object.values(roundState.results).flatMap(result => result.notes ?? [])
+          const adversarialChecks = [...new Set(
+            Object.values(roundState.results).flatMap(result =>
+              Array.isArray(result?.adversarialChecks) ? result.adversarialChecks : []),
+          )].slice(0, 24)
           const combinedKinds = Object.keys(roundState.results).filter(kind => !roundState.results[kind]?.skipped)
           const assertionResultsForReport = mergeSideAssertions()
           let reportName = null
@@ -1173,6 +1212,8 @@ export function createValidatorRunner(svc) {
               blockers,
               notes,
               assertionResults: assertionResultsForReport,
+              adversarialChecks,
+              sameModelAsWorker,
               kinds: combinedKinds,
               headSha: validationTarget.headSha ?? null,
               planHash: plan.planHash ?? null,
@@ -1201,6 +1242,8 @@ export function createValidatorRunner(svc) {
             blockers: [...new Set(blockers)].slice(0, 40),
             notes: [...new Set(notes)].slice(0, 40),
             assertionResults: assertionResultsForReport,
+            adversarialChecks,
+            sameModelAsWorker,
             ...(reportName ? { reportName } : {}),
             cycle: cycleAtStart,
             round: plan.roundsUsed,
@@ -1624,15 +1667,26 @@ export function createValidatorRunner(svc) {
         const armedDeadline = deadlineForRun !== null ? Math.max(1_000, deadlineForRun) : live.validatorTimeoutMs
         job.deadlineMs = armedDeadline
         armJobDeadline(agent, plan, job, armedDeadline, live.disposeGraceMs)
-        job.onTimeout = () => {
+        job.onTimeout = (override = null) => {
           if (roundState.finalized || roundState.results[kind]?.verdict) return
+          const summaryText = typeof override?.summaryText === 'string' && override.summaryText.trim()
+            ? override.summaryText.trim()
+            : `Validator ${kind} vượt quá giới hạn thời gian (${Math.round(live.validatorTimeoutMs / 1000)}s).`
+          const overrideBlockers = Array.isArray(override?.blockers)
+            ? override.blockers.filter(item => typeof item === 'string' && item.trim()).map(item => item.trim())
+            : (typeof override?.blocker === 'string' && override.blocker.trim() ? [override.blocker.trim()] : [])
+          const blockers = overrideBlockers.length > 0 ? overrideBlockers : [`${kind} timeout`]
+          const stopReason = typeof override?.stopReason === 'string' && override.stopReason.trim()
+            ? override.stopReason.trim()
+            : 'timeout'
           void settleKind(kind, {
             verdict: 'ERROR',
-            summaryText: `Validator ${kind} vượt quá giới hạn thời gian (${Math.round(live.validatorTimeoutMs / 1000)}s).`,
+            summaryText,
             assertionResults: [],
-            blockers: [`${kind} timeout`],
+            blockers,
             notes: [],
-            stopReason: 'timeout',
+            adversarialChecks: [],
+            stopReason,
             name: job.name,
           })
         }
@@ -1701,7 +1755,9 @@ export function createValidatorRunner(svc) {
                   }
                 }
               }
-              // Fail-closed assertion evidence evaluator.
+              // Fail-closed assertion evidence evaluator (ADR-0007):
+              // Reject missing/duplicate/unknown IDs, empty/tautological evidence,
+              // and any required assertion marked fail/blocked under a passing verdict.
               // Skip when outcome.verdict === 'ERROR' so blockers reflect the real
               // error instead of fake missing assertion errors.
               if (outcome.verdict !== 'ERROR') {
@@ -1712,12 +1768,25 @@ export function createValidatorRunner(svc) {
                   verifier,
                   results: outcome.assertionResults ?? [],
                 })
-                if (!evaluation.ok) {
-                  const detail = evaluation.errors.slice(0, 20).join('; ')
+                const failClosedErrors = [...evaluation.errors]
+                if (isPassingValidatorVerdict(outcome.verdict)) {
+                  const requiredIds = new Set(
+                    requiredAssertionsFor(plan, { milestoneId: assertionScopeMilestoneId, verifier }).map(item => item.id),
+                  )
+                  for (const item of evaluation.results) {
+                    if (requiredIds.has(item.id) && (item.status === 'fail' || item.status === 'blocked')) {
+                      failClosedErrors.push(
+                        `Assertion bắt buộc "${item.id}" có trạng thái "${item.status}" nên không thể trả verdict ${outcome.verdict}.`,
+                      )
+                    }
+                  }
+                }
+                if (failClosedErrors.length > 0) {
+                  const detail = failClosedErrors.slice(0, 20).join('; ')
                   outcome = {
                     ...outcome,
                     verdict: isPassingValidatorVerdict(outcome.verdict) ? 'RETRY' : outcome.verdict,
-                    blockers: [...(outcome.blockers ?? []), ...evaluation.errors].slice(0, 40),
+                    blockers: [...(outcome.blockers ?? []), ...failClosedErrors].slice(0, 40),
                     summaryText: `${outcome.summaryText ?? ''}\n\n[ASSERTION EVIDENCE FAIL-CLOSED] ${detail}`.trim(),
                   }
                 }

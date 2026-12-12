@@ -410,6 +410,17 @@ export function buildMissionWireView(plan, {
             evidence: clipText(String(item?.evidence ?? ''), 400),
           }))
           : [],
+        ...(Array.isArray(plan.lastValidation.adversarialChecks)
+          ? {
+            adversarialChecks: plan.lastValidation.adversarialChecks
+              .filter(item => typeof item === 'string' && item.trim())
+              .slice(0, 24)
+              .map(item => clipText(item.trim(), 400)),
+          }
+          : {}),
+        ...(typeof plan.lastValidation.sameModelAsWorker === 'boolean'
+          ? { sameModelAsWorker: plan.lastValidation.sameModelAsWorker }
+          : {}),
         // Never fall back to snapshotPath: candidate snapshots are named
         // `<sessionKey>-candidate-…` and the artifact route rejects that prefix.
         reportName: reportBaseName(plan.lastValidation.reportName),
@@ -445,6 +456,7 @@ export function buildMissionWireView(plan, {
         verifyHint: assertion.verifyHint ?? '',
         required: assertion.required !== false,
         verifier: assertion.verifier ?? 'both',
+        ...(assertion.synthesized === true ? { synthesized: true } : {}),
         status: summary.get(assertion.id)?.status ?? 'pending',
         evidence: summary.get(assertion.id)?.evidence ?? '',
       }))

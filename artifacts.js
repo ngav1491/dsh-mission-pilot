@@ -1105,6 +1105,8 @@ export function createMissionArtifacts({ stateDir, sessionId, now = Date.now, lo
       blockers = [],
       notes = [],
       assertionResults = [],
+      adversarialChecks = [],
+      sameModelAsWorker = false,
       kinds = [],
       headSha = null,
       planHash = null,
@@ -1124,6 +1126,7 @@ export function createMissionArtifacts({ stateDir, sessionId, now = Date.now, lo
           `- **Verdict:** \`${String(verdict ?? 'UNKNOWN')}\``,
           `- **Validators:** ${Array.isArray(kinds) && kinds.length > 0 ? kinds.join(' + ') : '—'}`,
           `- **Route:** ${route ?? '—'}`,
+          ...(sameModelAsWorker ? ['- **Same model as worker:** yes (strict falsification)'] : []),
           `- **Head:** ${headSha ? `\`${String(headSha).slice(0, 40)}\`` : '—'}`,
           `- **Plan hash:** ${planHash ? `\`${planHash}\`` : '—'}`,
           `- **At:** ${formatTime(at)}`,
@@ -1137,6 +1140,13 @@ export function createMissionArtifacts({ stateDir, sessionId, now = Date.now, lo
         if (Array.isArray(notes) && notes.length > 0) {
           lines.push('', '## Notes', '')
           for (const note of notes) lines.push(`- ${String(note).replace(/\r?\n/gu, ' ')}`)
+        }
+        const cleanAdversarial = Array.isArray(adversarialChecks)
+          ? adversarialChecks.filter(item => typeof item === 'string' && item.trim()).map(item => item.trim())
+          : []
+        if (cleanAdversarial.length > 0) {
+          lines.push('', '## Adversarial Checks', '')
+          for (const check of cleanAdversarial) lines.push(`- ${check.replace(/\r?\n/gu, ' ')}`)
         }
         if (Array.isArray(assertionResults) && assertionResults.length > 0) {
           lines.push('', '## Assertion evidence', '', '| ID | Status | Evidence |', '|---|---|---|')

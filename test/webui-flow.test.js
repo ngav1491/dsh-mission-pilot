@@ -488,6 +488,7 @@ test('End-to-end WebUI Mission flow: PlanReviewPanel contract, dynamic limit, re
           summary: 'Cần merge nhánh worker vào main.',
           blockers: ['Nhánh fix-doc chưa merge'],
           notes: [],
+          assertion_results: [{ id: 'OBJ-AUTO-01', status: 'fail', evidence: 'Branch fix-doc has unmerged commits on worktree' }],
         },
       })
     })
@@ -537,7 +538,13 @@ test('End-to-end WebUI Mission flow: PlanReviewPanel contract, dynamic limit, re
       h.pendingActivations.get(jobs[0].name).resolve({
         stopReason: 'completed',
         output: [{ type: 'text', text: 'All verified.' }],
-        structured: { verdict: 'PASS', summary: 'Đạt toàn bộ tiêu chí.', blockers: [], notes: [] },
+        structured: {
+          verdict: 'PASS',
+          summary: 'Đạt toàn bộ tiêu chí.',
+          blockers: [],
+          notes: [],
+          assertion_results: [{ id: 'OBJ-AUTO-01', status: 'pass', evidence: 'Merged fix-doc cleanly into main and verified README.md diff' }],
+        },
       })
     })
 

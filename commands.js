@@ -45,7 +45,7 @@ const HELP = `Mission — điều phối tự động trên DSH WebUI (Lead · W
 /mission history [limit] — xem các Mission gần đây từ missions-index.json (mặc định 20, tối đa 100)
 /mission pause | resume — tạm dừng hoặc mở lại việc cấp phát Worker/Validator mới
 /mission resume <missionId> — khôi phục Mission đã tạm dừng/đang dở từ lịch sử vào phiên hiện tại (hoặc in bản tổng kết nếu đã hoàn tất)
-/mission rescue — ngắt và giải phóng các Worker/Validator đang treo hoặc stopping-unconfirmed (giữ nguyên toàn bộ worktree)
+/mission rescue [taskId|runId] — ngắt và giải phóng đúng 1 Worker/Validator đang treo theo taskId/runId/childId (hoặc tất cả nếu bỏ trống), giữ nguyên toàn bộ worktree
 /mission clear [--force] | cancel [--force] — đóng/xóa Mission hiện tại và khôi phục toàn bộ tool của Lead (dùng --force để cưỡng bức tách phiên khi có tác vụ stopping-unconfirmed, vẫn giữ nguyên worktree)
 /mission worktrees — liệt kê các worktree tạm đang được giữ lại (kept) và cảnh báo bản cũ >7 ngày
 /mission gc [--prune-kept] — dọn trạng thái Mission đã hết hạn TTL (thêm --prune-kept để dọn các worktree kept cũ >7 ngày đã sạch/hợp nhất)`
@@ -609,17 +609,31 @@ export function createCommands(svc) {
     }
   }
 
-  async function handleRescue(agent, plan) {
+  async function handleRescue(agent, plan, targetId = null) {
     if (plan.jobs.size === 0) {
       return ok('Không có Worker/Validator nào đang chạy hoặc stopping-unconfirmed cần giải cứu.')
     }
+    const cleanTarget = typeof targetId === 'string' && targetId.trim() ? targetId.trim() : null
+    const targetJobs = cleanTarget
+      ? [...plan.jobs].filter(job =>
+        job.runId === cleanTarget
+        || job.taskId === cleanTarget
+        || job.childId === cleanTarget)
+      : [...plan.jobs]
+    if (cleanTarget && targetJobs.length === 0) {
+      const activeList = [...plan.jobs]
+        .map(j => `${j.taskId ? `${j.taskId} (` : ''}${j.runId}${j.taskId ? ')' : ''}`)
+        .join(', ')
+      return err(`Không tìm thấy tác vụ đang chạy khớp với "${cleanTarget}". Các tác vụ đang hoạt động: ${activeList || 'không có'}.`)
+    }
+
     const subagents = ctx.get('subagents')
     const wtRoot = resolveWorktreeRoot(agent)
     const rescued = []
     const rescuedJobs = []
     const keptToRecord = []
 
-    for (const job of [...plan.jobs]) {
+    for (const job of targetJobs) {
       rescuedJobs.push(job)
       job.ctrl.abort()
       if (job.timer) {
@@ -643,7 +657,7 @@ export function createCommands(svc) {
           sessionId: agent.session.id,
           missionId: plan.id,
           branch: wtEntry?.branch ?? null,
-          reason: 'giữ lại sau /mission rescue',
+          reason: cleanTarget ? `giữ lại sau /mission rescue ${cleanTarget}` : 'giữ lại sau /mission rescue',
           recordedAt: now(),
         })
       }
@@ -652,12 +666,14 @@ export function createCommands(svc) {
         if (task && task.status === 'in_progress') {
           task.status = 'failed'
           task.finishedAt = now()
-          task.lastSummary = 'Đã ngắt & giải cứu qua /mission rescue.'
+          task.lastSummary = cleanTarget
+            ? `Đã ngắt & giải cứu qua /mission rescue ${cleanTarget}.`
+            : 'Đã ngắt & giải cứu qua /mission rescue.'
           await svc.syncTeamTaskOnFinish(agent, task, false)
         }
       }
-      if (job.role === 'validator' && plan.phase === 'validating') {
-        plan.phase = 'executing'
+      if (job.childId) {
+        svc.disposeChildIsolation?.(job.childId)
       }
       svc.untrackMissionChild?.(job.runId) ?? svc.untrackReadonlyChild(job.runId)
       job.terminalSettled = true
@@ -672,24 +688,42 @@ export function createCommands(svc) {
       rescued.push(`@${job.name} (${job.role}${job.taskId ? ` · ${job.taskId}` : ''})`)
     }
 
+    const rescuedValidator = rescuedJobs.some(job => job.role === 'validator')
+    const hasRemainingValidator = [...plan.jobs].some(job => job.role === 'validator')
+    if (rescuedValidator && !hasRemainingValidator && plan.phase === 'validating') {
+      plan.phase = 'executing'
+    }
     if (keptToRecord.length > 0) {
       await store.recordKeptWorktrees(keptToRecord)
     }
-    if (plan.validatingStarting) plan.validatingStarting = false
+    if (plan.validatingStarting && (!cleanTarget || rescuedValidator || plan.jobs.size === 0)) {
+      plan.validatingStarting = false
+    }
+    const stillStoppingUnconfirmed = [...plan.jobs].some(job => job.state === 'stopping-unconfirmed')
     const hadStoppingBlock = plan.blockedReason?.code === 'stopping-unconfirmed'
-    if (hadStoppingBlock) plan.blockedReason = null
+    if (hadStoppingBlock && !stillStoppingUnconfirmed) plan.blockedReason = null
     for (const job of rescuedJobs) {
       if (job.role === 'validator' && typeof job.onTimeout === 'function') {
-        try { job.onTimeout() } catch { /* best-effort settlement */ }
+        const kindLabel = job.validatorKind ? `${job.validatorKind} ` : ''
+        try {
+          job.onTimeout({
+            stopReason: 'aborted',
+            summaryText: `Validator ${kindLabel}đã bị ngắt qua /mission rescue.`,
+            blocker: `${job.validatorKind ?? 'validator'} rescued`,
+          })
+        } catch { /* best-effort settlement */ }
       }
     }
     plan.epoch++
     persist(agent, plan)
-    if (hadStoppingBlock && !plan.paused && !plan.blockedReason) {
+    if (hadStoppingBlock && !stillStoppingUnconfirmed && !plan.paused && !plan.blockedReason) {
       syncGoalResume(agent, plan)
     }
     const wtNote = keptToRecord.length ? ` Đã bảo toàn nguyên vẹn ${keptToRecord.length} worktree.` : ''
-    return ok(`Đã giải cứu và giải phóng ${rescued.length} tác vụ (${rescued.join(', ')}).${wtNote}`)
+    const remainNote = cleanTarget && plan.jobs.size > 0
+      ? ` Còn ${plan.jobs.size} tác vụ khác vẫn tiếp tục chạy bình thường.`
+      : ''
+    return ok(`Đã giải cứu và giải phóng ${rescued.length} tác vụ (${rescued.join(', ')}).${wtNote}${remainNote}`)
   }
 
   async function handle(inv) {
@@ -897,8 +931,9 @@ export function createCommands(svc) {
 
     if (!plan) return usage('Chưa có Mission đang mở. Dùng `/mission <mục tiêu>` để bắt đầu.')
 
-    if (line === 'rescue') {
-      return handleRescue(agent, plan)
+    if (line === 'rescue' || line.startsWith('rescue ')) {
+      const targetId = line === 'rescue' ? null : line.slice('rescue'.length).trim()
+      return handleRescue(agent, plan, targetId || null)
     }
 
     if (line === 'clear' || line === 'clear --force' || isCancelCmd) {

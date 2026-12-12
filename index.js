@@ -143,9 +143,23 @@ function parseMissionProjectionView(value) {
     if (typeof last !== 'object' || Array.isArray(last)) {
       throw new Error('mission projection lastValidation must be an object or null')
     }
-    for (const key of ['blockers', 'notes', 'assertionResults']) {
+    for (const key of ['blockers', 'notes', 'assertionResults', 'adversarialChecks']) {
       if (last[key] !== undefined && !Array.isArray(last[key])) {
         throw new Error(`mission projection lastValidation.${key} must be an array`)
+      }
+    }
+    if (last.sameModelAsWorker !== undefined && typeof last.sameModelAsWorker !== 'boolean') {
+      throw new Error('mission projection lastValidation.sameModelAsWorker must be a boolean')
+    }
+  }
+  if (value.validationContract !== undefined) {
+    if (!Array.isArray(value.validationContract)) {
+      throw new Error('mission projection validationContract must be an array')
+    }
+    for (let i = 0; i < value.validationContract.length; i++) {
+      const item = value.validationContract[i]
+      if (isPlainObject(item) && item.synthesized !== undefined && typeof item.synthesized !== 'boolean') {
+        throw new Error(`mission projection validationContract[${i}].synthesized must be a boolean`)
       }
     }
   }

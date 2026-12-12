@@ -172,6 +172,20 @@ const VALID_ESCALATION_REASON_CODES = new Set([
   'ambiguous_contract',
   'external_blocker',
 ])
+const DEFAULT_STALL_WATCHDOG_INTERVAL_MS = 15_000
+const DEFAULT_STALL_WARN_IDLE_MS = 90_000
+const DEFAULT_STALL_THRESHOLD_IDLE_MS = 180_000
+const DEFAULT_STALL_WARN_SHELL_MS = 180_000
+const DEFAULT_STALL_THRESHOLD_SHELL_MS = 360_000
+const DEFAULT_STALL_WARN_TOOL_MS = 60_000
+const DEFAULT_STALL_THRESHOLD_TOOL_MS = 120_000
+const DEFAULT_REPEAT_ERROR_STALL_STREAK = 5
+const SHELL_TOOL_NAMES = Object.freeze(new Set([
+  'bash',
+  'pwsh',
+  'bash_persistent',
+  'pwsh_persistent',
+]))
 
 function isTaskResolvedHelper(task, taskById) {
   if (typeof contractMod.isTaskResolved === 'function') {
@@ -275,6 +289,8 @@ export function createController(
     planCriticTimeoutMs = undefined,
     planCritic = undefined,
     transientRetryOptions = undefined,
+    stallWatchdogIntervalMs = undefined,
+    stallWatchdogOptions = undefined,
     now = Date.now,
   } = {},
 ) {
@@ -307,6 +323,23 @@ export function createController(
   const resolvedWakeBatchMs = Number.isSafeInteger(wakeBatchMs) && wakeBatchMs >= 0
     ? wakeBatchMs
     : DEFAULT_WAKE_BATCH_MS
+  const watchdogCfg = (() => {
+    const raw = isPlainObject(stallWatchdogOptions) ? stallWatchdogOptions : {}
+    const pickPosInt = (v, fallback, allowZero = false) => (
+      Number.isSafeInteger(v) && (allowZero ? v >= 0 : v > 0) ? v : fallback
+    )
+    const intervalSource = stallWatchdogIntervalMs !== undefined ? stallWatchdogIntervalMs : raw.intervalMs
+    return {
+      intervalMs: pickPosInt(intervalSource, DEFAULT_STALL_WATCHDOG_INTERVAL_MS, true),
+      warnIdleMs: pickPosInt(raw.warnIdleMs, DEFAULT_STALL_WARN_IDLE_MS),
+      thresholdIdleMs: pickPosInt(raw.thresholdIdleMs, DEFAULT_STALL_THRESHOLD_IDLE_MS),
+      warnShellMs: pickPosInt(raw.warnShellMs, DEFAULT_STALL_WARN_SHELL_MS),
+      thresholdShellMs: pickPosInt(raw.thresholdShellMs, DEFAULT_STALL_THRESHOLD_SHELL_MS),
+      warnToolMs: pickPosInt(raw.warnToolMs, DEFAULT_STALL_WARN_TOOL_MS),
+      thresholdToolMs: pickPosInt(raw.thresholdToolMs, DEFAULT_STALL_THRESHOLD_TOOL_MS),
+      repeatErrorStreakThreshold: pickPosInt(raw.repeatErrorStreakThreshold, DEFAULT_REPEAT_ERROR_STALL_STREAK),
+    }
+  })()
   const resolvedStateDir = stateDir !== undefined
     ? stateDir
     : (typeof ctx?.effect === 'function' ? defaultStorageRoot(ctx) : null)
@@ -368,7 +401,9 @@ export function createController(
   const leadIsolationDisposers = new Map() // agent -> () => void
   const pendingChildIsolations = new Map() // childId -> isolation profile
   const childIsolationDisposers = new Map() // childId -> () => void
+  const liveChildAgentsById = new Map() // childId -> live childAgent ref (RAM-only, cleared on finish/dispose)
   const pendingChildEscalations = new Map() // childId -> structured Worker escalation payload (RAM-only)
+  let stallWatchdogTimer = null
 
   const rootIsLive = agent => !closed && !!agent?.session?.id &&
     ctx.get('agents')?.get(agent.session.id) === agent && ctx.get('subagents')?.rootOf(agent) === agent
@@ -411,8 +446,19 @@ export function createController(
         repoMirrorMaxKeep: 10,
         fsInspectFallback: 'auto',
         planningDepth: 'auto',
+        stallAutoAbortMs: 0,
       }
     }
+  }
+
+  function resolveStallAutoAbortMs() {
+    // Global-only opt-in setting (ADR-0007): never overridden per workspace.
+    const snapVal = globalConfigSnapshot()?.stallAutoAbortMs
+    if (Number.isSafeInteger(snapVal) && snapVal >= 60_000) return snapVal
+    if (snapVal === 0) return 0
+    const rawVal = config?.stallAutoAbortMs
+    if (Number.isSafeInteger(rawVal) && rawVal >= 60_000) return rawVal
+    return 0
   }
 
   function resolveCwdForTarget(agentOrCwd) {
@@ -570,7 +616,9 @@ export function createController(
   function disposeChildIsolation(childId) {
     if (typeof childId !== 'string' || !childId) return
     pendingChildIsolations.delete(childId)
+    pendingChildEscalations.delete(childId)
     recentChildErrorsByChildId.delete(childId)
+    liveChildAgentsById.delete(childId)
     const dispose = childIsolationDisposers.get(childId)
     if (dispose) {
       childIsolationDisposers.delete(childId)
@@ -621,13 +669,418 @@ export function createController(
     return null
   }
 
+  function resetChildStallState(entry, { preserveRepeatErrors = false } = {}) {
+    if (!entry) return
+    if (preserveRepeatErrors && (entry.repeatErrorStreak ?? 0) >= watchdogCfg.repeatErrorStreakThreshold) {
+      return
+    }
+    entry.stallState = 'healthy'
+    entry.stallReason = null
+    entry.stalledAt = null
+    entry.stallSteered = false
+  }
+
+  function resolveChildAgent(childId) {
+    if (!childId) return null
+    return ctx.get('agents')?.get?.(childId) ?? liveChildAgentsById.get(childId) ?? null
+  }
+
+  function findOwnerForPlan(targetPlan) {
+    if (!targetPlan) return null
+    for (const [rootAgent, candidate] of plans.entries()) {
+      if (candidate === targetPlan) return rootAgent
+    }
+    return null
+  }
+
+  function isChildExemptFromStall(entry) {
+    if (closed || !entry) return true
+    const ownerPlan = findPlanForTrackedChild(entry)
+    const liveJob = ownerPlan
+      ? [...(ownerPlan.jobs ?? [])].find(j => j.runId === entry.runId) ?? null
+      : null
+    const effectiveState = liveJob?.state ?? entry.state ?? 'running'
+    if (effectiveState !== 'running') return true
+    if (liveJob && (liveJob.finished || liveJob.terminalSettled || liveJob.stopping !== null || liveJob.timedOut)) {
+      return true
+    }
+    if (ownerPlan && (
+      ownerPlan.paused === true
+      || ownerPlan.inFlightReview === true
+      || ownerPlan.grantPromptInFlight === true
+      || ownerPlan.phase === 'completed'
+    )) {
+      return true
+    }
+    return false
+  }
+
+  function abortStalledJob(ownerAgent, ownerPlan, liveJob, entry, reason, idleMs) {
+    if (!liveJob || !ownerPlan || !ownerAgent) {
+      const orphanChild = resolveChildAgent(entry?.childId)
+      try { orphanChild?.cancel?.({ kind: 'hook', reason: 'mission-stall-watchdog' }) } catch { /* best-effort */ }
+      return
+    }
+    if (!claimTerminalSettlement(liveJob)) return
+    liveJob.stalledAborted = true
+    const childAgent = resolveChildAgent(liveJob.childId ?? entry?.childId)
+    try { childAgent?.cancel?.({ kind: 'hook', reason: 'mission-stall-watchdog' }) } catch { /* best-effort */ }
+
+    const idleSec = Math.max(1, Math.round(idleMs / 1000))
+    const stallDetail = reason === 'repeat_tool_errors'
+      ? `lặp lỗi công cụ ${entry?.repeatErrorStreak ?? watchdogCfg.repeatErrorStreakThreshold} lần liên tiếp`
+      : `im lặng ${idleSec}s (${reason})`
+    const stallMsg = `Tác vụ @${liveJob.name} bị ngắt tự động bởi Stall Watchdog do ${stallDetail}.`
+    const graceMs = safeConfigSnapshot(ownerAgent).disposeGraceMs
+
+    liveJob.stallAbortSettled = stopJob(liveJob, 'stalled', graceMs).then(async stopRes => {
+      if (liveJob.finished) return
+      const unconfirmed = stopRes?.outcome === 'stopping-unconfirmed'
+      const finishedAt = now()
+      let wakeBranch = liveJob.branch ?? null
+      let wakeCommits = 0
+      let wakeDirtyCount = 0
+      let wakeReportPath = null
+      let wakeSummary = stallMsg
+      if (liveJob.role === 'worker' && liveJob.taskId) {
+        const task = (ownerPlan.tasks ?? []).find(t => t.id === liveJob.taskId)
+        if (task && task.status === 'in_progress') {
+          const baseHead = ownerPlan.worktrees?.[liveJob.taskId]?.baseHead ?? task.gitSummary?.baseHead ?? null
+          const partialGit = liveJob.worktreeTop && existsSync(liveJob.worktreeTop)
+            ? await summarizeWorktreeState(liveJob.worktreeTop, baseHead).catch(() => null)
+            : null
+          if (partialGit) {
+            task.gitSummary = {
+              branch: partialGit.branch ?? task.branch ?? liveJob.branch ?? null,
+              head: partialGit.head ?? null,
+              baseHead: baseHead ?? partialGit.head ?? null,
+              commits: partialGit.commits ?? [],
+              dirtyFiles: partialGit.dirtyFiles ?? [],
+            }
+            wakeBranch = task.gitSummary.branch
+            wakeCommits = task.gitSummary.commits.length
+            wakeDirtyCount = task.gitSummary.dirtyFiles.length
+          }
+          const progressParts = []
+          if (wakeCommits > 0) progressParts.push(`${wakeCommits} commit đã ghi`)
+          if (wakeDirtyCount > 0) progressParts.push(`${wakeDirtyCount} tệp đang sửa dở`)
+          wakeSummary = progressParts.length > 0
+            ? `${stallMsg} Tiến độ từng phần trong worktree: ${progressParts.join(', ')}.`
+            : stallMsg
+          const artifacts = artifactsFor(ownerAgent?.session?.id)
+          if (artifacts) {
+            const partialLines = [
+              `# [STALLED — PARTIAL] Worker report: \`${task.id}\``,
+              '',
+              `- **Worker:** @${liveJob.name}`,
+              `- **Stall reason:** \`${reason}\``,
+              `- **Idle duration:** ${idleSec}s`,
+              `- **Mode:** ${task.mode}`,
+              `- **Branch:** ${wakeBranch ?? '—'}`,
+              `- **Commits ahead:** ${wakeCommits}`,
+              `- **Dirty files:** ${wakeDirtyCount}`,
+              '',
+              '## Trạng thái khi Stall Watchdog ngắt',
+              '',
+              wakeSummary,
+              '',
+              '## Gợi ý tiếp theo',
+              '',
+              '- Có thể gọi `mission_dispatch` để tiếp tục trên worktree hiện tại (Warm Retry), hoặc truyền `reset_worktree: true` để bắt đầu lại từ gốc sạch.',
+            ]
+            wakeReportPath = artifacts.writeWorkerReport({
+              taskId: task.id,
+              attempt: Number.isInteger(task.attempts) && task.attempts > 0 ? task.attempts : 1,
+              content: `${partialLines.join('\n').trim()}\n`,
+            })
+          }
+          task.status = 'failed'
+          task.finishedAt = finishedAt
+          task.lastSummary = wakeSummary
+          task.lastError = clipText(wakeSummary, 400)
+          if (wakeReportPath) task.lastReportPath = wakeReportPath
+          if (!Array.isArray(task.runHistory)) task.runHistory = []
+          task.runHistory = [
+            ...task.runHistory,
+            {
+              attempt: Number.isInteger(task.attempts) && task.attempts > 0 ? task.attempts : 1,
+              workerName: liveJob.name ?? task.workerName ?? null,
+              childId: liveJob.childId ?? task.childId ?? null,
+              route: projectCompactRoute(liveJob.route ?? task.route),
+              status: 'stalled',
+              startedAt: liveJob.startedAt ?? task.startedAt ?? null,
+              finishedAt,
+              reportName: wakeReportPath ? basename(wakeReportPath) : null,
+              reusedWorktree: Boolean(liveJob.reusedWorktree),
+            },
+          ].slice(-MAX_TASK_RUN_HISTORY)
+          recordRecentJob(ownerPlan, liveJob, {
+            state: 'stalled',
+            finishedAt,
+            reportName: wakeReportPath ? basename(wakeReportPath) : null,
+            error: wakeSummary,
+          })
+          await syncTeamTaskOnFinish(ownerAgent, task, false).catch(ignore)
+          syncMissionArtifacts(ownerAgent, ownerPlan, 'plan')
+        }
+      } else if (liveJob.role === 'validator') {
+        // ADR-0001: validation attempt was already reserved; settle cleanly as ERROR.
+        ownerPlan.lastValidation = {
+          validatorName: liveJob.name,
+          validatorKind: liveJob.validatorKind ?? null,
+          childId: liveJob.childId ?? null,
+          stopReason: 'stalled',
+          verdict: 'ERROR',
+          summary: stallMsg,
+          blockers: [],
+          notes: [],
+          cycle: ownerPlan.validationCycle,
+          round: ownerPlan.roundsUsed ?? 0,
+          attempt: ownerPlan.attemptsRun ?? 0,
+          snapshotPath: liveJob.snapshotPath ?? null,
+          at: finishedAt,
+        }
+        recordRecentJob(ownerPlan, liveJob, {
+          state: 'stalled',
+          finishedAt,
+          reportName: null,
+          error: stallMsg,
+        })
+        if (ownerPlan.phase === 'validating') ownerPlan.phase = 'executing'
+      }
+      finish(ownerAgent, ownerPlan, liveJob, { reason: 'stalled', text: wakeSummary }, {
+        terminalState: unconfirmed ? 'stopping-unconfirmed' : 'stopped',
+      })
+      if (liveJob.lockReleasePromise) {
+        await liveJob.lockReleasePromise.catch(ignore)
+      }
+      if (unconfirmed && isCurrentPlan(ownerAgent, ownerPlan)) {
+        syncGoalBlock(
+          ownerAgent,
+          ownerPlan,
+          'stopping-unconfirmed',
+          `Tác vụ @${liveJob.name} ở trạng thái stopping-unconfirmed sau Stall Watchdog; cần chạy /mission rescue hoặc /mission clear --force.`,
+        )
+      }
+      if (typeof liveJob.onTimeout === 'function') {
+        try {
+          liveJob.onTimeout({
+            stopReason: 'stalled',
+            summaryText: stallMsg,
+            blocker: `${liveJob.validatorKind ?? 'validator'} stalled (${reason})`,
+          })
+        } catch (error) {
+          ctx.logger?.warn?.(`Mission: lỗi xử lý stall abort Validator: ${error?.message || String(error)}`)
+        }
+      } else if (liveJob.role === 'validator') {
+        if (ownerPlan.jobs.size === 0) {
+          const maxRounds = ownerPlan.maxValidationRounds ?? defaultMaxValidationRounds
+          if (isValidationBudgetExhausted(ownerPlan, { defaultMax: maxRounds })) {
+            onBudgetExhausted(ownerAgent, ownerPlan, stallMsg)
+          }
+        }
+        enqueueLeadWake(ownerAgent, ownerPlan, {
+          role: 'validator',
+          name: liveJob.name,
+          taskId: liveJob.taskId,
+          mode: liveJob.mode,
+          stopReason: 'stalled',
+          verdict: 'ERROR',
+          summary: stallMsg,
+        }, { immediate: true })
+      } else if (liveJob.role === 'worker') {
+        enqueueLeadWake(ownerAgent, ownerPlan, {
+          role: 'worker',
+          name: liveJob.name,
+          taskId: liveJob.taskId,
+          mode: liveJob.mode,
+          ...(wakeReportPath ? { reportPath: wakeReportPath } : {}),
+          stopReason: 'stalled',
+          summary: wakeSummary,
+          model: modelLabel(liveJob.route),
+          branch: wakeBranch,
+          commits: wakeCommits,
+          dirtyCount: wakeDirtyCount,
+        }, { immediate: true })
+      }
+    }).catch(error => {
+      ctx.logger?.warn?.(`Mission: lỗi khi Stall Watchdog ngắt @${liveJob.name}: ${error?.message || String(error)}`)
+    })
+  }
+
+  function runStallWatchdogTick() {
+    if (closed) {
+      stopStallWatchdog()
+      return
+    }
+    if (missionChildren.size === 0) {
+      stopStallWatchdog()
+      return
+    }
+    const ts = now()
+    const autoAbortMs = resolveStallAutoAbortMs()
+    for (const entry of [...missionChildren.values()]) {
+      if (isChildExemptFromStall(entry)) continue
+      const ownerPlan = findPlanForTrackedChild(entry)
+      const liveJob = ownerPlan
+        ? [...(ownerPlan.jobs ?? [])].find(j => j.runId === entry.runId) ?? null
+        : null
+      const lastPulseAt = Math.max(
+        entry.lastActivityAt ?? 0,
+        entry.lastStreamAt ?? 0,
+        entry.lastAgentErrorAt ?? 0,
+        entry.startedAt ?? 0,
+      )
+      const idleMs = Math.max(0, ts - lastPulseAt)
+      let nextState = 'healthy'
+      let nextReason = null
+
+      if ((entry.repeatErrorStreak ?? 0) >= watchdogCfg.repeatErrorStreakThreshold) {
+        nextState = 'stalled'
+        nextReason = 'repeat_tool_errors'
+      } else if (entry.currentTool !== null && entry.currentTool !== undefined) {
+        const toolName = String(entry.currentTool.name ?? '').trim()
+        const isShell = SHELL_TOOL_NAMES.has(toolName)
+        const warnMs = isShell ? watchdogCfg.warnShellMs : watchdogCfg.warnToolMs
+        const stallMs = isShell ? watchdogCfg.thresholdShellMs : watchdogCfg.thresholdToolMs
+        const reason = isShell ? 'shell_tool_hang' : 'tool_hang'
+        if (idleMs >= stallMs) {
+          nextState = 'stalled'
+          nextReason = reason
+        } else if (idleMs >= warnMs) {
+          nextState = 'warning'
+          nextReason = reason
+        }
+      } else {
+        if (idleMs >= watchdogCfg.thresholdIdleMs) {
+          nextState = 'stalled'
+          nextReason = 'idle_no_stream'
+        } else if (idleMs >= watchdogCfg.warnIdleMs) {
+          nextState = 'warning'
+          nextReason = 'idle_no_stream'
+        }
+      }
+
+      if (nextState === 'healthy') {
+        resetChildStallState(entry)
+        continue
+      }
+
+      entry.stallState = nextState
+      entry.stallReason = nextReason
+      if (!entry.stalledAt) entry.stalledAt = ts
+
+      // Stage 1: at most 1 cooperative steer per stall episode; NEVER steer while a shell tool is running.
+      const isRunningShell = entry.currentTool !== null
+        && entry.currentTool !== undefined
+        && SHELL_TOOL_NAMES.has(String(entry.currentTool.name ?? '').trim())
+      const canSteer = !entry.stallSteered
+        && !isRunningShell
+        && (entry.currentTool === null || entry.currentTool === undefined || nextReason === 'repeat_tool_errors')
+      if (canSteer) {
+        const childAgent = resolveChildAgent(liveJob?.childId ?? entry.childId)
+        if (typeof childAgent?.steer === 'function') {
+          entry.stallSteered = true
+          const targetLabel = entry.taskId ? `task "${entry.taskId}"` : (entry.name || entry.runId)
+          const guidance = entry.role === 'worker'
+            ? 'Hãy tóm tắt ngắn gọn tiến độ hoặc gọi ngay `mission_worker_escalate` nếu đang gặp vật cản/lặp lỗi để nhường Lead xử lý.'
+            : 'Hãy sớm chốt biên bản kiểm định có bằng chứng cụ thể và kết thúc lượt.'
+          try {
+            childAgent.steer(requireMissionMessage(
+              `[DSH Mission Watchdog] Phát hiện chậm tiến độ (${nextReason}) trên ${targetLabel}. ${guidance}`,
+              `Stall watchdog nudge (${nextReason})`,
+            ))
+          } catch (error) {
+            ctx.logger?.warn?.(`Mission: không thể gửi watchdog steer tới @${entry.name || entry.childId}: ${error?.message || String(error)}`)
+          }
+        }
+      }
+
+      // Stage 2: default stallAutoAbortMs === 0 NEVER auto-kills; opt-in > 0 triggers clean abort.
+      if (
+        nextState === 'stalled'
+        && autoAbortMs > 0
+        && !entry.stallAborting
+        && (idleMs >= autoAbortMs || nextReason === 'repeat_tool_errors')
+      ) {
+        entry.stallAborting = true
+        const ownerAgent = findOwnerForPlan(ownerPlan)
+        abortStalledJob(ownerAgent, ownerPlan, liveJob, entry, nextReason, idleMs)
+      }
+    }
+  }
+
+  function ensureStallWatchdogRunning() {
+    if (closed || stallWatchdogTimer !== null || missionChildren.size === 0 || watchdogCfg.intervalMs <= 0) return
+    stallWatchdogTimer = setInterval(() => {
+      runStallWatchdogTick()
+    }, watchdogCfg.intervalMs)
+    stallWatchdogTimer.unref?.()
+  }
+
+  function stopStallWatchdog() {
+    if (stallWatchdogTimer !== null) {
+      clearInterval(stallWatchdogTimer)
+      stallWatchdogTimer = null
+    }
+  }
+
   function attachChildResilienceHooks(childAgent, childId) {
     const disposers = []
-    if (typeof childAgent?.ctx?.on !== 'function') return () => {}
+    if (childId && childAgent) {
+      liveChildAgentsById.set(childId, childAgent)
+      disposers.push(() => {
+        if (liveChildAgentsById.get(childId) === childAgent) {
+          liveChildAgentsById.delete(childId)
+        }
+      })
+    }
+    if (typeof childAgent?.ctx?.on !== 'function') {
+      return () => {
+        for (let i = disposers.length - 1; i >= 0; i--) {
+          try { disposers[i]() } catch { /* ignore */ }
+        }
+      }
+    }
 
     const transientCfg = resolveTransientRetryConfig(transientRetryOptions)
     const stepRetries = new Map() // `${turn}:${step}` -> count
     let totalInStepRetries = 0
+
+    // Zero-LLM RAM stream telemetry (ADR-0007 / Rule R6): update ONLY integer
+    // counters in RAM; NEVER store chunk text or write to session.v4.jsonl.
+    try {
+      const disposeStream = childAgent.ctx.on('agent/assistant-stream', payload => {
+        if (payload?.agent && payload.agent !== childAgent) return
+        const ts = now()
+        for (const entry of missionChildren.values()) {
+          if (entry.childId === childId) {
+            entry.lastStreamAt = ts
+            entry.streamFramesCount = (entry.streamFramesCount ?? 0) + 1
+            resetChildStallState(entry, { preserveRepeatErrors: true })
+          }
+        }
+      })
+      if (typeof disposeStream === 'function') disposers.push(disposeStream)
+    } catch { /* host may not support agent/assistant-stream */ }
+
+    try {
+      const disposeStatus = childAgent.ctx.on('agent/status', payload => {
+        if (payload?.agent && payload.agent !== childAgent) return
+        const nextStatus = typeof payload === 'string'
+          ? payload
+          : (typeof payload?.status === 'string'
+            ? payload.status
+            : (typeof payload?.state === 'string' ? payload.state : null))
+        if (!nextStatus) return
+        for (const entry of missionChildren.values()) {
+          if (entry.childId === childId) {
+            entry.agentLoopStatus = nextStatus
+          }
+        }
+      })
+      if (typeof disposeStatus === 'function') disposers.push(disposeStatus)
+    } catch { /* host may not support agent/status */ }
 
     try {
       const disposeErr = childAgent.ctx.on('agent/error', payload => {
@@ -775,6 +1228,7 @@ export function createController(
       recordMissionSpillId(rootSpillSessionId, childAgent?.session?.header?.id)
     }
     const disposeResilience = attachChildResilienceHooks(childAgent, childId)
+    childIsolationDisposers.set(childId, disposeResilience)
     try {
       let effectiveProfile = profile
       if (profile.role === 'planning_critic') {
@@ -814,12 +1268,21 @@ export function createController(
         cwd: effectiveProfile.cwd,
         logger: ctx?.logger,
       })
+      if (closed || !childIsolationDisposers.has(childId)) {
+        try { disposeIso?.() } catch { /* ignore */ }
+        try { disposeResilience() } catch { /* ignore */ }
+        return
+      }
       childIsolationDisposers.set(childId, () => {
         try { disposeIso?.() } catch { /* ignore */ }
         try { disposeResilience() } catch { /* ignore */ }
       })
     } catch (error) {
-      childIsolationDisposers.set(childId, disposeResilience)
+      if (closed || !childIsolationDisposers.has(childId)) {
+        try { disposeResilience() } catch { /* ignore */ }
+      } else {
+        childIsolationDisposers.set(childId, disposeResilience)
+      }
       ctx.logger?.warn?.(`Mission: không áp dụng được isolation cho child "${childId}": ${error?.message || String(error)}`)
     }
   }
@@ -935,6 +1398,7 @@ export function createController(
     if (plan.validatedPlanHash === undefined) plan.validatedPlanHash = null
     if (!Number.isInteger(plan.planVersion) || plan.planVersion < 0) plan.planVersion = 0
     if (plan.pendingReapproval === undefined) plan.pendingReapproval = false
+    if (plan.grantPromptInFlight === undefined) plan.grantPromptInFlight = false
     if (plan.lastValidationDiagnostic === undefined) plan.lastValidationDiagnostic = false
     if (!Array.isArray(plan.milestones)) plan.milestones = []
     if (!Array.isArray(plan.validationContract)) plan.validationContract = []
@@ -1138,6 +1602,16 @@ export function createController(
       toolErrorsCount: existing?.toolErrorsCount ?? 0,
       guardDenialsCount: existing?.guardDenialsCount ?? 0,
       lastActivityAt: existing?.lastActivityAt ?? (job.startedAt ?? now()),
+      lastStreamAt: existing?.lastStreamAt ?? null,
+      streamFramesCount: existing?.streamFramesCount ?? 0,
+      agentLoopStatus: existing?.agentLoopStatus ?? null,
+      repeatErrorStreak: existing?.repeatErrorStreak ?? 0,
+      lastErrorSignature: existing?.lastErrorSignature ?? null,
+      stallState: existing?.stallState ?? 'healthy',
+      stallReason: existing?.stallReason ?? null,
+      stalledAt: existing?.stalledAt ?? null,
+      stallSteered: Boolean(existing?.stallSteered),
+      stallAborting: Boolean(existing?.stallAborting),
       recentTools: Array.isArray(existing?.recentTools) ? existing.recentTools : [],
       lastAgentError: existing?.lastAgentError ?? null,
       lastAgentErrorAt: existing?.lastAgentErrorAt ?? null,
@@ -1145,10 +1619,19 @@ export function createController(
       maxRetryAttempts: Number.isInteger(job.maxRetryAttempts) ? job.maxRetryAttempts : (existing?.maxRetryAttempts ?? 0),
       lastTransientError: job.lastTransientError ?? existing?.lastTransientError ?? null,
     })
+    ensureStallWatchdogRunning()
   }
 
   function untrackMissionChild(runId) {
+    const existing = missionChildren.get(runId)
     missionChildren.delete(runId)
+    if (existing?.childId) {
+      const stillReferenced = [...missionChildren.values()].some(e => e.childId === existing.childId)
+      if (!stillReferenced) liveChildAgentsById.delete(existing.childId)
+    }
+    if (missionChildren.size === 0) {
+      stopStallWatchdog()
+    }
   }
 
   function trackReadonlyChild(job, plan = null) {
@@ -1530,6 +2013,16 @@ export function createController(
       tracked.toolCallsCount = (tracked.toolCallsCount ?? 0) + 1
       tracked.toolErrorsCount = (tracked.toolErrorsCount ?? 0) + 1
       tracked.lastActivityAt = at
+      const denialSig = `${exec.name}::${target || ''}`
+      tracked.repeatErrorStreak = tracked.lastErrorSignature === denialSig
+        ? (tracked.repeatErrorStreak ?? 0) + 1
+        : 1
+      tracked.lastErrorSignature = denialSig
+      if (tracked.repeatErrorStreak >= watchdogCfg.repeatErrorStreakThreshold && !isChildExemptFromStall(tracked)) {
+        tracked.stallState = 'stalled'
+        tracked.stallReason = 'repeat_tool_errors'
+        if (!tracked.stalledAt) tracked.stalledAt = at
+      }
       tracked.recentTools.push({
         name: exec.name,
         target,
@@ -1555,6 +2048,7 @@ export function createController(
     // never written to session.v4.jsonl).
     tracked.currentTool = { name: exec.name, target, startedAt: at }
     tracked.lastActivityAt = at
+    resetChildStallState(tracked, { preserveRepeatErrors: true })
     return undefined
   }
 
@@ -1729,7 +2223,7 @@ export function createController(
     if (!tracked) return
     const at = now()
     // Guard denials were already counted synchronously in checkToolGuard.
-    const errCode = result?.error?.info?.code ?? result?.info?.code ?? ''
+    const errCode = result?.error?.info?.code ?? result?.error?.code ?? result?.info?.code ?? ''
     if (typeof errCode === 'string' && errCode.startsWith('MISSION_')) {
       tracked.currentTool = null
       return
@@ -1745,8 +2239,24 @@ export function createController(
       : summarizeToolTarget(exec.name, exec.arguments ?? exec.input)
     tracked.currentTool = null
     tracked.toolCallsCount = (tracked.toolCallsCount ?? 0) + 1
-    if (result?.isError) tracked.toolErrorsCount = (tracked.toolErrorsCount ?? 0) + 1
     tracked.lastActivityAt = at
+    if (result?.isError) {
+      tracked.toolErrorsCount = (tracked.toolErrorsCount ?? 0) + 1
+      const errSig = `${exec.name}::${target || ''}`
+      tracked.repeatErrorStreak = tracked.lastErrorSignature === errSig
+        ? (tracked.repeatErrorStreak ?? 0) + 1
+        : 1
+      tracked.lastErrorSignature = errSig
+      if (tracked.repeatErrorStreak >= watchdogCfg.repeatErrorStreakThreshold && !isChildExemptFromStall(tracked)) {
+        tracked.stallState = 'stalled'
+        tracked.stallReason = 'repeat_tool_errors'
+        if (!tracked.stalledAt) tracked.stalledAt = at
+      }
+    } else {
+      tracked.repeatErrorStreak = 0
+      tracked.lastErrorSignature = null
+      resetChildStallState(tracked)
+    }
     tracked.recentTools.push({
       name: exec.name,
       target,
@@ -1775,10 +2285,18 @@ export function createController(
     for (const job of livePlan?.jobs ?? []) {
       if (job?.runId) liveJobsByRunId.set(job.runId, job)
     }
+    const ts = now()
     const activeJobs = []
     for (const entry of missionChildren.values()) {
       if (!sid || entry.sessionId !== sid) continue
       const liveJob = liveJobsByRunId.get(entry.runId)
+      const lastPulseAt = Math.max(
+        entry.lastActivityAt ?? 0,
+        entry.lastStreamAt ?? 0,
+        entry.lastAgentErrorAt ?? 0,
+        entry.startedAt ?? 0,
+      )
+      const idleMs = Math.max(0, ts - lastPulseAt)
       activeJobs.push({
         runId: entry.runId,
         childId: liveJob?.childId ?? entry.childId ?? null,
@@ -1798,6 +2316,12 @@ export function createController(
         toolErrorsCount: entry.toolErrorsCount ?? 0,
         guardDenialsCount: entry.guardDenialsCount ?? 0,
         lastActivityAt: entry.lastActivityAt ?? entry.startedAt ?? null,
+        lastStreamAt: entry.lastStreamAt ?? null,
+        idleMs,
+        stallState: entry.stallState ?? 'healthy',
+        stallReason: entry.stallReason ?? null,
+        stalledAt: entry.stalledAt ?? null,
+        repeatErrorStreak: entry.repeatErrorStreak ?? 0,
         recentTools: entry.recentTools.map(item => ({ ...item })),
         ...(Number.isInteger(liveJob?.retryAttempt ?? entry.retryAttempt) && (liveJob?.retryAttempt ?? entry.retryAttempt) > 0
           ? {
@@ -1808,11 +2332,13 @@ export function createController(
           : {}),
       })
     }
+    const stalledCount = activeJobs.filter(item => item.stallState === 'stalled').length
     const recentGuardDenials = (recentGuardDenialsBySession.get(sid) ?? []).map(item => ({ ...item }))
     return {
       ok: true,
       sessionId: sid,
-      timestamp: now(),
+      timestamp: ts,
+      stalledCount,
       activeJobs,
       recentGuardDenials,
     }
@@ -2980,13 +3506,16 @@ export function createController(
 
   function dispose() {
     closed = true
+    stopStallWatchdog()
     try { disposeCtrl.abort() } catch { /* ignore */ }
     for (const sid of [...activeInStepRetriesBySession.keys()]) abortInStepRetries(sid)
     activeInStepRetriesBySession.clear()
     for (const agent of [...leadIsolationDisposers.keys()]) disposeLeadIsolation(agent)
     for (const childId of [...childIsolationDisposers.keys()]) disposeChildIsolation(childId)
     pendingChildIsolations.clear()
+    liveChildAgentsById.clear()
     pendingChildEscalations.clear()
+    missionChildren.clear()
     missionSessionSpillIds.clear()
     recentChildErrorsByChildId.clear()
     for (const agent of [...pendingWakes.keys()]) clearPendingWake(agent)
@@ -5168,6 +5697,7 @@ export function createController(
       ].join('\n')
 
       let answer
+      plan.grantPromptInFlight = true
       try {
         answer = await interaction.ask({
           questions: [{
@@ -5202,6 +5732,8 @@ export function createController(
           }
         }
         throw cause
+      } finally {
+        plan.grantPromptInFlight = false
       }
 
       const item = answer?.answers?.find(entry => entry?.id === GRANT_QUESTION_ID)
@@ -5473,6 +6005,8 @@ export function createController(
     runPlanCritic,
     grantCapabilities,
     getLiveActivity,
+    runStallWatchdogTick,
+    isStallWatchdogActive: () => stallWatchdogTimer !== null,
     resolveSessionWorkspaceRoot,
     handleWorkspaceConfig,
     workspaceConfigStore,

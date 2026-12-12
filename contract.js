@@ -7,6 +7,7 @@
 import { createHash } from 'node:crypto'
 
 export const DEFAULT_MILESTONE_ID = 'M1'
+export const SYNTHESIZED_BASELINE_ASSERTION_ID = 'OBJ-AUTO-01'
 export const MAX_MILESTONES = 32
 export const MAX_ASSERTIONS = 256
 export const MAX_MISSION_TASKS_TOTAL = 32
@@ -144,6 +145,27 @@ export function normalizeMilestones(raw) {
 }
 
 /**
+ * Synthesize a baseline objective assertion (ADR-0007) for standard
+ * (`!deepPlanning`) plans with code-mutating `worktree` tasks that omitted
+ * explicit `assertions`, so `mission_validate` never enters with an empty
+ * validation contract.
+ */
+export function synthesizeBaselineAssertion(milestoneId = DEFAULT_MILESTONE_ID) {
+  const cleanMilestoneId = typeof milestoneId === 'string' && milestoneId.trim()
+    ? milestoneId.trim()
+    : DEFAULT_MILESTONE_ID
+  return {
+    id: SYNTHESIZED_BASELINE_ASSERTION_ID,
+    description: 'Verify deliverables satisfy the Mission objective and existing tests pass with zero regressions.',
+    milestoneId: cleanMilestoneId,
+    verifyHint: 'Run relevant tests and inspect net diff against objective.',
+    required: true,
+    verifier: 'both',
+    synthesized: true,
+  }
+}
+
+/**
  * Normalize the validation contract (assertions). Each assertion is testable,
  * bounded and maps to exactly one milestone.
  */
@@ -181,6 +203,7 @@ export function normalizeValidationContract(raw, milestones) {
       verifyHint: text(item.verify_hint ?? item.verifyHint, `verify_hint của assertion "${id}"`, { max: 2_000 }),
       required: item.required !== false,
       verifier,
+      ...(item.synthesized === true ? { synthesized: true } : {}),
     }
   })
 }
@@ -346,7 +369,12 @@ function normalizePlanTask(item, milestones, assertions) {
  * The milestone DAG rule: a task may depend on tasks from an earlier milestone
  * (or its own), never on a later milestone.
  */
-export function normalizePlanContract({ tasks: rawTasks, milestones: rawMilestones, assertions: rawAssertions } = {}) {
+export function normalizePlanContract({
+  tasks: rawTasks,
+  milestones: rawMilestones,
+  assertions: rawAssertions,
+  deepPlanning = false,
+} = {}) {
   if (!Array.isArray(rawTasks) || rawTasks.length < 1) {
     throw new Error('Kế hoạch Mission cần ít nhất 1 task.')
   }
@@ -398,6 +426,15 @@ export function normalizePlanContract({ tasks: rawTasks, milestones: rawMileston
     if (group.length > 1) conflicts.push(...findOverlaps(group))
   }
   if (conflicts.length > 0) throw new Error(describeOverlaps(conflicts))
+
+  // ADR-0007: ensure code-mutating standard plans never enter mission_validate
+  // with an empty validation contract. Multi-worktree & deep plans still require
+  // Lead-declared assertions in evaluatePlanQuality (which ignores synthesized items).
+  const worktreeTasks = tasks.filter(task => task.mode === 'worktree')
+  if (!deepPlanning && worktreeTasks.length >= 1 && validationContract.length === 0) {
+    const targetMilestoneId = worktreeTasks[0].milestoneId ?? milestones[0]?.id ?? DEFAULT_MILESTONE_ID
+    validationContract.push(synthesizeBaselineAssertion(targetMilestoneId))
+  }
 
   return { tasks, milestones, validationContract }
 }
@@ -497,6 +534,7 @@ export function contractPayload(plan) {
           verifyHint: String(assertion?.verifyHint ?? ''),
           required: assertion?.required !== false,
           verifier: String(assertion?.verifier ?? 'both'),
+          ...(assertion?.synthesized === true ? { synthesized: true } : {}),
         }))
       : [],
     tasks: Array.isArray(plan?.tasks)
@@ -897,12 +935,62 @@ export function requiredAssertionsFor(plan, { milestoneId = null, verifier = nul
   return assertionsFor(plan, { milestoneId, verifier }).filter(assertion => assertion.required !== false)
 }
 
+function normalizeEvidenceText(value) {
+  return String(value ?? '')
+    .toLowerCase()
+    .replace(/[\p{P}\p{S}]+/gu, ' ')
+    .replace(/\s+/gu, ' ')
+    .trim()
+}
+
+const BARE_RUBBER_STAMP_RE = /^(?:ok|okay|pass|passed|done|yes|true|good|lgtm|verified|checked|works|working|looks good|looks fine|all good|achieved|satisfied|confirmed|completed|đạt|xong|ổn|được|đúng|đã xong|đã kiểm tra|đã xác nhận)$/iu
+const EVIDENCE_WRAPPER_PREFIX_RE = /^(?:(?:verified|confirmed|checked|passed|pass|ok|okay|satisfied|achieved|yes|true|assertion|requirement|that|đã xác nhận|đã kiểm tra|xác nhận|đạt)\s+)+/iu
+const EVIDENCE_WRAPPER_SUFFIX_RE = /(?:\s+(?:verified|confirmed|checked|passed|pass|ok|okay|satisfied|achieved|works|working|done|cleanly|properly|successfully|as expected|đạt|xong))+$/iu
+const FILLER_ONLY_RE = /^(?:ok|okay|pass|passed|done|yes|true|good|lgtm|verified|checked|works|working|cleanly|properly|successfully|as expected|satisfied|confirmed|completed|is|are|was|were|that|this|the|đạt|xong|ổn|đúng|\s)*$/iu
+
+/**
+ * Pure check for empty or tautological assertion evidence (ADR-0007):
+ * rejects bare rubber-stamp words (`"ok"`, `"pass"`, `"verified"`, `"LGTM"`),
+ * ID-only restatements (`"OBJ-AUTO-01 pass"`), or verbatim/subset echoes of the
+ * assertion description with zero new observed evidence.
+ */
+export function isTautologicalAssertionEvidence(evidence, assertion = null) {
+  const normEv = normalizeEvidenceText(evidence)
+  if (!normEv) return true
+  if (BARE_RUBBER_STAMP_RE.test(normEv)) return true
+
+  const normId = normalizeEvidenceText(assertion?.id)
+  if (normId) {
+    if (normEv === normId) return true
+    const withoutId = normEv.replace(normId, ' ').replace(/\s+/gu, ' ').trim()
+    if (!withoutId || BARE_RUBBER_STAMP_RE.test(withoutId)) return true
+  }
+
+  const normDesc = normalizeEvidenceText(assertion?.description)
+  if (normDesc) {
+    const strippedEv = normEv
+      .replace(EVIDENCE_WRAPPER_PREFIX_RE, '')
+      .replace(EVIDENCE_WRAPPER_SUFFIX_RE, '')
+      .trim()
+    if (!strippedEv || BARE_RUBBER_STAMP_RE.test(strippedEv)) return true
+    if (strippedEv === normDesc) return true
+    if (normDesc.length >= 12) {
+      if (normDesc.includes(strippedEv)) return true
+      if (strippedEv.includes(normDesc)) {
+        const remainder = strippedEv.replace(normDesc, ' ').replace(/\s+/gu, ' ').trim()
+        if (!remainder || FILLER_ONLY_RE.test(remainder)) return true
+      }
+    }
+  }
+  return false
+}
+
 /**
  * Fail-closed assertion evidence evaluator.
  *
  * Rejects: non-array results, duplicate IDs, unknown IDs (outside the approved
  * contract for this milestone+verifier), missing required assertions and any
- * result without concrete non-empty evidence text.
+ * result with empty or tautological evidence text.
  */
 export function validateAssertionResults({ plan, milestoneId = null, verifier = null, results } = {}) {
   const raw = results === undefined || results === null ? [] : results
@@ -930,7 +1018,8 @@ export function validateAssertionResults({ plan, milestoneId = null, verifier = 
       continue
     }
     seen.add(id)
-    if (!allowedById.has(id)) {
+    const assertion = allowedById.get(id)
+    if (!assertion) {
       errors.push(`assertion_results chứa assertion "${id}" không thuộc hợp đồng đã duyệt cho milestone/verifier này.`)
       continue
     }
@@ -942,6 +1031,13 @@ export function validateAssertionResults({ plan, milestoneId = null, verifier = 
     const evidence = typeof item.evidence === 'string' ? item.evidence.trim() : ''
     if (!evidence) {
       errors.push(`Assertion "${id}" thiếu evidence cụ thể (không được rỗng).`)
+      continue
+    }
+    if (isTautologicalAssertionEvidence(evidence, assertion)) {
+      errors.push(
+        `Assertion "${id}" có evidence lặp lại mô tả hoặc quá chung chung (tautological); `
+        + 'hãy nêu bằng chứng quan sát cụ thể (tệp/dòng mã, lệnh kiểm thử, output hoặc kết quả thực tế).',
+      )
       continue
     }
     normalized.push({ id, status, evidence: evidence.slice(0, 4_000) })
@@ -983,6 +1079,7 @@ export function assertionSummary(plan, { milestoneId = null } = {}) {
     description: assertion.description,
     required: assertion.required !== false,
     verifier: assertion.verifier,
+    ...(assertion.synthesized === true ? { synthesized: true } : {}),
     status: byId.get(assertion.id)?.status ?? 'pending',
     evidence: byId.get(assertion.id)?.evidence ?? '',
   }))
@@ -1384,6 +1481,10 @@ export function evaluatePlanQuality({
   const taskList = Array.isArray(tasks) ? tasks : []
   const worktreeTasks = taskList.filter(t => t?.mode === 'worktree')
   const assertions = Array.isArray(validationContract) ? validationContract : []
+  // Synthesized baseline assertions (OBJ-AUTO-01) guard single-worktree standard
+  // missions at validation time, but must never satisfy the explicit assertion
+  // requirement on deepPlanning or multi-worktree (>=2) plans.
+  const declaredAssertions = assertions.filter(a => a?.synthesized !== true)
   const options = Array.isArray(designOptions) ? designOptions : []
   const riskList = Array.isArray(risks) ? risks : []
   const researchRuns = Number.isInteger(planningStats?.researchRuns) ? planningStats.researchRuns : 0
@@ -1434,9 +1535,9 @@ export function evaluatePlanQuality({
   const issues = []
   if (deepPlanning) {
     if (worktreeTasks.length >= 1) {
-      if (assertions.length === 0) {
+      if (declaredAssertions.length === 0) {
         issues.push('Thiếu `assertions` (validation contract): kế hoạch Deep Planning có task `worktree` bắt buộc có ít nhất 1 assertion kiểm chứng được.')
-      } else if (!assertions.some(a => typeof a?.verifyHint === 'string' && a.verifyHint.trim().length > 0)) {
+      } else if (!declaredAssertions.some(a => typeof a?.verifyHint === 'string' && a.verifyHint.trim().length > 0)) {
         issues.push('Thiếu `verify_hint` trong `assertions`: ít nhất 1 assertion phải nêu rõ lệnh kiểm thử hoặc kịch bản xác minh cụ thể trong `verify_hint`.')
       }
     }
@@ -1458,7 +1559,7 @@ export function evaluatePlanQuality({
     }
   } else {
     // Standard multi-worktree plan (`worktreeTasks.length >= 2`).
-    if (assertions.length === 0) {
+    if (declaredAssertions.length === 0) {
       issues.push('Kế hoạch đa worktree (≥2 task `worktree`) bắt buộc khai báo ít nhất 1 assertion trong `assertions` để Validator kiểm chứng thay đổi.')
     }
     if (riskList.length < 1) {
