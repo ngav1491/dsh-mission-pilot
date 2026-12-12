@@ -109,7 +109,10 @@ import {
   poolTierModel as modelLabel,
   summarize as requireSummarize,
 } from './util.js'
-import { inspectConfig as inspectConfigLocal } from './models.js'
+import {
+  DEFAULT_MAX_PLAN_CRITIC_ROUNDS,
+  inspectConfig as inspectConfigLocal,
+} from './models.js'
 import {
   applyAgentIsolation,
   buildRoleAllowlist,
@@ -434,6 +437,7 @@ export function createController(
         autoEnableTeams: true,
         stateTtlDays: 14,
         validatorMode: 'dual',
+        planCritic: {},
         scrutinyValidator: {},
         userTestingValidator: {},
         maxValidationRounds: defaultMaxValidationRounds,
@@ -446,6 +450,8 @@ export function createController(
         repoMirrorMaxKeep: 10,
         fsInspectFallback: 'auto',
         planningDepth: 'auto',
+        maxPlanCriticRounds: DEFAULT_MAX_PLAN_CRITIC_ROUNDS,
+        planningMcpGroups: [],
         stallAutoAbortMs: 0,
       }
     }
@@ -591,6 +597,7 @@ export function createController(
       catalog,
       isGitReady: isGitReadyForAgent(agent),
       fsInspectActive: isFsInspectActiveFor(agent),
+      planningMcpGroups: cfg.planningMcpGroups,
     })
     const dispose = await applyAgentIsolation(agent, {
       toolIsolation: cfg.toolIsolation,
@@ -1936,6 +1943,7 @@ export function createController(
         isGitReady: isGitReadyForAgent(exec.agent),
         fsInspectActive: isFsInspectActiveFor(exec.agent),
         inFlightReview: Boolean(plan?.inFlightReview),
+        args: toolArgs,
       })
       if (planningDenial) return finishLeadDenial(planningDenial)
       // Synchronous RAM-only tracking for Lead `ask_user_question` during planning
@@ -2337,11 +2345,13 @@ export function createController(
     }
     const stalledCount = activeJobs.filter(item => item.stallState === 'stalled').length
     const recentGuardDenials = (recentGuardDenialsBySession.get(sid) ?? []).map(item => ({ ...item }))
+    const pendingAskInFlight = Boolean(livePlan?.phase === 'planning' && !livePlan?.approved && livePlan?.pendingAskInFlight)
     return {
       ok: true,
       sessionId: sid,
       timestamp: ts,
       stalledCount,
+      pendingAskInFlight,
       activeJobs,
       recentGuardDenials,
     }
@@ -5913,6 +5923,8 @@ export function createController(
     resolveWorktreeRoot,
     maybeRunLazyGc,
     artifactsFor,
+    isGitReadyForAgent,
+    isFsInspectActiveFor,
     recordPlanningResearch,
     runPlanCritic,
     syncMissionArtifacts,

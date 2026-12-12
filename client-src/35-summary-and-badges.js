@@ -375,12 +375,12 @@
       return jobs.filter(job => job?.stallState === 'stalled').length
     }
 
-    function isAwaitingClarification(mission) {
+    function isAwaitingClarification(mission, liveActivity = null) {
       return Boolean(
         mission
         && mission.phase === 'planning'
         && !mission.approved
-        && mission.planningStats?.pendingAskInFlight === true,
+        && (liveActivity?.pendingAskInFlight === true || mission.planningStats?.pendingAskInFlight === true),
       )
     }
 

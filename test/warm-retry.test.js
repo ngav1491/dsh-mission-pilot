@@ -100,6 +100,7 @@ function createHarness({ repoDir, stateDir, config = {}, askHandler = null, onDi
     lead: leadRoute,
     worker: workerRoute,
     validator: validatorRoute,
+    maxPlanCriticRounds: 0,
     ...config,
   }, {
     stateDir,

@@ -251,7 +251,7 @@
       const keptCount = Number(mission.keptWorktreesCount ?? 0)
       const stalledCount = missionStalledCount(liveActivity)
       const blockedTasksCount = missionBlockedTasksCount(mission)
-      const awaitingClarification = isAwaitingClarification(mission)
+      const awaitingClarification = isAwaitingClarification(mission, liveActivity)
       const boardPlanningStats = mission.planningStats && typeof mission.planningStats === 'object' ? mission.planningStats : null
       const boardLastCritic = boardPlanningStats?.lastCritic && typeof boardPlanningStats.lastCritic === 'object'
         ? boardPlanningStats.lastCritic
@@ -261,14 +261,7 @@
         : (typeof boardPlanningStats?.lastClarifications?.status === 'string' && boardPlanningStats.lastClarifications.status.trim()
           ? boardPlanningStats.lastClarifications.status.trim()
           : null)
-      const showBoardPlanningSummary = Boolean(
-        mission.phase === 'planning'
-        && (mission.deepPlanning
-          || Number(boardPlanningStats?.clarificationsAsked ?? 0) > 0
-          || boardClarificationStatus
-          || Number(boardPlanningStats?.criticRuns ?? 0) > 0
-          || boardLastCritic?.verdict),
-      )
+      const showBoardPlanningSummary = Boolean(mission.phase === 'planning')
       const milestones = Array.isArray(mission.milestones) ? mission.milestones : []
       const assertions = Array.isArray(mission.validationContract) ? mission.validationContract : []
       const validationHistory = Array.isArray(mission.validationHistory) ? mission.validationHistory : []
@@ -580,11 +573,16 @@
           showBoardPlanningSummary
             ? h('div', { style: S.row, 'data-mission-board-planning-summary': '' },
               mission.deepPlanning
-                ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('planView.deepPlanningBadge'))
+                ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('planView.planningModeDeep'))
+                : h('span', { style: S.pill }, t('planView.planningModeAuto')),
+              awaitingClarification
+                ? h('span', { style: { ...S.pill, ...S.pillWarn } }, t('planView.interviewAwaiting'))
                 : null,
               Number(boardPlanningStats?.clarificationsAsked ?? 0) > 0
                 ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('planView.interviewAsked', { count: boardPlanningStats.clarificationsAsked }))
-                : null,
+                : (!awaitingClarification && !boardClarificationStatus
+                  ? h('span', { style: S.pill }, t('planView.interviewReady'))
+                  : null),
               boardClarificationStatus
                 ? h('span', { style: boardClarificationStatus === 'clarified' ? { ...S.pill, ...S.pillSuccess } : S.pill },
                   Object.prototype.hasOwnProperty.call(DICT_EN, `planView.interviewStatus.${boardClarificationStatus}`)
@@ -596,7 +594,9 @@
                 : null,
               boardLastCritic?.verdict
                 ? h('span', { style: criticVerdictStyle(boardLastCritic.verdict) }, t('planView.criticBadge', { verdict: String(boardLastCritic.verdict) }))
-                : null,
+                : (Number(boardPlanningStats?.criticRuns ?? 0) === 0
+                  ? h('span', { style: S.pill }, t('planView.criticStandby'))
+                  : null),
               Array.isArray(boardLastCritic?.criticalFindings) && boardLastCritic.criticalFindings.length > 0
                 ? h('span', { style: { ...S.pill, ...S.pillError } }, t('planView.criticFindings', { count: boardLastCritic.criticalFindings.length }))
                 : null,

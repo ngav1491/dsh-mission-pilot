@@ -1153,8 +1153,21 @@ export function checkPlanningTool(toolName, {
   isGitReady = true,
   fsInspectActive = false,
   inFlightReview = false,
+  args = undefined,
 } = {}) {
   if (approved || phase !== 'planning') return undefined
+  if (toolName === 'working_directory') {
+    const cd = args && typeof args === 'object' ? args.cd : undefined
+    if (cd === undefined || cd === null || (typeof cd === 'string' && !cd.trim())) {
+      return undefined
+    }
+    return denial(
+      'Mission đang trong giai đoạn lập kế hoạch: không được đổi thư mục làm việc (`working_directory({ cd })`). '
+      + 'Hãy gọi `working_directory()` không đối số để xem thư mục hiện tại.',
+      'MissionPlanningGuardError',
+      'MISSION_PLANNING_DENIED',
+    )
+  }
   if (inFlightReview && toolName === 'ask_user_question') {
     return denial(
       'Thẻ Duyệt Kế Hoạch (PlanReviewPanel) đang mở (`inFlightReview=true`); '

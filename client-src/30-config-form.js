@@ -261,6 +261,19 @@
                 t,
               }))
             : null),
+        h(RoleSection, {
+          role: 'planCritic',
+          draft,
+          catalog,
+          disabled: readonly,
+          onProvider,
+          onModel,
+          onEffort,
+          idPrefix,
+          gridStyle,
+          note: effectiveInheritedRouteText('planCritic', draft, t),
+          t,
+        }),
         h('section', { style: S.section, key: 'workerPool' },
           h('p', { style: S.title }, t('pool.title')),
           h('p', { style: S.note }, t('pool.hint')),
@@ -542,7 +555,29 @@
               onChange: value => onStageEdit(current => ({ ...current, planningDepth: value })),
             },
               h('option', { value: 'auto' }, t('advanced.planningDepth.auto')),
-              h('option', { value: 'deep' }, t('advanced.planningDepth.deep')))) : null))
+              h('option', { value: 'deep' }, t('advanced.planningDepth.deep'))),
+            h(NumberField, {
+              id: `${idPrefix}-max-plan-critic-rounds`,
+              label: t('advanced.maxPlanCriticRounds.label'),
+              hint: t('advanced.maxPlanCriticRounds.hint'),
+              value: draft.maxPlanCriticRounds,
+              min: MIN_PLAN_CRITIC_ROUNDS,
+              max: MAX_PLAN_CRITIC_ROUNDS,
+              step: 1,
+              disabled: readonly,
+              gridStyle,
+              onChange: value => onStageEdit(current => ({ ...current, maxPlanCriticRounds: value })),
+            }),
+            h(TextField, {
+              id: `${idPrefix}-planning-mcp-groups`,
+              label: t('advanced.planningMcpGroups.label'),
+              hint: t('advanced.planningMcpGroups.hint'),
+              value: draft.planningMcpGroups,
+              placeholder: 'mcp:my-docs, mcp:search',
+              disabled: readonly,
+              gridStyle,
+              onChange: value => onStageEdit(current => ({ ...current, planningMcpGroups: value })),
+            })) : null))
     }
 
     function MissionForm({ ctx, form: propForm, t: propT, embedded = false }) {

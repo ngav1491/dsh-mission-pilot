@@ -270,6 +270,7 @@ function makeHarness({
     validator: validatorRoute,
     validatorMode: 'single',
     maxWorkers: 4,
+    maxPlanCriticRounds: 0,
     ...config,
   }
   const control = createController(ctx, fullConfig, {

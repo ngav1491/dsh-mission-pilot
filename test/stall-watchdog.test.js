@@ -141,6 +141,7 @@ function createWatchdogHarness({ repoDir, stateDir, config = {}, initialNow = 1_
     worker: workerRoute,
     validator: validatorRoute,
     maxWorkers: 2,
+    maxPlanCriticRounds: 0,
     ...config,
   }, {
     stateDir,

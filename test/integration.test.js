@@ -99,7 +99,7 @@ async function setupController({ repoDir, stateDir, config, userQuestions }) {
     return { name: spec.name, childId: `child-${dispatchedSpecs.length}`, result, dispose: async () => {} }
   }
 
-  const control = createController(controllerCtx, config, { dispatch, stateDir, wakeBatchMs: 0 })
+  const control = createController(controllerCtx, { maxPlanCriticRounds: 0, ...config }, { dispatch, stateDir, wakeBatchMs: 0 })
   control.markGuardInstalled()
 
   await control.handler({

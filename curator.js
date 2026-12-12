@@ -17,6 +17,7 @@ import {
   buildRepoFingerprint,
   buildRoleAllowlist,
   discoverCapabilitiesCatalog,
+  resolvePlanningResearchMcpTools,
 } from './capabilities.js'
 import { MAX_DISPATCH_PROMPT_CHARS, makeSubagentName } from './dispatch.js'
 import { validateLiveConfig } from './models.js'
@@ -262,6 +263,7 @@ export function buildResearchPrompt(role, {
   isGitReady = true,
   fsInspectActive = false,
   deep = false,
+  researchMcpTools = [],
 } = {}) {
   const hintsLine = Array.isArray(queryHints) && queryHints.length > 0
     ? `Query hints: ${queryHints.map(h => `"${String(h).trim()}"`).filter(Boolean).join(', ')}`
@@ -277,12 +279,12 @@ export function buildResearchPrompt(role, {
     const curatorBudget = deep ? '<3,000 chars' : '<2,000 chars'
     roleInstructions = [
       'You are the READ-ONLY Capability Curator for DSH Mission planning.',
-      `Your job: inspect the live capability catalog via \`mission_catalog_search\` (and optionally \`glob\`/\`read\`${fsInspectActive ? ' or `mission_fs_inspect`' : ''} at repo root) and recommend the MINIMAL, HIGH-PRECISION set of:`,
-      '1. Mission `tool_groups` (avoid heavy unrequested MCP/Android/Frida groups unless the objective genuinely requires them; NEVER recommend hard-denied groups `agency` or `undo`).',
+      `Your job: inspect the live capability catalog via \`mission_catalog_search\` (and optionally \`glob\`/\`read\`${fsInspectActive ? ' or `mission_fs_inspect`' : ''} at repo root) and audit ALL installed tool groups (including every \`mcp:*\` server), skills, and Agency personas to recommend the MINIMAL, HIGH-PRECISION set of:`,
+      '1. Mission `tool_groups` (evaluate BOTH built-in groups and installed `mcp:*` search/docs/domain servers from the live catalog — avoid heavy unrequested MCP/Android/Frida groups unless the objective genuinely requires them; NEVER recommend hard-denied groups `agency` or `undo`).',
       '2. Approved `skills` (exact names returned by `mission_catalog_search`).',
       '3. Specialist Agency `persona_slug` per task archetype (ONLY exact slugs returned by `mission_catalog_search` — NEVER fabricate a slug!).',
-      '4. Heavy/irrelevant groups to keep hidden for token savings.',
-      `NEVER attempt file writes or shell commands. Return a concise structured recommendation (${curatorBudget}) listing exact tool_groups, skills, candidate persona_slugs (with 1-line rationale), and heavy groups to keep hidden.`,
+      '4. Groups to keep hidden for token savings AND which vetted `mcp:*` groups are needed (note that `web_researcher` automatically sees vetted read-only search/docs MCP tools).',
+      `NEVER attempt file writes or shell commands. Return a concise structured recommendation (${curatorBudget}) listing exact tool_groups (including any needed mcp:* group), skills, candidate persona_slugs (with 1-line rationale), and heavy groups to keep hidden.`,
     ].join('\n')
   } else if (role === 'codebase_scout') {
     const scoutTools = [
@@ -310,9 +312,13 @@ export function buildResearchPrompt(role, {
       `NEVER attempt file writes or shell commands. Return a dense, evidence-backed technical report (${summaryBudget}) citing verified file paths and line numbers/symbols.`,
     ].join('\n')
   } else {
+    const mcpSearchLine = Array.isArray(researchMcpTools) && researchMcpTools.length > 0
+      ? `Installed vetted read-only search/docs MCP tools you MAY also call: ${researchMcpTools.map(t => `\`${t}\``).join(', ')}.`
+      : 'If vetted read-only search/docs MCP tools (e.g., Exa, Tavily, Context7) are present in this session, prefer them alongside `web_search` and `web_fetch`.'
     roleInstructions = [
       'You are a READ-ONLY Web Researcher for DSH Mission planning.',
       `Use \`web_search\`, \`web_fetch\`, and \`read\`${fsInspectActive ? ' (or `mission_fs_inspect`)' : ''} to verify external APIs, documentation, version compatibility, and security/architecture best practices relevant to the focus area.`,
+      mcpSearchLine,
       'Organize your findings under these 4 exact headings:',
       '1. **Authoritative Sources & Exact Versions**: official docs, specs, or changelogs with URLs and version numbers.',
       '2. **API & Behavior Contracts**: exact signatures, return shapes, status/error codes, limits, and compatibility requirements.',
@@ -450,6 +456,8 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
     ? planningResearchTimeoutMs
     : PLANNING_RESEARCH_TIMEOUT_MS
   const deepMode = Boolean(plan.deepPlanning || cfg.planningDepth === 'deep')
+  const planningMcpGroups = Array.isArray(effectiveCfg?.planningMcpGroups) ? effectiveCfg.planningMcpGroups : []
+  const vettedResearchMcpTools = resolvePlanningResearchMcpTools(catalog, planningMcpGroups)
   const fullEntries = new Array(specs.length)
 
   const runOne = async (spec, idx) => {
@@ -460,6 +468,7 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
       catalog,
       isGitReady,
       fsInspectActive,
+      planningMcpGroups,
     })
     const roleLabel = spec.role.replaceAll('_', '-')
     const subagentName = makeSubagentName('worker', `pr-${roleLabel}`)
@@ -473,6 +482,7 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
       isGitReady,
       fsInspectActive,
       deep: deepMode,
+      researchMcpTools: spec.role === 'web_researcher' ? vettedResearchMcpTools : [],
     })
 
     // Rotate starting route across parallel agents, with full failover to remaining routes + Lead.
@@ -485,9 +495,13 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
     const childSignal = signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal
     const baseRoleTools = (RESEARCH_ROLE_ALLOWLISTS[spec.role] ?? [])
       .filter(name => (isGitReady || name !== 'mission_git_inspect'))
-    const extraAllowedTools = fsInspectActive
-      ? [...new Set([...baseRoleTools, 'mission_fs_inspect'])]
-      : [...baseRoleTools]
+    const extraAllowedTools = [
+      ...new Set([
+        ...baseRoleTools,
+        ...(fsInspectActive ? ['mission_fs_inspect'] : []),
+        ...(spec.role === 'web_researcher' ? vettedResearchMcpTools : []),
+      ]),
+    ]
     const job = {
       runId,
       childId: reservedChildId,
@@ -512,7 +526,7 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
       toolIsolation: cfg.toolIsolation,
       allowTools,
       allowMnemon: spec.role === 'codebase_scout',
-      allowMcp: false,
+      allowMcp: spec.role === 'web_researcher' && vettedResearchMcpTools.length > 0,
       filterPromptSections: true,
       suppressRuntimeContext: true,
       skills: [],
@@ -1262,7 +1276,7 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
       fsFallbackActive: fsInspectActive,
     })
 
-    // Route priority: scrutinyValidator ?? validator -> workerPool[0..N] -> lead.
+    // Route priority: planCritic -> scrutinyValidator ?? validator -> workerPool[0..N] -> lead.
     const candidateRoutes = []
     const seenKeys = new Set()
     const pushRoute = rawRoute => {
@@ -1273,6 +1287,7 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
       seenKeys.add(key)
       candidateRoutes.push(normalized)
     }
+    pushRoute(live.planCritic)
     pushRoute(live.scrutinyValidator ?? live.validator)
     pushRoute(live.validator)
     for (const tier of Array.isArray(live.workerPool) ? live.workerPool : []) {

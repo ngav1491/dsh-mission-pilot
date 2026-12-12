@@ -19,6 +19,7 @@ const CONFIG_FIELDS = [
   'autoEnableTeams',
   'stateTtlDays',
   'validatorMode',
+  'planCritic',
   'scrutinyValidator',
   'userTestingValidator',
   'maxValidationRounds',
@@ -31,6 +32,8 @@ const CONFIG_FIELDS = [
   'repoMirrorMaxKeep',
   'fsInspectFallback',
   'planningDepth',
+  'maxPlanCriticRounds',
+  'planningMcpGroups',
   'stallAutoAbortMs',
 ]
 
@@ -63,7 +66,21 @@ export const DEFAULT_FS_INSPECT_FALLBACK = 'auto'
 export const FS_INSPECT_FALLBACK_MODES = Object.freeze(['auto', 'always', 'off'])
 export const DEFAULT_PLANNING_DEPTH = 'auto'
 export const PLANNING_DEPTH_MODES = Object.freeze(['auto', 'deep'])
+export const DEFAULT_MAX_PLAN_CRITIC_ROUNDS = 2
+export const MIN_PLAN_CRITIC_ROUNDS = 0
+export const MAX_PLAN_CRITIC_ROUNDS = 5
+export const MAX_PLANNING_MCP_GROUPS = 16
 export const DEFAULT_STALL_AUTO_ABORT_MS = 0
+
+const PLANNING_MCP_GROUP_RE = /^(?:mcp:[a-z0-9_-]+|[a-z0-9][a-z0-9:_-]{1,47})$/u
+const DISALLOWED_PLANNING_MCP_GROUPS = new Set([
+  'mcp:frida',
+  'mcp:windows',
+  'android',
+  'agency',
+  'undo',
+  'restricted',
+])
 
 const MIN_TIMEOUT_MS = 60_000
 const MAX_TIMEOUT_MS = 7_200_000
@@ -113,6 +130,7 @@ export const Config = z.object({
   ).volatile(),
   scrutinyValidator: role('Scrutiny Validator (tuỳ chọn): model rà soát mã nguồn/diff. Để trống sẽ kế thừa model Validator chính.'),
   userTestingValidator: role('User Testing Validator (tuỳ chọn): model kiểm chứng hành vi black-box. Để trống sẽ kế thừa model Validator chính.'),
+  planCritic: role('Plan Critic (tuỳ chọn): model phản biện độc lập kiểm chứng kế hoạch trước khi mở Thẻ Duyệt. Để trống sẽ kế thừa Scrutiny Validator → Validator → Worker Pool → Lead.'),
   maxWorkers: z.natural().min(1).max(8).default(DEFAULT_WORKERS)
     .description('Trần số worker chạy đồng thời tối đa (1–8, mặc định 2). Lead tự quyết định số worker phù hợp từ 1 đến maxWorkers cho từng Mission.').volatile(),
   workerTimeoutMs: timeoutField(
@@ -172,6 +190,13 @@ export const Config = z.object({
   planningDepth: z.union([z.const('auto'), z.const('deep')])
     .default(DEFAULT_PLANNING_DEPTH)
     .description('Độ sâu lập kế hoạch của Lead: "auto" (mặc định, thích ứng theo quy mô) hoặc "deep" (luôn bật lập kế hoạch chuyên sâu như --deep: khảo sát song song, phương án thiết kế, rủi ro và kiểm định chất lượng kế hoạch nghiêm ngặt).')
+    .volatile(),
+  maxPlanCriticRounds: z.natural().min(MIN_PLAN_CRITIC_ROUNDS).max(MAX_PLAN_CRITIC_ROUNDS)
+    .default(DEFAULT_MAX_PLAN_CRITIC_ROUNDS)
+    .description('Số vòng phản biện tối đa khi Plan Critic trả REVISE (0–5, mặc định 2; đặt 0 để tắt Plan Critic).')
+    .volatile(),
+  planningMcpGroups: z.array(z.string()).default([])
+    .description('Tuỳ chọn: danh sách nhóm MCP chỉ đọc bổ sung (vd: mcp:my-docs) cho Leader khi lập kế hoạch và Web Researcher (chặn nhóm nhạy cảm/Hard-Denylist).')
     .volatile(),
   stallAutoAbortMs: timeoutField(
     DEFAULT_STALL_AUTO_ABORT_MS,
@@ -348,6 +373,37 @@ function readPlanningDepth(raw) {
   return value
 }
 
+export function readPlanningMcpGroups(raw) {
+  const value = unwrap(raw)
+  if (value === undefined || value === null) return []
+  if (!Array.isArray(value)) {
+    throw new Error('planningMcpGroups must be an array of group strings')
+  }
+  const seen = new Set()
+  const out = []
+  for (let i = 0; i < value.length; i++) {
+    const item = value[i]
+    if (typeof item !== 'string') {
+      throw new Error(`planningMcpGroups[${i}] must be a non-empty group string`)
+    }
+    const normalized = item.trim().toLowerCase()
+    if (!normalized) continue
+    if (!PLANNING_MCP_GROUP_RE.test(normalized)) {
+      throw new Error(`planningMcpGroups[${i}] ("${item}") has invalid group identifier`)
+    }
+    if (DISALLOWED_PLANNING_MCP_GROUPS.has(normalized)) {
+      throw new Error(`planningMcpGroups[${i}] ("${normalized}") is blocked by Hard-Denylist or sensitive group policy`)
+    }
+    if (seen.has(normalized)) continue
+    seen.add(normalized)
+    out.push(normalized)
+    if (out.length > MAX_PLANNING_MCP_GROUPS) {
+      throw new Error(`planningMcpGroups supports at most ${MAX_PLANNING_MCP_GROUPS} groups`)
+    }
+  }
+  return out
+}
+
 /** Snapshot the live form, including unfinished routes, for read-only display. */
 export function inspectConfig(config = {}) {
   fields(config, CONFIG_FIELDS, 'Mission configuration')
@@ -356,7 +412,7 @@ export function inspectConfig(config = {}) {
     const value = unwrap(config[name])
     result[name] = readRoute(value === undefined ? {} : value, name, true)
   }
-  for (const name of ['scrutinyValidator', 'userTestingValidator']) {
+  for (const name of ['planCritic', 'scrutinyValidator', 'userTestingValidator']) {
     const value = unwrap(config[name])
     result[name] = readRoute(value === undefined || value === null ? {} : value, name, true)
   }
@@ -406,6 +462,14 @@ export function inspectConfig(config = {}) {
   )
   const fsInspectFallback = readFsInspectFallback(config.fsInspectFallback)
   const planningDepth = readPlanningDepth(config.planningDepth)
+  const maxPlanCriticRounds = readIntegerRange(
+    unwrap(config.maxPlanCriticRounds),
+    DEFAULT_MAX_PLAN_CRITIC_ROUNDS,
+    MIN_PLAN_CRITIC_ROUNDS,
+    MAX_PLAN_CRITIC_ROUNDS,
+    'maxPlanCriticRounds',
+  )
+  const planningMcpGroups = readPlanningMcpGroups(config.planningMcpGroups)
   const stallAutoAbortMs = readTimeoutMs(unwrap(config.stallAutoAbortMs), DEFAULT_STALL_AUTO_ABORT_MS, 'stallAutoAbortMs')
   return {
     ...result,
@@ -429,6 +493,8 @@ export function inspectConfig(config = {}) {
     repoMirrorMaxKeep,
     fsInspectFallback,
     planningDepth,
+    maxPlanCriticRounds,
+    planningMcpGroups,
     stallAutoAbortMs,
   }
 }
@@ -439,6 +505,7 @@ export function normalizeConfig(config = {}) {
     lead,
     worker,
     validator,
+    planCritic,
     scrutinyValidator,
     userTestingValidator,
     validatorMode,
@@ -461,12 +528,15 @@ export function normalizeConfig(config = {}) {
     repoMirrorMaxKeep,
     fsInspectFallback,
     planningDepth,
+    maxPlanCriticRounds,
+    planningMcpGroups,
     stallAutoAbortMs,
   } = inspectConfig(config)
   return {
     lead: Object.keys(lead).length ? readRoute(lead, 'lead') : undefined,
     worker: Object.keys(worker).length ? readRoute(worker, 'worker') : undefined,
     validator: Object.keys(validator).length ? readRoute(validator, 'validator') : undefined,
+    planCritic: Object.keys(planCritic).length ? readRoute(planCritic, 'planCritic') : undefined,
     scrutinyValidator: Object.keys(scrutinyValidator).length ? readRoute(scrutinyValidator, 'scrutinyValidator') : undefined,
     userTestingValidator: Object.keys(userTestingValidator).length ? readRoute(userTestingValidator, 'userTestingValidator') : undefined,
     validatorMode,
@@ -489,6 +559,8 @@ export function normalizeConfig(config = {}) {
     repoMirrorMaxKeep,
     fsInspectFallback,
     planningDepth,
+    maxPlanCriticRounds,
+    planningMcpGroups,
     stallAutoAbortMs,
   }
 }
@@ -694,6 +766,7 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     lead: configuredLead,
     worker: configuredWorker,
     validator: configuredValidator,
+    planCritic: configuredPlanCritic,
     scrutinyValidator: configuredScrutiny,
     userTestingValidator: configuredUserTesting,
     validatorMode,
@@ -715,6 +788,9 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     repoMirrorMode,
     repoMirrorMaxKeep,
     fsInspectFallback,
+    planningDepth,
+    maxPlanCriticRounds,
+    planningMcpGroups,
     stallAutoAbortMs,
   } = normalizeConfig(config)
   const sessionRoute = currentSessionRoute(agent)
@@ -777,6 +853,9 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
   const userTestingValidator = configuredUserTesting
     ? await resolveRole('User Testing Validator', configuredUserTesting)
     : { ...validator }
+  const planCritic = configuredPlanCritic
+    ? await resolveRole('Plan Critic', configuredPlanCritic)
+    : { ...scrutinyValidator }
 
   const poolConfigured = configuredPool.length > 0
   let worker
@@ -899,6 +978,9 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
       ...(configuredUserTesting && !sameRoute(userTestingValidator, validator)
         ? [{ role: 'userTestingValidator', route: userTestingValidator }]
         : []),
+      ...(configuredPlanCritic && !sameRoute(planCritic, scrutinyValidator)
+        ? [{ role: 'planCritic', route: planCritic }]
+        : []),
     ]
     const deniedRoles = []
     for (const entry of roleChecks) {
@@ -947,6 +1029,7 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     lead,
     worker,
     validator,
+    planCritic,
     scrutinyValidator,
     userTestingValidator,
     validatorMode,
@@ -973,6 +1056,9 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     repoMirrorMode,
     repoMirrorMaxKeep,
     fsInspectFallback,
+    planningDepth,
+    maxPlanCriticRounds,
+    planningMcpGroups,
     stallAutoAbortMs,
     sessionPolicy: sessionPolicy ?? null,
     sessionPolicyAvailable: policyInfo.available,
@@ -984,6 +1070,7 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
       // A configured pool supplies the Worker route, so it is not “inherited”.
       worker: poolConfigured ? false : !configuredWorker,
       validator: !configuredValidator,
+      planCritic: !configuredPlanCritic,
       scrutinyValidator: !configuredScrutiny,
       userTestingValidator: !configuredUserTesting,
     },

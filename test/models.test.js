@@ -6,6 +6,7 @@ import {
   DEFAULT_AUTO_ENABLE_TEAMS,
   DEFAULT_DISPOSE_GRACE_MS,
   DEFAULT_ENFORCE_SESSION_MODEL_POLICY,
+  DEFAULT_MAX_PLAN_CRITIC_ROUNDS,
   DEFAULT_MAX_VALIDATION_ROUNDS,
   DEFAULT_VALIDATION_BUDGET_SCOPE,
   DEFAULT_REVIEW_TIMEOUT_MS,
@@ -14,6 +15,9 @@ import {
   DEFAULT_VALIDATOR_TIMEOUT_MS,
   DEFAULT_WORKERS,
   DEFAULT_WORKER_TIMEOUT_MS,
+  MAX_PLANNING_MCP_GROUPS,
+  MAX_PLAN_CRITIC_ROUNDS,
+  MIN_PLAN_CRITIC_ROUNDS,
   assertChildRouteAllowed,
   currentSessionRoute,
   ensureMissionRoutes,
@@ -51,6 +55,8 @@ const DEFAULT_EXTRAS = {
   repoMirrorMaxKeep: 10,
   fsInspectFallback: 'auto',
   planningDepth: 'auto',
+  maxPlanCriticRounds: DEFAULT_MAX_PLAN_CRITIC_ROUNDS,
+  planningMcpGroups: [],
   stallAutoAbortMs: DEFAULT_STALL_AUTO_ABORT_MS,
 }
 
@@ -85,7 +91,7 @@ test('actual DSH schema exposes editable volatile fields with safe defaults and 
     assert.deepEqual(Object.keys(Config.dict[key].dict), ['provider', 'model', 'reasoningEffort'])
     assert.deepEqual(value[key].get(), {})
   }
-  for (const key of ['maxWorkers', 'workerTimeoutMs', 'validatorTimeoutMs', 'reviewTimeoutMs', 'disposeGraceMs', 'autoEnableTeams', 'stateTtlDays', 'workerPool', 'workerPoolMode', 'validatorMode', 'scrutinyValidator', 'userTestingValidator', 'maxValidationRounds', 'validationBudgetScope', 'enforceSessionModelPolicy', 'toolIsolation', 'leadAutoApproveSensitive', 'capabilityCurator', 'repoMirrorMode', 'repoMirrorMaxKeep', 'fsInspectFallback', 'planningDepth', 'stallAutoAbortMs']) {
+  for (const key of ['maxWorkers', 'workerTimeoutMs', 'validatorTimeoutMs', 'reviewTimeoutMs', 'disposeGraceMs', 'autoEnableTeams', 'stateTtlDays', 'workerPool', 'workerPoolMode', 'validatorMode', 'planCritic', 'scrutinyValidator', 'userTestingValidator', 'maxValidationRounds', 'validationBudgetScope', 'enforceSessionModelPolicy', 'toolIsolation', 'leadAutoApproveSensitive', 'capabilityCurator', 'repoMirrorMode', 'repoMirrorMaxKeep', 'fsInspectFallback', 'planningDepth', 'maxPlanCriticRounds', 'planningMcpGroups', 'stallAutoAbortMs']) {
     assert.equal(Config.dict[key].meta.volatile, true)
   }
   assert.deepEqual(value.workerPool.get(), [])
@@ -102,10 +108,10 @@ test('actual DSH schema exposes editable volatile fields with safe defaults and 
   assert.equal(DEFAULT_ENFORCE_SESSION_MODEL_POLICY, false)
   assert.match(Config.dict.maxWorkers.meta.description, /1.*maxWorkers/)
 
-  assert.deepEqual(inspectConfig(value), { lead: {}, worker: {}, validator: {}, scrutinyValidator: {}, userTestingValidator: {}, maxWorkers: 2, ...DEFAULT_EXTRAS })
-  assert.deepEqual(normalizeConfig(value), { lead: undefined, worker: undefined, validator: undefined, scrutinyValidator: undefined, userTestingValidator: undefined, maxWorkers: 2, ...DEFAULT_EXTRAS })
-  assert.deepEqual(normalizeConfig(Config(config)), { lead: undefined, worker, validator, scrutinyValidator: undefined, userTestingValidator: undefined, maxWorkers: 2, ...DEFAULT_EXTRAS })
-  assert.deepEqual(normalizeConfig({}), { lead: undefined, worker: undefined, validator: undefined, scrutinyValidator: undefined, userTestingValidator: undefined, maxWorkers: 2, ...DEFAULT_EXTRAS })
+  assert.deepEqual(inspectConfig(value), { lead: {}, worker: {}, validator: {}, planCritic: {}, scrutinyValidator: {}, userTestingValidator: {}, maxWorkers: 2, ...DEFAULT_EXTRAS })
+  assert.deepEqual(normalizeConfig(value), { lead: undefined, worker: undefined, validator: undefined, planCritic: undefined, scrutinyValidator: undefined, userTestingValidator: undefined, maxWorkers: 2, ...DEFAULT_EXTRAS })
+  assert.deepEqual(normalizeConfig(Config(config)), { lead: undefined, worker, validator, planCritic: undefined, scrutinyValidator: undefined, userTestingValidator: undefined, maxWorkers: 2, ...DEFAULT_EXTRAS })
+  assert.deepEqual(normalizeConfig({}), { lead: undefined, worker: undefined, validator: undefined, planCritic: undefined, scrutinyValidator: undefined, userTestingValidator: undefined, maxWorkers: 2, ...DEFAULT_EXTRAS })
 })
 
 test('worker bound is a true integer range in both schema and execution', () => {
@@ -233,6 +239,7 @@ test('validateLiveConfig inherits omitted worker/validator from lead or current 
   assert.deepEqual(inherited.lead, root)
   assert.deepEqual(inherited.worker, root)
   assert.deepEqual(inherited.validator, root)
+  assert.deepEqual(inherited.planCritic, root)
   assert.deepEqual(inherited.scrutinyValidator, root)
   assert.deepEqual(inherited.userTestingValidator, root)
   assert.equal(inherited.validatorMode, 'dual')
@@ -240,6 +247,7 @@ test('validateLiveConfig inherits omitted worker/validator from lead or current 
     lead: true,
     worker: true,
     validator: true,
+    planCritic: true,
     scrutinyValidator: true,
     userTestingValidator: true,
   })
@@ -675,4 +683,46 @@ test('planningDepth validates default "auto", accepts "auto" | "deep", and rejec
     assert.throws(() => inspectConfig({ planningDepth: bad }), /planningDepth/)
     assert.throws(() => normalizeConfig({ planningDepth: bad }), /planningDepth/)
   }
+})
+
+test('0.5.1: planCritic route inheritance, maxPlanCriticRounds (0..5), and planningMcpGroups validation', async () => {
+  assert.equal(DEFAULT_MAX_PLAN_CRITIC_ROUNDS, 2)
+  assert.equal(MIN_PLAN_CRITIC_ROUNDS, 0)
+  assert.equal(MAX_PLAN_CRITIC_ROUNDS, 5)
+  assert.equal(MAX_PLANNING_MCP_GROUPS, 16)
+
+  for (const rounds of [0, 1, 2, 3, 5]) {
+    assert.equal(normalizeConfig(Config({ maxPlanCriticRounds: rounds })).maxPlanCriticRounds, rounds)
+  }
+  for (const bad of [-1, 6, 1.5, '2', NaN]) {
+    assert.throws(() => Config({ maxPlanCriticRounds: bad }))
+    assert.throws(() => normalizeConfig({ maxPlanCriticRounds: bad }), /maxPlanCriticRounds/)
+  }
+
+  // planningMcpGroups trims, lowercases, deduplicates, and rejects blocked groups + > 16
+  assert.deepEqual(
+    normalizeConfig({ planningMcpGroups: [' MCP:Custom-Docs ', 'mcp:custom-docs', 'my_search'] }).planningMcpGroups,
+    ['mcp:custom-docs', 'my_search'],
+  )
+  for (const blocked of ['mcp:frida', 'mcp:windows', 'android', 'agency', 'undo', 'restricted']) {
+    assert.throws(() => normalizeConfig({ planningMcpGroups: [blocked] }), /blocked|Hard-Denylist|sensitive/i)
+  }
+  const tooMany = Array.from({ length: 17 }, (_, i) => `mcp:grp${i}`)
+  assert.throws(() => normalizeConfig({ planningMcpGroups: tooMany }), /at most 16/i)
+
+  // planCritic inheritance order: explicit -> scrutinyValidator -> validator -> lead
+  const criticRoute = { provider: 'p', model: 'critic-1' }
+  const scrutinyRoute = { provider: 'p', model: 'scrutiny-1' }
+  const ctx = context([worker, validator, criticRoute, scrutinyRoute])
+  const liveExplicit = await validateLiveConfig(ctx, { worker, validator, scrutinyValidator: scrutinyRoute, planCritic: criticRoute }, agent)
+  assert.deepEqual(liveExplicit.planCritic, criticRoute)
+  assert.equal(liveExplicit.inherited.planCritic, false)
+
+  const liveFromScrutiny = await validateLiveConfig(ctx, { worker, validator, scrutinyValidator: scrutinyRoute }, agent)
+  assert.deepEqual(liveFromScrutiny.planCritic, scrutinyRoute)
+  assert.equal(liveFromScrutiny.inherited.planCritic, true)
+
+  const liveFromValidator = await validateLiveConfig(ctx, { worker, validator }, agent)
+  assert.deepEqual(liveFromValidator.planCritic, validator)
+  assert.equal(liveFromValidator.inherited.planCritic, true)
 })

@@ -78,3 +78,26 @@ Introduce two coordinated planning-phase upgrades in `0.5.0` while preserving al
 - **Higher deep-plan fidelity**: Hallucinated file paths, missing callers, scope gaps, and inconsistent Cross-Task Interface Contracts are caught *before* Git Baseline Bootstrap or `PlanReviewPanel` interrupts the user.
 - **Deterministic, grounded interviews**: Batched code-grounded questions improve first-pass plan alignment, skipped or cancelled cards no longer trap Lead in popup loops, and confirmed decisions carry cleanly into `research.md` and `PlanReviewPanel`.
 - **Zero regression on lightweight flows**: Standard (`planningDepth: 'auto'`) single-worktree and small `readonly` plans skip the Critic with zero added latency, and all additive `planningStats` fields remain backward-compatible under state schema `v4`.
+
+---
+
+## 0.5.1 Addendum — Configurable Critic Loops, `planCritic` Route, Auto-Mode Trigger & Search MCPs
+
+Based on operational feedback from `0.5.0`, `@local/dsh-mission-pilot@0.5.1` extends ADR-0005 without modifying schema v4 persistence or breaking Rule R1–R11 boundaries:
+
+1. **Dedicated `planCritic` route & configurable `maxPlanCriticRounds`**:
+   - Adds optional `planCritic` model route (`models.js`, `workspace-config.js`, Sidebar `Models` tab) with fallback priority `live.planCritic ?? live.scrutinyValidator ?? live.validator ?? workerPool[0..N] -> live.lead`.
+   - Replaces fixed `MAX_CRITIC_LOOPS = 1` gating in `plan-review.js` with `resolveMaxPlanCriticRounds(cfg)` backed by `maxPlanCriticRounds` (`0..5`, default `2`, per-project overridable; exported `MAX_CRITIC_LOOPS = 2` for backward compatibility). Setting `maxPlanCriticRounds: 0` disables Plan Critic across both modes.
+2. **Automatic Plan Critic in `auto` mode for multi-worktree plans**:
+   - `proposePlan` now activates `runPlanCritic` automatically whenever `maxPlanCriticRounds > 0` and either:
+     - `plan.deepPlanning && (worktreeTasks.length >= 1 || tasks.length >= 3)`, OR
+     - `!plan.deepPlanning && worktreeTasks.length >= 2` (parallel `worktree` plans always get path/scope/contract cross-verification before `PlanReviewPanel`).
+   - Single-worktree and small `readonly` standard plans continue to skip Plan Critic with zero added latency.
+3. **Vetted Read-Only Planning/Research MCP Auto-Admission (`capabilities.js`, `curator.js`, `models.js`)**:
+   - Exports `READONLY_RESEARCH_MCP_GROUPS` (`mcp:exa`, `mcp:tavily`, `mcp:context7`, `mcp:brave`, `mcp:brave-search`, `mcp:perplexity`, `mcp:firecrawl`, `mcp:fetch`, `mcp:deepwiki`, `mcp:ref`, `mcp:searxng`, `mcp:kagi`, `mcp:duckduckgo`, `mcp:serper`) and `resolvePlanningResearchMcpTools(catalog, extraGroups)`.
+   - Automatically admits non-mutating search/docs MCP tools from vetted groups + per-project `planningMcpGroups` (max `16`, rejecting Hard-Denylist & `SENSITIVE_GROUPS` such as `mcp:frida`, `mcp:windows`, `android`, `agency`, `undo`, `restricted`) into `lead_planning` and `research_web_researcher`.
+   - `capability_curator` prompt explicitly audits all installed `mcp:*` groups from `mission_catalog_search` while keeping heavy/unneeded MCPs hidden during execution.
+4. **Clean `hiddenGroups`, `working_directory()` Allowance, `mission_fs_inspect` Hints & Live UI Observability**:
+   - `computeCapabilitiesSummary` omits `mission-worker`, `mission-lead`, and environment-disabled `mission_fs_inspect`/`mission_git_inspect` from `hiddenGroups` so plans never report misleading `core-read (1)` or `mission-worker (1)` counts.
+   - `guard.js` `checkPlanningTool` permits read-only `working_directory()` (empty/omitted `cd`) during `planning` while blocking `working_directory({ cd })` (`MISSION_PLANNING_DENIED`).
+   - `controller.js` `getLiveActivity` exposes RAM-only `pendingAskInFlight`, `60-mission-board.js` always renders the compact planning governance summary strip (`Planning: Auto/Deep`, `Interview`, `Plan Critic`) during `phase === 'planning'`, and `platform.js`/`tools.js` harden `mission_fs_inspect` schema descriptions and self-correcting JSON error hints.

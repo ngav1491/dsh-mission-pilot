@@ -1674,7 +1674,10 @@ export async function executeFsInspect({
 
   if (cleanOp === 'list') {
     if (!targetStat.isDirectory()) {
-      throw new Error(`op="list" yêu cầu đường dẫn là thư mục ("${realTarget}" là tệp).`)
+      throw new Error(
+        `op="list" yêu cầu path là thư mục ("${realTarget}" là tệp). `
+        + 'Để đọc tệp hãy gọi {"op":"read","path":"<tệp>","offset":1,"limit":200}, hoặc bỏ trống path để liệt kê thư mục gốc.',
+      )
     }
     const entries = await readdir(realTarget, { withFileTypes: true })
     entries.sort((a, b) => {
@@ -1714,8 +1717,18 @@ export async function executeFsInspect({
   }
 
   if (cleanOp === 'read') {
+    const rawTarget = typeof targetPath === 'string' ? targetPath.trim() : ''
+    if (!rawTarget) {
+      throw new Error(
+        'op="read" yêu cầu tham số path trỏ tới một tệp cụ thể (KHÔNG dùng file_path). '
+        + 'Ví dụ: {"op":"read","path":"package.json","offset":1,"limit":200}. Nếu chưa rõ tên tệp, hãy gọi {"op":"list"} hoặc {"op":"glob","pattern":"**/*"}.',
+      )
+    }
     if (!targetStat.isFile()) {
-      throw new Error(`op="read" yêu cầu đường dẫn là tệp thường ("${realTarget}" không phải tệp).`)
+      throw new Error(
+        `op="read" yêu cầu path là tệp thường ("${realTarget}" là thư mục). `
+        + 'Hãy gọi {"op":"list","path":"<thư_mục>"} để xem tệp bên trong rồi dùng {"op":"read","path":"<tệp>"}.',
+      )
     }
     if (await isBinaryFile(realTarget)) {
       return {
@@ -1753,7 +1766,10 @@ export async function executeFsInspect({
   if (cleanOp === 'glob') {
     const cleanPattern = typeof pattern === 'string' && pattern.trim() ? pattern.trim() : '**/*'
     if (!targetStat.isDirectory()) {
-      throw new Error(`op="glob" yêu cầu đường dẫn là thư mục ("${realTarget}" là tệp).`)
+      throw new Error(
+        `op="glob" yêu cầu path là thư mục ("${realTarget}" là tệp). `
+        + 'Hãy truyền thư mục cha (hoặc bỏ trống path để tìm từ gốc workspace), hoặc dùng {"op":"read","path":"<tệp>"} để đọc trực tiếp.',
+      )
     }
 
     // Optional system `rg --files` acceleration with automatic pure-Node fallback.
@@ -1834,10 +1850,19 @@ export async function executeFsInspect({
   // op === 'grep'
   const cleanPattern = typeof pattern === 'string' ? pattern : ''
   if (!cleanPattern.trim()) {
-    throw new Error('op="grep" yêu cầu tham số pattern không rỗng.')
+    throw new Error(
+      'op="grep" yêu cầu tham số pattern (regex) không rỗng. '
+      + 'Ví dụ hợp lệ: {"op":"grep","pattern":"createController","path":"src","include":"*.js"}.',
+    )
   }
   const regex = compileSearchRegex(cleanPattern, caseInsensitive)
   const cleanInclude = typeof include === 'string' && include.trim() ? include.trim() : null
+  if (cleanInclude && (cleanInclude.startsWith('!') || /(?:^|[^\\]),(?![^{}]*\})/u.test(cleanInclude))) {
+    throw new Error(
+      `Tham số include ("${cleanInclude}") không hợp lệ: chỉ nhận MỘT mẫu glob dương duy nhất (ví dụ "*.js" hoặc "*.{js,ts}"), `
+      + 'không dùng phủ định "!" hay danh sách cách dấu phẩy.',
+    )
+  }
 
   // Optional system `rg` acceleration with automatic pure-Node fallback.
   if (typeof systemRgPath === 'string' && systemRgPath.trim()) {

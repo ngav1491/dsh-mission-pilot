@@ -471,3 +471,25 @@ test('guard.js: DSH spill files are read-only scoped per session tree across rea
     rmSync(base, { recursive: true, force: true })
   }
 })
+
+test('0.5.1 checkPlanningTool allows read-only working_directory() without cd, blocks cd change, and allows read-only search MCP tools', () => {
+  assert.equal(
+    checkPlanningTool('working_directory', { approved: false, phase: 'planning', args: {} }),
+    undefined,
+  )
+  assert.equal(
+    checkPlanningTool('working_directory', { approved: false, phase: 'planning', args: { cd: '   ' } }),
+    undefined,
+  )
+  const deniedCd = checkPlanningTool('working_directory', {
+    approved: false,
+    phase: 'planning',
+    args: { cd: '/tmp/other' },
+  })
+  assert.equal(deniedCd?.info?.code, 'MISSION_PLANNING_DENIED')
+
+  assert.equal(checkPlanningTool('mcp__exa__search', { approved: false, phase: 'planning' }), undefined)
+  assert.equal(checkPlanningTool('tavily_search', { approved: false, phase: 'planning' }), undefined)
+  const deniedMcpWrite = checkPlanningTool('mcp__exa__write_file', { approved: false, phase: 'planning' })
+  assert.equal(deniedMcpWrite?.info?.code, 'MISSION_PLANNING_DENIED')
+})

@@ -84,6 +84,7 @@ async function setupHarness({ repoDir, stateDir, maxValidationRounds = undefined
     scrutinyValidator: scrutinyRoute,
     userTestingValidator: userTestingRoute,
     maxWorkers: 4,
+    maxPlanCriticRounds: 0,
     ...config,
   }, {
     dispatch,

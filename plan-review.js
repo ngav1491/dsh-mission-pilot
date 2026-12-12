@@ -23,7 +23,14 @@ import {
 import { bootstrapGitBaseline, inspectGitRepo } from './worktree.js'
 import { gitInstallHintFor } from './platform.js'
 import { currentValidationBudgetTarget, validationBudgetState } from './contract.js'
-import { formatRoute, resolveDisplayNames, validateLiveConfig } from './models.js'
+import {
+  DEFAULT_MAX_PLAN_CRITIC_ROUNDS,
+  MAX_PLAN_CRITIC_ROUNDS,
+  MIN_PLAN_CRITIC_ROUNDS,
+  formatRoute,
+  resolveDisplayNames,
+  validateLiveConfig,
+} from './models.js'
 import { MAX_DISPATCH_PROMPT_CHARS } from './dispatch.js'
 import { coerceDesignOptionsInput } from './tools.js'
 import {
@@ -42,7 +49,15 @@ const GIT_BOOTSTRAP_CANCEL_LABEL = 'Hủy — không khởi tạo Git'
 // flag is treated as orphaned (the wait itself is aborted at the timeout).
 const REVIEW_STALE_GRACE_MS = 60_000
 export const DEFAULT_REVIEW_TIMEOUT_MS = 1_800_000
-export const MAX_CRITIC_LOOPS = 1
+export const MAX_CRITIC_LOOPS = DEFAULT_MAX_PLAN_CRITIC_ROUNDS
+
+export function resolveMaxPlanCriticRounds(cfg) {
+  const raw = cfg?.maxPlanCriticRounds
+  if (Number.isSafeInteger(raw) && raw >= MIN_PLAN_CRITIC_ROUNDS && raw <= MAX_PLAN_CRITIC_ROUNDS) {
+    return raw
+  }
+  return DEFAULT_MAX_PLAN_CRITIC_ROUNDS
+}
 
 function ensurePlanningStatsObj(plan) {
   if (!plan.planningStats || typeof plan.planningStats !== 'object') {
@@ -163,6 +178,7 @@ export function buildPlanReviewMarkdown({
       + (live.validatorMode === 'single'
         ? ' *(chỉ Scrutiny)*'
         : ` — Scrutiny: \`${formatRoute(live.scrutinyValidator ?? live.validator, displayNames)}\`; User Testing: \`${formatRoute(live.userTestingValidator ?? live.validator, displayNames)}\``),
+    `- **Plan Critic:** \`${formatRoute(live.planCritic ?? live.scrutinyValidator ?? live.validator, displayNames)}\` — tối đa ${live.maxPlanCriticRounds ?? DEFAULT_MAX_PLAN_CRITIC_ROUNDS} vòng phản biện (\`0 = tắt\`)`,
     ...(live.validatorSameAsWorker
       ? ['- ⚠️ Validator đang dùng cùng model với một bậc Worker Pool; nên đổi để giảm thiên lệch tự đánh giá.']
       : []),
@@ -460,7 +476,9 @@ export function buildWorkerPrompt(
       ...(!isGitReady ? ['- Thư mục làm việc hiện không phải Git repository; kiểm tra tệp trực tiếp và không gọi công cụ Git.'] : []),
       `- TUYỆT ĐỐI KHÔNG tạo, sửa hoặc xóa tệp dự án và KHÔNG gọi ${shellLabel} (hệ thống chặn tự động các công cụ sửa tệp và shell).`,
       ...(fsInspectActive
-        ? ['- Ưu tiên `mission_fs_inspect` (`list`, `glob`, `grep`, `read`) nếu công cụ `read`/`glob`/`grep` của Host không khả dụng.']
+        ? [
+          '- Ưu tiên `mission_fs_inspect` nếu công cụ `read`/`glob`/`grep` của Host không khả dụng (luôn dùng `path`, KHÔNG dùng `file_path`): `{"op":"list","path":"src"}` | `{"op":"glob","pattern":"**/*.js","path":"src"}` | `{"op":"grep","pattern":"foo","path":"src","include":"*.js"}` (`include` là 1 glob dương, không `!`/phẩy) | `{"op":"read","path":"src/index.js","offset":1,"limit":200}`.',
+        ]
         : ['- Lưu ý `grep` chỉ nhận `{ pattern, path?, include? }` (dùng `(?i)` để không phân biệt hoa/thường; `include` là một glob dương duy nhất).']),
       '- Mọi nhận định phải kèm dẫn chứng cụ thể (đường dẫn tệp, dòng mã, kết quả kiểm tra thực tế).',
     ].join('\n')
@@ -469,7 +487,11 @@ export function buildWorkerPrompt(
       `- Bạn đang làm việc trên worktree cô lập tại "${wtInfo?.cwd}" (nhánh Git: "${wtInfo?.branch}").`,
       `- Phạm vi tệp được giao sửa đổi: ${task.writeScopes.length ? task.writeScopes.join(', ') : 'theo yêu cầu của task'}.`,
       ...(platform === 'win32' ? ['- Môi trường Windows: dùng PowerShell (`pwsh`) và cú pháp đường dẫn tương thích Windows.'] : []),
-      ...(fsInspectActive ? ['- Có thể dùng `mission_fs_inspect` (`list`, `glob`, `grep`, `read`) nếu công cụ tìm/đọc mặc định không khả dụng.'] : []),
+      ...(fsInspectActive
+        ? [
+          '- Có thể dùng `mission_fs_inspect` nếu công cụ tìm/đọc mặc định không khả dụng (luôn dùng `path`, KHÔNG dùng `file_path`): `{"op":"list","path":"src"}` | `{"op":"glob","pattern":"**/*.js","path":"src"}` | `{"op":"grep","pattern":"foo","path":"src","include":"*.js"}` | `{"op":"read","path":"src/index.js","offset":1,"limit":200}`.',
+        ]
+        : []),
       '- Chỉ thực hiện đúng phạm vi của task này; không sửa lan sang phần việc của task khác, không merge sang nhánh chính.',
       '- Sau khi hoàn tất và chạy kiểm thử liên quan, hãy commit gọn gàng trên nhánh hiện tại (nếu có sửa tệp) và báo cáo rõ commit SHA, danh sách tệp đã đổi, kết quả kiểm thử và rủi ro còn lại.',
     ].join('\n')
@@ -560,6 +582,9 @@ export function buildValidatorPrompt(
     ].join('\n')
     : ''
 
+  const fsCheatSheetLine = fsInspectActive
+    ? '  (Cú pháp `mission_fs_inspect` — luôn dùng `path`, KHÔNG dùng `file_path`: `{"op":"list","path":"src"}` | `{"op":"glob","pattern":"**/*.js","path":"src"}` | `{"op":"grep","pattern":"foo","path":"src","include":"*.js"}` | `{"op":"read","path":"src/index.js","offset":1,"limit":200}`.)'
+    : ''
   const directReadTools = fsInspectActive
     ? '`mission_fs_inspect`, `read`, `glob`, `grep`'
     : '`read`, `glob`, `grep`'
@@ -588,6 +613,7 @@ export function buildValidatorPrompt(
     '1. TUYỆT ĐỐI KHÔNG sửa đổi, tạo mới hay xóa tệp mã nguồn của dự án (công cụ ghi/sửa bị chặn tự động).',
     '2. KHÔNG gửi tin nhắn tiến độ giữa chừng cho Lead (không dùng send_message để báo tạm); chỉ trả MỘT biên bản kiểm định hoàn chỉnh duy nhất khi kết thúc lượt.',
     rule3,
+    ...(fsCheatSheetLine ? [fsCheatSheetLine] : []),
     falsificationRule,
     '5. Phân biệt rõ lỗi nghiêm trọng (blocker: sai sự thật/bằng chứng, thiếu tiêu chí cốt lõi, lỗi logic — MỌI blocker phải nêu rõ `file:line`, symbol hoặc `command + exitCode/stderr`) với lưu ý diễn đạt nhỏ (minor note). Bằng chứng `assertion_results[].evidence` không được rỗng, không được là từ xác nhận chung chung ("ok"/"pass") và không được chỉ lặp lại mô tả assertion.',
     '6. Trả kết quả theo đúng JSON Schema có cấu trúc (trường verdict nhận một trong ba giá trị "PASS", "PASS_WITH_NOTES", "RETRY" kèm summary, blockers, notes, assertion_results, adversarial_checks, knowledge_notes). Nếu môi trường trả về dạng văn bản thuần, dòng cuối cùng duy nhất của biên bản phải viết từ khóa MISSION_VERDICT theo sau là dấu hai chấm, một khoảng trắng và đúng một mã kết luận ("PASS", "PASS_WITH_NOTES" hoặc "RETRY"), không lặp lại từ khóa đó ở thân bài.',
@@ -784,13 +810,20 @@ export function createPlanReview(svc) {
         )
       }
 
-      // Adversarial Plan Critic (ADR-0005): runs ONLY in deepPlanning when
-      // worktreeTasks >= 1 or tasks >= 3, strictly AFTER evaluatePlanQuality
-      // passes and BEFORE Git Bootstrap & userQuestions.ask.
+      // Adversarial Plan Critic (ADR-0005 / 0.5.1):
+      // - Deep mode: runs when worktreeTasks >= 1 or tasks >= 3
+      // - Auto mode: runs automatically when worktreeTasks >= 2
+      // - Strictly AFTER evaluatePlanQuality and BEFORE Git Bootstrap & PlanReviewPanel.
+      // - Bounded by configurable `maxPlanCriticRounds` (0..5, default 2; 0 disables Critic).
+      const effectiveCfgForPlan = typeof svc.effectiveConfigFor === 'function' ? svc.effectiveConfigFor(agent) : config
+      const maxCriticLoops = resolveMaxPlanCriticRounds(effectiveCfgForPlan)
       const worktreeTasks = tasks.filter(t => t.mode === 'worktree')
       const shouldRunCritic = Boolean(
-        plan.deepPlanning
-        && (worktreeTasks.length >= 1 || tasks.length >= 3)
+        maxCriticLoops > 0
+        && (
+          (plan.deepPlanning && (worktreeTasks.length >= 1 || tasks.length >= 3))
+          || (!plan.deepPlanning && worktreeTasks.length >= 2)
+        )
         && typeof svc.runPlanCritic === 'function',
       )
       let criticResult = null
@@ -870,7 +903,7 @@ export function createPlanReview(svc) {
         if (criticResult && criticResult.verdict === 'REVISE') {
           const hasCritical = Array.isArray(criticResult.criticalFindings) && criticResult.criticalFindings.length > 0
           const loopsUsed = Number.isInteger(stats.criticLoopsUsed) ? stats.criticLoopsUsed : 0
-          if (hasCritical && loopsUsed < MAX_CRITIC_LOOPS) {
+          if (hasCritical && loopsUsed < maxCriticLoops) {
             stats.criticLoopsUsed = loopsUsed + 1
             persist(agent, plan)
             throw new Error(formatPlanCriticRejection(criticResult))
@@ -1019,9 +1052,17 @@ export function createPlanReview(svc) {
         extraTools: effectiveExtraTools,
         skills: effectiveSkills,
       }
+      const leadGitReady = typeof svc.isGitReadyForAgent === 'function'
+        ? Boolean(svc.isGitReadyForAgent(agent))
+        : true
+      const leadFsInspectActive = typeof svc.isFsInspectActiveFor === 'function'
+        ? Boolean(svc.isFsInspectActiveFor(agent))
+        : false
       const activeToolNames = buildRoleAllowlist('lead_executing', {
         plan: { capabilities: previewPlanCaps, capabilityGrants: [] },
         catalog,
+        isGitReady: leadGitReady,
+        fsInspectActive: leadFsInspectActive,
       })
       const taskExtraUnion = expandToolAllowlist({
         groups: tasks.flatMap(t => t.toolGroups ?? []),
@@ -1036,6 +1077,8 @@ export function createPlanReview(svc) {
         skills: effectiveSkills,
         catalog,
         reason: requestedCaps?.reason ?? null,
+        isGitReady: leadGitReady,
+        fsInspectActive: leadFsInspectActive,
       })
 
       const markdown = buildPlanReviewMarkdown({

@@ -1329,3 +1329,34 @@ test('guard.js: mv-user-testing pwsh verification, PowerShell variable-assignmen
   assert.match(planNonGit.reason, /mission_fs_inspect/)
   assert.doesNotMatch(planNonGit.reason, /mission_git_inspect/)
 })
+
+test('0.5.1 executeFsInspect returns self-correcting JSON hints on invalid parameters', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'mission-fs-hints-'))
+  try {
+    const filePath = join(base, 'sample.txt')
+    writeFileSync(filePath, 'hello world\n', 'utf8')
+
+    await assert.rejects(
+      () => executeFsInspect({ rootDir: base, op: 'read' }),
+      err => /op="read".*path/i.test(err.message) && /"op":"read","path"/.test(err.message),
+    )
+    await assert.rejects(
+      () => executeFsInspect({ rootDir: base, op: 'glob', targetPath: filePath }),
+      err => /op="glob".*thư mục/i.test(err.message) && /"op":"read","path"/.test(err.message),
+    )
+    await assert.rejects(
+      () => executeFsInspect({ rootDir: base, op: 'grep' }),
+      err => /op="grep".*pattern/i.test(err.message) && /"op":"grep","pattern"/.test(err.message),
+    )
+    await assert.rejects(
+      () => executeFsInspect({ rootDir: base, op: 'grep', pattern: 'hello', include: '*.ts,*.js' }),
+      err => /MỘT mẫu glob dương duy nhất/i.test(err.message),
+    )
+    await assert.rejects(
+      () => executeFsInspect({ rootDir: base, op: 'grep', pattern: 'hello', include: '!node_modules' }),
+      err => /phủ định "!"/i.test(err.message),
+    )
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})

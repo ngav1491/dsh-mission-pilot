@@ -1534,3 +1534,74 @@ test('Phase 2 regressions: target-scoped grants & Sensitive Gate isolation, addF
     rmSync(stateDir, { recursive: true, force: true })
   }
 })
+
+test('0.5.1 capabilities.js: vetted search/docs MCPs auto-admit in planning/research and hiddenGroups excludes internal/disabled tools', async () => {
+  const {
+    READONLY_RESEARCH_MCP_GROUPS,
+    resolvePlanningResearchMcpTools,
+    buildRoleAllowlist,
+    computeCapabilitiesSummary,
+  } = await import('../capabilities.js')
+
+  for (const grp of ['mcp:exa', 'mcp:tavily', 'mcp:context7', 'mcp:brave', 'mcp:perplexity', 'mcp:firecrawl', 'mcp:fetch', 'mcp:deepwiki']) {
+    assert.ok(READONLY_RESEARCH_MCP_GROUPS.has(grp))
+  }
+
+  const tools = new Map([
+    ['read', { name: 'read', groupId: 'core-read', estimatedTokens: 120 }],
+    ['glob', { name: 'glob', groupId: 'core-read', estimatedTokens: 100 }],
+    ['grep', { name: 'grep', groupId: 'core-read', estimatedTokens: 100 }],
+    ['working_directory', { name: 'working_directory', groupId: 'core-read', estimatedTokens: 60 }],
+    ['web_search', { name: 'web_search', groupId: 'web', estimatedTokens: 150 }],
+    ['web_fetch', { name: 'web_fetch', groupId: 'web', estimatedTokens: 150 }],
+    ['mission_fs_inspect', { name: 'mission_fs_inspect', groupId: 'core-read', estimatedTokens: 200 }],
+    ['mission_git_inspect', { name: 'mission_git_inspect', groupId: 'git', estimatedTokens: 180 }],
+    ['mission_worker_escalate', { name: 'mission_worker_escalate', groupId: 'mission-worker', estimatedTokens: 190 }],
+    ['mission_propose_plan', { name: 'mission_propose_plan', groupId: 'mission-lead', estimatedTokens: 210 }],
+    ['mcp__exa__search', { name: 'mcp__exa__search', groupId: 'mcp:exa', estimatedTokens: 240 }],
+    ['mcp__exa__write_file', { name: 'mcp__exa__write_file', groupId: 'mcp:exa', estimatedTokens: 240 }],
+    ['tavily_search', { name: 'tavily_search', groupId: 'mcp:tavily', estimatedTokens: 220 }],
+    ['mcp__context7__query-docs', { name: 'mcp__context7__query-docs', groupId: 'mcp:context7', estimatedTokens: 220 }],
+    ['mcp__my-docs__lookup', { name: 'mcp__my-docs__lookup', groupId: 'mcp:my-docs', estimatedTokens: 200 }],
+    ['mcp__frida__attach', { name: 'mcp__frida__attach', groupId: 'mcp:frida', estimatedTokens: 300 }],
+    ['adb_shell', { name: 'adb_shell', groupId: 'android', estimatedTokens: 300 }],
+  ])
+  const catalog = { toolsByName: tools }
+
+  const resolved = resolvePlanningResearchMcpTools(catalog, ['mcp:my-docs', 'mcp:frida', 'android'])
+  assert.deepEqual(resolved, [
+    'mcp__context7__query-docs',
+    'mcp__exa__search',
+    'mcp__my-docs__lookup',
+    'tavily_search',
+  ])
+  assert.equal(resolved.includes('mcp__exa__write_file'), false)
+  assert.equal(resolved.includes('mcp__frida__attach'), false)
+  assert.equal(resolved.includes('adb_shell'), false)
+
+  const leadAllow = new Set(buildRoleAllowlist('lead_planning', { catalog, planningMcpGroups: ['mcp:my-docs'] }))
+  assert.ok(leadAllow.has('mcp__exa__search'))
+  assert.ok(leadAllow.has('tavily_search'))
+  assert.ok(leadAllow.has('mcp__context7__query-docs'))
+  assert.ok(leadAllow.has('mcp__my-docs__lookup'))
+  assert.equal(leadAllow.has('mcp__exa__write_file'), false)
+
+  const researcherAllow = new Set(buildRoleAllowlist('research_web_researcher', { catalog, planningMcpGroups: ['mcp:my-docs'] }))
+  assert.ok(researcherAllow.has('mcp__exa__search'))
+  assert.ok(researcherAllow.has('tavily_search'))
+  assert.ok(researcherAllow.has('mcp__my-docs__lookup'))
+
+  const capSummary = computeCapabilitiesSummary({
+    toolIsolation: 'strict',
+    activeToolNames: ['read', 'glob', 'grep', 'working_directory', 'web_search', 'web_fetch'],
+    toolGroups: ['core-read'],
+    catalog,
+    isGitReady: false,
+    fsInspectActive: false,
+  })
+  const hiddenIds = capSummary.hiddenGroups.map(g => g.id)
+  assert.equal(hiddenIds.includes('core-read'), false, 'disabled mission_fs_inspect must not produce false core-read (1)')
+  assert.equal(hiddenIds.includes('mission-worker'), false, 'worker-only mission_worker_escalate must not appear in hiddenGroups')
+  assert.equal(hiddenIds.includes('mission-lead'), false, 'lead-only tools must not appear in hiddenGroups')
+  assert.equal(hiddenIds.includes('git'), false, 'disabled mission_git_inspect on non-Git repos must not pollute hiddenGroups')
+})

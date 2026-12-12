@@ -116,10 +116,27 @@ test('workspace-config.js: validates allowed keys, enforces models.js rules, mer
       workspaceProfileKey('C:\\Users\\Dev\\MyRepo\\', 'win32'),
       workspaceProfileKey('c:/users/dev/myrepo', 'win32'),
     )
-    assert.equal(ALLOWED_WORKSPACE_OVERRIDE_KEYS.length, 19)
+    assert.equal(ALLOWED_WORKSPACE_OVERRIDE_KEYS.length, 22)
     assert.ok(ALLOWED_WORKSPACE_OVERRIDE_KEYS.includes('planningDepth'))
+    assert.ok(ALLOWED_WORKSPACE_OVERRIDE_KEYS.includes('planCritic'))
+    assert.ok(ALLOWED_WORKSPACE_OVERRIDE_KEYS.includes('maxPlanCriticRounds'))
+    assert.ok(ALLOWED_WORKSPACE_OVERRIDE_KEYS.includes('planningMcpGroups'))
     assert.deepEqual(validateWorkspaceOverrides({ planningDepth: 'deep' }), { planningDepth: 'deep' })
+    assert.deepEqual(
+      validateWorkspaceOverrides({
+        planCritic: { provider: 'p', model: 'critic-a' },
+        maxPlanCriticRounds: 3,
+        planningMcpGroups: ['mcp:my-docs'],
+      }),
+      {
+        planCritic: { provider: 'p', model: 'critic-a' },
+        maxPlanCriticRounds: 3,
+        planningMcpGroups: ['mcp:my-docs'],
+      },
+    )
     assert.throws(() => validateWorkspaceOverrides({ planningDepth: 'shallow' }), /planningDepth/)
+    assert.throws(() => validateWorkspaceOverrides({ maxPlanCriticRounds: 9 }), /maxPlanCriticRounds/)
+    assert.throws(() => validateWorkspaceOverrides({ planningMcpGroups: ['mcp:frida'] }), /Hard-Denylist|sensitive/i)
   } finally {
     rmSync(base, { recursive: true, force: true })
   }

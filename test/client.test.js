@@ -4630,9 +4630,12 @@ test('0.4.3 Phase 1 verifier fixes: 18-key project allowlist, cross-session race
     createLocalTranslator,
   } = mod.__internals
 
-  // 1. PROJECT_OVERRIDE_KEYS matches the exact 19 backend-allowed workspace override keys, and buildWorkspaceOverrides never emits the 6 global-only keys.
-  assert.equal(PROJECT_OVERRIDE_KEYS.length, 19)
+  // 1. PROJECT_OVERRIDE_KEYS matches the exact 22 backend-allowed workspace override keys, and buildWorkspaceOverrides never emits the 7 global-only keys.
+  assert.equal(PROJECT_OVERRIDE_KEYS.length, 22)
   assert.ok(PROJECT_OVERRIDE_KEYS.includes('planningDepth'))
+  assert.ok(PROJECT_OVERRIDE_KEYS.includes('planCritic'))
+  assert.ok(PROJECT_OVERRIDE_KEYS.includes('maxPlanCriticRounds'))
+  assert.ok(PROJECT_OVERRIDE_KEYS.includes('planningMcpGroups'))
   const baseGlobal = toDraft({
     workerTimeoutMs: 1_200_000,
     validatorTimeoutMs: 600_000,
@@ -5009,10 +5012,10 @@ test('0.4.5 planningDepth: DEFAULTS, 19-key PROJECT_OVERRIDE_KEYS, MissionForm (
     MissionModelsPanel,
   } = mod.__internals
 
-  // 1. DEFAULTS, PLANNING_DEPTH_MODES, PROJECT_OVERRIDE_KEYS (19 keys), and 100% EN/VI parity.
+  // 1. DEFAULTS, PLANNING_DEPTH_MODES, PROJECT_OVERRIDE_KEYS (22 keys), and 100% EN/VI parity.
   assert.equal(DEFAULTS.planningDepth, 'auto')
   assert.deepEqual(plain(PLANNING_DEPTH_MODES), ['auto', 'deep'])
-  assert.equal(PROJECT_OVERRIDE_KEYS.length, 19)
+  assert.equal(PROJECT_OVERRIDE_KEYS.length, 22)
   assert.ok(PROJECT_OVERRIDE_KEYS.includes('planningDepth'))
   assert.deepEqual(Object.keys(DICT_EN).sort(), Object.keys(DICT_VI).sort())
   assert.equal(DICT_EN['advanced.planningDepth.auto'], 'Adaptive (standard)')
@@ -5565,7 +5568,7 @@ test('0.4.6 buildWorkspaceOverrides always emits complete { provider, model, rea
 test('0.5.0 stallAutoAbortMs global-only setting, 100% EN/VI parity, package.json version & Rule R7 inject check', async () => {
   const { validateWorkspaceOverrides, ALLOWED_WORKSPACE_OVERRIDE_KEYS } = await import('../workspace-config.js')
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  assert.equal(pkg.version, '0.5.0')
+  assert.equal(pkg.version, '0.5.1')
   assert.equal(
     pkg.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-primitives'),
     false,
@@ -5613,14 +5616,14 @@ test('0.5.0 stallAutoAbortMs global-only setting, 100% EN/VI parity, package.jso
     MissionModelsPanel,
   } = mod.__internals
 
-  // 1. 100% EN/VI key parity + DEFAULTS + 19-key global-only boundary.
+  // 1. 100% EN/VI key parity + DEFAULTS + 22-key global-only boundary.
   assert.deepEqual(Object.keys(DICT_EN).sort(), Object.keys(DICT_VI).sort())
   for (const key of Object.keys(DICT_EN)) {
     assert.ok(String(DICT_EN[key]).trim().length > 0, `DICT_EN[${key}] must be non-empty`)
     assert.ok(String(DICT_VI[key]).trim().length > 0, `DICT_VI[${key}] must be non-empty`)
   }
   assert.equal(DEFAULTS.stallAutoAbortMs, 0)
-  assert.equal(PROJECT_OVERRIDE_KEYS.length, 19)
+  assert.equal(PROJECT_OVERRIDE_KEYS.length, 22)
   assert.deepEqual([...PROJECT_OVERRIDE_KEYS].sort(), [...ALLOWED_WORKSPACE_OVERRIDE_KEYS].sort())
   assert.equal(PROJECT_OVERRIDE_KEYS.includes('stallAutoAbortMs'), false)
 
@@ -6365,4 +6368,129 @@ test('0.5.0 FinalizedPlanView & Board Validation render Interview/Critic badges,
   assert.equal(findAll(legBoard.tree, n => n.props?.['data-mission-validation-same-model'] !== undefined).length, 0)
   assert.equal(findAll(legBoard.tree, n => n.props?.['data-mission-validation-adversarial-checks'] !== undefined).length, 0)
   legBoard.unmount()
+})
+
+test('0.5.1 client: planCritic effectiveRoute chain, Models tab controls, maxPlanCriticRounds/planningMcpGroups validation, always-on planning summary & liveActivity.pendingAskInFlight', async () => {
+  const { ALLOWED_WORKSPACE_OVERRIDE_KEYS } = await import('../workspace-config.js')
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const {
+    DEFAULTS,
+    PROJECT_OVERRIDE_KEYS,
+    DICT_EN,
+    DICT_VI,
+    S,
+    FOCUS_CSS,
+    toDraft,
+    effectiveRoute,
+    operations,
+    buildWorkspaceOverrides,
+    parsePlanningMcpGroupsDraft,
+    MissionForm,
+    MissionBoardTab,
+  } = mod.__internals
+
+  assert.equal(DEFAULTS.maxPlanCriticRounds, 2)
+  assert.deepEqual(plain(DEFAULTS.planningMcpGroups), [])
+  assert.deepEqual([...PROJECT_OVERRIDE_KEYS].sort(), [...ALLOWED_WORKSPACE_OVERRIDE_KEYS].sort())
+  assert.deepEqual(Object.keys(DICT_EN).sort(), Object.keys(DICT_VI).sort())
+
+  // CSS tokens validity check
+  const styleBlob = `${JSON.stringify(S)}\n${FOCUS_CSS}`
+  for (const m of styleBlob.matchAll(/var\((--[a-z0-9-]+)/gi)) {
+    assert.ok(m[1].startsWith('--dsw-') || m[1].startsWith('--dsh-'), `invalid CSS token ${m[1]}`)
+  }
+
+  // effectiveRoute must skip empty draft route objects and follow planCritic -> scrutinyValidator -> validator -> lead
+  const baseLead = { provider: 'p', model: 'lead-1', reasoningEffort: '' }
+  const dLeadOnly = toDraft({ lead: baseLead })
+  assert.deepEqual(plain(effectiveRoute(dLeadOnly, 'planCritic')), { ...baseLead })
+  assert.deepEqual(plain(effectiveRoute(dLeadOnly, 'worker')), { ...baseLead })
+  assert.deepEqual(plain(effectiveRoute(dLeadOnly, 'validator')), { ...baseLead })
+
+  const dWithVal = toDraft({ lead: baseLead, validator: { provider: 'p', model: 'val-1' } })
+  assert.equal(effectiveRoute(dWithVal, 'planCritic').model, 'val-1')
+
+  const dWithScrutiny = toDraft({
+    lead: baseLead,
+    validator: { provider: 'p', model: 'val-1' },
+    scrutinyValidator: { provider: 'p', model: 'scrutiny-1' },
+  })
+  assert.equal(effectiveRoute(dWithScrutiny, 'planCritic').model, 'scrutiny-1')
+
+  const dExplicit = toDraft({
+    lead: baseLead,
+    validator: { provider: 'p', model: 'val-1' },
+    scrutinyValidator: { provider: 'p', model: 'scrutiny-1' },
+    planCritic: { provider: 'q', model: 'critic-1' },
+  })
+  assert.equal(effectiveRoute(dExplicit, 'planCritic').model, 'critic-1')
+
+  // operations & buildWorkspaceOverrides handle planCritic, maxPlanCriticRounds, planningMcpGroups
+  const edited = {
+    ...dLeadOnly,
+    planCritic: { provider: 'q', model: 'critic-dedicated', reasoningEffort: '' },
+    maxPlanCriticRounds: '4',
+    planningMcpGroups: 'MCP:Docs, mcp:docs, my_search',
+  }
+  assert.deepEqual(plain(parsePlanningMcpGroupsDraft(edited.planningMcpGroups)), ['mcp:docs', 'my_search'])
+  const ops = operations(edited, dLeadOnly)
+  assert.ok(ops.some(op => op.op === 'set' && op.path[0] === 'maxPlanCriticRounds' && op.value === 4))
+  assert.ok(ops.some(op => op.op === 'set' && op.path[0] === 'planningMcpGroups' && op.value.length === 2))
+  const wsOv = plain(buildWorkspaceOverrides(edited, dLeadOnly))
+  assert.deepEqual(wsOv, {
+    maxPlanCriticRounds: 4,
+    planningMcpGroups: ['mcp:docs', 'my_search'],
+    planCritic: { provider: 'q', model: 'critic-dedicated' },
+  })
+  assert.throws(() => operations({ ...dLeadOnly, maxPlanCriticRounds: '6' }, dLeadOnly), /maxPlanCriticRounds/)
+  assert.throws(() => operations({ ...dLeadOnly, planningMcpGroups: 'mcp:frida' }, dLeadOnly), /planningMcpGroups/)
+
+  // MissionForm renders planCritic role section + advanced fields when expanded
+  const formCtx = createMockCtx({ localeActive: 'en' })
+  const form = mount(MissionForm, {
+    ctx: formCtx,
+    form: {
+      state: { status: 'ready', writable: true, revision: 1, value: { maxPlanCriticRounds: 3, planningMcpGroups: ['mcp:docs'] } },
+      subscribe: () => () => {},
+    },
+  })
+  const advBtn = findAll(form.tree, n => n.type === 'button' && n.props?.id?.includes('advanced'))[0]
+    ?? findAll(form.tree, n => n.type === 'button' && textOf(n).includes('Advanced'))[0]
+  assert.ok(advBtn, 'Advanced toggle button should exist')
+  advBtn.props.onClick()
+  form.rerender()
+  const formText = textOf(form.tree)
+  assert.ok(formText.includes('Plan Critic (optional override)'))
+  assert.ok(formText.includes('Max Plan Critic rounds'))
+  assert.ok(formText.includes('Additional planning MCP groups'))
+  form.unmount()
+
+  // MissionBoardTab always renders planning summary during planning phase (even in auto mode with zero stats),
+  // and reacts to liveActivity.pendingAskInFlight alongside clarificationsAsked.
+  const boardCtx = createMockCtx({ localeActive: 'en' })
+  const autoPlanning = createObservable({
+    id: 'm-auto-plan',
+    title: 'Auto planning',
+    phase: 'planning',
+    paused: false,
+    approved: false,
+    deepPlanning: false,
+    maxWorkers: 2,
+    runningWorkers: 0,
+    runningValidators: 0,
+    stoppingUnconfirmed: 0,
+    roundsUsed: 0,
+    attemptsRun: 0,
+    maxValidationRounds: 3,
+    tasks: [],
+  })
+  const b1 = mount(MissionBoardTab, { ctx: boardCtx, sessionId: 's-auto', missionFace: autoPlanning })
+  assert.equal(findAll(b1.tree, n => n.props?.['data-mission-board-planning-summary'] !== undefined).length, 1)
+  const b1Text = textOf(b1.tree)
+  assert.ok(b1Text.includes('Planning: Auto'))
+  assert.ok(b1Text.includes('Interview: Ready'))
+  assert.ok(b1Text.includes('Plan Critic: Standby'))
+  assert.equal(findAll(b1.tree, n => n.props?.['data-mission-board-clarification-banner'] !== undefined).length, 0)
+  b1.unmount()
 })

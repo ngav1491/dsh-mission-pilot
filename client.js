@@ -47,6 +47,8 @@ window.__ModuleLoader__.load({
       repoMirrorMaxKeep: 10,
       fsInspectFallback: 'auto',
       planningDepth: 'auto',
+      maxPlanCriticRounds: 2,
+      planningMcpGroups: [],
       stallAutoAbortMs: 0,
     })
 
@@ -59,6 +61,9 @@ window.__ModuleLoader__.load({
     const MAX_STATE_TTL_DAYS = 365
     const MIN_VALIDATION_ROUNDS = 1
     const MAX_VALIDATION_ROUNDS = 12
+    const MIN_PLAN_CRITIC_ROUNDS = 0
+    const MAX_PLAN_CRITIC_ROUNDS = 5
+    const MAX_PLANNING_MCP_GROUPS = 16
     const BUDGET_SCOPES = Object.freeze(['milestone', 'mission'])
     const TOOL_ISOLATION_MODES = Object.freeze(['strict', 'workers-only', 'off'])
     const CAPABILITY_CURATOR_MODES = Object.freeze(['auto', 'always', 'inline'])
@@ -74,6 +79,7 @@ window.__ModuleLoader__.load({
       'validatorMode',
       'scrutinyValidator',
       'userTestingValidator',
+      'planCritic',
       'maxWorkers',
       'maxValidationRounds',
       'validationBudgetScope',
@@ -85,6 +91,8 @@ window.__ModuleLoader__.load({
       'repoMirrorMaxKeep',
       'fsInspectFallback',
       'planningDepth',
+      'maxPlanCriticRounds',
+      'planningMcpGroups',
     ])
     const MIN_REPO_MIRROR_MAX_KEEP = 1
     const MAX_REPO_MIRROR_MAX_KEEP = 50
@@ -107,7 +115,7 @@ window.__ModuleLoader__.load({
       'catalog.ready': 'Model catalog ready: {count} provider(s).',
       'catalog.reload': 'Reload',
       'role.lead.title': 'Lead',
-      'role.lead.hint': 'Leave empty to keep the current session model. When selected, /mission <objective> automatically switches the session to this model.',
+      'role.lead.hint': 'Leave empty to keep the current session model. When selected, /mission <objective> automatically switches the session to this model. Clarifying Interviewer questions also run directly on Lead.',
       'role.worker.title': 'Worker',
       'role.worker.hint': 'Model used for parallel Workers. Leave empty to inherit the Lead model.',
       'role.validator.title': 'Validator',
@@ -116,6 +124,8 @@ window.__ModuleLoader__.load({
       'role.scrutinyValidator.hint': 'Read-only code/diff audit model. Leave empty to inherit the primary Validator route.',
       'role.userTestingValidator.title': 'User Testing Validator (optional override)',
       'role.userTestingValidator.hint': 'Black-box behavioral verification model. Leave empty to inherit the primary Validator route.',
+      'role.planCritic.title': 'Plan Critic (optional override)',
+      'role.planCritic.hint': 'Independent adversarial plan reviewer before approval. Leave empty to inherit Scrutiny -> Validator -> Lead.',
       'role.inherit.session': 'active session model',
       'role.inherit.effective': 'Effective inherited route: {route}',
       'validatorMode.title': 'Validator mode',
@@ -129,6 +139,7 @@ window.__ModuleLoader__.load({
       'field.provider.inheritSession': '— Inherit active session model —',
       'field.provider.inheritLead': '— Inherit Lead model —',
       'field.provider.inheritValidator': '— Inherit primary Validator route —',
+      'field.provider.inheritPlanCritic': '— Inherit Scrutiny / Validator / Lead —',
       'field.provider.missing': '{id} (no longer in catalog)',
       'field.model.label': 'Model',
       'field.model.hint': 'Model owned by the selected provider.',
@@ -170,7 +181,7 @@ window.__ModuleLoader__.load({
       'error.unsupportedPoolEffort': 'Worker Pool priority #{priority}: reasoning effort "{effort}" is not supported by {provider}/{model}. Reset Reasoning to default before saving.',
       'advanced.toggle': 'Advanced',
       'advanced.hint': 'Runtime timeouts, shutdown grace period, Agent Teams automation, capability isolation, repo mirror, and persisted state retention.',
-      'advanced.projectHint': 'Planning depth, capability isolation, curator, repo mirror, and FS inspect fallback overrides for this project (timeouts and state retention live in Global Default).',
+      'advanced.projectHint': 'Planning depth, Plan Critic rounds, planning MCPs, capability isolation, curator, repo mirror, and FS inspect fallback overrides for this project (timeouts and state retention live in Global Default).',
       'advanced.workerTimeoutMs.label': 'Worker timeout (ms)',
       'advanced.workerTimeoutMs.hint': 'Per-Worker timeout in milliseconds (60,000–7,200,000; default 1,200,000 = 20m; 0 disables).',
       'advanced.validatorTimeoutMs.label': 'Validator timeout (ms)',
@@ -211,6 +222,10 @@ window.__ModuleLoader__.load({
       'advanced.planningDepth.hint': 'Controls how deeply Lead researches the codebase and audits trade-offs before proposing a plan (default auto).',
       'advanced.planningDepth.auto': 'Adaptive (standard)',
       'advanced.planningDepth.deep': 'Deep planning (research + trade-offs + strict gate)',
+      'advanced.maxPlanCriticRounds.label': 'Max Plan Critic rounds',
+      'advanced.maxPlanCriticRounds.hint': 'Maximum adversarial Critic->Lead revision cycles before user approval (0–5, default 2; 0 disables Plan Critic).',
+      'advanced.planningMcpGroups.label': 'Additional planning MCP groups',
+      'advanced.planningMcpGroups.hint': 'Comma-separated extra MCP groups (e.g. mcp:my-docs, mcp:search) admitted during planning & web research alongside vetted search MCPs (exa, tavily, context7, brave, perplexity, firecrawl, fetch, deepwiki).',
       'advanced.stallAutoAbortMs.label': 'Stall watchdog auto-abort (ms)',
       'advanced.stallAutoAbortMs.hint': 'Optional auto-abort threshold for stalled Workers/Validators in milliseconds (60,000–7,200,000; default 0 = alert & Rescue button only, never auto-kill).',
       'budget.title': 'Validation budget',
@@ -269,6 +284,8 @@ window.__ModuleLoader__.load({
       'error.autoEnableTeams': 'autoEnableTeams must be a boolean.',
       'error.stateTtlDays': 'stateTtlDays must be an integer from 0 to 365.',
       'error.stallAutoAbortMs': 'stallAutoAbortMs must be 0 or an integer from 60,000 to 7,200,000.',
+      'error.maxPlanCriticRounds': 'maxPlanCriticRounds must be an integer from 0 to 5.',
+      'error.planningMcpGroups': 'planningMcpGroups supports at most 16 valid mcp:* or comma-separated group names.',
       'error.unsupportedEffort': 'Role {role}: reasoning effort "{effort}" is not supported by {provider}/{model}. Reset Reasoning to default before saving.',
       'phase.planning': 'Planning',
       'phase.executing': 'Executing',
@@ -428,6 +445,7 @@ window.__ModuleLoader__.load({
       'planView.routingWorker': 'Worker',
       'planView.routingWorkerPool': 'Worker Pool',
       'planView.routingValidator': 'Validator',
+      'planView.routingPlanCritic': 'Plan Critic',
       'planView.routingBudget': 'Validation budget: {max} rounds',
       'planView.milestonesHeading': 'Milestones ({count})',
       'planView.tasksHeading': 'Tasks & acceptance criteria ({count})',
@@ -473,6 +491,12 @@ window.__ModuleLoader__.load({
       'planView.criticRuns': '{count} critic run(s)',
       'planView.criticFindings': '{count} finding(s)',
       'planView.criticWarnings': '{count} warning(s)',
+      'planView.planningModeAuto': 'Planning: Auto',
+      'planView.planningModeDeep': 'Planning: Deep',
+      'planView.interviewReady': 'Interview: Ready',
+      'planView.interviewAwaiting': 'Interview: Awaiting reply',
+      'planView.criticStandby': 'Plan Critic: Standby',
+      'planView.criticDisabled': 'Plan Critic: Disabled (0)',
       'planView.assertionSynthesized': 'synthesized',
       'task.status.blocked': 'blocked',
       'task.blockReason.needs_scope': 'Needs write scope',
@@ -678,7 +702,7 @@ window.__ModuleLoader__.load({
       'catalog.ready': 'Danh sách model đang có: {count} provider.',
       'catalog.reload': 'Tải lại',
       'role.lead.title': 'Lead',
-      'role.lead.hint': 'Để trống để giữ nguyên model hiện tại của phiên chat. Nếu chọn, khi gõ /mission <mục tiêu> hệ thống sẽ tự chuyển phiên sang model này.',
+      'role.lead.hint': 'Để trống để giữ nguyên model hiện tại của phiên chat. Nếu chọn, khi gõ /mission <mục tiêu> hệ thống sẽ tự chuyển phiên sang model này. Phỏng vấn làm rõ yêu cầu cũng chạy trực tiếp trên Lead.',
       'role.worker.title': 'Worker',
       'role.worker.hint': 'Model dùng cho dàn worker chạy song song. Để trống sẽ kế thừa model của Lead.',
       'role.validator.title': 'Validator',
@@ -687,6 +711,8 @@ window.__ModuleLoader__.load({
       'role.scrutinyValidator.hint': 'Model rà soát mã/diff chỉ đọc. Để trống sẽ kế thừa route Validator chính.',
       'role.userTestingValidator.title': 'User Testing Validator (tuỳ chọn)',
       'role.userTestingValidator.hint': 'Model kiểm chứng hành vi black-box. Để trống sẽ kế thừa route Validator chính.',
+      'role.planCritic.title': 'Plan Critic (tuỳ chọn)',
+      'role.planCritic.hint': 'Model phản biện kế hoạch độc lập trước khi duyệt. Để trống sẽ kế thừa Scrutiny -> Validator -> Lead.',
       'role.inherit.session': 'model hiện tại của phiên',
       'role.inherit.effective': 'Route kế thừa hiệu lực: {route}',
       'validatorMode.title': 'Chế độ kiểm định',
@@ -700,6 +726,7 @@ window.__ModuleLoader__.load({
       'field.provider.inheritSession': '— Kế thừa model của phiên —',
       'field.provider.inheritLead': '— Kế thừa model của Lead —',
       'field.provider.inheritValidator': '— Kế thừa route Validator chính —',
+      'field.provider.inheritPlanCritic': '— Kế thừa Scrutiny / Validator / Lead —',
       'field.provider.missing': '{id} (không còn trong danh sách)',
       'field.model.label': 'Model',
       'field.model.hint': 'Model thuộc provider đã chọn.',
@@ -741,7 +768,7 @@ window.__ModuleLoader__.load({
       'error.unsupportedPoolEffort': 'Worker Pool ưu tiên #{priority}: mức suy luận "{effort}" không được model {provider}/{model} hỗ trợ. Hãy đặt lại Reasoning về mặc định trước khi lưu.',
       'advanced.toggle': 'Nâng cao',
       'advanced.hint': 'Thời gian chờ tối đa, dừng êm, tự động bật Agent Teams, cô lập năng lực, bản sao .mission/ và thời hạn lưu trạng thái.',
-      'advanced.projectHint': 'Ghi đè độ sâu lập kế hoạch, cô lập công cụ, curator, bản sao .mission/ và dự phòng FS cho dự án này (timeout và thời hạn lưu trạng thái nằm ở Mặc định toàn cục).',
+      'advanced.projectHint': 'Ghi đè độ sâu lập kế hoạch, số vòng Plan Critic, nhóm MCP lập kế hoạch, cô lập công cụ, curator, bản sao .mission/ và dự phòng FS cho dự án này (timeout và thời hạn lưu trạng thái nằm ở Mặc định toàn cục).',
       'advanced.workerTimeoutMs.label': 'Timeout Worker (ms)',
       'advanced.workerTimeoutMs.hint': 'Thời gian chờ tối đa mỗi lượt Worker (60.000–7.200.000 ms; mặc định 1.200.000 = 20 phút; 0 để tắt).',
       'advanced.validatorTimeoutMs.label': 'Timeout Validator (ms)',
@@ -782,6 +809,10 @@ window.__ModuleLoader__.load({
       'advanced.planningDepth.hint': 'Điều khiển mức độ Lead khảo sát mã nguồn và phân tích đánh đổi trước khi đề xuất kế hoạch (mặc định auto).',
       'advanced.planningDepth.auto': 'Thích ứng (mặc định)',
       'advanced.planningDepth.deep': 'Lập kế hoạch chuyên sâu (khảo sát + đánh đổi + cổng kiểm soát chặt)',
+      'advanced.maxPlanCriticRounds.label': 'Số vòng Plan Critic tối đa',
+      'advanced.maxPlanCriticRounds.hint': 'Số vòng phản biện & tự sửa kế hoạch tối đa trước khi gửi người dùng duyệt (0–5, mặc định 2; 0 để tắt Plan Critic).',
+      'advanced.planningMcpGroups.label': 'Nhóm MCP bổ sung khi lập kế hoạch',
+      'advanced.planningMcpGroups.hint': 'Danh sách nhóm MCP cách nhau bởi dấu phẩy (vd: mcp:my-docs, mcp:search) được nạp khi lập kế hoạch & nghiên cứu ngoài các MCP tìm kiếm mặc định (exa, tavily, context7, brave, perplexity, firecrawl, fetch, deepwiki).',
       'advanced.stallAutoAbortMs.label': 'Tự ngắt agent treo (ms)',
       'advanced.stallAutoAbortMs.hint': 'Ngưỡng tự động ngắt Worker/Validator bị đánh dấu treo theo mili-giây (60.000–7.200.000; mặc định 0 = chỉ cảnh báo & nút Cứu hộ, không tự ngắt).',
       'budget.title': 'Ngân sách kiểm định',
@@ -840,6 +871,8 @@ window.__ModuleLoader__.load({
       'error.autoEnableTeams': 'autoEnableTeams phải là kiểu boolean.',
       'error.stateTtlDays': 'stateTtlDays phải là số nguyên từ 0 đến 365.',
       'error.stallAutoAbortMs': 'stallAutoAbortMs phải là 0 hoặc số nguyên từ 60.000 đến 7.200.000.',
+      'error.maxPlanCriticRounds': 'maxPlanCriticRounds phải là số nguyên từ 0 đến 5.',
+      'error.planningMcpGroups': 'planningMcpGroups tối đa 16 nhóm MCP hợp lệ (dạng mcp:* cách nhau bởi dấu phẩy).',
       'error.unsupportedEffort': 'Vai trò {role}: mức suy luận "{effort}" không được model {provider}/{model} hỗ trợ. Hãy đặt lại Reasoning về mặc định trước khi lưu.',
       'phase.planning': 'Lập kế hoạch',
       'phase.executing': 'Đang thực thi',
@@ -999,6 +1032,7 @@ window.__ModuleLoader__.load({
       'planView.routingWorker': 'Worker',
       'planView.routingWorkerPool': 'Worker Pool',
       'planView.routingValidator': 'Validator',
+      'planView.routingPlanCritic': 'Plan Critic',
       'planView.routingBudget': 'Ngân sách kiểm định: {max} vòng',
       'planView.milestonesHeading': 'Milestones ({count})',
       'planView.tasksHeading': 'Task & tiêu chí nghiệm thu ({count})',
@@ -1044,6 +1078,12 @@ window.__ModuleLoader__.load({
       'planView.criticRuns': '{count} lượt thẩm định',
       'planView.criticFindings': '{count} phát hiện',
       'planView.criticWarnings': '{count} cảnh báo',
+      'planView.planningModeAuto': 'Lập kế hoạch: Tự động',
+      'planView.planningModeDeep': 'Lập kế hoạch: Chuyên sâu',
+      'planView.interviewReady': 'Phỏng vấn: Sẵn sàng',
+      'planView.interviewAwaiting': 'Phỏng vấn: Chờ trả lời',
+      'planView.criticStandby': 'Plan Critic: Chờ kích hoạt',
+      'planView.criticDisabled': 'Plan Critic: Tắt (0)',
       'planView.assertionSynthesized': 'tự tổng hợp',
       'task.status.blocked': 'bị chặn',
       'task.blockReason.needs_scope': 'Cần mở rộng phạm vi tệp',
@@ -1611,6 +1651,7 @@ window.__ModuleLoader__.load({
     function toDraft(value) {
       const draft = {}
       for (const role of ROLES) draft[role] = readRoute(value, role)
+      draft.planCritic = readRoute(value, 'planCritic')
       draft.scrutinyValidator = readRoute(value, 'scrutinyValidator')
       draft.userTestingValidator = readRoute(value, 'userTestingValidator')
       draft.validatorMode = value && value.validatorMode === 'single' ? 'single' : 'dual'
@@ -1643,8 +1684,44 @@ window.__ModuleLoader__.load({
       draft.planningDepth = value && PLANNING_DEPTH_MODES.includes(value.planningDepth)
         ? value.planningDepth
         : DEFAULTS.planningDepth
+      draft.maxPlanCriticRounds = String(readInt(value, 'maxPlanCriticRounds', DEFAULTS.maxPlanCriticRounds))
+      draft.planningMcpGroups = Array.isArray(value?.planningMcpGroups)
+        ? value.planningMcpGroups.map(item => String(item ?? '').trim()).filter(Boolean).join(', ')
+        : (typeof value?.planningMcpGroups === 'string' ? value.planningMcpGroups.trim() : '')
       draft.stallAutoAbortMs = String(readInt(value, 'stallAutoAbortMs', DEFAULTS.stallAutoAbortMs))
       return draft
+    }
+
+    const PLANNING_MCP_GROUP_RE = /^(?:mcp:[a-z0-9_-]+|[a-z0-9][a-z0-9:_-]{1,47})$/
+    const DISALLOWED_PLANNING_MCP_GROUPS = new Set([
+      'mcp:frida',
+      'mcp:windows',
+      'android',
+      'agency',
+      'undo',
+      'restricted',
+    ])
+
+    function parsePlanningMcpGroupsDraft(raw, t = createLocalTranslator('en')) {
+      const items = Array.isArray(raw)
+        ? raw.map(item => String(item ?? ''))
+        : String(raw ?? '').split(/[\s,]+/)
+      const seen = new Set()
+      const out = []
+      for (const part of items) {
+        const normalized = part.trim().toLowerCase()
+        if (!normalized) continue
+        if (!PLANNING_MCP_GROUP_RE.test(normalized) || DISALLOWED_PLANNING_MCP_GROUPS.has(normalized)) {
+          throw new Error(t('error.planningMcpGroups'))
+        }
+        if (seen.has(normalized)) continue
+        seen.add(normalized)
+        out.push(normalized)
+        if (out.length > MAX_PLANNING_MCP_GROUPS) {
+          throw new Error(t('error.planningMcpGroups'))
+        }
+      }
+      return out
     }
 
     function sameRouteDraft(left, right) {
@@ -1698,7 +1775,7 @@ window.__ModuleLoader__.load({
         const bad = check(role, route)
         if (bad) return t('error.unsupportedEffort', { role, effort: bad.effort, provider: bad.provider, model: bad.model })
       }
-      for (const role of ['scrutinyValidator', 'userTestingValidator']) {
+      for (const role of ['planCritic', 'scrutinyValidator', 'userTestingValidator']) {
         const route = draft?.[role]
         if (!route) continue
         const bad = check(role, route)
@@ -1841,7 +1918,7 @@ window.__ModuleLoader__.load({
           : { op: 'unset', path: [role, 'reasoningEffort'] })
       }
 
-      for (const role of ['scrutinyValidator', 'userTestingValidator']) {
+      for (const role of ['planCritic', 'scrutinyValidator', 'userTestingValidator']) {
         const route = draft[role] ?? { provider: '', model: '', reasoningEffort: '' }
         const provider = String(route.provider ?? '').trim()
         const model = String(route.model ?? '').trim()
@@ -2064,6 +2141,28 @@ window.__ModuleLoader__.load({
         ops.push({ op: 'set', path: ['planningDepth'], value: planningDepth })
       }
 
+      const maxPlanCriticRounds = draft.maxPlanCriticRounds === undefined
+        ? DEFAULTS.maxPlanCriticRounds
+        : parseStrictInt(draft.maxPlanCriticRounds)
+      if (!Number.isSafeInteger(maxPlanCriticRounds)
+        || maxPlanCriticRounds < MIN_PLAN_CRITIC_ROUNDS
+        || maxPlanCriticRounds > MAX_PLAN_CRITIC_ROUNDS) {
+        throw new Error(t('error.maxPlanCriticRounds'))
+      }
+      if (baseDraft
+        ? String(draft.maxPlanCriticRounds) !== String(baseDraft.maxPlanCriticRounds)
+        : maxPlanCriticRounds !== DEFAULTS.maxPlanCriticRounds) {
+        ops.push({ op: 'set', path: ['maxPlanCriticRounds'], value: maxPlanCriticRounds })
+      }
+
+      const planningMcpGroups = parsePlanningMcpGroupsDraft(draft.planningMcpGroups, t)
+      const basePlanningMcpGroups = baseDraft
+        ? parsePlanningMcpGroupsDraft(baseDraft.planningMcpGroups, t)
+        : DEFAULTS.planningMcpGroups
+      if (JSON.stringify(planningMcpGroups) !== JSON.stringify(basePlanningMcpGroups)) {
+        ops.push({ op: 'set', path: ['planningMcpGroups'], value: planningMcpGroups })
+      }
+
       const stallAutoAbortMs = draft.stallAutoAbortMs === undefined
         ? DEFAULTS.stallAutoAbortMs
         : parseStrictInt(draft.stallAutoAbortMs)
@@ -2085,7 +2184,7 @@ window.__ModuleLoader__.load({
     /**
      * Build minimal per-project overrides object relative to Global Default draft.
      * Reuses `operations()` so route, pool, range, and boolean validation stay single-sourced,
-     * while restricting output strictly to `PROJECT_OVERRIDE_KEYS` (19 allowed project fields).
+     * while restricting output strictly to `PROJECT_OVERRIDE_KEYS` (22 allowed project fields).
      */
     function buildWorkspaceOverrides(draft, globalDraft = null, t = createLocalTranslator('en')) {
       const reference = globalDraft ?? toDraft({})
@@ -2101,7 +2200,7 @@ window.__ModuleLoader__.load({
       }
       const ops = operations(scopedDraft, reference, t)
       const overrides = {}
-      const roleKeys = new Set([...ROLES, 'scrutinyValidator', 'userTestingValidator'])
+      const roleKeys = new Set([...ROLES, 'planCritic', 'scrutinyValidator', 'userTestingValidator'])
       const touchedRoles = new Set()
       for (const op of ops) {
         if (!Array.isArray(op?.path) || op.path.length === 0) continue
@@ -2278,13 +2377,25 @@ window.__ModuleLoader__.load({
       return { ...state, reload: load }
     }
 
+    function hasConfiguredRoute(route) {
+      return Boolean(route && (route.provider || route.model))
+    }
+
     /** Effective route of one role, following the documented inheritance chain. */
     function effectiveRoute(draft, role) {
       const own = draft?.[role]
-      if (own && (own.provider || own.model)) return own
+      if (hasConfiguredRoute(own)) return own
       if (role === 'lead') return null
-      if (role === 'worker' || role === 'validator') return draft?.lead ?? null
-      return draft?.validator ?? draft?.lead ?? null
+      if (role === 'worker' || role === 'validator') {
+        return hasConfiguredRoute(draft?.lead) ? draft.lead : null
+      }
+      if (role === 'planCritic') {
+        if (hasConfiguredRoute(draft?.scrutinyValidator)) return draft.scrutinyValidator
+        if (hasConfiguredRoute(draft?.validator)) return draft.validator
+        return hasConfiguredRoute(draft?.lead) ? draft.lead : null
+      }
+      if (hasConfiguredRoute(draft?.validator)) return draft.validator
+      return hasConfiguredRoute(draft?.lead) ? draft.lead : null
     }
 
     /** Validator/Worker model collisions worth surfacing before saving. */
@@ -2409,6 +2520,24 @@ window.__ModuleLoader__.load({
         hint ? h('span', { id: hintId, style: { ...S.note, gridColumn: '2' } }, hint) : null)
     }
 
+    function TextField({ id, label, hint, value, placeholder, disabled, onChange, gridStyle }) {
+      const hintId = hint ? `${id}-hint` : undefined
+      return h('div', { style: gridStyle || S.grid },
+        h('label', { htmlFor: id, style: S.label }, label),
+        h('input', {
+          id,
+          type: 'text',
+          className: 'mp-control',
+          style: S.input,
+          value,
+          placeholder,
+          disabled,
+          'aria-describedby': hintId,
+          onChange: event => onChange(event.target.value),
+        }),
+        hint ? h('span', { id: hintId, style: { ...S.note, gridColumn: '2' } }, hint) : null)
+    }
+
     function CheckboxField({ id, label, hint, checked, disabled, onChange, gridStyle }) {
       const hintId = hint ? `${id}-hint` : undefined
       return h('div', { style: gridStyle || S.grid },
@@ -2438,6 +2567,10 @@ window.__ModuleLoader__.load({
       let resolved = null
       if (role === 'worker' || role === 'validator') {
         resolved = formatRouteSummary(draft?.lead)
+      } else if (role === 'planCritic') {
+        resolved = formatRouteSummary(draft?.scrutinyValidator)
+          ?? formatRouteSummary(draft?.validator)
+          ?? formatRouteSummary(draft?.lead)
       } else if (role === 'scrutinyValidator' || role === 'userTestingValidator') {
         resolved = formatRouteSummary(draft?.validator) ?? formatRouteSummary(draft?.lead)
       }
@@ -2487,9 +2620,11 @@ window.__ModuleLoader__.load({
         },
           h('option', { value: '' }, role === 'lead'
             ? t('field.provider.inheritSession')
-            : (role === 'scrutinyValidator' || role === 'userTestingValidator'
-              ? t('field.provider.inheritValidator')
-              : t('field.provider.inheritLead'))),
+            : (role === 'planCritic'
+              ? t('field.provider.inheritPlanCritic')
+              : (role === 'scrutinyValidator' || role === 'userTestingValidator'
+                ? t('field.provider.inheritValidator')
+                : t('field.provider.inheritLead')))),
           ...providers.map(provider => h('option', { key: provider.id, value: provider.id }, provider.name || provider.id)),
           ...storedProviderUnlisted
             ? [h('option', { key: `missing-${route.provider}`, value: route.provider },
@@ -2792,6 +2927,19 @@ window.__ModuleLoader__.load({
                 t,
               }))
             : null),
+        h(RoleSection, {
+          role: 'planCritic',
+          draft,
+          catalog,
+          disabled: readonly,
+          onProvider,
+          onModel,
+          onEffort,
+          idPrefix,
+          gridStyle,
+          note: effectiveInheritedRouteText('planCritic', draft, t),
+          t,
+        }),
         h('section', { style: S.section, key: 'workerPool' },
           h('p', { style: S.title }, t('pool.title')),
           h('p', { style: S.note }, t('pool.hint')),
@@ -3073,7 +3221,29 @@ window.__ModuleLoader__.load({
               onChange: value => onStageEdit(current => ({ ...current, planningDepth: value })),
             },
               h('option', { value: 'auto' }, t('advanced.planningDepth.auto')),
-              h('option', { value: 'deep' }, t('advanced.planningDepth.deep')))) : null))
+              h('option', { value: 'deep' }, t('advanced.planningDepth.deep'))),
+            h(NumberField, {
+              id: `${idPrefix}-max-plan-critic-rounds`,
+              label: t('advanced.maxPlanCriticRounds.label'),
+              hint: t('advanced.maxPlanCriticRounds.hint'),
+              value: draft.maxPlanCriticRounds,
+              min: MIN_PLAN_CRITIC_ROUNDS,
+              max: MAX_PLAN_CRITIC_ROUNDS,
+              step: 1,
+              disabled: readonly,
+              gridStyle,
+              onChange: value => onStageEdit(current => ({ ...current, maxPlanCriticRounds: value })),
+            }),
+            h(TextField, {
+              id: `${idPrefix}-planning-mcp-groups`,
+              label: t('advanced.planningMcpGroups.label'),
+              hint: t('advanced.planningMcpGroups.hint'),
+              value: draft.planningMcpGroups,
+              placeholder: 'mcp:my-docs, mcp:search',
+              disabled: readonly,
+              gridStyle,
+              onChange: value => onStageEdit(current => ({ ...current, planningMcpGroups: value })),
+            })) : null))
     }
 
     function MissionForm({ ctx, form: propForm, t: propT, embedded = false }) {
@@ -3695,12 +3865,12 @@ window.__ModuleLoader__.load({
       return jobs.filter(job => job?.stallState === 'stalled').length
     }
 
-    function isAwaitingClarification(mission) {
+    function isAwaitingClarification(mission, liveActivity = null) {
       return Boolean(
         mission
         && mission.phase === 'planning'
         && !mission.approved
-        && mission.planningStats?.pendingAskInFlight === true,
+        && (liveActivity?.pendingAskInFlight === true || mission.planningStats?.pendingAskInFlight === true),
       )
     }
 
@@ -4310,7 +4480,7 @@ window.__ModuleLoader__.load({
       const keptCount = Number(mission.keptWorktreesCount ?? 0)
       const stalledCount = missionStalledCount(liveActivity)
       const blockedTasksCount = missionBlockedTasksCount(mission)
-      const awaitingClarification = isAwaitingClarification(mission)
+      const awaitingClarification = isAwaitingClarification(mission, liveActivity)
       const objectiveText = mission.objective && mission.objective !== titleText ? mission.objective : ''
       const previewTasks = tasks.length > 0
         ? [
@@ -7112,10 +7282,12 @@ window.__ModuleLoader__.load({
           ? poolPreview(currentDraft, previewWorkers, t)
           : (formatRouteSummary(effectiveRoute(currentDraft, 'worker')) || t('role.inherit.session'))
         const validatorText = formatRouteSummary(effectiveRoute(currentDraft, 'validator')) || t('role.inherit.session')
+        const planCriticText = formatRouteSummary(effectiveRoute(currentDraft, 'planCritic')) || t('role.inherit.session')
         return h('div', { style: S.row, 'data-mission-models-effective-strip': '' },
           h('span', { style: S.pill }, `${t('planView.routingLead')}: ${leadText}`),
           h('span', { style: S.pill }, `${poolList.length > 0 ? t('planView.routingWorkerPool') : t('planView.routingWorker')}: ${workerText}`),
-          h('span', { style: S.pill }, `${t('planView.routingValidator')}: ${validatorText} (${currentDraft.validatorMode})`))
+          h('span', { style: S.pill }, `${t('planView.routingValidator')}: ${validatorText} (${currentDraft.validatorMode})`),
+          h('span', { style: S.pill }, `${t('planView.routingPlanCritic')}: ${planCriticText}`))
       }
 
       const projectErrorText = ws.errorCode === 'mission-workspace-config/no-workspace'
@@ -7526,7 +7698,7 @@ window.__ModuleLoader__.load({
       const keptCount = Number(mission.keptWorktreesCount ?? 0)
       const stalledCount = missionStalledCount(liveActivity)
       const blockedTasksCount = missionBlockedTasksCount(mission)
-      const awaitingClarification = isAwaitingClarification(mission)
+      const awaitingClarification = isAwaitingClarification(mission, liveActivity)
       const boardPlanningStats = mission.planningStats && typeof mission.planningStats === 'object' ? mission.planningStats : null
       const boardLastCritic = boardPlanningStats?.lastCritic && typeof boardPlanningStats.lastCritic === 'object'
         ? boardPlanningStats.lastCritic
@@ -7536,14 +7708,7 @@ window.__ModuleLoader__.load({
         : (typeof boardPlanningStats?.lastClarifications?.status === 'string' && boardPlanningStats.lastClarifications.status.trim()
           ? boardPlanningStats.lastClarifications.status.trim()
           : null)
-      const showBoardPlanningSummary = Boolean(
-        mission.phase === 'planning'
-        && (mission.deepPlanning
-          || Number(boardPlanningStats?.clarificationsAsked ?? 0) > 0
-          || boardClarificationStatus
-          || Number(boardPlanningStats?.criticRuns ?? 0) > 0
-          || boardLastCritic?.verdict),
-      )
+      const showBoardPlanningSummary = Boolean(mission.phase === 'planning')
       const milestones = Array.isArray(mission.milestones) ? mission.milestones : []
       const assertions = Array.isArray(mission.validationContract) ? mission.validationContract : []
       const validationHistory = Array.isArray(mission.validationHistory) ? mission.validationHistory : []
@@ -7855,11 +8020,16 @@ window.__ModuleLoader__.load({
           showBoardPlanningSummary
             ? h('div', { style: S.row, 'data-mission-board-planning-summary': '' },
               mission.deepPlanning
-                ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('planView.deepPlanningBadge'))
+                ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('planView.planningModeDeep'))
+                : h('span', { style: S.pill }, t('planView.planningModeAuto')),
+              awaitingClarification
+                ? h('span', { style: { ...S.pill, ...S.pillWarn } }, t('planView.interviewAwaiting'))
                 : null,
               Number(boardPlanningStats?.clarificationsAsked ?? 0) > 0
                 ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('planView.interviewAsked', { count: boardPlanningStats.clarificationsAsked }))
-                : null,
+                : (!awaitingClarification && !boardClarificationStatus
+                  ? h('span', { style: S.pill }, t('planView.interviewReady'))
+                  : null),
               boardClarificationStatus
                 ? h('span', { style: boardClarificationStatus === 'clarified' ? { ...S.pill, ...S.pillSuccess } : S.pill },
                   Object.prototype.hasOwnProperty.call(DICT_EN, `planView.interviewStatus.${boardClarificationStatus}`)
@@ -7871,7 +8041,9 @@ window.__ModuleLoader__.load({
                 : null,
               boardLastCritic?.verdict
                 ? h('span', { style: criticVerdictStyle(boardLastCritic.verdict) }, t('planView.criticBadge', { verdict: String(boardLastCritic.verdict) }))
-                : null,
+                : (Number(boardPlanningStats?.criticRuns ?? 0) === 0
+                  ? h('span', { style: S.pill }, t('planView.criticStandby'))
+                  : null),
               Array.isArray(boardLastCritic?.criticalFindings) && boardLastCritic.criticalFindings.length > 0
                 ? h('span', { style: { ...S.pill, ...S.pillError } }, t('planView.criticFindings', { count: boardLastCritic.criticalFindings.length }))
                 : null,
@@ -8952,12 +9124,17 @@ window.__ModuleLoader__.load({
         PLANNING_DEPTH_MODES,
         PROJECT_OVERRIDE_KEYS,
         ROLES,
+        MIN_PLAN_CRITIC_ROUNDS,
+        MAX_PLAN_CRITIC_ROUNDS,
+        MAX_PLANNING_MCP_GROUPS,
         S,
         FOCUS_CSS,
         DICT_EN,
         DICT_VI,
         toDraft,
         sameDraft,
+        effectiveRoute,
+        parsePlanningMcpGroupsDraft,
         operations,
         buildWorkspaceOverrides,
         validateDraftEfforts,

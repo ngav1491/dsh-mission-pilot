@@ -979,6 +979,9 @@ export function createValidatorRunner(svc) {
         const fsToolsLabel = fsInspectActive
           ? '`mission_fs_inspect`, `read`, `glob`, `grep`'
           : '`read`, `glob`, `grep` (only `{ pattern, path?, include? }`)'
+        const fsCheatLine = fsInspectActive
+          ? '- `mission_fs_inspect` syntax (always use `path`, NEVER `file_path`): `{"op":"list","path":"src"}` | `{"op":"glob","pattern":"**/*.js","path":"src"}` | `{"op":"grep","pattern":"foo","path":"src","include":"*.js"}` (`include` = single positive glob, no `!`/comma) | `{"op":"read","path":"src/index.js","offset":1,"limit":200}`.'
+          : null
         const shellLabel = process.platform === 'win32' ? '`pwsh`' : '`bash`'
         const strictIndependenceLine = sameModelAsWorker
           ? `- [INDEPENDENCE WARNING — STRICT FALSIFICATION] Same model as Worker detected: you MUST record at least ${minAdversarialChecks} independent falsification checks in \`adversarial_checks[]\`.`
@@ -991,6 +994,7 @@ export function createValidatorRunner(svc) {
               'SCRUTINY VALIDATOR (adversarial read-only code/diff audit):',
               '- You are the independent code-quality and contract-coverage reviewer. Actively attempt to falsify the candidate report rather than rubber-stamping Worker/Lead claims.',
               `- You may read the mission artifacts directory and the integrated worktree using ${fsToolsLabel}, and \`mission_git_inspect\` (for \`git status\`/\`log\`/\`diff\`/\`show\`/\`changed_files\`). Shell (${shellLabel}) and file mutations are blocked.`,
+              ...(fsCheatLine ? [fsCheatLine] : []),
               '- MANDATORY ADVERSARIAL FALSIFICATION CHECKLIST:',
               '  1. Diff Integrity Audit: inspect `git diff` via `mission_git_inspect` for deleted, `.skip`/`.todo`, or weakened tests; loosened constants/timeouts/thresholds masking bugs; mocked/stubbed real logic; or swallowed exceptions (`catch {}`).',
               '  2. Contract & Caller Cross-Check: verify cross-task interface contracts, exported signatures, and ALL callers/tests across the repository — do not read only the files listed by the Worker.',
@@ -1004,6 +1008,7 @@ export function createValidatorRunner(svc) {
               'SCRUTINY VALIDATOR (adversarial read-only workspace audit):',
               '- You are the independent quality and contract-coverage reviewer. Actively attempt to falsify the candidate report rather than rubber-stamping Worker/Lead claims.',
               `- This workspace is not a Git repository; inspect files directly using ${fsToolsLabel} and read the mission artifacts directory. Shell and file mutations are blocked.`,
+              ...(fsCheatLine ? [fsCheatLine] : []),
               '- MANDATORY ADVERSARIAL FALSIFICATION CHECKLIST (Direct File & Test Inspection):',
               `  1. Direct File & Test Inspection: inspect deliverables and test files directly with ${fsToolsLabel} for deleted/skipped/weakened tests, loosened constants/timeouts, stubbed logic, or swallowed exceptions (\`catch {}\`).`,
               '  2. Contract & Caller Cross-Check: verify cross-task interface contracts, signatures, and ALL callers/tests across the workspace — do not trust only the Worker summary.',
@@ -1031,6 +1036,7 @@ export function createValidatorRunner(svc) {
                 'USER TESTING VALIDATOR (adversarial read-only behavioral verification):',
                 '- Strict read-only verification applies directly on the workspace directory (no isolated writable test worktree is active; shell commands are unavailable).',
                 `- Verify deliverables, tests, and edge/error paths using ${fsToolsLabel} and \`mission_git_inspect\`. Shell commands (${shellLabel}) and file mutations are blocked.`,
+                ...(fsCheatLine ? [fsCheatLine] : []),
                 '- Document this read-only/no-shell environment limitation explicitly in `notes[]` and cite concrete observed file contents/lines instead of speculating about runtime behavior.',
                 strictIndependenceLine,
                 '- Report optional durable `knowledge_notes` for knowledge.md.',

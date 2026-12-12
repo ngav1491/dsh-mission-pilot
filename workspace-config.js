@@ -23,6 +23,7 @@ export const ALLOWED_WORKSPACE_OVERRIDE_KEYS = Object.freeze([
   'workerPoolMode',
   'validator',
   'validatorMode',
+  'planCritic',
   'scrutinyValidator',
   'userTestingValidator',
   'maxWorkers',
@@ -36,10 +37,12 @@ export const ALLOWED_WORKSPACE_OVERRIDE_KEYS = Object.freeze([
   'repoMirrorMaxKeep',
   'fsInspectFallback',
   'planningDepth',
+  'maxPlanCriticRounds',
+  'planningMcpGroups',
 ])
 
 const ALLOWED_OVERRIDE_SET = new Set(ALLOWED_WORKSPACE_OVERRIDE_KEYS)
-const ROUTE_KEYS = new Set(['lead', 'worker', 'validator', 'scrutinyValidator', 'userTestingValidator'])
+const ROUTE_KEYS = new Set(['lead', 'worker', 'validator', 'planCritic', 'scrutinyValidator', 'userTestingValidator'])
 const DIR_MODE = 0o700
 const FILE_MODE = 0o600
 
@@ -120,6 +123,8 @@ export function validateWorkspaceOverrides(rawOverrides) {
       validated[key] = { ...inspected[key] }
     } else if (key === 'workerPool') {
       validated[key] = inspected.workerPool.map(tier => ({ ...tier }))
+    } else if (key === 'planningMcpGroups') {
+      validated[key] = [...inspected.planningMcpGroups]
     } else {
       validated[key] = inspected[key]
     }

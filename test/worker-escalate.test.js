@@ -640,6 +640,7 @@ function createFullWorkerHarness({ repoDir, stateDir, onDispatch, config = {} })
     lead: leadRoute,
     worker: workerRoute,
     validator: validatorRoute,
+    maxPlanCriticRounds: 0,
     ...config,
   }, {
     stateDir,

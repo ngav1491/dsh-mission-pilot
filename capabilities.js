@@ -44,6 +44,27 @@ export const SENSITIVE_GROUPS = Object.freeze(new Set([
   'android',
 ]))
 
+/**
+ * Vetted search/documentation MCP groups whose read-only tools are automatically
+ * admitted during `planning` (Lead) and `research_web_researcher`.
+ */
+export const READONLY_RESEARCH_MCP_GROUPS = Object.freeze(new Set([
+  'mcp:exa',
+  'mcp:tavily',
+  'mcp:context7',
+  'mcp:brave',
+  'mcp:brave-search',
+  'mcp:perplexity',
+  'mcp:firecrawl',
+  'mcp:fetch',
+  'mcp:deepwiki',
+  'mcp:ref',
+  'mcp:searxng',
+  'mcp:kagi',
+  'mcp:duckduckgo',
+  'mcp:serper',
+]))
+
 export const CORE_READ_TOOLS = Object.freeze([
   'read',
   'read_image',
@@ -210,6 +231,13 @@ export function classifyToolGroup(toolName) {
   if (/^(?:rea_|mcp__rea|mcp:rea)/iu.test(toolName)) return 'mcp:rea'
   if (/^(?:win_|windows_|uia_|mcp__windows|mcp:windows)/iu.test(toolName)) return 'mcp:windows'
   if (/^(?:notion_|mcp__notion|mcp:notion)/iu.test(toolName)) return 'mcp:notion'
+  if (/^(?:exa_|mcp__exa|mcp:exa)/iu.test(toolName)) return 'mcp:exa'
+  if (/^(?:tavily_|mcp__tavily|mcp:tavily)/iu.test(toolName)) return 'mcp:tavily'
+  if (/^(?:context7_|mcp__context7|mcp:context7)/iu.test(toolName)) return 'mcp:context7'
+  if (/^(?:brave_|mcp__brave|mcp:brave)/iu.test(toolName)) return 'mcp:brave'
+  if (/^(?:perplexity_|mcp__perplexity|mcp:perplexity)/iu.test(toolName)) return 'mcp:perplexity'
+  if (/^(?:firecrawl_|mcp__firecrawl|mcp:firecrawl)/iu.test(toolName)) return 'mcp:firecrawl'
+  if (/^(?:deepwiki_|mcp__deepwiki|mcp:deepwiki)/iu.test(toolName)) return 'mcp:deepwiki'
   if (/^(?:ego_|browser_|playwright_|puppeteer_|cdp_|mcp__ego|mcp__browser|mcp__playwright)/iu.test(toolName)) {
     return 'ego-browser'
   }
@@ -601,6 +629,33 @@ export function expandToolAllowlist({ groups = [], extraTools = [], catalog = nu
 }
 
 /**
+ * Resolve read-only search/docs MCP tools from `READONLY_RESEARCH_MCP_GROUPS`
+ * plus any caller-configured `extraGroups`, rejecting Hard-Denylist,
+ * `SENSITIVE_GROUPS`, and mutating/shell tools.
+ */
+export function resolvePlanningResearchMcpTools(catalog, extraGroups = []) {
+  if (!catalog || !(catalog.toolsByName instanceof Map) || catalog.toolsByName.size === 0) {
+    return []
+  }
+  const allowedGroups = new Set(READONLY_RESEARCH_MCP_GROUPS)
+  for (const rawGroup of Array.isArray(extraGroups) ? extraGroups : []) {
+    const groupId = typeof rawGroup === 'string' ? rawGroup.trim().toLowerCase() : ''
+    if (!groupId) continue
+    if (isHardDeniedGroup(groupId) || isSensitiveGroup(groupId)) continue
+    allowedGroups.add(groupId)
+  }
+  const tools = new Set()
+  for (const [toolName, info] of catalog.toolsByName.entries()) {
+    if (!toolName || !info || !allowedGroups.has(info.groupId)) continue
+    if (isHardDeniedTool(toolName) || isWriteOrMutatingTool(toolName) || READONLY_DENIED_TOOLS.has(toolName)) {
+      continue
+    }
+    tools.add(toolName)
+  }
+  return [...tools].sort()
+}
+
+/**
  * Compute the wire-contract `capabilities` summary strictly from live global
  * tool definitions (no double counting and no fabricated token counts).
  */
@@ -612,6 +667,9 @@ export function computeCapabilitiesSummary({
   skills = [],
   catalog = null,
   reason = null,
+  ignoreInternalTools = null,
+  isGitReady = true,
+  fsInspectActive = false,
 } = {}) {
   const cleanGroups = [...new Set((Array.isArray(toolGroups) ? toolGroups : []).map(s => String(s ?? '').trim()).filter(Boolean))]
   const cleanExtra = [...new Set((Array.isArray(extraTools) ? extraTools : []).map(s => String(s ?? '').trim()).filter(Boolean))]
@@ -631,17 +689,33 @@ export function computeCapabilitiesSummary({
   }
 
   const activeSet = new Set(Array.isArray(activeToolNames) ? activeToolNames : [])
+  const ignoredSet = new Set(
+    ignoreInternalTools instanceof Set
+      ? ignoreInternalTools
+      : (Array.isArray(ignoreInternalTools) ? ignoreInternalTools : []),
+  )
   const hiddenByGroup = new Map()
   let estimatedActiveTokens = 0
   let estimatedSavedTokens = 0
 
   for (const [toolName, info] of catalog.toolsByName.entries()) {
     const tokens = Number.isFinite(info.estimatedTokens) ? info.estimatedTokens : 0
+    const groupId = info.groupId || 'other'
     if (base.mode === 'off' || activeSet.has(toolName)) {
       estimatedActiveTokens += tokens
     } else {
+      // Skip internal Mission role-exclusive tools and disabled environment
+      // fallbacks so `hiddenGroups` reflects only genuine pruned capabilities.
+      if (
+        ignoredSet.has(toolName)
+        || groupId === 'mission-worker'
+        || groupId === 'mission-lead'
+        || (fsInspectActive === false && toolName === 'mission_fs_inspect')
+        || (isGitReady === false && toolName === 'mission_git_inspect')
+      ) {
+        continue
+      }
       estimatedSavedTokens += tokens
-      const groupId = info.groupId || 'other'
       let bucket = hiddenByGroup.get(groupId)
       if (!bucket) {
         bucket = { id: groupId, toolCount: 0, estimatedTokens: 0 }
@@ -675,11 +749,15 @@ export function buildRoleAllowlist(role, {
   isGitReady = true,
   fsInspectActive = false,
   allowShell = true,
+  planningMcpGroups = [],
 } = {}) {
   const planGroups = Array.isArray(plan?.capabilities?.toolGroups) ? plan.capabilities.toolGroups : []
   const planExtraTools = Array.isArray(plan?.capabilities?.extraTools) ? plan.capabilities.extraTools : []
   const taskGroups = Array.isArray(task?.toolGroups) ? task.toolGroups : []
   const taskExtraTools = Array.isArray(task?.extraTools) ? task.extraTools : []
+  const researchMcpTools = (role === 'lead_planning' || role === 'research_web_researcher')
+    ? resolvePlanningResearchMcpTools(catalog, planningMcpGroups)
+    : []
 
   const grantGroups = []
   const grantTools = []
@@ -713,7 +791,7 @@ export function buildRoleAllowlist(role, {
     case 'lead_planning':
       return finalize(expandToolAllowlist({
         groups: ['core-read', 'web', 'mnemon-read'],
-        extraTools: MISSION_LEAD_PLANNING_TOOLS,
+        extraTools: [...MISSION_LEAD_PLANNING_TOOLS, ...researchMcpTools],
         catalog,
         readonly: false,
       }).allow)
@@ -793,7 +871,7 @@ export function buildRoleAllowlist(role, {
     case 'research_web_researcher':
       return finalize(expandToolAllowlist({
         groups: [],
-        extraTools: ['web_search', 'web_fetch', 'read', 'working_directory'],
+        extraTools: ['web_search', 'web_fetch', 'read', 'working_directory', ...researchMcpTools],
         catalog,
         readonly: true,
       }).allow)

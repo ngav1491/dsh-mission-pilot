@@ -179,7 +179,7 @@
       const keptCount = Number(mission.keptWorktreesCount ?? 0)
       const stalledCount = missionStalledCount(liveActivity)
       const blockedTasksCount = missionBlockedTasksCount(mission)
-      const awaitingClarification = isAwaitingClarification(mission)
+      const awaitingClarification = isAwaitingClarification(mission, liveActivity)
       const objectiveText = mission.objective && mission.objective !== titleText ? mission.objective : ''
       const previewTasks = tasks.length > 0
         ? [

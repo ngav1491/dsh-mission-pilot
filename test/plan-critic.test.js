@@ -786,14 +786,15 @@ function createE2EHarness({ repoDir, stateDir, onDispatch, onAsk = null, config 
   return { control, leadAgent, askCalls, dispatchedSpecs }
 }
 
-test('E2E proposePlan + Plan Critic: REVISE rejects once, 2nd pass hits MAX_CRITIC_LOOPS=1 and fails open into PlanReviewPanel with warning', async () => {
-  assert.equal(MAX_CRITIC_LOOPS, 1)
+test('E2E proposePlan + Plan Critic: REVISE rejects once when maxPlanCriticRounds=1, 2nd pass fails open into PlanReviewPanel with warning', async () => {
+  assert.equal(MAX_CRITIC_LOOPS, 2)
   const { base, repoDir, stateDir } = makeGitRepo('mission-e2e-critic-revise-')
   try {
     let criticCalls = 0
     const h = createE2EHarness({
       repoDir,
       stateDir,
+      config: { maxPlanCriticRounds: 1 },
       onDispatch: async spec => {
         criticCalls++
         return {
@@ -985,6 +986,186 @@ test('E2E proposePlan + Plan Critic: critic error fails open with warning and al
       assert.match(h.askCalls[0].questions[0].detail, /ERROR|không thể hoàn tất/i)
     } finally {
       await h.control.dispose()
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('0.5.1 Plan Critic: auto mode triggers for >=2 worktree tasks, respects maxPlanCriticRounds=0 and =3, and prefers explicit planCritic route', async () => {
+  const { base, repoDir, stateDir } = makeGitRepo('mission-critic-051-')
+  try {
+    // 1. Auto mode with 1 worktree task does NOT spawn Plan Critic; 2 worktree tasks DOES spawn Critic using explicit planCritic route.
+    const specsAuto = []
+    const planCriticRoute = { provider: 'q', model: 'critic-dedicated-1' }
+    const hAuto = createE2EHarness({
+      repoDir,
+      stateDir: join(stateDir, 'auto'),
+      config: { planningDepth: 'auto', planCritic: planCriticRoute },
+      onDispatch: async spec => {
+        specsAuto.push(spec)
+        return {
+          childId: spec.childId,
+          name: spec.name,
+          result: Promise.resolve({
+            stopReason: 'completed',
+            structured: {
+              verdict: 'APPROVE',
+              summary: 'Verified auto-mode multi-worktree plan.',
+              verified_paths: ['README.md'],
+              critical_findings: [],
+              warnings: [],
+              open_questions: [],
+            },
+          }),
+          dispose: async () => {},
+        }
+      },
+    })
+    try {
+      await hAuto.control.handler({ agent: hAuto.leadAgent, rawInput: 'Single worktree auto plan', attachments: [], signal: new AbortController().signal })
+      const pAuto = hAuto.control.getPlan(hAuto.leadAgent)
+      assert.equal(pAuto.deepPlanning, false)
+      pAuto.planningStats.researchRuns = 1
+
+      // Single worktree task -> no critic
+      const oneWorktree = makeCandidatePlanPayload()
+      await hAuto.control.proposePlan(hAuto.leadAgent, oneWorktree, { signal: new AbortController().signal })
+      assert.equal(specsAuto.length, 0, 'single worktree task in auto mode skips Plan Critic')
+
+      // Reset session mission to test 2 worktree tasks in auto mode
+      const hAuto2 = createE2EHarness({
+        repoDir,
+        stateDir: join(stateDir, 'auto2'),
+        config: { planningDepth: 'auto', planCritic: planCriticRoute },
+        onDispatch: async spec => {
+          specsAuto.push(spec)
+          return {
+            childId: spec.childId,
+            name: spec.name,
+            result: Promise.resolve({
+              stopReason: 'completed',
+              structured: {
+                verdict: 'APPROVE',
+                summary: 'Verified 2-worktree auto plan.',
+                verified_paths: ['README.md', 'package.json'],
+                critical_findings: [],
+                warnings: [],
+                open_questions: [],
+              },
+            }),
+            dispose: async () => {},
+          }
+        },
+      })
+      try {
+        await hAuto2.control.handler({ agent: hAuto2.leadAgent, rawInput: 'Parallel 2-worktree auto plan', attachments: [], signal: new AbortController().signal })
+        const pAuto2 = hAuto2.control.getPlan(hAuto2.leadAgent)
+        pAuto2.planningStats.researchRuns = 1
+        const twoWorktrees = {
+          ...makeCandidatePlanPayload(),
+          tasks: [
+            {
+              id: 't1',
+              subject: 'Update README docs',
+              description: 'Files: README.md. Document the auth middleware refactor, API migration steps, and verification notes across all supported callers.',
+              mode: 'worktree',
+              write_scopes: ['README.md'],
+              assertion_ids: ['AUTH-1'],
+            },
+            {
+              id: 't2',
+              subject: 'Update package metadata',
+              description: 'Files: package.json. Sync script metadata and verify backward compatibility with the auth verification test contract and CLI entrypoints.',
+              mode: 'worktree',
+              write_scopes: ['package.json'],
+              assertion_ids: ['AUTH-1'],
+            },
+          ],
+        }
+        await hAuto2.control.proposePlan(hAuto2.leadAgent, twoWorktrees, { signal: new AbortController().signal })
+        assert.equal(specsAuto.length, 1, 'auto mode with >=2 worktree tasks triggers Plan Critic')
+        assert.deepEqual(specsAuto[0].route, planCriticRoute, 'explicit planCritic route takes top priority')
+      } finally {
+        await hAuto2.control.dispose()
+      }
+    } finally {
+      await hAuto.control.dispose()
+    }
+
+    // 2. maxPlanCriticRounds = 0 disables Plan Critic even in deep mode.
+    let disabledCalls = 0
+    const hDisabled = createE2EHarness({
+      repoDir,
+      stateDir: join(stateDir, 'disabled'),
+      config: { planningDepth: 'deep', maxPlanCriticRounds: 0 },
+      onDispatch: async spec => {
+        disabledCalls++
+        return { childId: spec.childId, name: spec.name, result: Promise.resolve({ stopReason: 'completed', structured: {} }), dispose: async () => {} }
+      },
+    })
+    try {
+      await hDisabled.control.handler({ agent: hDisabled.leadAgent, rawInput: 'Disabled critic', attachments: [], signal: new AbortController().signal })
+      const pDisabled = hDisabled.control.getPlan(hDisabled.leadAgent)
+      pDisabled.planningStats.researchRuns = 1
+      await hDisabled.control.proposePlan(hDisabled.leadAgent, makeCandidatePlanPayload(), { signal: new AbortController().signal })
+      assert.equal(disabledCalls, 0)
+    } finally {
+      await hDisabled.control.dispose()
+    }
+
+    // 3. maxPlanCriticRounds = 3 rejects 3 times on REVISE and fails open on the 4th attempt.
+    let loopCalls = 0
+    const hThree = createE2EHarness({
+      repoDir,
+      stateDir: join(stateDir, 'three'),
+      config: { planningDepth: 'deep', maxPlanCriticRounds: 3 },
+      onDispatch: async spec => {
+        loopCalls++
+        return {
+          childId: spec.childId,
+          name: spec.name,
+          result: Promise.resolve({
+            stopReason: 'completed',
+            structured: {
+              verdict: 'REVISE',
+              summary: `Pass ${loopCalls}`,
+              verified_paths: ['README.md'],
+              critical_findings: [{ area: 'scope', message: `Finding ${loopCalls}` }],
+              warnings: [],
+              open_questions: [],
+            },
+          }),
+          dispose: async () => {},
+        }
+      },
+    })
+    try {
+      await hThree.control.handler({ agent: hThree.leadAgent, rawInput: 'Three critic rounds', attachments: [], signal: new AbortController().signal })
+      const pThree = hThree.control.getPlan(hThree.leadAgent)
+      pThree.planningStats.researchRuns = 1
+      const makeDistinctPlan = i => {
+        const basePayload = makeCandidatePlanPayload()
+        return {
+          ...basePayload,
+          title: `Plan v${i}`,
+          tasks: basePayload.tasks.map((task, idx) => (idx === 0 ? { ...task, subject: `${task.subject} v${i}` } : task)),
+        }
+      }
+      for (let i = 1; i <= 3; i++) {
+        await assert.rejects(() => hThree.control.proposePlan(hThree.leadAgent, makeDistinctPlan(i), { signal: new AbortController().signal }))
+        assert.equal(pThree.planningStats.criticLoopsUsed, i)
+      }
+      const finalRes = await hThree.control.proposePlan(
+        hThree.leadAgent,
+        makeDistinctPlan(4),
+        { signal: new AbortController().signal },
+      )
+      assert.equal(finalRes.approved, true)
+      assert.equal(loopCalls, 4)
+      assert.equal(hThree.askCalls.length, 1)
+    } finally {
+      await hThree.control.dispose()
     }
   } finally {
     rmSync(base, { recursive: true, force: true })

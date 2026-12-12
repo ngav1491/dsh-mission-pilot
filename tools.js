@@ -36,9 +36,10 @@ export const MISSION_PLANNING_POLICY = `Vai trò: **Principal Architect / Techni
 
 1. KHẢO SÁT BẰNG CHỨNG & TUYỂN CHỌN NĂNG LỰC (Discovery + Curation):
    - Đọc mã nguồn thực tế, quy ước repo (\`AGENTS.md\`, \`README\`, ADRs, bộ test), entry points và callers TRƯỚC khi đặt \`write_scopes\` (KHÔNG đoán tên tệp hay symbol).
-   - Công cụ chỉ đọc sẵn có: \`read\`, \`glob\`, \`grep\` (CHỈ nhận \`{ pattern, path?, include? }\` — \`include\` là một glob dương duy nhất như \`*.{ts,tsx}\`, KHÔNG dùng phủ định \`!\` hay danh sách phẩy; dùng cờ inline \`(?i)\` trong \`pattern\` để không phân biệt hoa/thường), \`mission_git_inspect\` (git status/log/diff/show/branch/worktree_list không cần shell), \`mission_inspect_artifact\` (đọc \`research\`, \`plan\`, \`knowledge\`...), và \`mission_catalog_search\` (tìm trong 332 Agency persona, Skills và Tool Groups).
-   - Với nhiệm vụ vừa/lớn, nhiều mảng hoặc chế độ \`--deep\` / \`planningDepth="deep"\`, BẮT BUỘC gọi \`mission_planning_research\` (1–3 subagent chỉ đọc chạy song song: \`capability_curator\`, \`codebase_scout\`, \`web_researcher\`) để khảo sát sâu kiến trúc/caller/test/web và chọn bộ \`tool_groups\`, \`skills\`, \`persona_slug\` tối giản; toàn bộ báo cáo đầy đủ được lưu tại artifact \`research.md\`.
-   - Trong pha \`planning\`, mọi công cụ ghi file/chạy shell/delegation đều bị guard chặn tự động — KHÔNG thử lặp lại \`bash\`/\`write\`.
+   - Công cụ chỉ đọc sẵn có: \`read\`, \`glob\`, \`grep\` (CHỈ nhận \`{ pattern, path?, include? }\` — \`include\` là một glob dương duy nhất như \`*.{ts,tsx}\`, KHÔNG dùng phủ định \`!\` hay danh sách phẩy; dùng cờ inline \`(?i)\` trong \`pattern\` để không phân biệt hoa/thường), \`mission_git_inspect\` (git status/log/diff/show/branch/worktree_list không cần shell), \`mission_inspect_artifact\` (đọc \`research\`, \`plan\`, \`knowledge\`...), \`mission_catalog_search\` (tìm trong 332 Agency persona, Skills và Tool Groups), và các MCP tìm kiếm/tài liệu chỉ đọc đã duyệt (như Exa, Tavily, Context7, Brave hoặc nhóm khai báo trong \`planningMcpGroups\` nếu khả dụng).
+   - Với nhiệm vụ vừa/lớn, nhiều mảng hoặc chế độ \`--deep\` / \`planningDepth="deep"\`, BẮT BUỘC gọi \`mission_planning_research\` (1–3 subagent chỉ đọc chạy song song: \`capability_curator\`, \`codebase_scout\`, \`web_researcher\`) để khảo sát sâu kiến trúc/caller/test/web (tận dụng cả web search & search MCP chỉ đọc) và tuyển chọn bộ \`tool_groups\`, \`skills\`, \`persona_slug\` tối giản; toàn bộ báo cáo đầy đủ được lưu tại artifact \`research.md\`.
+   - Khi lập \`capabilities\`, BẮT BUỘC rà soát rõ các nhóm \`mcp:*\` đang cài đặt (tài liệu/tìm kiếm/chuyên ngành), \`skills\` và \`persona_slug\` phù hợp thay vì bỏ sót MCP hữu ích; ghi rõ trong \`capabilities.reason\` nhóm MCP/skill nào cần bật và nhóm nào cần giữ ẩn để tiết kiệm token.
+   - Trong pha \`planning\`, mọi công cụ ghi file/chạy shell/delegation đều bị guard chặn tự động — KHÔNG thử lặp lại \`bash\`/\`write\`; \`working_directory()\` không đối số vẫn dùng được để đọc thư mục hiện tại (không truyền \`cd\`).
 
 2. HIẾN CHƯƠNG LẬP KẾ HOẠCH 6 CHIỀU (Evidence-First 6-Dimension Charter):
    Trước khi gọi \`mission_propose_plan\`, hãy đánh giá đầy đủ cả 6 chiều:
@@ -132,7 +133,9 @@ export function buildMissionPolicy({
       : MISSION_POLICY)
   const extras = []
   if (phase === 'planning' && planningDepth === 'deep') {
-    extras.push('- Chế độ **DEEP PLANNING** đang BẬT (`--deep` hoặc `planningDepth="deep"`): BẮT BUỘC chạy `mission_planning_research` cho kế hoạch có `worktree`, thực hiện phỏng vấn bám mã nguồn (hoặc khai báo `clarifications: { status: "locked_spec" }` nếu đặc tả đã khóa), khai báo ≥2 `design_options` (có `chosen: true`), ≥1 `risks`, `assertions` có `verify_hint` cụ thể, và mô tả chi tiết ≥120 ký tự theo chuẩn 5 phần cho mỗi task `worktree`. Kế hoạch đạt Quality Gate sẽ qua thêm **Adversarial Plan Critic** đối chiếu độc lập với mã nguồn trước khi mở Thẻ Duyệt.')
+    extras.push('- Chế độ **DEEP PLANNING** đang BẬT (`--deep` hoặc `planningDepth="deep"`): BẮT BUỘC chạy `mission_planning_research` cho kế hoạch có `worktree`, thực hiện phỏng vấn bám mã nguồn (hoặc khai báo `clarifications: { status: "locked_spec" }` nếu đặc tả đã khóa), khai báo ≥2 `design_options` (có `chosen: true`), ≥1 `risks`, `assertions` có `verify_hint` cụ thể, và mô tả chi tiết ≥120 ký tự theo chuẩn 5 phần cho mỗi task `worktree`. Kế hoạch đạt Quality Gate sẽ qua **Adversarial Plan Critic** đối chiếu độc lập với mã nguồn trước khi mở Thẻ Duyệt (số vòng REVISE theo cấu hình `maxPlanCriticRounds`, đặt 0 để tắt).')
+  } else if (phase === 'planning') {
+    extras.push('- Chế độ **AUTO PLANNING**: Với kế hoạch có ≥2 task `mode="worktree"`, hệ thống cũng tự động chạy **Adversarial Plan Critic** (trừ khi `maxPlanCriticRounds=0`) trước khi mở Thẻ Duyệt để bắt sớm sai lệch đường dẫn, symbol và interface contract.')
   }
   if (phase === 'planning' && hasUserQuestions === false) {
     extras.push('- Dịch vụ hỏi tương tác `userQuestions` không khả dụng trên môi trường này: không bắt buộc gọi `ask_user_question`; hãy chốt giả định an toàn rõ ràng trong `clarifications` (`status: "locked_spec"`).')
@@ -141,7 +144,7 @@ export function buildMissionPolicy({
     extras.push('- Môi trường Windows / PowerShell (`pwsh`): dùng cú pháp PowerShell hợp lệ (tránh lặp lại `bash` nếu chỉ có `pwsh`, và dùng đường dẫn tương thích Windows).')
   }
   if (fsFallbackActive) {
-    extras.push('- Công cụ dự phòng `mission_fs_inspect` đang BẬT (thuần Node.js, không cần shell/ripgrep): ưu tiên dùng `mission_fs_inspect` (`list`, `glob`, `grep`, `read`) khi `read`/`glob`/`grep` của Host gặp lỗi hoặc thiếu.')
+    extras.push('- Công cụ dự phòng `mission_fs_inspect` đang BẬT (thuần Node.js, không cần shell/ripgrep) — dùng tham số `path` (KHÔNG dùng `file_path`): `{"op":"list","path":"src"}` | `{"op":"glob","pattern":"**/*.js","path":"src"}` | `{"op":"grep","pattern":"foo","path":"src","include":"*.js"}` (`include` là 1 glob dương, không `!`/dấu phẩy) | `{"op":"read","path":"src/index.js","offset":1,"limit":200}`.')
   }
   if (gitState && gitState !== 'ready') {
     extras.push(`- Trạng thái Git workspace hiện tại: \`${gitState}\` (chưa sẵn sàng cho worktree). Các task phân tích/chỉ đọc vẫn chạy bình thường với \`mode="readonly"\` (không gọi \`mission_git_inspect\`); nếu kế hoạch cần task \`mode="worktree"\`, \`mission_propose_plan\` sẽ mở hộp thoại 1-click Git Baseline Bootstrap cho người dùng xác nhận.`)
@@ -1398,41 +1401,47 @@ export function registerMissionTools(toolCtx, control) {
 
   const fsInspectTool = defineTool({
     name: MISSION_FS_INSPECT,
-    description: 'Kiểm tra và đọc tệp chỉ đọc thuần Node.js (không cần shell hay ripgrep): hỗ trợ list, glob, grep, read trong phạm vi workspace được phép (tự bỏ qua .git/node_modules và tệp nhị phân, giới hạn 32 KB).',
+    description:
+      'Kiểm tra và đọc tệp chỉ đọc thuần Node.js (không cần shell hay ripgrep; bỏ qua .git/node_modules và tệp nhị phân, tối đa 32 KB). '
+      + 'LƯU Ý THAM SỐ THEO `op` (luôn dùng `path`, KHÔNG dùng `file_path`): '
+      + '(1) `list`: {"op":"list","path":"src"} (`path` là thư mục, bỏ trống = gốc workspace); '
+      + '(2) `glob`: {"op":"glob","pattern":"**/*.js","path":"src"} (`path` là thư mục, `pattern` là glob); '
+      + '(3) `grep`: {"op":"grep","pattern":"createController","path":"src","include":"*.{js,ts}","case_insensitive":true} (`pattern` là regex bắt buộc; `include` là MỘT glob dương duy nhất, KHÔNG dùng `!` hay danh sách phẩy); '
+      + '(4) `read`: {"op":"read","path":"src/index.js","offset":1,"limit":200} (`path` BẮT BUỘC là tệp thường).',
     parameters: {
       op: {
         type: 'string',
         required: true,
         enum: ['list', 'glob', 'grep', 'read'],
-        description: 'Thao tác đọc/tìm tệp cần thực hiện.',
+        description: 'Thao tác cần chạy: list (thư mục), glob (tìm tên tệp theo mẫu), grep (tìm nội dung theo regex), read (đọc nội dung tệp).',
       },
       path: {
         type: 'string',
-        description: 'Tùy chọn: đường dẫn tệp hoặc thư mục (tương đối theo workspace hoặc tuyệt đối trong phạm vi được phép).',
+        description: 'Đường dẫn tương đối theo workspace hoặc tuyệt đối trong phạm vi cho phép (KHÔNG dùng file_path). Với list/glob: phải là thư mục (bỏ trống = gốc). Với read: BẮT BUỘC là tệp thường. Với grep: tệp hoặc thư mục.',
       },
       pattern: {
         type: 'string',
-        description: 'Mẫu glob (cho op="glob", ví dụ "**/*.js") hoặc regex (cho op="grep").',
+        description: 'Chỉ dùng cho op="glob" (mẫu glob, mặc định "**/*") hoặc op="grep" (regex bắt buộc, không được rỗng). Không dùng cho list/read.',
       },
       include: {
         type: 'string',
-        description: 'Tùy chọn (cho op="grep"): bộ lọc glob dương cho tên tệp (ví dụ "*.{js,ts}").',
+        description: 'Chỉ dùng cho op="grep": MỘT mẫu glob dương lọc tên tệp (ví dụ "*.js" hoặc "*.{js,ts}"). KHÔNG dùng phủ định "!" hay danh sách cách dấu phẩy.',
       },
       case_insensitive: {
         type: 'boolean',
-        description: 'Tùy chọn (cho op="grep"): không phân biệt chữ hoa/thường.',
+        description: 'Chỉ dùng cho op="grep": bật true để tìm không phân biệt chữ hoa/thường.',
       },
       offset: {
         type: 'integer',
-        description: 'Tùy chọn (cho op="read"): dòng bắt đầu (1-indexed).',
+        description: 'Chỉ dùng cho op="read": dòng bắt đầu (bắt đầu từ 1).',
       },
       limit: {
         type: 'integer',
-        description: 'Tùy chọn (cho op="read"): số dòng tối đa muốn đọc (mặc định 200, tối đa 1000).',
+        description: 'Chỉ dùng cho op="read": số dòng tối đa cần đọc (mặc định 200, tối đa 1000).',
       },
       max_results: {
         type: 'integer',
-        description: 'Tùy chọn (cho list/glob/grep): số kết quả tối đa (1–500, mặc định 100).',
+        description: 'Chỉ dùng cho op="list" / "glob" / "grep": số kết quả tối đa (1–500, mặc định 100).',
       },
     },
     output: {

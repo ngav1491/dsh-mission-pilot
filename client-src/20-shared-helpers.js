@@ -39,6 +39,7 @@
     function toDraft(value) {
       const draft = {}
       for (const role of ROLES) draft[role] = readRoute(value, role)
+      draft.planCritic = readRoute(value, 'planCritic')
       draft.scrutinyValidator = readRoute(value, 'scrutinyValidator')
       draft.userTestingValidator = readRoute(value, 'userTestingValidator')
       draft.validatorMode = value && value.validatorMode === 'single' ? 'single' : 'dual'
@@ -71,8 +72,44 @@
       draft.planningDepth = value && PLANNING_DEPTH_MODES.includes(value.planningDepth)
         ? value.planningDepth
         : DEFAULTS.planningDepth
+      draft.maxPlanCriticRounds = String(readInt(value, 'maxPlanCriticRounds', DEFAULTS.maxPlanCriticRounds))
+      draft.planningMcpGroups = Array.isArray(value?.planningMcpGroups)
+        ? value.planningMcpGroups.map(item => String(item ?? '').trim()).filter(Boolean).join(', ')
+        : (typeof value?.planningMcpGroups === 'string' ? value.planningMcpGroups.trim() : '')
       draft.stallAutoAbortMs = String(readInt(value, 'stallAutoAbortMs', DEFAULTS.stallAutoAbortMs))
       return draft
+    }
+
+    const PLANNING_MCP_GROUP_RE = /^(?:mcp:[a-z0-9_-]+|[a-z0-9][a-z0-9:_-]{1,47})$/
+    const DISALLOWED_PLANNING_MCP_GROUPS = new Set([
+      'mcp:frida',
+      'mcp:windows',
+      'android',
+      'agency',
+      'undo',
+      'restricted',
+    ])
+
+    function parsePlanningMcpGroupsDraft(raw, t = createLocalTranslator('en')) {
+      const items = Array.isArray(raw)
+        ? raw.map(item => String(item ?? ''))
+        : String(raw ?? '').split(/[\s,]+/)
+      const seen = new Set()
+      const out = []
+      for (const part of items) {
+        const normalized = part.trim().toLowerCase()
+        if (!normalized) continue
+        if (!PLANNING_MCP_GROUP_RE.test(normalized) || DISALLOWED_PLANNING_MCP_GROUPS.has(normalized)) {
+          throw new Error(t('error.planningMcpGroups'))
+        }
+        if (seen.has(normalized)) continue
+        seen.add(normalized)
+        out.push(normalized)
+        if (out.length > MAX_PLANNING_MCP_GROUPS) {
+          throw new Error(t('error.planningMcpGroups'))
+        }
+      }
+      return out
     }
 
     function sameRouteDraft(left, right) {
@@ -126,7 +163,7 @@
         const bad = check(role, route)
         if (bad) return t('error.unsupportedEffort', { role, effort: bad.effort, provider: bad.provider, model: bad.model })
       }
-      for (const role of ['scrutinyValidator', 'userTestingValidator']) {
+      for (const role of ['planCritic', 'scrutinyValidator', 'userTestingValidator']) {
         const route = draft?.[role]
         if (!route) continue
         const bad = check(role, route)
@@ -269,7 +306,7 @@
           : { op: 'unset', path: [role, 'reasoningEffort'] })
       }
 
-      for (const role of ['scrutinyValidator', 'userTestingValidator']) {
+      for (const role of ['planCritic', 'scrutinyValidator', 'userTestingValidator']) {
         const route = draft[role] ?? { provider: '', model: '', reasoningEffort: '' }
         const provider = String(route.provider ?? '').trim()
         const model = String(route.model ?? '').trim()
@@ -492,6 +529,28 @@
         ops.push({ op: 'set', path: ['planningDepth'], value: planningDepth })
       }
 
+      const maxPlanCriticRounds = draft.maxPlanCriticRounds === undefined
+        ? DEFAULTS.maxPlanCriticRounds
+        : parseStrictInt(draft.maxPlanCriticRounds)
+      if (!Number.isSafeInteger(maxPlanCriticRounds)
+        || maxPlanCriticRounds < MIN_PLAN_CRITIC_ROUNDS
+        || maxPlanCriticRounds > MAX_PLAN_CRITIC_ROUNDS) {
+        throw new Error(t('error.maxPlanCriticRounds'))
+      }
+      if (baseDraft
+        ? String(draft.maxPlanCriticRounds) !== String(baseDraft.maxPlanCriticRounds)
+        : maxPlanCriticRounds !== DEFAULTS.maxPlanCriticRounds) {
+        ops.push({ op: 'set', path: ['maxPlanCriticRounds'], value: maxPlanCriticRounds })
+      }
+
+      const planningMcpGroups = parsePlanningMcpGroupsDraft(draft.planningMcpGroups, t)
+      const basePlanningMcpGroups = baseDraft
+        ? parsePlanningMcpGroupsDraft(baseDraft.planningMcpGroups, t)
+        : DEFAULTS.planningMcpGroups
+      if (JSON.stringify(planningMcpGroups) !== JSON.stringify(basePlanningMcpGroups)) {
+        ops.push({ op: 'set', path: ['planningMcpGroups'], value: planningMcpGroups })
+      }
+
       const stallAutoAbortMs = draft.stallAutoAbortMs === undefined
         ? DEFAULTS.stallAutoAbortMs
         : parseStrictInt(draft.stallAutoAbortMs)
@@ -513,7 +572,7 @@
     /**
      * Build minimal per-project overrides object relative to Global Default draft.
      * Reuses `operations()` so route, pool, range, and boolean validation stay single-sourced,
-     * while restricting output strictly to `PROJECT_OVERRIDE_KEYS` (19 allowed project fields).
+     * while restricting output strictly to `PROJECT_OVERRIDE_KEYS` (22 allowed project fields).
      */
     function buildWorkspaceOverrides(draft, globalDraft = null, t = createLocalTranslator('en')) {
       const reference = globalDraft ?? toDraft({})
@@ -529,7 +588,7 @@
       }
       const ops = operations(scopedDraft, reference, t)
       const overrides = {}
-      const roleKeys = new Set([...ROLES, 'scrutinyValidator', 'userTestingValidator'])
+      const roleKeys = new Set([...ROLES, 'planCritic', 'scrutinyValidator', 'userTestingValidator'])
       const touchedRoles = new Set()
       for (const op of ops) {
         if (!Array.isArray(op?.path) || op.path.length === 0) continue
@@ -706,13 +765,25 @@
       return { ...state, reload: load }
     }
 
+    function hasConfiguredRoute(route) {
+      return Boolean(route && (route.provider || route.model))
+    }
+
     /** Effective route of one role, following the documented inheritance chain. */
     function effectiveRoute(draft, role) {
       const own = draft?.[role]
-      if (own && (own.provider || own.model)) return own
+      if (hasConfiguredRoute(own)) return own
       if (role === 'lead') return null
-      if (role === 'worker' || role === 'validator') return draft?.lead ?? null
-      return draft?.validator ?? draft?.lead ?? null
+      if (role === 'worker' || role === 'validator') {
+        return hasConfiguredRoute(draft?.lead) ? draft.lead : null
+      }
+      if (role === 'planCritic') {
+        if (hasConfiguredRoute(draft?.scrutinyValidator)) return draft.scrutinyValidator
+        if (hasConfiguredRoute(draft?.validator)) return draft.validator
+        return hasConfiguredRoute(draft?.lead) ? draft.lead : null
+      }
+      if (hasConfiguredRoute(draft?.validator)) return draft.validator
+      return hasConfiguredRoute(draft?.lead) ? draft.lead : null
     }
 
     /** Validator/Worker model collisions worth surfacing before saving. */
@@ -837,6 +908,24 @@
         hint ? h('span', { id: hintId, style: { ...S.note, gridColumn: '2' } }, hint) : null)
     }
 
+    function TextField({ id, label, hint, value, placeholder, disabled, onChange, gridStyle }) {
+      const hintId = hint ? `${id}-hint` : undefined
+      return h('div', { style: gridStyle || S.grid },
+        h('label', { htmlFor: id, style: S.label }, label),
+        h('input', {
+          id,
+          type: 'text',
+          className: 'mp-control',
+          style: S.input,
+          value,
+          placeholder,
+          disabled,
+          'aria-describedby': hintId,
+          onChange: event => onChange(event.target.value),
+        }),
+        hint ? h('span', { id: hintId, style: { ...S.note, gridColumn: '2' } }, hint) : null)
+    }
+
     function CheckboxField({ id, label, hint, checked, disabled, onChange, gridStyle }) {
       const hintId = hint ? `${id}-hint` : undefined
       return h('div', { style: gridStyle || S.grid },
@@ -866,6 +955,10 @@
       let resolved = null
       if (role === 'worker' || role === 'validator') {
         resolved = formatRouteSummary(draft?.lead)
+      } else if (role === 'planCritic') {
+        resolved = formatRouteSummary(draft?.scrutinyValidator)
+          ?? formatRouteSummary(draft?.validator)
+          ?? formatRouteSummary(draft?.lead)
       } else if (role === 'scrutinyValidator' || role === 'userTestingValidator') {
         resolved = formatRouteSummary(draft?.validator) ?? formatRouteSummary(draft?.lead)
       }
@@ -915,9 +1008,11 @@
         },
           h('option', { value: '' }, role === 'lead'
             ? t('field.provider.inheritSession')
-            : (role === 'scrutinyValidator' || role === 'userTestingValidator'
-              ? t('field.provider.inheritValidator')
-              : t('field.provider.inheritLead'))),
+            : (role === 'planCritic'
+              ? t('field.provider.inheritPlanCritic')
+              : (role === 'scrutinyValidator' || role === 'userTestingValidator'
+                ? t('field.provider.inheritValidator')
+                : t('field.provider.inheritLead')))),
           ...providers.map(provider => h('option', { key: provider.id, value: provider.id }, provider.name || provider.id)),
           ...storedProviderUnlisted
             ? [h('option', { key: `missing-${route.provider}`, value: route.provider },

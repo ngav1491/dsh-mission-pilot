@@ -137,7 +137,7 @@ export function createCommands(svc) {
       preflightError = error?.message
     }
     const display = live
-      ? await resolveDisplayNames(ctx, [live.lead, live.worker, live.validator])
+      ? await resolveDisplayNames(ctx, [live.lead, live.worker, live.validator, live.planCritic])
       : new Map()
     const lines = [
       ...(wsProfile?.hasWorkspaceProfile
@@ -152,6 +152,9 @@ export function createCommands(svc) {
         }
         return `${role}: ${Object.keys(cfg[role]).length ? formatRoute(cfg[role]) : 'kế thừa mặc định'}`
       }),
+      live
+        ? `planCritic: ${formatRoute(live.planCritic, display)}${live.inherited?.planCritic ? ' [kế thừa Scrutiny/Validator/Lead]' : ''}`
+        : `planCritic: ${Object.keys(cfg.planCritic ?? {}).length ? formatRoute(cfg.planCritic) : 'kế thừa mặc định'}`,
     ]
     if (cfg.workerPool.length > 0 || live?.workerPoolConfigured) {
       const pool = live?.workerPoolConfigured ? live.workerPool : cfg.workerPool
@@ -188,7 +191,7 @@ export function createCommands(svc) {
       `maxWorkers: ${cfg.maxWorkers} (Lead tự chọn 1–${cfg.maxWorkers} worker song song theo độ phức tạp)`,
       `Ngân sách kiểm định: ${budgetScope === 'mission' ? 'toàn Mission' : 'theo từng milestone'} · tối đa ${budgetMax} lượt/đơn vị (ERROR/timeout vẫn tính lượt)`,
       `autoEnableTeams: ${cfg.autoEnableTeams} | workerTimeoutMs: ${cfg.workerTimeoutMs} | validatorTimeoutMs: ${cfg.validatorTimeoutMs} | disposeGraceMs: ${cfg.disposeGraceMs} | stateTtlDays: ${cfg.stateTtlDays}`,
-      `toolIsolation: ${cfg.toolIsolation} | capabilityCurator: ${cfg.capabilityCurator} | leadAutoApproveSensitive: ${cfg.leadAutoApproveSensitive} | repoMirrorMode: ${cfg.repoMirrorMode} (maxKeep=${cfg.repoMirrorMaxKeep}) | fsInspectFallback: ${cfg.fsInspectFallback} | planningDepth: ${cfg.planningDepth}`,
+      `toolIsolation: ${cfg.toolIsolation} | capabilityCurator: ${cfg.capabilityCurator} | leadAutoApproveSensitive: ${cfg.leadAutoApproveSensitive} | repoMirrorMode: ${cfg.repoMirrorMode} (maxKeep=${cfg.repoMirrorMaxKeep}) | fsInspectFallback: ${cfg.fsInspectFallback} | planningDepth: ${cfg.planningDepth} | maxPlanCriticRounds: ${cfg.maxPlanCriticRounds ?? 2}${Array.isArray(cfg.planningMcpGroups) && cfg.planningMcpGroups.length > 0 ? ` | planningMcpGroups: ${cfg.planningMcpGroups.join(', ')}` : ''}`,
       live
         ? 'Preflight: SẴN SÀNG (cả 3 vai trò đều hợp lệ trên DSH runtime).'
         : `Preflight: LỖI — ${preflightError ?? 'kiểm tra cấu hình model/effort trong Plugins → Mission pilot.'}`,

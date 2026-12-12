@@ -679,8 +679,8 @@ test('timed-mode ask_user_question { pending: true } does not increment clarific
   }
 })
 
-test('plan-review.js Plan Critic loop: deep-only gating, REVISE cap (MAX_CRITIC_LOOPS=1), planHash cache, fail-open on error, research.md persistence, and inFlightReview cleanup', async () => {
-  assert.equal(MAX_CRITIC_LOOPS, 1)
+test('plan-review.js Plan Critic loop: deep-only gating, configurable REVISE cap (default 2, test with 1), planHash cache, fail-open on error, research.md persistence, and inFlightReview cleanup', async () => {
+  assert.equal(MAX_CRITIC_LOOPS, 2)
   const { base, repoDir, stateDir } = makeGitRepo('mission-critic-loop-')
   try {
     let criticCalls = 0
@@ -688,7 +688,7 @@ test('plan-review.js Plan Critic loop: deep-only gating, REVISE cap (MAX_CRITIC_
     const h = createHarness({
       repoDir,
       stateDir,
-      config: { planningDepth: 'deep' },
+      config: { planningDepth: 'deep', maxPlanCriticRounds: 1 },
       planCritic: async (_svc, _agent, candidatePlan) => {
         criticCalls++
         if (criticMode === 'revise') {
@@ -758,7 +758,7 @@ test('plan-review.js Plan Critic loop: deep-only gating, REVISE cap (MAX_CRITIC_
       const h2 = createHarness({
         repoDir,
         stateDir: join(stateDir, 'loop2'),
-        config: { planningDepth: 'deep' },
+        config: { planningDepth: 'deep', maxPlanCriticRounds: 1 },
         onAsk: async () => (cardChoice === 'approve'
           ? { answers: [{ id: REVIEW_QUESTION_ID, selected: [APPROVE_LABEL] }] }
           : { answers: [{ id: REVIEW_QUESTION_ID, selected: ['Chỉnh sửa kế hoạch'] }] }),
@@ -937,6 +937,47 @@ test('plan-review.js aborts cleanly on epoch change during async Plan Critic awa
       )
       assert.equal(plan.inFlightReview, false, 'inFlightReview must always be cleared in finally')
       assert.equal(h.askCalls.length, 0)
+    } finally {
+      await h.control.dispose()
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('0.5.1 controller.getLiveActivity exposes live pendingAskInFlight during planning ask_user_question and clears on tool result', async () => {
+  const { base, repoDir, stateDir } = makeGitRepo('mission-live-ask-')
+  try {
+    const h = createHarness({ repoDir, stateDir })
+    try {
+      await h.control.handler({
+        agent: h.leadAgent,
+        rawInput: 'Clarify API contract before planning',
+        attachments: [],
+        signal: new AbortController().signal,
+      })
+      const plan = h.control.getPlan(h.leadAgent)
+      assert.equal(h.control.getLiveActivity(h.leadAgent.session.id).pendingAskInFlight, false)
+
+      const askExec = {
+        agent: h.leadAgent,
+        name: 'ask_user_question',
+        arguments: { questions: [{ id: 'q1', header: 'Q1', question: 'Confirm choice?' }] },
+      }
+      assert.equal(h.control.checkToolGuard(askExec), undefined)
+      assert.equal(plan.pendingAskInFlight, true)
+      assert.equal(h.control.getLiveActivity(h.leadAgent.session.id).pendingAskInFlight, true)
+
+      h.control.onToolResult(askExec, {
+        isError: false,
+        content: [{
+          type: 'text',
+          text: JSON.stringify({ answers: [{ id: 'q1', selected: ['A'] }] }),
+        }],
+      })
+      assert.equal(plan.pendingAskInFlight, false)
+      assert.equal(h.control.getLiveActivity(h.leadAgent.session.id).pendingAskInFlight, false)
+      assert.equal(plan.planningStats.clarificationsAsked, 1)
     } finally {
       await h.control.dispose()
     }
