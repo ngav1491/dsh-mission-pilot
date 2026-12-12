@@ -1054,10 +1054,13 @@ export function createValidatorRunner(svc) {
         const artifactBlock = artifactsDir
           ? `\nMISSION ARTIFACTS: \`${artifactsDir}\` (plan.md, validation-contract.md, tasks.json, knowledge.md, reports/). Read them directly.`
           : ''
+        const maxPromptChars = Number.isSafeInteger(live.maxDispatchPromptChars) && live.maxDispatchPromptChars >= 16_000
+          ? live.maxDispatchPromptChars
+          : MAX_DPROMPT
         const composed = `${basePrompt}\n${kindBlock}\n${assertionBlock}${artifactBlock}`
-        return composed.length <= MAX_DPROMPT
+        return composed.length <= maxPromptChars
           ? composed
-          : clipText(composed, MAX_DPROMPT)
+          : clipText(composed, maxPromptChars)
       }
 
       const roundState = {
@@ -1385,7 +1388,10 @@ export function createValidatorRunner(svc) {
 
       purgeQueuedMissionWakes?.(agent, plan)
 
-      const transientCfg = resolveTransientRetryConfig(svc.transientRetryOptions)
+      const transientCfg = resolveTransientRetryConfig({
+        ...(Number.isSafeInteger(live.transientMaxRetries) ? { maxRetries: live.transientMaxRetries } : {}),
+        ...(svc.transientRetryOptions ?? {}),
+      })
       const kindTransientRetries = { scrutiny: 0, user_testing: 0 }
       const kindStartedAt = {}
       const remainingValidatorDeadlineMs = kind => {
@@ -1611,6 +1617,7 @@ export function createValidatorRunner(svc) {
                 outputSchema: VALIDATOR_OUTPUT_SCHEMA,
                 childId: reservedChildId,
                 autoEnableTeams: live.autoEnableTeams,
+                maxPromptChars: live.maxDispatchPromptChars,
                 signal: startSignal,
               })
             } catch (error) {

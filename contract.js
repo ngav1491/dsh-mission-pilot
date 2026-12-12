@@ -121,10 +121,11 @@ export function sanitizeWriteScopes(scopes) {
  * Normalize declared milestones. Omitting milestones synthesizes a single
  * default `M1` so small missions remain 100% backward compatible.
  */
-export function normalizeMilestones(raw) {
+export function normalizeMilestones(raw, { maxMilestones = MAX_MILESTONES } = {}) {
   const list = raw === undefined || raw === null ? [] : raw
   if (!Array.isArray(list)) throw new Error('milestones phải là một mảng (có thể bỏ trống).')
-  if (list.length > MAX_MILESTONES) throw new Error(`Kế hoạch hỗ trợ tối đa ${MAX_MILESTONES} milestone.`)
+  const ceiling = Number.isSafeInteger(maxMilestones) && maxMilestones >= 1 ? maxMilestones : MAX_MILESTONES
+  if (list.length > ceiling) throw new Error(`Kế hoạch hỗ trợ tối đa ${ceiling} milestone.`)
   if (list.length === 0) {
     return [{ id: DEFAULT_MILESTONE_ID, title: 'Default Milestone', description: '', order: 0, status: 'active' }]
   }
@@ -169,10 +170,11 @@ export function synthesizeBaselineAssertion(milestoneId = DEFAULT_MILESTONE_ID) 
  * Normalize the validation contract (assertions). Each assertion is testable,
  * bounded and maps to exactly one milestone.
  */
-export function normalizeValidationContract(raw, milestones) {
+export function normalizeValidationContract(raw, milestones, { maxAssertions = MAX_ASSERTIONS } = {}) {
   const list = raw === undefined || raw === null ? [] : raw
   if (!Array.isArray(list)) throw new Error('assertions phải là một mảng (có thể bỏ trống).')
-  if (list.length > MAX_ASSERTIONS) throw new Error(`Hợp đồng kiểm định hỗ trợ tối đa ${MAX_ASSERTIONS} assertion.`)
+  const ceiling = Number.isSafeInteger(maxAssertions) && maxAssertions >= 1 ? maxAssertions : MAX_ASSERTIONS
+  if (list.length > ceiling) throw new Error(`Hợp đồng kiểm định hỗ trợ tối đa ${ceiling} assertion.`)
   const milestoneIds = new Set(milestones.map(m => m.id))
   const defaultMilestone = milestones[0]?.id ?? DEFAULT_MILESTONE_ID
   const seen = new Set()
@@ -374,15 +376,19 @@ export function normalizePlanContract({
   milestones: rawMilestones,
   assertions: rawAssertions,
   deepPlanning = false,
+  maxTasks = MAX_MISSION_TASKS_TOTAL,
+  maxMilestones = MAX_MILESTONES,
+  maxAssertions = MAX_ASSERTIONS,
 } = {}) {
   if (!Array.isArray(rawTasks) || rawTasks.length < 1) {
     throw new Error('Kế hoạch Mission cần ít nhất 1 task.')
   }
-  if (rawTasks.length > MAX_MISSION_TASKS_TOTAL) {
-    throw new Error(`Kế hoạch Mission hỗ trợ tối đa ${MAX_MISSION_TASKS_TOTAL} task (bao gồm fix task).`)
+  const taskCeiling = Number.isSafeInteger(maxTasks) && maxTasks >= 1 ? maxTasks : MAX_MISSION_TASKS_TOTAL
+  if (rawTasks.length > taskCeiling) {
+    throw new Error(`Kế hoạch Mission hỗ trợ tối đa ${taskCeiling} task (bao gồm fix task).`)
   }
-  const milestones = normalizeMilestones(rawMilestones)
-  const validationContract = normalizeValidationContract(rawAssertions, milestones)
+  const milestones = normalizeMilestones(rawMilestones, { maxMilestones })
+  const validationContract = normalizeValidationContract(rawAssertions, milestones, { maxAssertions })
   const tasks = rawTasks.map(item => normalizePlanTask(item, milestones, validationContract))
 
   const byId = new Map()
@@ -1305,16 +1311,22 @@ export function evaluateFinalAcceptance(plan, { headSha = null, planHash = null 
  * milestone, and resets that milestone's validation record so fixes cannot be
  * sealed without re-validation.
  */
-export function appendFixTasks(plan, rawTasks, { at = Date.now() } = {}) {
+export function appendFixTasks(plan, rawTasks, {
+  at = Date.now(),
+  maxTotalTasks = MAX_MISSION_TASKS_TOTAL,
+  maxFixTasks = MAX_FIX_TASKS_PER_REQUEST,
+} = {}) {
   const list = Array.isArray(rawTasks) ? rawTasks : []
   if (list.length === 0) throw new Error('mission_add_fix_tasks cần ít nhất 1 fix task.')
-  if (list.length > MAX_FIX_TASKS_PER_REQUEST) {
-    throw new Error(`Mỗi lần chỉ được thêm tối đa ${MAX_FIX_TASKS_PER_REQUEST} fix task.`)
+  const fixCap = Number.isSafeInteger(maxFixTasks) && maxFixTasks >= 1 ? maxFixTasks : MAX_FIX_TASKS_PER_REQUEST
+  if (list.length > fixCap) {
+    throw new Error(`Mỗi lần chỉ được thêm tối đa ${fixCap} fix task.`)
   }
+  const totalCap = Number.isSafeInteger(maxTotalTasks) && maxTotalTasks >= 1 ? maxTotalTasks : MAX_MISSION_TASKS_TOTAL
   const existing = Array.isArray(plan?.tasks) ? plan.tasks : []
   const projected = existing.length + list.length
-  if (projected > MAX_MISSION_TASKS_TOTAL) {
-    throw new Error(`Tổng số task vượt trần ${MAX_MISSION_TASKS_TOTAL} (hiện ${existing.length} + ${list.length} fix).`)
+  if (projected > totalCap) {
+    throw new Error(`Tổng số task vượt trần ${totalCap} (hiện ${existing.length} + ${list.length} fix).`)
   }
   const milestones = Array.isArray(plan?.milestones) ? plan.milestones : []
   const milestoneIds = new Set(milestones.map(m => m.id))
@@ -1477,7 +1489,11 @@ export function evaluatePlanQuality({
   planningStats = null,
   clarifications = null,
   hasUserQuestions = false,
+  minDescStandard = PLAN_QUALITY_MIN_DESC_STANDARD,
+  minDescDeep = PLAN_QUALITY_MIN_DESC_DEEP,
 } = {}) {
+  const deepDescMin = Number.isSafeInteger(minDescDeep) && minDescDeep >= 0 ? minDescDeep : PLAN_QUALITY_MIN_DESC_DEEP
+  const stdDescMin = Number.isSafeInteger(minDescStandard) && minDescStandard >= 0 ? minDescStandard : PLAN_QUALITY_MIN_DESC_STANDARD
   const taskList = Array.isArray(tasks) ? tasks : []
   const worktreeTasks = taskList.filter(t => t?.mode === 'worktree')
   const assertions = Array.isArray(validationContract) ? validationContract : []
@@ -1547,10 +1563,12 @@ export function evaluatePlanQuality({
     if (options.length < 2 || !options.some(o => o?.chosen === true)) {
       issues.push('Thiếu `design_options` đạt chuẩn: kế hoạch Deep Planning bắt buộc cân nhắc ít nhất 2 phương án thiết kế (`[{ title, summary, pros?, cons?, chosen? }]`) và đánh dấu ít nhất 1 phương án `chosen: true`.')
     }
-    const shallowWorktrees = worktreeTasks.filter(t => String(t?.description ?? '').trim().length < PLAN_QUALITY_MIN_DESC_DEEP)
+    const shallowWorktrees = deepDescMin > 0
+      ? worktreeTasks.filter(t => String(t?.description ?? '').trim().length < deepDescMin)
+      : []
     if (shallowWorktrees.length > 0) {
       issues.push(
-        `Mô tả quá sơ sài (<${PLAN_QUALITY_MIN_DESC_DEEP} ký tự) ở task worktree: ${shallowWorktrees.map(t => `"${t.id}"`).join(', ')}. `
+        `Mô tả quá sơ sài (<${deepDescMin} ký tự) ở task worktree: ${shallowWorktrees.map(t => `"${t.id}"`).join(', ')}. `
         + 'Hãy viết đủ 5 phần: tệp/symbol đã xác minh, thay đổi + Cross-Task Interface Contract, edge cases/guardrails, lệnh kiểm thử & tiêu chí nghiệm thu, và non-goals.',
       )
     }
@@ -1565,10 +1583,12 @@ export function evaluatePlanQuality({
     if (riskList.length < 1) {
       issues.push('Kế hoạch đa worktree (≥2 task `worktree`) bắt buộc khai báo ít nhất 1 rủi ro và biện pháp giảm thiểu trong `risks` (`[{ risk, mitigation }]`).')
     }
-    const shallowWorktrees = worktreeTasks.filter(t => String(t?.description ?? '').trim().length < PLAN_QUALITY_MIN_DESC_STANDARD)
+    const shallowWorktrees = stdDescMin > 0
+      ? worktreeTasks.filter(t => String(t?.description ?? '').trim().length < stdDescMin)
+      : []
     if (shallowWorktrees.length > 0) {
       issues.push(
-        `Mô tả task worktree quá ngắn (<${PLAN_QUALITY_MIN_DESC_STANDARD} ký tự): ${shallowWorktrees.map(t => `"${t.id}"`).join(', ')}. `
+        `Mô tả task worktree quá ngắn (<${stdDescMin} ký tự): ${shallowWorktrees.map(t => `"${t.id}"`).join(', ')}. `
         + 'Với kế hoạch đa worktree, mỗi task `worktree` cần nêu rõ tệp/symbol, thay đổi + Cross-Task Interface Contract và tiêu chí/lệnh kiểm thử.',
       )
     }

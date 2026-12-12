@@ -77,6 +77,9 @@
         ? value.planningMcpGroups.map(item => String(item ?? '').trim()).filter(Boolean).join(', ')
         : (typeof value?.planningMcpGroups === 'string' ? value.planningMcpGroups.trim() : '')
       draft.stallAutoAbortMs = String(readInt(value, 'stallAutoAbortMs', DEFAULTS.stallAutoAbortMs))
+      for (const spec of GLOBAL_ADVANCED_INT_FIELDS) {
+        draft[spec.key] = String(readInt(value, spec.key, DEFAULTS[spec.key]))
+      }
       return draft
     }
 
@@ -564,6 +567,20 @@
         ops.push({ op: 'set', path: ['stallAutoAbortMs'], value: stallAutoAbortMs })
       }
 
+      for (const spec of GLOBAL_ADVANCED_INT_FIELDS) {
+        const val = draft[spec.key] === undefined
+          ? DEFAULTS[spec.key]
+          : parseStrictInt(draft[spec.key])
+        if (!Number.isSafeInteger(val) || val < spec.min || val > spec.max) {
+          throw new Error(t(`error.${spec.key}`))
+        }
+        if (baseDraft
+          ? String(draft[spec.key]) !== String(baseDraft[spec.key])
+          : val !== DEFAULTS[spec.key]) {
+          ops.push({ op: 'set', path: [spec.key], value: val })
+        }
+      }
+
       return ops
     }
 
@@ -576,15 +593,9 @@
      */
     function buildWorkspaceOverrides(draft, globalDraft = null, t = createLocalTranslator('en')) {
       const reference = globalDraft ?? toDraft({})
-      const scopedDraft = {
-        ...draft,
-        workerTimeoutMs: reference.workerTimeoutMs,
-        validatorTimeoutMs: reference.validatorTimeoutMs,
-        reviewTimeoutMs: reference.reviewTimeoutMs,
-        disposeGraceMs: reference.disposeGraceMs,
-        autoEnableTeams: reference.autoEnableTeams,
-        stateTtlDays: reference.stateTtlDays,
-        stallAutoAbortMs: reference.stallAutoAbortMs,
+      const scopedDraft = { ...draft }
+      for (const key of Object.keys(DEFAULTS)) {
+        if (!PROJECT_OVERRIDE_SET.has(key)) scopedDraft[key] = reference[key]
       }
       const ops = operations(scopedDraft, reference, t)
       const overrides = {}

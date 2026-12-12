@@ -34,7 +34,26 @@ const CONFIG_FIELDS = [
   'planningDepth',
   'maxPlanCriticRounds',
   'planningMcpGroups',
+  'planCriticTimeoutMs',
+  'planningResearchTimeoutMs',
   'stallAutoAbortMs',
+  'stallThresholdIdleMs',
+  'stallThresholdShellMs',
+  'stallThresholdToolMs',
+  'stallRepeatErrorStreak',
+  'transientMaxRetries',
+  'maxMissionTasks',
+  'maxMilestones',
+  'maxAssertions',
+  'planQualityMinDescStandard',
+  'planQualityMinDescDeep',
+  'maxResearchAgents',
+  'maxResearchSummaryChars',
+  'maxPersonaChars',
+  'maxSkillChars',
+  'maxDispatchPromptChars',
+  'maxWarmRetryContextChars',
+  'missionGoalMaxRounds',
 ]
 
 export const DEFAULT_WORKERS = 2
@@ -70,7 +89,52 @@ export const DEFAULT_MAX_PLAN_CRITIC_ROUNDS = 2
 export const MIN_PLAN_CRITIC_ROUNDS = 0
 export const MAX_PLAN_CRITIC_ROUNDS = 5
 export const MAX_PLANNING_MCP_GROUPS = 16
+export const DEFAULT_PLAN_CRITIC_TIMEOUT_MS = 240_000
+export const DEFAULT_PLANNING_RESEARCH_TIMEOUT_MS = 300_000
 export const DEFAULT_STALL_AUTO_ABORT_MS = 0
+export const DEFAULT_STALL_THRESHOLD_IDLE_MS = 180_000
+export const MIN_STALL_THRESHOLD_IDLE_MS = 30_000
+export const MAX_STALL_THRESHOLD_MS = 3_600_000
+export const DEFAULT_STALL_THRESHOLD_SHELL_MS = 360_000
+export const MIN_STALL_THRESHOLD_SHELL_MS = 60_000
+export const DEFAULT_STALL_THRESHOLD_TOOL_MS = 120_000
+export const MIN_STALL_THRESHOLD_TOOL_MS = 30_000
+export const DEFAULT_STALL_REPEAT_ERROR_STREAK = 5
+export const MIN_STALL_REPEAT_ERROR_STREAK = 2
+export const MAX_STALL_REPEAT_ERROR_STREAK = 20
+export const DEFAULT_TRANSIENT_MAX_RETRIES = 2
+export const MIN_TRANSIENT_MAX_RETRIES = 0
+export const MAX_TRANSIENT_MAX_RETRIES = 5
+export const DEFAULT_MAX_MISSION_TASKS = 16
+export const MIN_MISSION_TASKS = 1
+export const MAX_MISSION_TASKS_CEILING = 64
+export const DEFAULT_MAX_MILESTONES = 32
+export const MIN_MILESTONES = 1
+export const MAX_MILESTONES_CEILING = 64
+export const DEFAULT_MAX_ASSERTIONS = 256
+export const MIN_ASSERTIONS = 1
+export const MAX_ASSERTIONS_CEILING = 512
+export const DEFAULT_PLAN_QUALITY_MIN_DESC_STANDARD = 80
+export const DEFAULT_PLAN_QUALITY_MIN_DESC_DEEP = 120
+export const MIN_PLAN_QUALITY_DESC = 0
+export const MAX_PLAN_QUALITY_DESC = 500
+export const DEFAULT_MAX_RESEARCH_AGENTS = 3
+export const MIN_RESEARCH_AGENTS = 1
+export const MAX_RESEARCH_AGENTS_CEILING = 3
+export const DEFAULT_MAX_RESEARCH_SUMMARY_CHARS = 6_000
+export const DEFAULT_MAX_PERSONA_CHARS = 6_000
+export const DEFAULT_MAX_SKILL_CHARS = 6_000
+export const MIN_CAPABILITY_CHARS = 1_000
+export const MAX_CAPABILITY_CHARS = 24_000
+export const DEFAULT_MAX_DISPATCH_PROMPT_CHARS = 64_000
+export const MIN_DISPATCH_PROMPT_CHARS = 16_000
+export const MAX_DISPATCH_PROMPT_CHARS_CEILING = 200_000
+export const DEFAULT_MAX_WARM_RETRY_CONTEXT_CHARS = 8_000
+export const MIN_WARM_RETRY_CONTEXT_CHARS = 1_000
+export const MAX_WARM_RETRY_CONTEXT_CHARS_CEILING = 32_000
+export const DEFAULT_MISSION_GOAL_MAX_ROUNDS = 48
+export const MIN_MISSION_GOAL_ROUNDS = 5
+export const MAX_MISSION_GOAL_ROUNDS_CEILING = 200
 
 const PLANNING_MCP_GROUP_RE = /^(?:mcp:[a-z0-9_-]+|[a-z0-9][a-z0-9:_-]{1,47})$/u
 const DISALLOWED_PLANNING_MCP_GROUPS = new Set([
@@ -202,7 +266,105 @@ export const Config = z.object({
     DEFAULT_STALL_AUTO_ABORT_MS,
     'Thời gian chờ tối đa (ms) trước khi Zero-LLM Stall Watchdog tự động ngắt Worker/Validator đã bị đánh dấu stalled (60.000–7.200.000 ms; mặc định 0 = chỉ cảnh báo & hiện nút Rescue, không tự ngắt).',
   ),
+  planCriticTimeoutMs: z.natural().min(MIN_TIMEOUT_MS).max(MAX_TIMEOUT_MS)
+    .default(DEFAULT_PLAN_CRITIC_TIMEOUT_MS)
+    .description('Thời gian chờ tối đa (ms) cho Adversarial Plan Critic trước khi fail-open (60.000–7.200.000 ms; mặc định 240.000 = 4 phút).')
+    .volatile(),
+  planningResearchTimeoutMs: z.natural().min(MIN_TIMEOUT_MS).max(MAX_TIMEOUT_MS)
+    .default(DEFAULT_PLANNING_RESEARCH_TIMEOUT_MS)
+    .description('Thời gian chờ tối đa (ms) cho mỗi subagent khảo sát trong mission_planning_research (60.000–7.200.000 ms; mặc định 300.000 = 5 phút).')
+    .volatile(),
+  stallThresholdIdleMs: z.natural().min(MIN_STALL_THRESHOLD_IDLE_MS).max(MAX_STALL_THRESHOLD_MS)
+    .default(DEFAULT_STALL_THRESHOLD_IDLE_MS)
+    .description('Ngưỡng idle (ms) không có stream trước khi Stall Watchdog gắn nhãn stalled (30.000–3.600.000; mặc định 180.000).')
+    .volatile(),
+  stallThresholdShellMs: z.natural().min(MIN_STALL_THRESHOLD_SHELL_MS).max(MAX_STALL_THRESHOLD_MS)
+    .default(DEFAULT_STALL_THRESHOLD_SHELL_MS)
+    .description('Ngưỡng chờ lệnh shell (ms) trước khi Stall Watchdog gắn nhãn stalled (60.000–3.600.000; mặc định 360.000).')
+    .volatile(),
+  stallThresholdToolMs: z.natural().min(MIN_STALL_THRESHOLD_TOOL_MS).max(MAX_STALL_THRESHOLD_MS)
+    .default(DEFAULT_STALL_THRESHOLD_TOOL_MS)
+    .description('Ngưỡng chờ lời gọi công cụ non-shell (ms) trước khi Stall Watchdog gắn nhãn stalled (30.000–3.600.000; mặc định 120.000).')
+    .volatile(),
+  stallRepeatErrorStreak: z.natural().min(MIN_STALL_REPEAT_ERROR_STREAK).max(MAX_STALL_REPEAT_ERROR_STREAK)
+    .default(DEFAULT_STALL_REPEAT_ERROR_STREAK)
+    .description('Số lần lặp lỗi công cụ liên tiếp tối đa trước khi gắn nhãn stalled (2–20; mặc định 5).')
+    .volatile(),
+  transientMaxRetries: z.natural().min(MIN_TRANSIENT_MAX_RETRIES).max(MAX_TRANSIENT_MAX_RETRIES)
+    .default(DEFAULT_TRANSIENT_MAX_RETRIES)
+    .description('Số lần tự thử lại tối đa khi gặp lỗi mạng/upstream tạm thời (0–5; mặc định 2).')
+    .volatile(),
+  maxMissionTasks: z.natural().min(MIN_MISSION_TASKS).max(MAX_MISSION_TASKS_CEILING)
+    .default(DEFAULT_MAX_MISSION_TASKS)
+    .description('Số task đề xuất tối đa trong một lần mission_propose_plan (1–64; mặc định 16).')
+    .volatile(),
+  maxMilestones: z.natural().min(MIN_MILESTONES).max(MAX_MILESTONES_CEILING)
+    .default(DEFAULT_MAX_MILESTONES)
+    .description('Số milestone tối đa trong một Mission (1–64; mặc định 32).')
+    .volatile(),
+  maxAssertions: z.natural().min(MIN_ASSERTIONS).max(MAX_ASSERTIONS_CEILING)
+    .default(DEFAULT_MAX_ASSERTIONS)
+    .description('Số assertion kiểm định tối đa trong Validation Contract (1–512; mặc định 256).')
+    .volatile(),
+  planQualityMinDescStandard: z.natural().min(MIN_PLAN_QUALITY_DESC).max(MAX_PLAN_QUALITY_DESC)
+    .default(DEFAULT_PLAN_QUALITY_MIN_DESC_STANDARD)
+    .description('Độ dài mô tả task worktree tối thiểu (ký tự) ở chế độ auto multi-worktree (0–500; mặc định 80; 0 để tắt kiểm tra).')
+    .volatile(),
+  planQualityMinDescDeep: z.natural().min(MIN_PLAN_QUALITY_DESC).max(MAX_PLAN_QUALITY_DESC)
+    .default(DEFAULT_PLAN_QUALITY_MIN_DESC_DEEP)
+    .description('Độ dài mô tả task worktree tối thiểu (ký tự) ở chế độ deep planning (0–500; mặc định 120; 0 để tắt kiểm tra).')
+    .volatile(),
+  maxResearchAgents: z.natural().min(MIN_RESEARCH_AGENTS).max(MAX_RESEARCH_AGENTS_CEILING)
+    .default(DEFAULT_MAX_RESEARCH_AGENTS)
+    .description('Số subagent khảo sát tối đa trong một lần mission_planning_research (1–3; mặc định 3).')
+    .volatile(),
+  maxResearchSummaryChars: z.natural().min(MIN_CAPABILITY_CHARS).max(MAX_CAPABILITY_CHARS)
+    .default(DEFAULT_MAX_RESEARCH_SUMMARY_CHARS)
+    .description('Giới hạn tóm tắt inline (ký tự) cho mỗi báo cáo planning research (1.000–24.000; mặc định 6.000).')
+    .volatile(),
+  maxPersonaChars: z.natural().min(MIN_CAPABILITY_CHARS).max(MAX_CAPABILITY_CHARS)
+    .default(DEFAULT_MAX_PERSONA_CHARS)
+    .description('Giới hạn dung lượng (ký tự) khi chèn Agency persona vào prompt Worker (1.000–24.000; mặc định 6.000).')
+    .volatile(),
+  maxSkillChars: z.natural().min(MIN_CAPABILITY_CHARS).max(MAX_CAPABILITY_CHARS)
+    .default(DEFAULT_MAX_SKILL_CHARS)
+    .description('Giới hạn dung lượng (ký tự) cho mỗi Skill khi nạp vào prompt Worker (1.000–24.000; mặc định 6.000).')
+    .volatile(),
+  maxDispatchPromptChars: z.natural().min(MIN_DISPATCH_PROMPT_CHARS).max(MAX_DISPATCH_PROMPT_CHARS_CEILING)
+    .default(DEFAULT_MAX_DISPATCH_PROMPT_CHARS)
+    .description('Giới hạn tổng độ dài prompt subagent (ký tự) cho Worker/Validator/Critic (16.000–200.000; mặc định 64.000).')
+    .volatile(),
+  maxWarmRetryContextChars: z.natural().min(MIN_WARM_RETRY_CONTEXT_CHARS).max(MAX_WARM_RETRY_CONTEXT_CHARS_CEILING)
+    .default(DEFAULT_MAX_WARM_RETRY_CONTEXT_CHARS)
+    .description('Giới hạn ngữ cảnh Warm Retry (ký tự) khi khôi phục worktree cũ cho Worker chạy lại (1.000–32.000; mặc định 8.000).')
+    .volatile(),
+  missionGoalMaxRounds: z.natural().min(MIN_MISSION_GOAL_ROUNDS).max(MAX_MISSION_GOAL_ROUNDS_CEILING)
+    .default(DEFAULT_MISSION_GOAL_MAX_ROUNDS)
+    .description('Số lượt maxGoalRounds gán cho thanh Goal UI của Mission (5–200; mặc định 48).')
+    .volatile(),
 })
+
+const ADVANCED_INT_SPECS = Object.freeze([
+  ['planCriticTimeoutMs', DEFAULT_PLAN_CRITIC_TIMEOUT_MS, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS],
+  ['planningResearchTimeoutMs', DEFAULT_PLANNING_RESEARCH_TIMEOUT_MS, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS],
+  ['stallThresholdIdleMs', DEFAULT_STALL_THRESHOLD_IDLE_MS, MIN_STALL_THRESHOLD_IDLE_MS, MAX_STALL_THRESHOLD_MS],
+  ['stallThresholdShellMs', DEFAULT_STALL_THRESHOLD_SHELL_MS, MIN_STALL_THRESHOLD_SHELL_MS, MAX_STALL_THRESHOLD_MS],
+  ['stallThresholdToolMs', DEFAULT_STALL_THRESHOLD_TOOL_MS, MIN_STALL_THRESHOLD_TOOL_MS, MAX_STALL_THRESHOLD_MS],
+  ['stallRepeatErrorStreak', DEFAULT_STALL_REPEAT_ERROR_STREAK, MIN_STALL_REPEAT_ERROR_STREAK, MAX_STALL_REPEAT_ERROR_STREAK],
+  ['transientMaxRetries', DEFAULT_TRANSIENT_MAX_RETRIES, MIN_TRANSIENT_MAX_RETRIES, MAX_TRANSIENT_MAX_RETRIES],
+  ['maxMissionTasks', DEFAULT_MAX_MISSION_TASKS, MIN_MISSION_TASKS, MAX_MISSION_TASKS_CEILING],
+  ['maxMilestones', DEFAULT_MAX_MILESTONES, MIN_MILESTONES, MAX_MILESTONES_CEILING],
+  ['maxAssertions', DEFAULT_MAX_ASSERTIONS, MIN_ASSERTIONS, MAX_ASSERTIONS_CEILING],
+  ['planQualityMinDescStandard', DEFAULT_PLAN_QUALITY_MIN_DESC_STANDARD, MIN_PLAN_QUALITY_DESC, MAX_PLAN_QUALITY_DESC],
+  ['planQualityMinDescDeep', DEFAULT_PLAN_QUALITY_MIN_DESC_DEEP, MIN_PLAN_QUALITY_DESC, MAX_PLAN_QUALITY_DESC],
+  ['maxResearchAgents', DEFAULT_MAX_RESEARCH_AGENTS, MIN_RESEARCH_AGENTS, MAX_RESEARCH_AGENTS_CEILING],
+  ['maxResearchSummaryChars', DEFAULT_MAX_RESEARCH_SUMMARY_CHARS, MIN_CAPABILITY_CHARS, MAX_CAPABILITY_CHARS],
+  ['maxPersonaChars', DEFAULT_MAX_PERSONA_CHARS, MIN_CAPABILITY_CHARS, MAX_CAPABILITY_CHARS],
+  ['maxSkillChars', DEFAULT_MAX_SKILL_CHARS, MIN_CAPABILITY_CHARS, MAX_CAPABILITY_CHARS],
+  ['maxDispatchPromptChars', DEFAULT_MAX_DISPATCH_PROMPT_CHARS, MIN_DISPATCH_PROMPT_CHARS, MAX_DISPATCH_PROMPT_CHARS_CEILING],
+  ['maxWarmRetryContextChars', DEFAULT_MAX_WARM_RETRY_CONTEXT_CHARS, MIN_WARM_RETRY_CONTEXT_CHARS, MAX_WARM_RETRY_CONTEXT_CHARS_CEILING],
+  ['missionGoalMaxRounds', DEFAULT_MISSION_GOAL_MAX_ROUNDS, MIN_MISSION_GOAL_ROUNDS, MAX_MISSION_GOAL_ROUNDS_CEILING],
+])
 
 function object(value, label) {
   if (value === null || typeof value !== 'object' || Array.isArray(value) ||
@@ -471,6 +633,10 @@ export function inspectConfig(config = {}) {
   )
   const planningMcpGroups = readPlanningMcpGroups(config.planningMcpGroups)
   const stallAutoAbortMs = readTimeoutMs(unwrap(config.stallAutoAbortMs), DEFAULT_STALL_AUTO_ABORT_MS, 'stallAutoAbortMs')
+  const extraAdvancedInts = {}
+  for (const [key, fallback, min, max] of ADVANCED_INT_SPECS) {
+    extraAdvancedInts[key] = readIntegerRange(unwrap(config[key]), fallback, min, max, key)
+  }
   return {
     ...result,
     workerPool,
@@ -496,11 +662,13 @@ export function inspectConfig(config = {}) {
     maxPlanCriticRounds,
     planningMcpGroups,
     stallAutoAbortMs,
+    ...extraAdvancedInts,
   }
 }
 
 /** Structural validation of Mission configuration; omitted roles inherit at runtime. */
 export function normalizeConfig(config = {}) {
+  const inspected = inspectConfig(config)
   const {
     lead,
     worker,
@@ -531,7 +699,9 @@ export function normalizeConfig(config = {}) {
     maxPlanCriticRounds,
     planningMcpGroups,
     stallAutoAbortMs,
-  } = inspectConfig(config)
+  } = inspected
+  const extraAdvancedInts = {}
+  for (const [key] of ADVANCED_INT_SPECS) extraAdvancedInts[key] = inspected[key]
   return {
     lead: Object.keys(lead).length ? readRoute(lead, 'lead') : undefined,
     worker: Object.keys(worker).length ? readRoute(worker, 'worker') : undefined,
@@ -562,6 +732,7 @@ export function normalizeConfig(config = {}) {
     maxPlanCriticRounds,
     planningMcpGroups,
     stallAutoAbortMs,
+    ...extraAdvancedInts,
   }
 }
 
@@ -762,6 +933,7 @@ export async function validateLiveRoute(ctx, input, agent, signal) {
  */
 export async function validateLiveConfig(ctx, config, agent, signal) {
   signal?.throwIfAborted()
+  const normalizedCfg = normalizeConfig(config)
   const {
     lead: configuredLead,
     worker: configuredWorker,
@@ -792,7 +964,9 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     maxPlanCriticRounds,
     planningMcpGroups,
     stallAutoAbortMs,
-  } = normalizeConfig(config)
+  } = normalizedCfg
+  const extraAdvancedInts = {}
+  for (const [key] of ADVANCED_INT_SPECS) extraAdvancedInts[key] = normalizedCfg[key]
   const sessionRoute = currentSessionRoute(agent)
   const policyInfo = readSessionModelPolicyInfo(ctx, agent)
   const sessionPolicy = policyInfo.routes
@@ -1060,6 +1234,7 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     maxPlanCriticRounds,
     planningMcpGroups,
     stallAutoAbortMs,
+    ...extraAdvancedInts,
     sessionPolicy: sessionPolicy ?? null,
     sessionPolicyAvailable: policyInfo.available,
     policyRemediation: sessionPolicy ? policyRemediationHint({ allowed: sessionPolicy }) : null,

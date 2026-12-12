@@ -1257,10 +1257,18 @@ export async function applyAgentIsolation(agent, profile = {}, { ctx = null, cwd
   const requestedSkills = Array.isArray(profile.skills) ? profile.skills : []
   if (requestedSkills.length > 0 && typeof systemPromptService?.section === 'function') {
     try {
+      const perSkillLimit = Number.isSafeInteger(profile.maxSkillChars) && profile.maxSkillChars >= 1_000
+        ? profile.maxSkillChars
+        : DEFAULT_MAX_SKILL_CHARS
+      const totalSkillLimit = Number.isSafeInteger(profile.maxTotalSkillChars) && profile.maxTotalSkillChars >= 1_000
+        ? profile.maxTotalSkillChars
+        : Math.max(DEFAULT_MAX_TOTAL_SKILL_CHARS, perSkillLimit * 3)
       const loaded = await loadApprovedSkills(ctx ?? agentCtx, requestedSkills, {
         cwd,
         signal,
         scope: agent,
+        maxCharsPerSkill: perSkillLimit,
+        maxTotalChars: totalSkillLimit,
       })
       if (loaded.renderedText) {
         const undoSkills = systemPromptService.section({

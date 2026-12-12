@@ -6494,3 +6494,85 @@ test('0.5.1 client: planCritic effectiveRoute chain, Models tab controls, maxPla
   assert.equal(findAll(b1.tree, n => n.props?.['data-mission-board-clarification-banner'] !== undefined).length, 0)
   b1.unmount()
 })
+
+test('0.5.1 Group A & B client UI: all 19 global-only Advanced fields validate bounds, keep 100% EN/VI parity, stay excluded from Project overrides, and render in MissionForm vs hidden in MissionModelsPanel', async () => {
+  const { ALLOWED_WORKSPACE_OVERRIDE_KEYS } = await import('../workspace-config.js')
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const {
+    DEFAULTS,
+    PROJECT_OVERRIDE_KEYS,
+    GLOBAL_ADVANCED_INT_FIELDS,
+    DICT_EN,
+    DICT_VI,
+    toDraft,
+    operations,
+    buildWorkspaceOverrides,
+    MissionForm,
+    MissionModelsPanel,
+  } = mod.__internals
+
+  assert.equal(GLOBAL_ADVANCED_INT_FIELDS.length, 19)
+  assert.equal(PROJECT_OVERRIDE_KEYS.length, 22)
+  assert.deepEqual([...PROJECT_OVERRIDE_KEYS].sort(), [...ALLOWED_WORKSPACE_OVERRIDE_KEYS].sort())
+  assert.deepEqual(Object.keys(DICT_EN).sort(), Object.keys(DICT_VI).sort())
+
+  const base = toDraft({})
+  const edited = { ...base }
+  for (const spec of GLOBAL_ADVANCED_INT_FIELDS) {
+    assert.ok(DICT_EN[`advanced.${spec.key}.label`], `missing EN label for ${spec.key}`)
+    assert.ok(DICT_EN[`advanced.${spec.key}.hint`], `missing EN hint for ${spec.key}`)
+    assert.ok(DICT_EN[`error.${spec.key}`], `missing EN error for ${spec.key}`)
+    assert.equal(PROJECT_OVERRIDE_KEYS.includes(spec.key), false, `${spec.key} must not be in PROJECT_OVERRIDE_KEYS`)
+
+    const nextVal = spec.max === DEFAULTS[spec.key] ? spec.min : Math.min(spec.max, DEFAULTS[spec.key] + spec.step)
+    edited[spec.key] = String(nextVal)
+    assert.throws(() => operations({ ...base, [spec.key]: String(spec.min - 1) }, base), new RegExp(spec.key))
+    assert.throws(() => operations({ ...base, [spec.key]: String(spec.max + 1) }, base), new RegExp(spec.key))
+  }
+
+  const ops = operations(edited, base)
+  assert.equal(ops.length, 19)
+  // buildWorkspaceOverrides must NEVER leak any of the 19 global-only keys
+  const wsOv = plain(buildWorkspaceOverrides(edited, base))
+  assert.deepEqual(wsOv, {})
+
+  // Global MissionForm Advanced shows all 19 new field labels + 3 sub-headings
+  const form = mount(MissionForm, {
+    ctx: createMockCtx({ localeActive: 'en' }),
+    form: {
+      state: { status: 'ready', writable: true, revision: 1, value: {} },
+      subscribe: () => () => {},
+    },
+  })
+  const advBtn = findAll(form.tree, n => n.type === 'button' && textOf(n).includes('Advanced'))[0]
+  assert.ok(advBtn)
+  advBtn.props.onClick()
+  form.rerender()
+  const formText = textOf(form.tree)
+  assert.ok(formText.includes('Timeouts, retries & lifecycle (Global-only)'))
+  assert.ok(formText.includes('Stall Watchdog thresholds (Global-only)'))
+  assert.ok(formText.includes('Mission scale, quality & prompt caps (Global-only)'))
+  assert.ok(formText.includes('Plan Critic timeout (ms)'))
+  assert.ok(formText.includes('Planning research timeout (ms)'))
+  assert.ok(formText.includes('Max proposed Mission tasks'))
+  form.unmount()
+
+  // Project-scope MissionModelsPanel keeps Global-only fields hidden
+  const projCtx = createMockCtx({
+    localeActive: 'en',
+    workspaceConfig: { workspaceRoot: '/repo', workspaceName: 'repo', overrides: {} },
+  })
+  const panel = mount(MissionModelsPanel, { ctx: projCtx, sessionId: 's-proj-ab' })
+  await new Promise(r => setTimeout(r, 15))
+  panel.rerender()
+  const projAdvBtn = findAll(panel.tree, n => n.type === 'button' && textOf(n).includes('Advanced'))[0]
+  if (projAdvBtn) {
+    projAdvBtn.props.onClick()
+    panel.rerender()
+  }
+  const projText = textOf(panel.tree)
+  assert.equal(projText.includes('Plan Critic timeout (ms)'), false)
+  assert.equal(projText.includes('Max proposed Mission tasks'), false)
+  panel.unmount()
+})

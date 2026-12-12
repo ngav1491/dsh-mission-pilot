@@ -605,8 +605,12 @@ function ownedGoal(goals, agent, plan) {
 }
 
 /** Goal UI synchronisation (create/pause/resume/edit/block/complete/clear). */
-export function createGoalSync({ ctx, now, persist, rootIsLive, getPlan, stopJob, ignore }) {
+export function createGoalSync({ ctx, now, persist, rootIsLive, getPlan, stopJob, ignore, getGoalMaxRounds = null }) {
   const syncingGoals = new Set()
+  const goalMaxRounds = () => {
+    const raw = typeof getGoalMaxRounds === 'function' ? getGoalMaxRounds() : MISSION_GOAL_MAX_ROUNDS
+    return Number.isSafeInteger(raw) && raw >= 1 ? raw : MISSION_GOAL_MAX_ROUNDS
+  }
 
   function withGoalSync(agent, fn) {
     const goals = goalsService(ctx)
@@ -631,7 +635,7 @@ export function createGoalSync({ ctx, now, persist, rootIsLive, getPlan, stopJob
       }
       const created = goals.create(agent, {
         objective: formatGoalObjective(plan),
-        maxGoalRounds: MISSION_GOAL_MAX_ROUNDS,
+        maxGoalRounds: goalMaxRounds(),
       })
       plan.goalId = created.id
       persist(agent, plan)
@@ -654,7 +658,7 @@ export function createGoalSync({ ctx, now, persist, rootIsLive, getPlan, stopJob
       if (current.phase === 'active' && current.activation === 'armed') return
       if (current.roundsStarted >= current.maxGoalRounds && typeof goals.edit === 'function') {
         current = goals.edit(agent, { id: current.id, revision: current.revision }, {
-          maxGoalRounds: current.roundsStarted + MISSION_GOAL_MAX_ROUNDS,
+          maxGoalRounds: current.roundsStarted + goalMaxRounds(),
         })
       }
       goals.resume(agent, { id: current.id, revision: current.revision })
@@ -676,7 +680,7 @@ export function createGoalSync({ ctx, now, persist, rootIsLive, getPlan, stopJob
       if ((current.phase !== 'active' || current.activation !== 'armed') && typeof goals.resume === 'function') {
         if (current.roundsStarted >= current.maxGoalRounds && typeof goals.edit === 'function') {
           current = goals.edit(agent, { id: current.id, revision: current.revision }, {
-            maxGoalRounds: current.roundsStarted + MISSION_GOAL_MAX_ROUNDS,
+            maxGoalRounds: current.roundsStarted + goalMaxRounds(),
           })
         }
         goals.resume(agent, { id: current.id, revision: current.revision })

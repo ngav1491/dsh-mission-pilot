@@ -1244,7 +1244,6 @@ export function registerMissionTools(toolCtx, control) {
 
   const planningResearchTool = defineTool({
     name: MISSION_PLANNING_RESEARCH,
-    timeoutMs: 240_000,
     description: 'Chạy song song 1–3 subagent khảo sát 100% chỉ đọc trong pha planning (capability_curator, codebase_scout, web_researcher) với cô lập tool nghiêm ngặt theo vai trò, dùng Worker Pool failover.',
     parameters: {
       agents: {

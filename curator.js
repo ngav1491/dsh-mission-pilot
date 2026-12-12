@@ -20,7 +20,11 @@ import {
   resolvePlanningResearchMcpTools,
 } from './capabilities.js'
 import { MAX_DISPATCH_PROMPT_CHARS, makeSubagentName } from './dispatch.js'
-import { validateLiveConfig } from './models.js'
+import {
+  DEFAULT_PLAN_CRITIC_TIMEOUT_MS,
+  DEFAULT_PLANNING_RESEARCH_TIMEOUT_MS,
+  validateLiveConfig,
+} from './models.js'
 import { probeWorkspaceGitState } from './platform.js'
 import { routeKey } from './pool.js'
 import {
@@ -38,12 +42,12 @@ import {
 export const CATALOG_SEARCH_TYPES = Object.freeze(['all', 'agency', 'skill', 'tool_group'])
 export const RESEARCH_ROLES = Object.freeze(['capability_curator', 'codebase_scout', 'web_researcher'])
 export const MAX_RESEARCH_AGENTS = 3
-export const PLANNING_RESEARCH_TIMEOUT_MS = 180_000
+export const PLANNING_RESEARCH_TIMEOUT_MS = DEFAULT_PLANNING_RESEARCH_TIMEOUT_MS
 export const MAX_RESEARCH_SUMMARY_CHARS = 6_000
 export const DEFAULT_CATALOG_LIMIT = 12
 export const MAX_CATALOG_LIMIT = 20
 
-export const PLAN_CRITIC_TIMEOUT_MS = 120_000
+export const PLAN_CRITIC_TIMEOUT_MS = DEFAULT_PLAN_CRITIC_TIMEOUT_MS
 export const PLAN_CRITIC_VERDICTS = Object.freeze(['APPROVE', 'APPROVE_WITH_NOTES', 'REVISE'])
 export const PLAN_CRITIC_ALLOWLIST = Object.freeze([
   ...PLANNING_CRITIC_BASE_TOOLS,
@@ -264,6 +268,7 @@ export function buildResearchPrompt(role, {
   fsInspectActive = false,
   deep = false,
   researchMcpTools = [],
+  maxPromptChars = MAX_DISPATCH_PROMPT_CHARS,
 } = {}) {
   const hintsLine = Array.isArray(queryHints) && queryHints.length > 0
     ? `Query hints: ${queryHints.map(h => `"${String(h).trim()}"`).filter(Boolean).join(', ')}`
@@ -341,12 +346,16 @@ export function buildResearchPrompt(role, {
     catalogOverview ? `Live catalog snapshot:\n${clipText(catalogOverview, 1_500)}` : '',
   ].filter(Boolean).join('\n')
 
-  return prompt.length <= MAX_DISPATCH_PROMPT_CHARS ? prompt : clipText(prompt, MAX_DISPATCH_PROMPT_CHARS)
+  const promptLimit = Number.isSafeInteger(maxPromptChars) && maxPromptChars >= 4_000
+    ? maxPromptChars
+    : MAX_DISPATCH_PROMPT_CHARS
+  return prompt.length <= promptLimit ? prompt : clipText(prompt, promptLimit)
 }
 
-function normalizeResearchAgents(rawAgents) {
-  if (!Array.isArray(rawAgents) || rawAgents.length < 1 || rawAgents.length > MAX_RESEARCH_AGENTS) {
-    throw new Error(`mission_planning_research yêu cầu từ 1 đến ${MAX_RESEARCH_AGENTS} agent trong mảng agents.`)
+function normalizeResearchAgents(rawAgents, maxAgents = MAX_RESEARCH_AGENTS) {
+  const safeMax = Number.isSafeInteger(maxAgents) && maxAgents >= 1 ? Math.min(maxAgents, MAX_RESEARCH_AGENTS) : MAX_RESEARCH_AGENTS
+  if (!Array.isArray(rawAgents) || rawAgents.length < 1 || rawAgents.length > safeMax) {
+    throw new Error(`mission_planning_research yêu cầu từ 1 đến ${safeMax} agent trong mảng agents.`)
   }
   return rawAgents.map((item, idx) => {
     if (!item || typeof item !== 'object' || Array.isArray(item)) {
@@ -404,12 +413,15 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
     throw new Error('Mission đang tạm dừng (/mission pause).')
   }
 
-  const specs = normalizeResearchAgents(args?.agents)
+  const cfg = safeConfigSnapshot(agent)
+  const effectiveCfg = typeof svc.effectiveConfigFor === 'function' ? svc.effectiveConfigFor(agent) : config
+  const maxAgents = Number.isSafeInteger(cfg?.maxResearchAgents) && cfg.maxResearchAgents >= 1
+    ? Math.min(cfg.maxResearchAgents, MAX_RESEARCH_AGENTS)
+    : MAX_RESEARCH_AGENTS
+  const specs = normalizeResearchAgents(args?.agents, maxAgents)
   requireGuardForReadonly('Planning research subagent')
 
-  const cfg = safeConfigSnapshot(agent)
   await ensureTeamsEnabled(agent, signal, { autoEnableTeams: cfg.autoEnableTeams })
-  const effectiveCfg = typeof svc.effectiveConfigFor === 'function' ? svc.effectiveConfigFor(agent) : config
   const live = await validateLiveConfig(ctx, effectiveCfg, agent, signal)
   const rootCwd = cwdOf(agent)
   if (!isAbsolute(rootCwd ?? '')) {
@@ -452,9 +464,17 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
     throw new Error('Không có route model nào khả dụng để chạy planning research.')
   }
 
-  const timeoutMs = Number.isSafeInteger(planningResearchTimeoutMs) && planningResearchTimeoutMs > 0
+  const timeoutMs = (Number.isSafeInteger(planningResearchTimeoutMs) && planningResearchTimeoutMs > 0)
     ? planningResearchTimeoutMs
-    : PLANNING_RESEARCH_TIMEOUT_MS
+    : ((Number.isSafeInteger(cfg?.planningResearchTimeoutMs) && cfg.planningResearchTimeoutMs > 0)
+      ? cfg.planningResearchTimeoutMs
+      : PLANNING_RESEARCH_TIMEOUT_MS)
+  const maxSummaryChars = Number.isSafeInteger(cfg?.maxResearchSummaryChars) && cfg.maxResearchSummaryChars >= 1_000
+    ? cfg.maxResearchSummaryChars
+    : MAX_RESEARCH_SUMMARY_CHARS
+  const maxPromptChars = Number.isSafeInteger(cfg?.maxDispatchPromptChars) && cfg.maxDispatchPromptChars >= 16_000
+    ? cfg.maxDispatchPromptChars
+    : MAX_DISPATCH_PROMPT_CHARS
   const deepMode = Boolean(plan.deepPlanning || cfg.planningDepth === 'deep')
   const planningMcpGroups = Array.isArray(effectiveCfg?.planningMcpGroups) ? effectiveCfg.planningMcpGroups : []
   const vettedResearchMcpTools = resolvePlanningResearchMcpTools(catalog, planningMcpGroups)
@@ -483,6 +503,7 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
       fsInspectActive,
       deep: deepMode,
       researchMcpTools: spec.role === 'web_researcher' ? vettedResearchMcpTools : [],
+      maxPromptChars,
     })
 
     // Rotate starting route across parallel agents, with full failover to remaining routes + Lead.
@@ -537,6 +558,7 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
 
     let activation = null
     let usedRoute = orderedRoutes[0]
+    let softTimer = null
     try {
       let lastErr = null
       for (const route of orderedRoutes) {
@@ -558,6 +580,7 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
             delivery: 'caller',
             childId: reservedChildId,
             autoEnableTeams: live.autoEnableTeams,
+            maxPromptChars,
             signal: childSignal,
           })
           break
@@ -573,6 +596,24 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
       if (activation.childId && activation.childId !== reservedChildId) {
         job.childId = activation.childId
         trackMissionChild?.(job, plan)
+      }
+
+      if (timeoutMs >= 45_000) {
+        const softAtMs = Math.max(Math.floor(timeoutMs * 0.75), timeoutMs - 45_000)
+        if (softAtMs > 0 && softAtMs < timeoutMs) {
+          softTimer = setTimeout(() => {
+            softTimer = null
+            const remSec = Math.max(1, Math.round((timeoutMs - softAtMs) / 1000))
+            try {
+              const childAgent = ctx?.get?.('agents')?.get?.(job.childId)
+              childAgent?.steer?.(
+                `[DSH Mission] Còn khoảng ${remSec}s trước timeout planning_research. `
+                + 'Hãy dừng gọi thêm tool đọc/tìm mới và xuất ngay báo cáo tóm tắt có trích dẫn bằng chứng đã kiểm chứng.',
+              )
+            } catch { /* best-effort */ }
+          }, softAtMs)
+          softTimer.unref?.()
+        }
       }
 
       const awaited = await withTimeout(activation.result, timeoutMs)
@@ -603,7 +644,7 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
         focus: spec.focus,
         status: sum.reason === 'completed' ? 'completed' : sum.reason,
         model: `${usedRoute.provider}/${usedRoute.model}`,
-        summary: clipText(rawText, MAX_RESEARCH_SUMMARY_CHARS),
+        summary: clipText(rawText, maxSummaryChars),
         ...(sum.reason !== 'completed' ? { error: `stopReason=${sum.reason}` } : {}),
       }
       fullEntries[idx] = { ...doneEntry, fullText: rawText }
@@ -622,6 +663,7 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
       fullEntries[idx] = { ...errEntry, fullText: '' }
       return errEntry
     } finally {
+      if (softTimer) clearTimeout(softTimer)
       clearPendingChildIsolation?.(reservedChildId)
       disposeChildIsolation?.(job.childId ?? reservedChildId)
       untrackMissionChild?.(runId)
@@ -974,7 +1016,7 @@ export function buildPlanCriticPrompt(candidatePlan = {}, opts = {}) {
     ...(isGitReady ? [] : ['- Workspace is NOT a ready Git repository: DO NOT call `mission_git_inspect`.']),
     ...(platform === 'win32' ? ['- Host OS is Windows (`win32`): flag Windows path/shell portability edge cases.'] : []),
     ...(researchArtifactPath
-      ? [`- Prior planning research & user clarifications are stored at \`${researchArtifactPath}\` — you may inspect it directly via \`read\` (DO NOT call \`mission_inspect_artifact\`, which is Lead-only).`]
+      ? [`- Prior planning research & user clarifications live at \`${researchArtifactPath}\` — read only targeted sections via \`read\` (limit/offset) if checking a concrete contradiction; do NOT read the entire file unless necessary (DO NOT call \`mission_inspect_artifact\`, which is Lead-only).`]
       : ['- DO NOT call `mission_inspect_artifact` (Lead-only).']),
   ]
 
@@ -1000,6 +1042,10 @@ export function buildPlanCriticPrompt(candidatePlan = {}, opts = {}) {
       ...envNotes,
       '- NEVER attempt file writes, edits, shell commands, or spawning subagents.',
       '- NEVER call `ask_user_question` (subagents cannot prompt the user directly). Put any unresolved user-facing ambiguity in `open_questions[]` so Lead can clarify with the user.',
+      '',
+      'Inspection Budget (CRITICAL — avoid timeout):',
+      '- Batch parallel read-only calls into **2–3 focused waves (<= 10–12 tool calls total)** rather than reading the entire repo sequentially.',
+      '- Spot-check cited paths/symbols/callers/`write_scopes`/test entrypoints directly; stop exploring and call `structured_output` immediately once your 6 checks are grounded.',
       '',
       'Verify this candidate plan directly against the real repository (zero guessing) across 6 checks:',
       '1. **File Paths & Symbols**: Verify cited paths, exported functions, routes, and config keys exist in the repo. Flag hallucinated paths or wrong signatures.',
@@ -1122,8 +1168,11 @@ export function buildPlanCriticPrompt(candidatePlan = {}, opts = {}) {
     ].filter(Boolean).join('\n'))
   }
 
+  const maxPromptChars = Number.isSafeInteger(opts?.maxPromptChars) && opts.maxPromptChars >= 16_000
+    ? opts.maxPromptChars
+    : MAX_DISPATCH_PROMPT_CHARS
   const prompt = sections.filter(Boolean).join('\n\n')
-  return prompt.length <= MAX_DISPATCH_PROMPT_CHARS ? prompt : clipText(prompt, MAX_DISPATCH_PROMPT_CHARS)
+  return prompt.length <= maxPromptChars ? prompt : clipText(prompt, maxPromptChars)
 }
 
 /**
@@ -1300,6 +1349,9 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
       return makeResult({ ok: false, verdict: 'ERROR', error: 'Không có route model nào khả dụng để chạy Plan Critic.' })
     }
 
+    const maxPromptChars = Number.isSafeInteger(cfg?.maxDispatchPromptChars) && cfg.maxDispatchPromptChars >= 16_000
+      ? cfg.maxDispatchPromptChars
+      : MAX_DISPATCH_PROMPT_CHARS
     const prompt = buildPlanCriticPrompt(candidatePlan, {
       objective: candidatePlan?.objective ?? plan?.objective ?? '',
       platform,
@@ -1308,17 +1360,20 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
       researchArtifactPath,
       repoFingerprint,
       previousCritic: opts?.previousCritic ?? plan?.planningStats?.lastCritic ?? null,
+      maxPromptChars,
     })
 
-    const rawTimeout = opts?.timeoutMs ?? planCriticTimeoutMs
+    const rawTimeout = opts?.timeoutMs ?? planCriticTimeoutMs ?? cfg?.planCriticTimeoutMs
     const timeoutMs = Number.isSafeInteger(rawTimeout) && rawTimeout > 0
       ? rawTimeout
       : PLAN_CRITIC_TIMEOUT_MS
     const deadlineAt = nowFn() + timeoutMs
     const remainingMs = () => deadlineAt - nowFn()
     const maxTransientRetries = Number.isSafeInteger(opts?.maxTransientRetries) && opts.maxTransientRetries >= 0
-      ? Math.min(opts.maxTransientRetries, 2)
-      : 1
+      ? Math.min(opts.maxTransientRetries, 5)
+      : (Number.isSafeInteger(cfg?.transientMaxRetries) && cfg.transientMaxRetries >= 0
+        ? Math.min(cfg.transientMaxRetries, 5)
+        : 1)
     const retryBaseDelayMs = Number.isSafeInteger(opts?.retryDelayMs) && opts.retryDelayMs >= 0
       ? opts.retryDelayMs
       : (Number.isSafeInteger(transientRetryOptions?.baseDelayMs) ? transientRetryOptions.baseDelayMs : 1_500)
@@ -1348,6 +1403,7 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
 
       let usedRoute = candidateRoutes[0]
       let activation = null
+      let softTimer = null
       const job = {
         runId,
         childId: reservedChildId,
@@ -1397,6 +1453,7 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
             outputSchema: PLAN_CRITIC_OUTPUT_SCHEMA,
             childId: reservedChildId,
             autoEnableTeams: live.autoEnableTeams ?? cfg?.autoEnableTeams ?? true,
+            maxPromptChars,
             signal: childSignal,
           })
         }
@@ -1458,7 +1515,25 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
         }
 
         const modelLabel = usedRoute?.provider && usedRoute?.model ? poolTierModel(usedRoute) : null
-        const awaited = await awaitCriticWithBudget(activation.result, Math.max(1, remainingMs()), childSignal, signal)
+        const budgetBeforeAwait = Math.max(1, remainingMs())
+        if (budgetBeforeAwait >= 45_000) {
+          const softAtMs = Math.max(Math.floor(budgetBeforeAwait * 0.72), budgetBeforeAwait - 45_000)
+          if (softAtMs > 0 && softAtMs < budgetBeforeAwait) {
+            softTimer = setTimeout(() => {
+              softTimer = null
+              const remSec = Math.max(1, Math.round((budgetBeforeAwait - softAtMs) / 1000))
+              try {
+                const childAgent = ctx?.get?.('agents')?.get?.(job.childId)
+                childAgent?.steer?.(
+                  `[DSH Mission] Còn khoảng ${remSec}s trước timeout Plan Critic. `
+                  + 'Hãy DỪNG gọi thêm tool đọc file ngay và xuất kết quả `structured_output` dựa trên các phát hiện đã kiểm chứng.',
+                )
+              } catch { /* best-effort */ }
+            }, softAtMs)
+            softTimer.unref?.()
+          }
+        }
+        const awaited = await awaitCriticWithBudget(activation.result, budgetBeforeAwait, childSignal, signal)
 
         if (awaited.aborted) {
           ctrl.abort()
@@ -1564,6 +1639,7 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
         }
       } finally {
         clearTimeout(attemptTimer)
+        if (softTimer) clearTimeout(softTimer)
         clearPendingChildIsolation?.(reservedChildId)
         disposeChildIsolation?.(reservedChildId)
         if (job.childId && job.childId !== reservedChildId) {

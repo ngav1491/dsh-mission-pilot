@@ -343,8 +343,11 @@ const MAX_WARM_REPORT_EXCERPT_CHARS = 2_500
 const MAX_WARM_BLOCKERS_CHARS = 2_500
 const MAX_WARM_DIRTY_FILES = 30
 
-export function formatWarmRetryContext(retryContext) {
+export function formatWarmRetryContext(retryContext, { maxContextChars = MAX_WARM_RETRY_CONTEXT_CHARS } = {}) {
   if (!retryContext || typeof retryContext !== 'object') return ''
+  const contextCeiling = Number.isSafeInteger(maxContextChars) && maxContextChars >= 1_000
+    ? maxContextChars
+    : MAX_WARM_RETRY_CONTEXT_CHARS
   const lines = ['BỐI CẢNH TIẾP NỐI TỪ LẦN CHẠY TRƯỚC (WARM RETRY CONTEXT):']
   const hasReused = retryContext.reusedWorktree === true
   if (hasReused) {
@@ -443,9 +446,9 @@ export function formatWarmRetryContext(retryContext) {
 
   if (lines.length <= 1) return ''
   const rendered = lines.join('\n')
-  return rendered.length <= MAX_WARM_RETRY_CONTEXT_CHARS
+  return rendered.length <= contextCeiling
     ? rendered
-    : clipText(rendered, MAX_WARM_RETRY_CONTEXT_CHARS)
+    : clipText(rendered, contextCeiling)
 }
 
 export function buildWorkerPrompt(
@@ -458,8 +461,13 @@ export function buildWorkerPrompt(
     isGitReady = true,
     fsInspectActive = false,
     retryContext = null,
+    maxWarmRetryContextChars = MAX_WARM_RETRY_CONTEXT_CHARS,
+    maxPromptChars = MAX_DISPATCH_PROMPT_CHARS,
   } = {},
 ) {
+  const promptCeiling = Number.isSafeInteger(maxPromptChars) && maxPromptChars >= 16_000
+    ? maxPromptChars
+    : MAX_DISPATCH_PROMPT_CHARS
   const shellLabel = platform === 'win32' ? '`pwsh`/PowerShell' : '`bash`/shell'
   const readToolsList = [
     ...(fsInspectActive ? ['`mission_fs_inspect`'] : []),
@@ -496,7 +504,7 @@ export function buildWorkerPrompt(
       '- Sau khi hoàn tất và chạy kiểm thử liên quan, hãy commit gọn gàng trên nhánh hiện tại (nếu có sửa tệp) và báo cáo rõ commit SHA, danh sách tệp đã đổi, kết quả kiểm thử và rủi ro còn lại.',
     ].join('\n')
 
-  const warmRetryBlock = formatWarmRetryContext(retryContext)
+  const warmRetryBlock = formatWarmRetryContext(retryContext, { maxContextChars: maxWarmRetryContextChars })
   const prompt = [
     `Bạn là Mission Worker thực hiện task "${task.id}" — ${task.subject}.`,
     'Không gọi subagent con, không đổi cấu hình hệ thống DSH.',
@@ -513,7 +521,7 @@ export function buildWorkerPrompt(
     ...(warmRetryBlock ? ['', warmRetryBlock] : []),
     ...(retryNotes ? ['', 'Yêu cầu bổ sung / chỉnh sửa từ lần kiểm định trước:', clipText(String(retryNotes).trim(), 8_000)] : []),
   ].join('\n')
-  return prompt.length <= MAX_DISPATCH_PROMPT_CHARS ? prompt : clipText(prompt, MAX_DISPATCH_PROMPT_CHARS)
+  return prompt.length <= promptCeiling ? prompt : clipText(prompt, promptCeiling)
 }
 
 export function buildValidatorPrompt(
@@ -529,9 +537,13 @@ export function buildValidatorPrompt(
     fsInspectActive = false,
     validatorSameAsWorker = false,
     deepPlanning = false,
+    maxPromptChars = MAX_DISPATCH_PROMPT_CHARS,
   },
   focusAreas,
 ) {
+  const promptCeiling = Number.isSafeInteger(maxPromptChars) && maxPromptChars >= 16_000
+    ? maxPromptChars
+    : MAX_DISPATCH_PROMPT_CHARS
   const MAX_TASK_DESC_CHARS = 1_200
   const MAX_TASKS_BLOCK_CHARS = 14_000
   const taskEntries = (plan.tasks ?? []).map(t => {
@@ -635,19 +647,19 @@ export function buildValidatorPrompt(
     : (fileExcerpt ? '\n\nTrích đoạn mở đầu của tệp báo cáo ứng viên:\n' : '')
   const rawBody = inlineReport || fileExcerpt
   if (!rawBody) {
-    return header.length <= MAX_DISPATCH_PROMPT_CHARS ? header : clipText(header, MAX_DISPATCH_PROMPT_CHARS)
+    return header.length <= promptCeiling ? header : clipText(header, promptCeiling)
   }
 
-  const remaining = MAX_DISPATCH_PROMPT_CHARS - header.length - bodyLabel.length - 220
+  const remaining = promptCeiling - header.length - bodyLabel.length - 220
   if (remaining <= 0) {
-    return clipText(header, MAX_DISPATCH_PROMPT_CHARS)
+    return clipText(header, promptCeiling)
   }
   const clippedBody = rawBody.length > remaining
     ? `${rawBody.slice(0, remaining)}\n\n… [đã rút gọn phần trích inline; hãy đọc đầy đủ tại ${snapshotPath || 'nội dung trên'}]`
     : rawBody
 
   const full = `${header}${bodyLabel}${clippedBody}`
-  return full.length <= MAX_DISPATCH_PROMPT_CHARS ? full : clipText(full, MAX_DISPATCH_PROMPT_CHARS)
+  return full.length <= promptCeiling ? full : clipText(full, promptCeiling)
 }
 
 export function buildEscalationMarkdown({ plan, summary }) {
@@ -751,11 +763,17 @@ export function createPlanReview(svc) {
       if (!title || title.length > 200) throw new Error('Tiêu đề kế hoạch không được rỗng và tối đa 200 ký tự.')
       if (!summary || summary.length > 8000) throw new Error('Tóm tắt khảo sát không được rỗng và tối đa 8.000 ký tự.')
 
+      const effectiveCfgForPlan = typeof svc.effectiveConfigFor === 'function'
+        ? svc.effectiveConfigFor(agent)
+        : safeConfigSnapshot(agent)
       const { tasks, milestones, validationContract } = normalizePlanContract({
         tasks: args?.tasks,
         milestones: args?.milestones,
         assertions: args?.assertions,
         deepPlanning: Boolean(plan.deepPlanning),
+        maxTasks: effectiveCfgForPlan?.maxMissionTasks,
+        maxMilestones: effectiveCfgForPlan?.maxMilestones,
+        maxAssertions: effectiveCfgForPlan?.maxAssertions,
       })
       const designOptions = normalizeDesignOptions(coerceDesignOptionsInput(args?.design_options, { strict: true }))
       const risks = normalizePlanRisks(args?.risks)
@@ -792,6 +810,8 @@ export function createPlanReview(svc) {
         planningStats: plan.planningStats ?? null,
         clarifications,
         hasUserQuestions,
+        minDescStandard: effectiveCfgForPlan?.planQualityMinDescStandard,
+        minDescDeep: effectiveCfgForPlan?.planQualityMinDescDeep,
       })
       if (!quality.ok) {
         const stats = ensurePlanningStatsObj(plan)
@@ -815,7 +835,6 @@ export function createPlanReview(svc) {
       // - Auto mode: runs automatically when worktreeTasks >= 2
       // - Strictly AFTER evaluatePlanQuality and BEFORE Git Bootstrap & PlanReviewPanel.
       // - Bounded by configurable `maxPlanCriticRounds` (0..5, default 2; 0 disables Critic).
-      const effectiveCfgForPlan = typeof svc.effectiveConfigFor === 'function' ? svc.effectiveConfigFor(agent) : config
       const maxCriticLoops = resolveMaxPlanCriticRounds(effectiveCfgForPlan)
       const worktreeTasks = tasks.filter(t => t.mode === 'worktree')
       const shouldRunCritic = Boolean(

@@ -57,7 +57,26 @@ const DEFAULT_EXTRAS = {
   planningDepth: 'auto',
   maxPlanCriticRounds: DEFAULT_MAX_PLAN_CRITIC_ROUNDS,
   planningMcpGroups: [],
+  planCriticTimeoutMs: models.DEFAULT_PLAN_CRITIC_TIMEOUT_MS,
+  planningResearchTimeoutMs: models.DEFAULT_PLANNING_RESEARCH_TIMEOUT_MS,
   stallAutoAbortMs: DEFAULT_STALL_AUTO_ABORT_MS,
+  stallThresholdIdleMs: models.DEFAULT_STALL_THRESHOLD_IDLE_MS,
+  stallThresholdShellMs: models.DEFAULT_STALL_THRESHOLD_SHELL_MS,
+  stallThresholdToolMs: models.DEFAULT_STALL_THRESHOLD_TOOL_MS,
+  stallRepeatErrorStreak: models.DEFAULT_STALL_REPEAT_ERROR_STREAK,
+  transientMaxRetries: models.DEFAULT_TRANSIENT_MAX_RETRIES,
+  maxMissionTasks: models.DEFAULT_MAX_MISSION_TASKS,
+  maxMilestones: models.DEFAULT_MAX_MILESTONES,
+  maxAssertions: models.DEFAULT_MAX_ASSERTIONS,
+  planQualityMinDescStandard: models.DEFAULT_PLAN_QUALITY_MIN_DESC_STANDARD,
+  planQualityMinDescDeep: models.DEFAULT_PLAN_QUALITY_MIN_DESC_DEEP,
+  maxResearchAgents: models.DEFAULT_MAX_RESEARCH_AGENTS,
+  maxResearchSummaryChars: models.DEFAULT_MAX_RESEARCH_SUMMARY_CHARS,
+  maxPersonaChars: models.DEFAULT_MAX_PERSONA_CHARS,
+  maxSkillChars: models.DEFAULT_MAX_SKILL_CHARS,
+  maxDispatchPromptChars: models.DEFAULT_MAX_DISPATCH_PROMPT_CHARS,
+  maxWarmRetryContextChars: models.DEFAULT_MAX_WARM_RETRY_CONTEXT_CHARS,
+  missionGoalMaxRounds: models.DEFAULT_MISSION_GOAL_MAX_ROUNDS,
 }
 
 function context(policy = [worker, validator], resolve = async route => route, target = agent) {
@@ -91,7 +110,7 @@ test('actual DSH schema exposes editable volatile fields with safe defaults and 
     assert.deepEqual(Object.keys(Config.dict[key].dict), ['provider', 'model', 'reasoningEffort'])
     assert.deepEqual(value[key].get(), {})
   }
-  for (const key of ['maxWorkers', 'workerTimeoutMs', 'validatorTimeoutMs', 'reviewTimeoutMs', 'disposeGraceMs', 'autoEnableTeams', 'stateTtlDays', 'workerPool', 'workerPoolMode', 'validatorMode', 'planCritic', 'scrutinyValidator', 'userTestingValidator', 'maxValidationRounds', 'validationBudgetScope', 'enforceSessionModelPolicy', 'toolIsolation', 'leadAutoApproveSensitive', 'capabilityCurator', 'repoMirrorMode', 'repoMirrorMaxKeep', 'fsInspectFallback', 'planningDepth', 'maxPlanCriticRounds', 'planningMcpGroups', 'stallAutoAbortMs']) {
+  for (const key of ['maxWorkers', 'workerTimeoutMs', 'validatorTimeoutMs', 'reviewTimeoutMs', 'disposeGraceMs', 'autoEnableTeams', 'stateTtlDays', 'workerPool', 'workerPoolMode', 'validatorMode', 'planCritic', 'scrutinyValidator', 'userTestingValidator', 'maxValidationRounds', 'validationBudgetScope', 'enforceSessionModelPolicy', 'toolIsolation', 'leadAutoApproveSensitive', 'capabilityCurator', 'repoMirrorMode', 'repoMirrorMaxKeep', 'fsInspectFallback', 'planningDepth', 'maxPlanCriticRounds', 'planningMcpGroups', 'planCriticTimeoutMs', 'planningResearchTimeoutMs', 'stallAutoAbortMs', 'stallThresholdIdleMs', 'stallThresholdShellMs', 'stallThresholdToolMs', 'stallRepeatErrorStreak', 'transientMaxRetries', 'maxMissionTasks', 'maxMilestones', 'maxAssertions', 'planQualityMinDescStandard', 'planQualityMinDescDeep', 'maxResearchAgents', 'maxResearchSummaryChars', 'maxPersonaChars', 'maxSkillChars', 'maxDispatchPromptChars', 'maxWarmRetryContextChars', 'missionGoalMaxRounds']) {
     assert.equal(Config.dict[key].meta.volatile, true)
   }
   assert.deepEqual(value.workerPool.get(), [])
@@ -725,4 +744,47 @@ test('0.5.1: planCritic route inheritance, maxPlanCriticRounds (0..5), and plann
   const liveFromValidator = await validateLiveConfig(ctx, { worker, validator }, agent)
   assert.deepEqual(liveFromValidator.planCritic, validator)
   assert.equal(liveFromValidator.inherited.planCritic, true)
+})
+
+test('0.5.1 Group A & B: all 19 global-only Advanced settings validate bounds and stay outside workspace overrides', async () => {
+  const { ALLOWED_WORKSPACE_OVERRIDE_KEYS } = await import('../workspace-config.js')
+  assert.equal(ALLOWED_WORKSPACE_OVERRIDE_KEYS.length, 22)
+
+  const cases = [
+    ['planCriticTimeoutMs', 300_000, [59_999, 7_200_001, 0, '300000']],
+    ['planningResearchTimeoutMs', 420_000, [59_999, 7_200_001, 0]],
+    ['stallThresholdIdleMs', 240_000, [29_999, 3_600_001]],
+    ['stallThresholdShellMs', 480_000, [59_999, 3_600_001]],
+    ['stallThresholdToolMs', 180_000, [29_999, 3_600_001]],
+    ['stallRepeatErrorStreak', 8, [1, 21]],
+    ['transientMaxRetries', 4, [-1, 6]],
+    ['maxMissionTasks', 24, [0, 65]],
+    ['maxMilestones', 48, [0, 65]],
+    ['maxAssertions', 300, [0, 513]],
+    ['planQualityMinDescStandard', 0, [-1, 501]],
+    ['planQualityMinDescDeep', 200, [-1, 501]],
+    ['maxResearchAgents', 2, [0, 4]],
+    ['maxResearchSummaryChars', 10_000, [999, 24_001]],
+    ['maxPersonaChars', 12_000, [999, 24_001]],
+    ['maxSkillChars', 9_000, [999, 24_001]],
+    ['maxDispatchPromptChars', 100_000, [15_999, 200_001]],
+    ['maxWarmRetryContextChars', 16_000, [999, 32_001]],
+    ['missionGoalMaxRounds', 100, [4, 201]],
+  ]
+
+  const customCfg = { worker, validator }
+  for (const [key, validVal, badVals] of cases) {
+    assert.equal(ALLOWED_WORKSPACE_OVERRIDE_KEYS.includes(key), false, `${key} must be Global-only`)
+    customCfg[key] = validVal
+    assert.equal(normalizeConfig(Config({ [key]: validVal }))[key], validVal)
+    for (const bad of badVals) {
+      assert.throws(() => Config({ [key]: bad }), `${key}=${bad} should reject in Config`)
+      assert.throws(() => normalizeConfig({ [key]: bad }), new RegExp(key))
+    }
+  }
+
+  const live = await validateLiveConfig(context([worker, validator]), customCfg, agent)
+  for (const [key, validVal] of cases) {
+    assert.equal(live[key], validVal)
+  }
 })

@@ -74,6 +74,7 @@ export async function dispatchRole(
     outputSchema,
     childId,
     autoEnableTeams = true,
+    maxPromptChars = MAX_DISPATCH_PROMPT_CHARS,
     signal,
   },
 ) {
@@ -92,8 +93,11 @@ export async function dispatchRole(
   if (childId !== undefined && childId !== null && (typeof childId !== 'string' || !childId.trim())) {
     throw reject('childId phải là định danh chuỗi không rỗng')
   }
-  if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > MAX_DISPATCH_PROMPT_CHARS) {
-    throw reject(`prompt rỗng hoặc vượt quá giới hạn ${MAX_DISPATCH_PROMPT_CHARS.toLocaleString('vi-VN')} ký tự`)
+  const promptLimit = Number.isSafeInteger(maxPromptChars) && maxPromptChars >= 16_000 && maxPromptChars <= 200_000
+    ? maxPromptChars
+    : MAX_DISPATCH_PROMPT_CHARS
+  if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > promptLimit) {
+    throw reject(`prompt rỗng hoặc vượt quá giới hạn ${promptLimit.toLocaleString('vi-VN')} ký tự`)
   }
   if (typeof name !== 'string' || !VALID_NAME.test(name)) {
     throw reject(`tên activation "${name}" không hợp lệ (cần 1–32 ký tự chữ thường/số/gạch ngang)`)

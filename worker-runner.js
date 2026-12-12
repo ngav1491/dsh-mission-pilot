@@ -575,12 +575,15 @@ export function cancellableSleep(ms, signal = undefined) {
 }
 
 function formatWorkerPrompt(plan, task, wtInfo, retryNotes, envOpts = undefined) {
-  const base = buildWorkerPrompt(plan, task, wtInfo, retryNotes, envOpts)
+  const maxPromptChars = Number.isSafeInteger(envOpts?.maxPromptChars) && envOpts.maxPromptChars >= 16_000
+    ? envOpts.maxPromptChars
+    : MAX_DISPATCH_PROMPT_CHARS
+  const base = buildWorkerPrompt(plan, task, wtInfo, retryNotes, { ...envOpts, maxPromptChars })
   const suffix = `\n\n${WORKER_EFFICIENCY_GUIDANCE}`
-  if (base.length + suffix.length <= MAX_DISPATCH_PROMPT_CHARS) {
+  if (base.length + suffix.length <= maxPromptChars) {
     return `${base}${suffix}`
   }
-  const budget = Math.max(0, MAX_DISPATCH_PROMPT_CHARS - suffix.length)
+  const budget = Math.max(0, maxPromptChars - suffix.length)
   return `${clipText(base, budget)}${suffix}`
 }
 
@@ -1215,18 +1218,29 @@ export function createWorkerRunner(svc) {
             expandedWriteScopes: expandedForTask ? [...expandedForTask.addedScopes] : [],
           }
         }
+        const maxPromptChars = Number.isSafeInteger(live.maxDispatchPromptChars) && live.maxDispatchPromptChars >= 16_000
+          ? live.maxDispatchPromptChars
+          : MAX_DISPATCH_PROMPT_CHARS
+        const maxWarmRetryContextChars = Number.isSafeInteger(live.maxWarmRetryContextChars) && live.maxWarmRetryContextChars >= 1_000
+          ? live.maxWarmRetryContextChars
+          : undefined
         const prompt = formatWorkerPrompt(plan, task, wtInfo, retryNotes, {
           platform: process.platform,
           isGitReady: taskGitReady,
           fsInspectActive,
           retryContext,
+          maxWarmRetryContextChars,
+          maxPromptChars,
         })
         const failoverState = {
           triedKeys: new Set(),
           retries: 0,
           maxRetries: Math.max(0, (live.workerPool?.length ?? 1) - 1),
         }
-        const transientCfg = resolveTransientRetryConfig(svc.transientRetryOptions)
+        const transientCfg = resolveTransientRetryConfig({
+          ...(Number.isSafeInteger(live.transientMaxRetries) ? { maxRetries: live.transientMaxRetries } : {}),
+          ...(svc.transientRetryOptions ?? {}),
+        })
         const transientState = {
           retries: 0,
           maxRetries: transientCfg.maxRetries,
@@ -1267,6 +1281,8 @@ export function createWorkerRunner(svc) {
           toolIsolation: live.toolIsolation ?? 'strict',
           skills: taskSkills,
           personaSlug: task.personaSlug ?? null,
+          maxPersonaChars: live.maxPersonaChars,
+          maxSkillChars: live.maxSkillChars,
           cwd: targetCwd,
           suppressRuntimeContext: true,
           filterPromptSections: true,
@@ -1335,6 +1351,7 @@ export function createWorkerRunner(svc) {
                 delivery: 'caller',
                 childId: reservedChildId,
                 autoEnableTeams: live.autoEnableTeams,
+                maxPromptChars,
                 signal: startSignal,
               })
               job.route = {

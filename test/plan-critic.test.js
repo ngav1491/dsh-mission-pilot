@@ -24,11 +24,15 @@ const {
 const {
   PLAN_CRITIC_OUTPUT_SCHEMA,
   PLAN_CRITIC_TIMEOUT_MS,
+  PLANNING_RESEARCH_TIMEOUT_MS,
   buildPlanCriticPrompt,
   parsePlanCriticOutput,
   runPlanCritic,
+  runPlanningResearch,
 } = await import('../curator.js')
-const { MAX_DISPATCH_PROMPT_CHARS } = await import('../dispatch.js')
+const { MAX_DISPATCH_PROMPT_CHARS, dispatchRole } = await import('../dispatch.js')
+const { normalizePlanContract, evaluatePlanQuality } = await import('../contract.js')
+const { registerMissionTools } = await import('../tools.js')
 const { createController } = await import('../controller.js')
 const { readArtifact } = await import('../artifacts.js')
 const { APPROVE_LABEL, MAX_CRITIC_LOOPS, REVIEW_QUESTION_ID, REVISE_LABEL } = await import('../plan-review.js')
@@ -418,7 +422,7 @@ test('Rule R11 Option-B static import seam: capabilities.js and curator.js never
 // ---------------------------------------------------------------------------
 
 test('PLAN_CRITIC_OUTPUT_SCHEMA, buildPlanCriticPrompt, and parsePlanCriticOutput honor contract', () => {
-  assert.equal(PLAN_CRITIC_TIMEOUT_MS, 120_000)
+  assert.equal(PLAN_CRITIC_TIMEOUT_MS, 240_000)
   assert.deepEqual(PLAN_CRITIC_OUTPUT_SCHEMA.properties.verdict.enum, ['APPROVE', 'APPROVE_WITH_NOTES', 'REVISE'])
   assert.deepEqual(PLAN_CRITIC_OUTPUT_SCHEMA.required, [
     'verdict',
@@ -443,6 +447,7 @@ test('PLAN_CRITIC_OUTPUT_SCHEMA, buildPlanCriticPrompt, and parsePlanCriticOutpu
   assert.ok(prompt.includes('research.md'))
   assert.ok(prompt.includes('DO NOT call `mission_inspect_artifact`'))
   assert.ok(prompt.includes('NEVER call `ask_user_question`'))
+  assert.ok(prompt.includes('Inspection Budget'))
   assert.ok(prompt.includes('Windows (`win32`)'))
   assert.ok(prompt.includes('Keep legacy v1 Authorization header'))
 
@@ -1167,6 +1172,225 @@ test('0.5.1 Plan Critic: auto mode triggers for >=2 worktree tasks, respects max
     } finally {
       await hThree.control.dispose()
     }
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('Group A & B runtime limits honor configuration across tools, contract, dispatch, research & critic', async () => {
+  const { base, repoDir } = makeGitRepo('mission-group-ab-wiring-')
+  try {
+    // 1. mission_planning_research removes the hardcoded 240s defineTool timeoutMs cap
+    const registered = new Map()
+    const disposeTools = registerMissionTools(
+      {
+        tools: {
+          register(tool) {
+            registered.set(tool.name, tool)
+            return () => {}
+          },
+        },
+        systemPrompt: {
+          section: () => () => {},
+          context: () => () => {},
+        },
+      },
+      {
+        isMissionLead: () => false,
+        isMissionReadonlyChild: () => false,
+        isCapabilityCuratorChild: () => false,
+        isMissionWorkerChild: () => false,
+        shouldAdmitFsInspect: () => false,
+        renderPromptContext: () => '',
+      },
+    )
+    try {
+      const researchTool = registered.get('mission_planning_research')
+      assert.ok(researchTool, 'mission_planning_research tool registered')
+      assert.equal(researchTool.timeoutMs, undefined)
+    } finally {
+      disposeTools()
+    }
+
+    // 2. normalizePlanContract honors custom maxTasks (< 16 and > 16)
+    const makeTasks = count => Array.from({ length: count }, (_, idx) => ({
+      id: `task-${idx + 1}`,
+      subject: `Readonly check ${idx + 1}`,
+      description: 'Inspect code paths carefully across modules.',
+      mode: 'readonly',
+      milestone_id: 'M1',
+    }))
+    assert.throws(
+      () => normalizePlanContract({ tasks: makeTasks(3), maxTasks: 2 }),
+      /tối đa 2 task/,
+    )
+    const expanded = normalizePlanContract({ tasks: makeTasks(20), maxTasks: 20 })
+    assert.equal(expanded.tasks.length, 20)
+
+    // 3. evaluatePlanQuality honors custom minDescStandard (= 0 disables check) & minDescDeep
+    const shortWorktreeTasks = [
+      { id: 't1', mode: 'worktree', description: 'Short 25 char desc ok.' },
+      { id: 't2', mode: 'worktree', description: 'Short 25 char desc 2.' },
+    ]
+    const stdDisabled = evaluatePlanQuality({
+      tasks: shortWorktreeTasks,
+      validationContract: [{ id: 'A1', description: 'test', verifyHint: 'npm test', synthesized: false }],
+      risks: [{ risk: 'r', mitigation: 'm' }],
+      deepPlanning: false,
+      minDescStandard: 0,
+    })
+    assert.equal(stdDisabled.ok, true)
+
+    const deepRaised = evaluatePlanQuality({
+      tasks: [{ id: 't1', mode: 'worktree', description: 'A'.repeat(150) }],
+      validationContract: [{ id: 'A1', description: 'test', verifyHint: 'npm test', synthesized: false }],
+      designOptions: [
+        { title: 'Opt A', summary: 'One', chosen: true },
+        { title: 'Opt B', summary: 'Two', chosen: false },
+      ],
+      risks: [{ risk: 'r', mitigation: 'm' }],
+      deepPlanning: true,
+      planningStats: { researchRuns: 1 },
+      minDescDeep: 200,
+    })
+    assert.equal(deepRaised.ok, false)
+    assert.ok(deepRaised.issues.some(msg => msg.includes('<200')))
+
+    // 4. dispatchRole enforces maxPromptChars and buildPlanCriticPrompt truncates cleanly
+    const truncatedPrompt = buildPlanCriticPrompt(makeCandidatePlanPayload(), {
+      maxPromptChars: 16_000,
+      researchArtifactPath: '/tmp/research.md',
+    })
+    assert.ok(truncatedPrompt.length <= 16_000)
+
+    const dispatchedPrompts = []
+    const parentAgent = {
+      id: 'lead-dispatch',
+      session: {
+        id: 'lead-dispatch',
+        header: { cwd: repoDir },
+        requestHeader: () => ({ config: leadRoute }),
+      },
+      model: { current: () => leadRoute, select: () => {} },
+      options: leadRoute,
+    }
+    const dispatchCtx = {
+      get: key => {
+        if (key === 'agents') return { get: id => (id === 'lead-dispatch' ? parentAgent : undefined) }
+        if (key === 'workingDirectory') return { get: () => repoDir }
+        if (key === 'agentTeams') return { isEnabled: () => true }
+        if (key === 'llm') return { resolveCallConfig: async r => ({ ...r }) }
+        if (key === 'subagents') {
+          return {
+            rootOf: a => (a === parentAgent ? parentAgent : undefined),
+            getProvider: id => (id === 'spawn' ? { capabilities: { agentOptions: true, depthLimit: true } } : undefined),
+            startActivation: async spec => {
+              dispatchedPrompts.push(spec.prompt?.[0]?.text ?? '')
+              return { childId: 'child-1', result: Promise.resolve({ stopReason: 'completed', output: [] }), dispose: async () => {} }
+            },
+          }
+        }
+        return undefined
+      },
+    }
+    await assert.rejects(
+      () => dispatchRole(dispatchCtx, { agent: parentAgent }, {
+        role: 'validator',
+        mode: 'readonly',
+        route: validatorRoute,
+        prompt: 'X'.repeat(16_500),
+        name: 'mv-limit-1',
+        cwd: repoDir,
+        maxPromptChars: 16_000,
+      }),
+      /16[.,\u00A0]000/,
+    )
+    const truncatedWorkerPrompt = buildPlanCriticPrompt(
+      { ...makeCandidatePlanPayload(), objective: 'Z'.repeat(25_000) },
+      { maxPromptChars: 16_000 },
+    )
+    assert.ok(truncatedWorkerPrompt.length <= 16_000)
+    await dispatchRole(dispatchCtx, { agent: parentAgent }, {
+      role: 'validator',
+      mode: 'readonly',
+      route: validatorRoute,
+      prompt: truncatedWorkerPrompt,
+      name: 'mv-limit-2',
+      cwd: repoDir,
+      maxPromptChars: 16_000,
+    })
+    assert.equal(dispatchedPrompts.length, 1)
+    assert.ok(dispatchedPrompts[0].length <= 16_000)
+
+    // 5. PLANNING_RESEARCH_TIMEOUT_MS and runPlanningResearch honor maxResearchAgents & maxResearchSummaryChars
+    assert.equal(PLANNING_RESEARCH_TIMEOUT_MS, 300_000)
+    const researchSvc = makeUnitCriticSvc({
+      repoDir,
+      config: {
+        workerPool: [workerRoute],
+        maxResearchAgents: 1,
+        maxResearchSummaryChars: 1_200,
+      },
+      dispatch: async () => ({
+        childId: `pr-child-${Math.random().toString(16).slice(2, 8)}`,
+        result: Promise.resolve({
+          stopReason: 'completed',
+          output: [{ type: 'text', text: 'R'.repeat(2_500) }],
+        }),
+        dispose: async () => {},
+      }),
+    })
+    await assert.rejects(
+      () => runPlanningResearch(
+        researchSvc.svc,
+        researchSvc.agent,
+        {
+          agents: [
+            { role: 'capability_curator', focus: 'Audit tools' },
+            { role: 'codebase_scout', focus: 'Inspect callers' },
+            { role: 'web_researcher', focus: 'Check docs' },
+          ],
+        },
+        new AbortController().signal,
+      ),
+      /từ 1 đến 1 agent/,
+    )
+    const researchRes = await runPlanningResearch(
+      researchSvc.svc,
+      researchSvc.agent,
+      { agents: [{ role: 'codebase_scout', focus: 'Inspect callers' }] },
+      new AbortController().signal,
+    )
+    assert.equal(researchSvc.events.dispatchSpecs.length, 1)
+    assert.equal(researchRes.results.length, 1)
+    assert.ok(researchRes.results[0].summary.length <= 1_200)
+
+    // 6. runPlanCritic honors planCriticTimeoutMs & transientMaxRetries: 0 (no retry on 524)
+    let criticCalls = 0
+    const criticSvc = makeUnitCriticSvc({
+      repoDir,
+      config: {
+        planCriticTimeoutMs: 60_000,
+        transientMaxRetries: 0,
+      },
+      startActivation: async () => {
+        criticCalls++
+        return {
+          childId: 'pc-no-retry',
+          result: Promise.reject(Object.assign(new Error('524 origin_response_timeout'), { status: 524 })),
+          dispose: async () => {},
+        }
+      },
+    })
+    const criticRes = await runPlanCritic(
+      criticSvc.svc,
+      criticSvc.agent,
+      makeCandidatePlanPayload(),
+      new AbortController().signal,
+    )
+    assert.equal(criticCalls, 1)
+    assert.equal(criticRes.ok, false)
+    assert.equal(criticRes.verdict, 'ERROR')
   } finally {
     rmSync(base, { recursive: true, force: true })
   }

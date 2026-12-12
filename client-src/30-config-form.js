@@ -188,6 +188,24 @@
           }))
       }
 
+      const renderGlobalIntGroup = groupName => (
+        projectScope
+          ? null
+          : GLOBAL_ADVANCED_INT_FIELDS.filter(spec => spec.group === groupName).map(spec => h(NumberField, {
+            key: spec.key,
+            id: `${idPrefix}-${spec.id}`,
+            label: t(`advanced.${spec.key}.label`),
+            hint: t(`advanced.${spec.key}.hint`),
+            value: draft[spec.key],
+            min: spec.min,
+            max: spec.max,
+            step: spec.step,
+            disabled: readonly,
+            gridStyle,
+            onChange: value => onStageEdit(current => ({ ...current, [spec.key]: value })),
+          }))
+      )
+
       return h('div', { style: compact ? S.wrapCompact : { display: 'flex', flexDirection: 'column', gap: '18px' } },
         h('div', { style: S.row },
           h('span', {
@@ -382,6 +400,9 @@
           h('p', { style: S.note }, projectScope ? t('advanced.projectHint') : t('advanced.hint')),
           advancedOpen ? h('div', { id: advancedPanelId, style: { display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '4px' } },
             !projectScope
+              ? h('p', { style: { ...S.title, marginTop: '2px' } }, t('advanced.group.timeouts'))
+              : null,
+            !projectScope
               ? h(NumberField, {
                 id: `${idPrefix}-worker-timeout-ms`,
                 label: t('advanced.workerTimeoutMs.label'),
@@ -409,6 +430,7 @@
                 onChange: value => onStageEdit(current => ({ ...current, validatorTimeoutMs: value })),
               })
               : null,
+            renderGlobalIntGroup('timeouts'),
             !projectScope
               ? h(NumberField, {
                 id: `${idPrefix}-review-timeout-ms`,
@@ -463,6 +485,9 @@
               })
               : null,
             !projectScope
+              ? h('p', { style: { ...S.title, marginTop: '6px' } }, t('advanced.group.watchdog'))
+              : null,
+            !projectScope
               ? h(NumberField, {
                 id: `${idPrefix}-stall-auto-abort-ms`,
                 label: t('advanced.stallAutoAbortMs.label'),
@@ -476,6 +501,11 @@
                 onChange: value => onStageEdit(current => ({ ...current, stallAutoAbortMs: value })),
               })
               : null,
+            renderGlobalIntGroup('watchdog'),
+            !projectScope
+              ? h('p', { style: { ...S.title, marginTop: '6px' } }, t('advanced.group.scaleAndLimits'))
+              : null,
+            renderGlobalIntGroup('scale'),
             h(Choice, {
               id: `${idPrefix}-tool-isolation`,
               label: t('advanced.toolIsolation.label'),

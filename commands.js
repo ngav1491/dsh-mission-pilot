@@ -190,7 +190,7 @@ export function createCommands(svc) {
     lines.push(
       `maxWorkers: ${cfg.maxWorkers} (Lead tự chọn 1–${cfg.maxWorkers} worker song song theo độ phức tạp)`,
       `Ngân sách kiểm định: ${budgetScope === 'mission' ? 'toàn Mission' : 'theo từng milestone'} · tối đa ${budgetMax} lượt/đơn vị (ERROR/timeout vẫn tính lượt)`,
-      `autoEnableTeams: ${cfg.autoEnableTeams} | workerTimeoutMs: ${cfg.workerTimeoutMs} | validatorTimeoutMs: ${cfg.validatorTimeoutMs} | disposeGraceMs: ${cfg.disposeGraceMs} | stateTtlDays: ${cfg.stateTtlDays}`,
+      `autoEnableTeams: ${cfg.autoEnableTeams} | workerTimeoutMs: ${cfg.workerTimeoutMs} | validatorTimeoutMs: ${cfg.validatorTimeoutMs} | planCriticTimeoutMs: ${cfg.planCriticTimeoutMs ?? 240_000} | planningResearchTimeoutMs: ${cfg.planningResearchTimeoutMs ?? 300_000} | disposeGraceMs: ${cfg.disposeGraceMs} | stateTtlDays: ${cfg.stateTtlDays}`,
       `toolIsolation: ${cfg.toolIsolation} | capabilityCurator: ${cfg.capabilityCurator} | leadAutoApproveSensitive: ${cfg.leadAutoApproveSensitive} | repoMirrorMode: ${cfg.repoMirrorMode} (maxKeep=${cfg.repoMirrorMaxKeep}) | fsInspectFallback: ${cfg.fsInspectFallback} | planningDepth: ${cfg.planningDepth} | maxPlanCriticRounds: ${cfg.maxPlanCriticRounds ?? 2}${Array.isArray(cfg.planningMcpGroups) && cfg.planningMcpGroups.length > 0 ? ` | planningMcpGroups: ${cfg.planningMcpGroups.join(', ')}` : ''}`,
       live
         ? 'Preflight: SẴN SÀNG (cả 3 vai trò đều hợp lệ trên DSH runtime).'

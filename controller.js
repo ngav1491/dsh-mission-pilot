@@ -110,7 +110,26 @@ import {
   summarize as requireSummarize,
 } from './util.js'
 import {
+  DEFAULT_MAX_ASSERTIONS,
+  DEFAULT_MAX_DISPATCH_PROMPT_CHARS,
+  DEFAULT_MAX_MILESTONES,
+  DEFAULT_MAX_MISSION_TASKS,
+  DEFAULT_MAX_PERSONA_CHARS,
   DEFAULT_MAX_PLAN_CRITIC_ROUNDS,
+  DEFAULT_MAX_RESEARCH_AGENTS,
+  DEFAULT_MAX_RESEARCH_SUMMARY_CHARS,
+  DEFAULT_MAX_SKILL_CHARS,
+  DEFAULT_MAX_WARM_RETRY_CONTEXT_CHARS,
+  DEFAULT_MISSION_GOAL_MAX_ROUNDS,
+  DEFAULT_PLAN_CRITIC_TIMEOUT_MS,
+  DEFAULT_PLANNING_RESEARCH_TIMEOUT_MS,
+  DEFAULT_PLAN_QUALITY_MIN_DESC_DEEP,
+  DEFAULT_PLAN_QUALITY_MIN_DESC_STANDARD,
+  DEFAULT_STALL_REPEAT_ERROR_STREAK,
+  DEFAULT_STALL_THRESHOLD_IDLE_MS,
+  DEFAULT_STALL_THRESHOLD_SHELL_MS,
+  DEFAULT_STALL_THRESHOLD_TOOL_MS,
+  DEFAULT_TRANSIENT_MAX_RETRIES,
   inspectConfig as inspectConfigLocal,
 } from './models.js'
 import {
@@ -177,11 +196,8 @@ const VALID_ESCALATION_REASON_CODES = new Set([
 ])
 const DEFAULT_STALL_WATCHDOG_INTERVAL_MS = 15_000
 const DEFAULT_STALL_WARN_IDLE_MS = 90_000
-const DEFAULT_STALL_THRESHOLD_IDLE_MS = 180_000
 const DEFAULT_STALL_WARN_SHELL_MS = 180_000
-const DEFAULT_STALL_THRESHOLD_SHELL_MS = 360_000
 const DEFAULT_STALL_WARN_TOOL_MS = 60_000
-const DEFAULT_STALL_THRESHOLD_TOOL_MS = 120_000
 const DEFAULT_REPEAT_ERROR_STALL_STREAK = 5
 const SHELL_TOOL_NAMES = Object.freeze(new Set([
   'bash',
@@ -326,21 +342,30 @@ export function createController(
   const resolvedWakeBatchMs = Number.isSafeInteger(wakeBatchMs) && wakeBatchMs >= 0
     ? wakeBatchMs
     : DEFAULT_WAKE_BATCH_MS
+  const rawWatchdog = isPlainObject(stallWatchdogOptions) ? stallWatchdogOptions : {}
+  const pickPosInt = (v, fallback, allowZero = false) => (
+    Number.isSafeInteger(v) && (allowZero ? v >= 0 : v > 0) ? v : fallback
+  )
+  const explicitWatchdogKeys = {
+    warnIdleMs: rawWatchdog.warnIdleMs !== undefined,
+    thresholdIdleMs: rawWatchdog.thresholdIdleMs !== undefined,
+    warnShellMs: rawWatchdog.warnShellMs !== undefined,
+    thresholdShellMs: rawWatchdog.thresholdShellMs !== undefined,
+    warnToolMs: rawWatchdog.warnToolMs !== undefined,
+    thresholdToolMs: rawWatchdog.thresholdToolMs !== undefined,
+    repeatErrorStreakThreshold: rawWatchdog.repeatErrorStreakThreshold !== undefined,
+  }
   const watchdogCfg = (() => {
-    const raw = isPlainObject(stallWatchdogOptions) ? stallWatchdogOptions : {}
-    const pickPosInt = (v, fallback, allowZero = false) => (
-      Number.isSafeInteger(v) && (allowZero ? v >= 0 : v > 0) ? v : fallback
-    )
-    const intervalSource = stallWatchdogIntervalMs !== undefined ? stallWatchdogIntervalMs : raw.intervalMs
+    const intervalSource = stallWatchdogIntervalMs !== undefined ? stallWatchdogIntervalMs : rawWatchdog.intervalMs
     return {
       intervalMs: pickPosInt(intervalSource, DEFAULT_STALL_WATCHDOG_INTERVAL_MS, true),
-      warnIdleMs: pickPosInt(raw.warnIdleMs, DEFAULT_STALL_WARN_IDLE_MS),
-      thresholdIdleMs: pickPosInt(raw.thresholdIdleMs, DEFAULT_STALL_THRESHOLD_IDLE_MS),
-      warnShellMs: pickPosInt(raw.warnShellMs, DEFAULT_STALL_WARN_SHELL_MS),
-      thresholdShellMs: pickPosInt(raw.thresholdShellMs, DEFAULT_STALL_THRESHOLD_SHELL_MS),
-      warnToolMs: pickPosInt(raw.warnToolMs, DEFAULT_STALL_WARN_TOOL_MS),
-      thresholdToolMs: pickPosInt(raw.thresholdToolMs, DEFAULT_STALL_THRESHOLD_TOOL_MS),
-      repeatErrorStreakThreshold: pickPosInt(raw.repeatErrorStreakThreshold, DEFAULT_REPEAT_ERROR_STALL_STREAK),
+      warnIdleMs: pickPosInt(rawWatchdog.warnIdleMs, DEFAULT_STALL_WARN_IDLE_MS),
+      thresholdIdleMs: pickPosInt(rawWatchdog.thresholdIdleMs, DEFAULT_STALL_THRESHOLD_IDLE_MS),
+      warnShellMs: pickPosInt(rawWatchdog.warnShellMs, DEFAULT_STALL_WARN_SHELL_MS),
+      thresholdShellMs: pickPosInt(rawWatchdog.thresholdShellMs, DEFAULT_STALL_THRESHOLD_SHELL_MS),
+      warnToolMs: pickPosInt(rawWatchdog.warnToolMs, DEFAULT_STALL_WARN_TOOL_MS),
+      thresholdToolMs: pickPosInt(rawWatchdog.thresholdToolMs, DEFAULT_STALL_THRESHOLD_TOOL_MS),
+      repeatErrorStreakThreshold: pickPosInt(rawWatchdog.repeatErrorStreakThreshold, DEFAULT_REPEAT_ERROR_STALL_STREAK),
     }
   })()
   const resolvedStateDir = stateDir !== undefined
@@ -452,8 +477,50 @@ export function createController(
         planningDepth: 'auto',
         maxPlanCriticRounds: DEFAULT_MAX_PLAN_CRITIC_ROUNDS,
         planningMcpGroups: [],
+        planCriticTimeoutMs: DEFAULT_PLAN_CRITIC_TIMEOUT_MS,
+        planningResearchTimeoutMs: DEFAULT_PLANNING_RESEARCH_TIMEOUT_MS,
         stallAutoAbortMs: 0,
+        stallThresholdIdleMs: DEFAULT_STALL_THRESHOLD_IDLE_MS,
+        stallThresholdShellMs: DEFAULT_STALL_THRESHOLD_SHELL_MS,
+        stallThresholdToolMs: DEFAULT_STALL_THRESHOLD_TOOL_MS,
+        stallRepeatErrorStreak: DEFAULT_STALL_REPEAT_ERROR_STREAK,
+        transientMaxRetries: DEFAULT_TRANSIENT_MAX_RETRIES,
+        maxMissionTasks: DEFAULT_MAX_MISSION_TASKS,
+        maxMilestones: DEFAULT_MAX_MILESTONES,
+        maxAssertions: DEFAULT_MAX_ASSERTIONS,
+        planQualityMinDescStandard: DEFAULT_PLAN_QUALITY_MIN_DESC_STANDARD,
+        planQualityMinDescDeep: DEFAULT_PLAN_QUALITY_MIN_DESC_DEEP,
+        maxResearchAgents: DEFAULT_MAX_RESEARCH_AGENTS,
+        maxResearchSummaryChars: DEFAULT_MAX_RESEARCH_SUMMARY_CHARS,
+        maxPersonaChars: DEFAULT_MAX_PERSONA_CHARS,
+        maxSkillChars: DEFAULT_MAX_SKILL_CHARS,
+        maxDispatchPromptChars: DEFAULT_MAX_DISPATCH_PROMPT_CHARS,
+        maxWarmRetryContextChars: DEFAULT_MAX_WARM_RETRY_CONTEXT_CHARS,
+        missionGoalMaxRounds: DEFAULT_MISSION_GOAL_MAX_ROUNDS,
       }
+    }
+  }
+
+  function currentWatchdogCfg() {
+    const g = globalConfigSnapshot()
+    const pick = (explicitFlag, explicitVal, snapVal, fallback) => (
+      explicitFlag
+        ? explicitVal
+        : (Number.isSafeInteger(snapVal) && snapVal > 0 ? snapVal : fallback)
+    )
+    const thresholdIdleMs = pick(explicitWatchdogKeys.thresholdIdleMs, watchdogCfg.thresholdIdleMs, g?.stallThresholdIdleMs, watchdogCfg.thresholdIdleMs)
+    const thresholdShellMs = pick(explicitWatchdogKeys.thresholdShellMs, watchdogCfg.thresholdShellMs, g?.stallThresholdShellMs, watchdogCfg.thresholdShellMs)
+    const thresholdToolMs = pick(explicitWatchdogKeys.thresholdToolMs, watchdogCfg.thresholdToolMs, g?.stallThresholdToolMs, watchdogCfg.thresholdToolMs)
+    const repeatErrorStreakThreshold = pick(explicitWatchdogKeys.repeatErrorStreakThreshold, watchdogCfg.repeatErrorStreakThreshold, g?.stallRepeatErrorStreak, watchdogCfg.repeatErrorStreakThreshold)
+    return {
+      intervalMs: watchdogCfg.intervalMs,
+      thresholdIdleMs,
+      warnIdleMs: explicitWatchdogKeys.warnIdleMs ? watchdogCfg.warnIdleMs : Math.max(1_000, Math.floor(thresholdIdleMs / 2)),
+      thresholdShellMs,
+      warnShellMs: explicitWatchdogKeys.warnShellMs ? watchdogCfg.warnShellMs : Math.max(1_000, Math.floor(thresholdShellMs / 2)),
+      thresholdToolMs,
+      warnToolMs: explicitWatchdogKeys.warnToolMs ? watchdogCfg.warnToolMs : Math.max(1_000, Math.floor(thresholdToolMs / 2)),
+      repeatErrorStreakThreshold,
     }
   }
 
@@ -678,7 +745,8 @@ export function createController(
 
   function resetChildStallState(entry, { preserveRepeatErrors = false } = {}) {
     if (!entry) return
-    if (preserveRepeatErrors && (entry.repeatErrorStreak ?? 0) >= watchdogCfg.repeatErrorStreakThreshold) {
+    const liveWd = currentWatchdogCfg()
+    if (preserveRepeatErrors && (entry.repeatErrorStreak ?? 0) >= liveWd.repeatErrorStreakThreshold) {
       return
     }
     entry.stallState = 'healthy'
@@ -733,9 +801,10 @@ export function createController(
     const childAgent = resolveChildAgent(liveJob.childId ?? entry?.childId)
     try { childAgent?.cancel?.({ kind: 'hook', reason: 'mission-stall-watchdog' }) } catch { /* best-effort */ }
 
+    const liveWd = currentWatchdogCfg()
     const idleSec = Math.max(1, Math.round(idleMs / 1000))
     const stallDetail = reason === 'repeat_tool_errors'
-      ? `lặp lỗi công cụ ${entry?.repeatErrorStreak ?? watchdogCfg.repeatErrorStreakThreshold} lần liên tiếp`
+      ? `lặp lỗi công cụ ${entry?.repeatErrorStreak ?? liveWd.repeatErrorStreakThreshold} lần liên tiếp`
       : `im lặng ${idleSec}s (${reason})`
     const stallMsg = `Tác vụ @${liveJob.name} bị ngắt tự động bởi Stall Watchdog do ${stallDetail}.`
     const graceMs = safeConfigSnapshot(ownerAgent).disposeGraceMs
@@ -932,6 +1001,7 @@ export function createController(
       const liveJob = ownerPlan
         ? [...(ownerPlan.jobs ?? [])].find(j => j.runId === entry.runId) ?? null
         : null
+      const liveWd = currentWatchdogCfg()
       const lastPulseAt = Math.max(
         entry.lastActivityAt ?? 0,
         entry.lastStreamAt ?? 0,
@@ -942,14 +1012,14 @@ export function createController(
       let nextState = 'healthy'
       let nextReason = null
 
-      if ((entry.repeatErrorStreak ?? 0) >= watchdogCfg.repeatErrorStreakThreshold) {
+      if ((entry.repeatErrorStreak ?? 0) >= liveWd.repeatErrorStreakThreshold) {
         nextState = 'stalled'
         nextReason = 'repeat_tool_errors'
       } else if (entry.currentTool !== null && entry.currentTool !== undefined) {
         const toolName = String(entry.currentTool.name ?? '').trim()
         const isShell = SHELL_TOOL_NAMES.has(toolName)
-        const warnMs = isShell ? watchdogCfg.warnShellMs : watchdogCfg.warnToolMs
-        const stallMs = isShell ? watchdogCfg.thresholdShellMs : watchdogCfg.thresholdToolMs
+        const warnMs = isShell ? liveWd.warnShellMs : liveWd.warnToolMs
+        const stallMs = isShell ? liveWd.thresholdShellMs : liveWd.thresholdToolMs
         const reason = isShell ? 'shell_tool_hang' : 'tool_hang'
         if (idleMs >= stallMs) {
           nextState = 'stalled'
@@ -959,10 +1029,10 @@ export function createController(
           nextReason = reason
         }
       } else {
-        if (idleMs >= watchdogCfg.thresholdIdleMs) {
+        if (idleMs >= liveWd.thresholdIdleMs) {
           nextState = 'stalled'
           nextReason = 'idle_no_stream'
-        } else if (idleMs >= watchdogCfg.warnIdleMs) {
+        } else if (idleMs >= liveWd.warnIdleMs) {
           nextState = 'warning'
           nextReason = 'idle_no_stream'
         }
@@ -1050,7 +1120,11 @@ export function createController(
       }
     }
 
-    const transientCfg = resolveTransientRetryConfig(transientRetryOptions)
+    const liveTransientMax = globalConfigSnapshot()?.transientMaxRetries
+    const transientCfg = resolveTransientRetryConfig({
+      ...(Number.isSafeInteger(liveTransientMax) ? { maxRetries: liveTransientMax } : {}),
+      ...(transientRetryOptions ?? {}),
+    })
     const stepRetries = new Map() // `${turn}:${step}` -> count
     let totalInStepRetries = 0
 
@@ -2028,7 +2102,7 @@ export function createController(
         ? (tracked.repeatErrorStreak ?? 0) + 1
         : 1
       tracked.lastErrorSignature = denialSig
-      if (tracked.repeatErrorStreak >= watchdogCfg.repeatErrorStreakThreshold && !isChildExemptFromStall(tracked)) {
+      if (tracked.repeatErrorStreak >= currentWatchdogCfg().repeatErrorStreakThreshold && !isChildExemptFromStall(tracked)) {
         tracked.stallState = 'stalled'
         tracked.stallReason = 'repeat_tool_errors'
         if (!tracked.stalledAt) tracked.stalledAt = at
@@ -2257,7 +2331,7 @@ export function createController(
         ? (tracked.repeatErrorStreak ?? 0) + 1
         : 1
       tracked.lastErrorSignature = errSig
-      if (tracked.repeatErrorStreak >= watchdogCfg.repeatErrorStreakThreshold && !isChildExemptFromStall(tracked)) {
+      if (tracked.repeatErrorStreak >= currentWatchdogCfg().repeatErrorStreakThreshold && !isChildExemptFromStall(tracked)) {
         tracked.stallState = 'stalled'
         tracked.stallReason = 'repeat_tool_errors'
         if (!tracked.stalledAt) tracked.stalledAt = at
@@ -2868,7 +2942,16 @@ export function createController(
   }
 
   // Goal and Agent Teams synchronisation live in projection.js.
-  const goalSync = createGoalSync({ ctx, now, persist, rootIsLive, getPlan, stopJob: (...args) => stopJob(...args), ignore })
+  const goalSync = createGoalSync({
+    ctx,
+    now,
+    persist,
+    rootIsLive,
+    getPlan,
+    stopJob: (...args) => stopJob(...args),
+    ignore,
+    getGoalMaxRounds: () => globalConfigSnapshot()?.missionGoalMaxRounds,
+  })
   const {
     syncGoalStart,
     syncGoalDisarm,
@@ -3247,6 +3330,28 @@ export function createController(
             }
           } catch (error) {
             ctx.logger?.warn?.(`Mission: không thể gửi soft wrap-up steer tới @${job.name}: ${error?.message || String(error)}`)
+          }
+        }, softAtMs)
+        job.softTimer.unref?.()
+      }
+    } else if (job.role === 'validator' && timeoutMs >= 180_000) {
+      const softAtMs = Math.max(Math.floor(timeoutMs * 0.8), timeoutMs - 90_000)
+      if (softAtMs > 0 && softAtMs < timeoutMs) {
+        job.softTimer = setTimeout(() => {
+          job.softTimer = null
+          if (job.finished || job.state !== 'running' || !job.childId) return
+          const remainingSec = Math.max(1, Math.round((timeoutMs - softAtMs) / 1000))
+          try {
+            const childAgent = ctx.get('agents')?.get?.(job.childId)
+            if (typeof childAgent?.steer === 'function') {
+              childAgent.steer(requireMissionMessage(
+                `[DSH Mission] Cảnh báo thời gian: Validator chỉ còn khoảng ${remainingSec}s trước timeout. `
+                + 'Hãy DỪNG chạy thêm probe/lệnh kiểm chứng mới và xuất ngay kết quả kiểm định có cấu trúc với đầy đủ bằng chứng đã thu thập.',
+                `Validator wrap-up warning (${remainingSec}s left)`,
+              ))
+            }
+          } catch (error) {
+            ctx.logger?.warn?.(`Mission: không thể gửi soft wrap-up steer tới Validator @${job.name}: ${error?.message || String(error)}`)
           }
         }, softAtMs)
         job.softTimer.unref?.()
@@ -4308,7 +4413,10 @@ export function createController(
           )
         }
       }
-      added = appendFixTasks(plan, tasks, { at: now() })
+      added = appendFixTasks(plan, tasks, {
+        at: now(),
+        maxTotalTasks: Math.max(32, (fixCfg.maxMissionTasks ?? DEFAULT_MAX_MISSION_TASKS) * 2),
+      })
       for (const t of added) {
         if (t.personaSlug && !t.personaName) {
           const expert = await lookupAgencyExpert(ctx, t.personaSlug).catch(() => null)
