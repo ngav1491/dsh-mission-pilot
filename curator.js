@@ -21,6 +21,7 @@ import {
 } from './capabilities.js'
 import { MAX_DISPATCH_PROMPT_CHARS, makeSubagentName } from './dispatch.js'
 import {
+  DEFAULT_DISPOSE_GRACE_MS,
   DEFAULT_PLAN_CRITIC_TIMEOUT_MS,
   DEFAULT_PLANNING_RESEARCH_TIMEOUT_MS,
   validateLiveConfig,
@@ -29,6 +30,7 @@ import { probeWorkspaceGitState } from './platform.js'
 import { routeKey } from './pool.js'
 import {
   clipText,
+  createMissionMessage,
   ignore,
   isPlainObject,
   isRouteSelectionFailure,
@@ -377,6 +379,45 @@ function normalizeResearchAgents(rawAgents, maxAgents = MAX_RESEARCH_AGENTS) {
 }
 
 /**
+ * Best-effort cooperative wrap-up steer for a running planning subagent,
+ * always wrapping the prompt in a canonical `createMissionMessage(...)` UserMessage.
+ */
+function sendCooperativeWrapUpSteer(ctx, job, childSignal, text, summary) {
+  if (childSignal?.aborted || job?.state !== 'running' || !job?.childId) return false
+  try {
+    const childAgent = ctx?.get?.('agents')?.get?.(job.childId)
+    if (typeof childAgent?.steer !== 'function') return false
+    childAgent.steer(createMissionMessage(text, summary))
+    return true
+  } catch (error) {
+    ctx?.logger?.warn?.(
+      `Mission: không thể gửi soft wrap-up steer tới @${job?.name ?? job?.childId}: ${error?.message || String(error)}`,
+    )
+    return false
+  }
+}
+
+/**
+ * Dispose a subagent activation with a bounded grace timeout so a wedged
+ * `activation.dispose()` can never hang planning research or plan critic indefinitely.
+ */
+async function disposeActivationBounded(activation, graceMs, ctx, childId) {
+  if (typeof activation?.dispose !== 'function') return
+  const safeGrace = Number.isSafeInteger(graceMs) && graceMs > 0 ? graceMs : DEFAULT_DISPOSE_GRACE_MS
+  try {
+    const res = await withTimeout(Promise.resolve(activation.dispose()), safeGrace)
+    if (res.timedOut) {
+      if (childId) {
+        try { ctx?.get?.('subagents')?.interrupt?.(childId, { kind: 'user' }) } catch { /* best-effort */ }
+      }
+      ctx?.logger?.warn?.(
+        `Mission: activation.dispose() vượt quá ${safeGrace}ms cho subagent ${childId ?? 'unknown'}.`,
+      )
+    }
+  } catch { /* best-effort */ }
+}
+
+/**
  * Execute 1..3 parallel, strictly read-only planning research subagents
  * during `phase === 'planning'` (Lead only). Uses Worker Pool routes with
  * failover and Lead route fallback, bounded by a 180s timeout.
@@ -604,26 +645,32 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
           softTimer = setTimeout(() => {
             softTimer = null
             const remSec = Math.max(1, Math.round((timeoutMs - softAtMs) / 1000))
-            try {
-              const childAgent = ctx?.get?.('agents')?.get?.(job.childId)
-              childAgent?.steer?.(
-                `[DSH Mission] Còn khoảng ${remSec}s trước timeout planning_research. `
-                + 'Hãy dừng gọi thêm tool đọc/tìm mới và xuất ngay báo cáo tóm tắt có trích dẫn bằng chứng đã kiểm chứng.',
-              )
-            } catch { /* best-effort */ }
+            sendCooperativeWrapUpSteer(
+              ctx,
+              job,
+              childSignal,
+              `[DSH Mission] Còn khoảng ${remSec}s trước timeout planning_research. `
+              + 'Hãy dừng gọi thêm tool đọc/tìm mới và xuất ngay báo cáo tóm tắt có trích dẫn bằng chứng đã kiểm chứng.',
+              `Planning research wrap-up (${remSec}s left)`,
+            )
           }, softAtMs)
           softTimer.unref?.()
         }
       }
 
       const awaited = await withTimeout(activation.result, timeoutMs)
+      if (softTimer) {
+        clearTimeout(softTimer)
+        softTimer = null
+      }
       if (awaited.timedOut) {
+        job.state = 'timed_out'
         ctrl.abort()
         const subagents = ctx.get('subagents')
         if (job.childId && typeof subagents?.interrupt === 'function') {
           try { subagents.interrupt(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
         }
-        await Promise.resolve(activation.dispose?.()).catch(ignore)
+        await disposeActivationBounded(activation, live.disposeGraceMs, ctx, job.childId)
         const timedEntry = {
           role: spec.role,
           focus: spec.focus,
@@ -637,7 +684,8 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
       }
 
       const sum = summarize(awaited.value)
-      await Promise.resolve(activation.dispose?.()).catch(ignore)
+      job.state = sum.reason === 'completed' ? 'completed' : sum.reason
+      await disposeActivationBounded(activation, live.disposeGraceMs, ctx, job.childId)
       const rawText = sum.fullText || sum.text || '(không có phản hồi)'
       const doneEntry = {
         role: spec.role,
@@ -650,8 +698,13 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
       fullEntries[idx] = { ...doneEntry, fullText: rawText }
       return doneEntry
     } catch (error) {
+      if (softTimer) {
+        clearTimeout(softTimer)
+        softTimer = null
+      }
+      job.state = 'error'
       ctrl.abort()
-      if (activation) await Promise.resolve(activation.dispose?.()).catch(ignore)
+      if (activation) await disposeActivationBounded(activation, live.disposeGraceMs, ctx, job.childId)
       const errEntry = {
         role: spec.role,
         focus: spec.focus,
@@ -1522,26 +1575,32 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
             softTimer = setTimeout(() => {
               softTimer = null
               const remSec = Math.max(1, Math.round((budgetBeforeAwait - softAtMs) / 1000))
-              try {
-                const childAgent = ctx?.get?.('agents')?.get?.(job.childId)
-                childAgent?.steer?.(
-                  `[DSH Mission] Còn khoảng ${remSec}s trước timeout Plan Critic. `
-                  + 'Hãy DỪNG gọi thêm tool đọc file ngay và xuất kết quả `structured_output` dựa trên các phát hiện đã kiểm chứng.',
-                )
-              } catch { /* best-effort */ }
+              sendCooperativeWrapUpSteer(
+                ctx,
+                job,
+                childSignal,
+                `[DSH Mission] Còn khoảng ${remSec}s trước timeout Plan Critic. `
+                + 'Hãy DỪNG gọi thêm tool đọc file ngay và xuất kết quả `structured_output` dựa trên các phát hiện đã kiểm chứng.',
+                `Plan critic wrap-up (${remSec}s left)`,
+              )
             }, softAtMs)
             softTimer.unref?.()
           }
         }
         const awaited = await awaitCriticWithBudget(activation.result, budgetBeforeAwait, childSignal, signal)
+        if (softTimer) {
+          clearTimeout(softTimer)
+          softTimer = null
+        }
 
         if (awaited.aborted) {
+          job.state = 'aborted'
           ctrl.abort()
           const subagents = ctx?.get?.('subagents')
           if (job.childId && typeof subagents?.interrupt === 'function') {
             try { subagents.interrupt(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
           }
-          await Promise.resolve(activation.dispose?.()).catch(ignore)
+          await disposeActivationBounded(activation, live.disposeGraceMs, ctx, job.childId)
           return makeResult({
             ok: false,
             verdict: 'ERROR',
@@ -1552,12 +1611,13 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
         }
 
         if (awaited.timedOut) {
+          job.state = 'timed_out'
           ctrl.abort()
           const subagents = ctx?.get?.('subagents')
           if (job.childId && typeof subagents?.interrupt === 'function') {
             try { subagents.interrupt(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
           }
-          await Promise.resolve(activation.dispose?.()).catch(ignore)
+          await disposeActivationBounded(activation, live.disposeGraceMs, ctx, job.childId)
           return makeResult({
             ok: false,
             verdict: 'ERROR',
@@ -1568,7 +1628,8 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
         }
 
         const resValue = awaited.value
-        await Promise.resolve(activation.dispose?.()).catch(ignore)
+        job.state = 'completed'
+        await disposeActivationBounded(activation, live.disposeGraceMs, ctx, job.childId)
 
         const sum = summarize(resValue)
         if (sum.reason !== 'completed') {
@@ -1613,9 +1674,14 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
           })
         }
       } catch (error) {
+        if (softTimer) {
+          clearTimeout(softTimer)
+          softTimer = null
+        }
+        job.state = 'error'
         const abortedByTimeout = ctrl.signal.aborted && !signal?.aborted
         ctrl.abort()
-        if (activation) await Promise.resolve(activation.dispose?.()).catch(ignore)
+        if (activation) await disposeActivationBounded(activation, live.disposeGraceMs, ctx, job.childId)
         const modelLabel = usedRoute?.provider && usedRoute?.model ? poolTierModel(usedRoute) : null
         if (!signal?.aborted
           && !abortedByTimeout

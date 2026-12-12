@@ -1395,3 +1395,198 @@ test('Group A & B runtime limits honor configuration across tools, contract, dis
     rmSync(base, { recursive: true, force: true })
   }
 })
+
+test('curator soft wrap-up steer sends valid UserMessage objects and activation.dispose is bounded', async t => {
+  const { base, repoDir } = makeGitRepo('mission-curator-steer-')
+  const flushAsync = async () => {
+    for (let i = 0; i < 6; i++) {
+      await new Promise(resolve => setImmediate(resolve))
+    }
+  }
+  const assertMissionUserMessage = (msg, expectedSubstring) => {
+    assert.equal(typeof msg, 'object')
+    assert.notEqual(msg, null)
+    assert.equal(msg.role, 'user')
+    assert.equal(typeof msg.id, 'string')
+    assert.ok(msg.id.length > 0)
+    assert.equal(msg.source?.kind, 'mission-pilot')
+    assert.equal(msg.source?.form, 'notice')
+    assert.ok(Array.isArray(msg.content))
+    assert.equal(msg.content[0]?.type, 'text')
+    assert.ok(msg.content[0]?.text.includes(expectedSubstring))
+  }
+
+  try {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+
+    // 1. runPlanningResearch softTimer wraps steer in UserMessage and bounded dispose does not hang
+    const researchSteers = []
+    let resolveResearch
+    const researchResultPromise = new Promise(resolve => { resolveResearch = resolve })
+    let markResearchDispatched
+    const researchDispatched = new Promise(resolve => { markResearchDispatched = resolve })
+    let markResearchDisposeCalled
+    const researchDisposeCalled = new Promise(resolve => { markResearchDisposeCalled = resolve })
+    const researchHarness = makeUnitCriticSvc({
+      repoDir,
+      config: {
+        workerPool: [workerRoute],
+        planningResearchTimeoutMs: 60_000,
+      },
+      dispatch: async () => {
+        markResearchDispatched()
+        return {
+          childId: 'pr-steer-1',
+          result: researchResultPromise,
+          dispose: () => {
+            markResearchDisposeCalled()
+            return new Promise(() => {}) // intentionally never resolves
+          },
+        }
+      },
+    })
+    const origResearchGet = researchHarness.svc.ctx.get
+    researchHarness.svc.ctx.get = key => {
+      if (key === 'agents') {
+        return {
+          get: id => {
+            if (id === 'pr-steer-1') return { steer: msg => researchSteers.push(msg) }
+            return origResearchGet('agents')?.get?.(id)
+          },
+        }
+      }
+      return origResearchGet(key)
+    }
+
+    const researchPromise = runPlanningResearch(
+      researchHarness.svc,
+      researchHarness.agent,
+      { agents: [{ role: 'codebase_scout', focus: 'Check steer payload' }] },
+      new AbortController().signal,
+    )
+    await researchDispatched
+    await flushAsync()
+    t.mock.timers.tick(46_000) // past 75% of 60_000ms (45_000ms)
+    assert.equal(researchSteers.length, 1)
+    assertMissionUserMessage(researchSteers[0], 'timeout planning_research')
+
+    resolveResearch({
+      stopReason: 'completed',
+      output: [{ type: 'text', text: 'Verified report after soft wrap-up.' }],
+    })
+    await researchDisposeCalled
+    await flushAsync()
+    t.mock.timers.tick(15_000) // triggers DEFAULT_DISPOSE_GRACE_MS timeout on wedged dispose()
+    const researchOut = await researchPromise
+    assert.equal(researchOut.ok, true)
+    assert.ok(researchHarness.events.interruptedChildIds.includes('pr-steer-1'))
+
+    // 2. runPlanCritic softTimer wraps steer in UserMessage and bounded dispose does not hang
+    const criticSteers = []
+    let resolveCritic
+    const criticResultPromise = new Promise(resolve => { resolveCritic = resolve })
+    let markCriticStarted
+    const criticStarted = new Promise(resolve => { markCriticStarted = resolve })
+    let markCriticDisposeCalled
+    const criticDisposeCalled = new Promise(resolve => { markCriticDisposeCalled = resolve })
+    const criticHarness = makeUnitCriticSvc({
+      repoDir,
+      config: {
+        planCriticTimeoutMs: 60_000,
+      },
+      startActivation: async () => {
+        markCriticStarted()
+        return {
+          childId: 'pc-steer-1',
+          result: criticResultPromise,
+          dispose: () => {
+            markCriticDisposeCalled()
+            return new Promise(() => {}) // intentionally never resolves
+          },
+        }
+      },
+    })
+    const origCriticGet = criticHarness.svc.ctx.get
+    criticHarness.svc.ctx.get = key => {
+      if (key === 'agents') {
+        return {
+          get: id => {
+            if (id === 'pc-steer-1') return { steer: msg => criticSteers.push(msg) }
+            return origCriticGet('agents')?.get?.(id)
+          },
+        }
+      }
+      return origCriticGet(key)
+    }
+
+    const criticPromise = runPlanCritic(
+      criticHarness.svc,
+      criticHarness.agent,
+      makeCandidatePlanPayload(),
+      new AbortController().signal,
+    )
+    await criticStarted
+    await flushAsync()
+    t.mock.timers.tick(44_000) // past 72% of 60_000ms (43_200ms)
+    assert.equal(criticSteers.length, 1)
+    assertMissionUserMessage(criticSteers[0], 'timeout Plan Critic')
+
+    resolveCritic({
+      stopReason: 'completed',
+      structuredOutput: {
+        verdict: 'APPROVE',
+        summary: 'All cited files verified.',
+        verified_paths: ['src/auth.js'],
+        critical_findings: [],
+        warnings: [],
+        open_questions: [],
+      },
+    })
+    await criticDisposeCalled
+    await flushAsync()
+    t.mock.timers.tick(15_000) // triggers DEFAULT_DISPOSE_GRACE_MS timeout on wedged dispose()
+    const criticOut = await criticPromise
+    assert.equal(criticOut.ok, true)
+    assert.equal(criticOut.verdict, 'APPROVE')
+    assert.ok(criticHarness.events.interruptedChildIds.includes('pc-steer-1'))
+
+    // 3. Guard: completed child before softAtMs does NOT receive a stale steer
+    const earlySteers = []
+    const earlyHarness = makeUnitCriticSvc({
+      repoDir,
+      config: {
+        workerPool: [workerRoute],
+        planningResearchTimeoutMs: 60_000,
+      },
+      dispatch: async () => ({
+        childId: 'pr-early-1',
+        result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'Fast result.' }] }),
+        dispose: async () => {},
+      }),
+    })
+    const origEarlyGet = earlyHarness.svc.ctx.get
+    earlyHarness.svc.ctx.get = key => {
+      if (key === 'agents') {
+        return {
+          get: id => {
+            if (id === 'pr-early-1') return { steer: msg => earlySteers.push(msg) }
+            return origEarlyGet('agents')?.get?.(id)
+          },
+        }
+      }
+      return origEarlyGet(key)
+    }
+    const earlyOut = await runPlanningResearch(
+      earlyHarness.svc,
+      earlyHarness.agent,
+      { agents: [{ role: 'codebase_scout', focus: 'Fast finish' }] },
+      new AbortController().signal,
+    )
+    t.mock.timers.tick(50_000)
+    assert.equal(earlyOut.ok, true)
+    assert.equal(earlySteers.length, 0)
+  } finally {
+    t.mock.timers.reset()
+    rmSync(base, { recursive: true, force: true })
+  }
+})
