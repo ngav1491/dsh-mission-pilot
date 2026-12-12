@@ -32,6 +32,7 @@ import {
   retireIntegrationWorktree,
   topologicalTaskOrder,
 } from './integration.js'
+import * as contractMod from './contract.js'
 import {
   DEFAULT_MILESTONE_ID,
   appendFixTasks,
@@ -68,6 +69,7 @@ import {
   hydratePlan,
   serializePlan,
 } from './state.js'
+import * as guardMod from './guard.js'
 import {
   checkGoalTool,
   checkMissionLeadTool,
@@ -163,6 +165,34 @@ const SAFE_GIT_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._/@~^+-]{0,199}$/
 const VALID_GIT_INSPECT_OPS = new Set([
   'status', 'log', 'diff', 'show', 'branch', 'worktree_list', 'changed_files',
 ])
+const VALID_ESCALATION_REASON_CODES = new Set([
+  'needs_scope',
+  'needs_capability',
+  'missing_dependency',
+  'ambiguous_contract',
+  'external_blocker',
+])
+
+function isTaskResolvedHelper(task, taskById) {
+  if (typeof contractMod.isTaskResolved === 'function') {
+    return contractMod.isTaskResolved(task, taskById)
+  }
+  if (!task || typeof task !== 'object') return false
+  if (task.status === 'completed') return true
+  const lookup = id => (taskById instanceof Map ? taskById.get(id) : taskById?.[id])
+  const visited = new Set([task.id])
+  let cursor = task
+  while (cursor && typeof cursor.supersededBy === 'string' && cursor.supersededBy) {
+    const nextId = cursor.supersededBy
+    if (visited.has(nextId)) return false
+    visited.add(nextId)
+    const replacement = lookup(nextId)
+    if (!replacement) return false
+    if (replacement.status === 'completed') return true
+    cursor = replacement
+  }
+  return false
+}
 
 const execFileAsync = promisify(execFile)
 
@@ -338,6 +368,7 @@ export function createController(
   const leadIsolationDisposers = new Map() // agent -> () => void
   const pendingChildIsolations = new Map() // childId -> isolation profile
   const childIsolationDisposers = new Map() // childId -> () => void
+  const pendingChildEscalations = new Map() // childId -> structured Worker escalation payload (RAM-only)
 
   const rootIsLive = agent => !closed && !!agent?.session?.id &&
     ctx.get('agents')?.get(agent.session.id) === agent && ctx.get('subagents')?.rootOf(agent) === agent
@@ -770,6 +801,14 @@ export function createController(
         })
         effectiveProfile = { ...effectiveProfile, allowTools }
       }
+      if (effectiveProfile.role === 'worker_readonly') {
+        const trackedWorker = [...missionChildren.values()].find(e => e.childId === childId) ?? null
+        if (trackedWorker && trackedWorker.role === 'worker') {
+          const extras = new Set(Array.isArray(trackedWorker.extraAllowedTools) ? trackedWorker.extraAllowedTools : [])
+          extras.add('mission_worker_escalate')
+          trackedWorker.extraAllowedTools = [...extras]
+        }
+      }
       const disposeIso = await applyAgentIsolation(childAgent, effectiveProfile, {
         ctx,
         cwd: effectiveProfile.cwd,
@@ -930,6 +969,8 @@ export function createController(
       if (task.personaEmoji === undefined) task.personaEmoji = null
       if (!Array.isArray(task.skills)) task.skills = []
       if (!Array.isArray(task.toolGroups)) task.toolGroups = []
+      if (task.blockInfo === undefined) task.blockInfo = null
+      if (!Array.isArray(task.scopeExpansions)) task.scopeExpansions = []
     }
     if (plan.milestones.length > 0) syncMilestoneStatuses(plan)
     return plan
@@ -1058,13 +1099,21 @@ export function createController(
       recordMissionSpillId(resolvedSessionId, resolvedSessionId)
       if (resolvedChildId) recordMissionSpillId(resolvedSessionId, resolvedChildId)
     }
+    const resolvedRole = job.role ?? existing?.role ?? 'worker'
+    const resolvedMode = job.mode ?? existing?.mode ?? null
+    const baseExtras = Array.isArray(job.extraAllowedTools)
+      ? [...job.extraAllowedTools]
+      : (Array.isArray(existing?.extraAllowedTools) ? [...existing.extraAllowedTools] : [])
+    const normalizedExtras = resolvedRole === 'worker'
+      ? (resolvedMode === 'readonly' ? [...new Set([...baseExtras, 'mission_worker_escalate'])] : baseExtras)
+      : baseExtras.filter(name => name !== 'mission_worker_escalate')
     missionChildren.set(job.runId, {
       runId: job.runId,
       childId: resolvedChildId,
       sessionId: resolvedSessionId,
       name: job.name ?? existing?.name ?? null,
-      role: job.role ?? existing?.role ?? 'worker',
-      mode: job.mode ?? existing?.mode ?? null,
+      role: resolvedRole,
+      mode: resolvedMode,
       validatorKind: job.validatorKind ?? existing?.validatorKind ?? null,
       taskId: job.taskId ?? existing?.taskId ?? null,
       milestoneId: job.milestoneId ?? existing?.milestoneId ?? null,
@@ -1072,9 +1121,7 @@ export function createController(
       personaName: job.personaName ?? existing?.personaName ?? null,
       isGitReady: typeof job.isGitReady === 'boolean' ? job.isGitReady : (existing?.isGitReady ?? true),
       isCapabilityCurator: Boolean(job.isCapabilityCurator ?? existing?.isCapabilityCurator),
-      extraAllowedTools: Array.isArray(job.extraAllowedTools)
-        ? [...job.extraAllowedTools]
-        : (Array.isArray(existing?.extraAllowedTools) ? [...existing.extraAllowedTools] : []),
+      extraAllowedTools: normalizedExtras,
       state: job.state ?? existing?.state ?? 'running',
       route: job.route ?? existing?.route ?? null,
       cwd: job.cwd ?? existing?.cwd ?? null,
@@ -1128,6 +1175,106 @@ export function createController(
   function isMissionReadonlyChild(targetAgent) {
     const tracked = findMissionChild(targetAgent)
     return Boolean(tracked?.isReadonly)
+  }
+
+  function isMissionWorkerChild(targetAgent) {
+    const tracked = findMissionChild(targetAgent)
+    return Boolean(tracked && tracked.role === 'worker')
+  }
+
+  function hasChildEscalation(childId) {
+    return Boolean(typeof childId === 'string' && childId && pendingChildEscalations.has(childId))
+  }
+
+  function consumeChildEscalation(childId) {
+    if (typeof childId !== 'string' || !childId || !pendingChildEscalations.has(childId)) return null
+    const entry = pendingChildEscalations.get(childId)
+    pendingChildEscalations.delete(childId)
+    return entry
+  }
+
+  function recordChildEscalation(targetAgent, payload = {}) {
+    if (!targetAgent || isMissionLead(targetAgent)) {
+      throw new Error('mission_worker_escalate chỉ dành cho Worker subagent đang thực thi task.')
+    }
+    const tracked = findMissionChild(targetAgent)
+    if (!tracked || tracked.role !== 'worker') {
+      throw new Error('mission_worker_escalate chỉ được gọi bởi Worker subagent (cấm Lead, Validator và Planning Research).')
+    }
+    const ownerPlan = findPlanForTrackedChild(tracked)
+    const activeJob = ownerPlan
+      ? [...(ownerPlan.jobs ?? [])].find(j => j.runId === tracked.runId || (tracked.childId && j.childId === tracked.childId))
+      : null
+    if (activeJob && (activeJob.finished || activeJob.terminalSettled)) {
+      throw new Error('Tác vụ Worker đã kết thúc; không thể gửi escalation nữa.')
+    }
+
+    const reasonCode = String(payload?.reason_code ?? payload?.reasonCode ?? '').trim()
+    if (!VALID_ESCALATION_REASON_CODES.has(reasonCode)) {
+      throw new Error(
+        `reason_code "${reasonCode}" không hợp lệ (chỉ nhận: ${[...VALID_ESCALATION_REASON_CODES].join(', ')}).`,
+      )
+    }
+    const summary = String(payload?.summary ?? '').trim()
+    if (summary.length < 10 || summary.length > 2_000) {
+      throw new Error('summary của mission_worker_escalate phải dài từ 10 đến 2.000 ký tự.')
+    }
+    const cleanList = (raw, max, maxLen) => (Array.isArray(raw)
+      ? [...new Set(raw.filter(s => typeof s === 'string' && s.trim()).map(s => s.trim().slice(0, maxLen)))].slice(0, max)
+      : [])
+    const requestedWriteScopes = cleanList(payload?.requested_write_scopes ?? payload?.requestedWriteScopes, 20, 260)
+    const requestedToolGroups = cleanList(payload?.requested_tool_groups ?? payload?.requestedToolGroups, 20, 80)
+    const requestedTools = cleanList(payload?.requested_tools ?? payload?.requestedTools, 32, 120)
+    const requestedSkills = cleanList(payload?.requested_skills ?? payload?.requestedSkills, 20, 120)
+    const blockingDepRaw = String(payload?.blocking_dep ?? payload?.blockingDep ?? '').trim()
+    const blockingDep = blockingDepRaw ? blockingDepRaw.slice(0, 120) : null
+    const partialProgressRaw = String(payload?.partial_progress ?? payload?.partialProgress ?? '').trim()
+    const partialProgress = partialProgressRaw ? partialProgressRaw.slice(0, 2_000) : null
+
+    // Enforce Hard-Denylist unconditionally on Worker escalations (Rule R2).
+    if (typeof guardMod.checkEscalationCapabilities === 'function') {
+      const capCheck = guardMod.checkEscalationCapabilities({ requestedToolGroups, requestedTools })
+      if (capCheck && capCheck.ok === false) {
+        const deniedList = Array.isArray(capCheck.denied) && capCheck.denied.length > 0
+          ? capCheck.denied.join(', ')
+          : [...requestedToolGroups, ...requestedTools].join(', ')
+        throw new Error(
+          `Từ chối escalation: yêu cầu công cụ/nhóm thuộc Hard-Denylist không bao giờ được cấp trong Mission: ${deniedList}.`,
+        )
+      }
+    } else {
+      const deniedHard = [
+        ...requestedToolGroups.filter(g => isHardDeniedGroup(g) || isHardDeniedTool(g)),
+        ...requestedTools.filter(isHardDeniedTool),
+      ]
+      if (deniedHard.length > 0) {
+        throw new Error(
+          `Từ chối escalation: yêu cầu công cụ/nhóm thuộc Hard-Denylist không bao giờ được cấp trong Mission: ${[...new Set(deniedHard)].join(', ')}.`,
+        )
+      }
+    }
+
+    const childId = tracked.childId ?? targetAgent.id ?? targetAgent.session?.id ?? null
+    if (!childId) {
+      throw new Error('Không xác định được childId của Worker để ghi nhận escalation.')
+    }
+    const escalation = {
+      reasonCode,
+      summary,
+      requestedWriteScopes,
+      requestedToolGroups,
+      requestedSkills,
+      blockingDep,
+      partialProgress,
+      at: new Date(now()).toISOString(),
+    }
+    pendingChildEscalations.set(childId, escalation)
+    return {
+      ok: true,
+      childId,
+      taskId: tracked.taskId ?? null,
+      escalation,
+    }
   }
 
   function isCapabilityCuratorChild(targetAgent) {
@@ -2327,6 +2474,9 @@ export function createController(
         } else if (ev.reportName) {
           lines.push(`  Biên bản đầy đủ: reports/${ev.reportName}`)
         }
+        if (ev.verdict === 'RETRY') {
+          lines.push('  → Gợi ý Warm Retry: các task đã completed thuộc milestone bị RETRY có thể chạy lại trực tiếp bằng `mission_dispatch({ task_ids: [...], retry_notes })` (tự nạp ngữ cảnh worktree/diff/blockers), hoặc dùng `mission_add_fix_tasks` để thêm fix task.')
+        }
         if (ev.summary) lines.push(`  Tóm tắt: ${clipText(ev.summary, 1200)}`)
       } else {
         const gitBit = ev.branch
@@ -2334,7 +2484,20 @@ export function createController(
           : ''
         lines.push(`- Worker @${ev.name}${ev.taskId ? ` (task ${ev.taskId})` : ''}: ${ev.stopReason}${ev.model ? ` [model=${ev.model}]` : ''}${gitBit}`)
         const isWorktreeTask = ev.mode === 'worktree' || (ev.mode == null && Boolean(ev.branch))
-        if (ev.integrationStatus === INTEGRATION_TASK_STATUS.outOfScope) {
+        if (ev.status === 'blocked' || ev.stopReason === 'blocked') {
+          const esc = ev.escalation ?? {}
+          lines.push(`  ⚠️ BLOCKED — ESCALATED (${esc.reasonCode ?? 'blocked'}): ${clipText(esc.summary ?? ev.summary ?? '', 500)}`)
+          if (Array.isArray(esc.requestedWriteScopes) && esc.requestedWriteScopes.length > 0) {
+            lines.push(`  Requested write_scopes: ${esc.requestedWriteScopes.join(', ')} → xử lý bằng mission_dispatch({ task_ids: ["${ev.taskId}"], expand_write_scopes: [...] }) (nếu không trùng sibling) hoặc mission_add_fix_tasks({ supersedes_task_ids: ["${ev.taskId}"] }).`)
+          }
+          if ((Array.isArray(esc.requestedToolGroups) && esc.requestedToolGroups.length > 0)
+            || (Array.isArray(esc.requestedSkills) && esc.requestedSkills.length > 0)) {
+            lines.push(`  Requested capabilities: groups=[${(esc.requestedToolGroups ?? []).join(', ')}], skills=[${(esc.requestedSkills ?? []).join(', ')}] → gọi mission_grant_capabilities({ target: "task:${ev.taskId}", ... }) rồi mission_dispatch({ task_ids: ["${ev.taskId}"] }).`)
+          }
+          if (esc.blockingDep) {
+            lines.push(`  Blocking dependency: ${esc.blockingDep}`)
+          }
+        } else if (ev.integrationStatus === INTEGRATION_TASK_STATUS.outOfScope) {
           lines.push(`  ⚠️ OUT_OF_SCOPE: task sửa tệp ngoài write_scopes — ${ev.violatingPaths?.join(', ') || 'không rõ tệp'}. Hãy sửa/re-run trong phạm vi hoặc re-plan; task này bị giữ ngoài integration và chặn validation.`)
         } else if (ev.integrationStatus === INTEGRATION_TASK_STATUS.conflict) {
           lines.push(`  ⚠️ INTEGRATION CONFLICT: ${ev.conflictFiles?.join(', ') || 'không rõ tệp'}. Nhánh Worker vẫn được giữ nguyên; hãy xử lý rồi chạy mission_integrate.`)
@@ -2427,6 +2590,7 @@ export function createController(
     }
 
     job.state = terminalState
+    if (job.childId) pendingChildEscalations.delete(job.childId)
     disposeChildIsolation(job.childId)
     untrackMissionChild(job.runId)
     plan.jobs.delete(job)
@@ -2434,7 +2598,7 @@ export function createController(
     if (job.lockAcquired && job.worktreeTop) {
       job.lockAcquired = false
       const wtRoot = resolveWorktreeRoot(agent)
-      void Promise.resolve(releaseLock(job.worktreeTop, { runId: job.runId, worktreeRoot: wtRoot })).catch(error => {
+      job.lockReleasePromise = Promise.resolve(releaseLock(job.worktreeTop, { runId: job.runId, worktreeRoot: wtRoot })).catch(error => {
         ctx.logger?.warn?.(`Mission: không thể giải phóng lockfile cho worktree "${job.worktreeTop}": ${error?.message || String(error)}`)
       })
     }
@@ -2645,6 +2809,7 @@ export function createController(
                 startedAt: job.startedAt ?? task.startedAt ?? null,
                 finishedAt,
                 reportName: wakeReportPath ? basename(wakeReportPath) : null,
+                reusedWorktree: Boolean(job.reusedWorktree),
               },
             ].slice(-MAX_TASK_RUN_HISTORY)
             recordRecentJob(plan, job, {
@@ -2683,6 +2848,9 @@ export function createController(
         finish(agent, plan, job, { reason: 'timeout', text: wakeSummary }, {
           terminalState: unconfirmed ? 'stopping-unconfirmed' : 'stopped',
         })
+        if (job.lockReleasePromise) {
+          await job.lockReleasePromise.catch(ignore)
+        }
         if (unconfirmed && isCurrentPlan(agent, plan)) {
           syncGoalBlock(
             agent,
@@ -2753,6 +2921,7 @@ export function createController(
       }
       if (skipStopWait) {
         job.ctrl.abort()
+        if (job.childId) pendingChildEscalations.delete(job.childId)
         untrackMissionChild(job.runId)
         plan.jobs.delete(job)
         if (job.leaseKey && leases.get(job.leaseKey) === job) leases.delete(job.leaseKey)
@@ -2817,6 +2986,7 @@ export function createController(
     for (const agent of [...leadIsolationDisposers.keys()]) disposeLeadIsolation(agent)
     for (const childId of [...childIsolationDisposers.keys()]) disposeChildIsolation(childId)
     pendingChildIsolations.clear()
+    pendingChildEscalations.clear()
     missionSessionSpillIds.clear()
     recentChildErrorsByChildId.clear()
     for (const agent of [...pendingWakes.keys()]) clearPendingWake(agent)
@@ -2832,9 +3002,10 @@ export function createController(
     const byId = new Map(plan.tasks.map(t => [t.id, t]))
     return plan.tasks.filter(task =>
       (task.status === 'pending' || task.status === 'failed')
+      && !task.supersededBy
       && !plan.dispatchingTasks?.has(task.id)
       && isMilestoneDispatchable(plan, task.milestoneId ?? DEFAULT_MILESTONE_ID)
-      && task.blockedBy.every(depId => byId.get(depId)?.status === 'completed'))
+      && task.blockedBy.every(depId => isTaskResolvedHelper(byId.get(depId), byId)))
   }
 
   function renderPromptContext(agent) {
@@ -2902,9 +3073,37 @@ export function createController(
         const deps = t.blockedBy?.length ? ` blockedBy=[${t.blockedBy.join(',')}]` : ''
         const branch = t.branch ? ` branch=${t.branch}` : ''
         const worker = t.workerName ? ` worker=${t.workerName}` : ''
-        taskLines.push(`  - ${t.id}: status=${t.status} mode=${t.mode}${model}${deps}${worker}${branch} — ${clipText(t.subject, 140)}`)
+        const blockedBit = t.status === 'blocked' && t.blockInfo?.reasonCode
+          ? ` reason=${t.blockInfo.reasonCode}`
+          : ''
+        const supBit = t.supersededBy ? ` supersededBy=${t.supersededBy}` : ''
+        taskLines.push(`  - ${t.id}: status=${t.status}${blockedBit}${supBit} mode=${t.mode}${model}${deps}${worker}${branch} — ${clipText(t.subject, 140)}`)
       }
     }
+
+    const taskByIdForPrompt = new Map((plan.tasks ?? []).map(t => [t.id, t]))
+    const unresolvedBlockedTasks = (plan.tasks ?? []).filter(
+      t => t.status === 'blocked' && !isTaskResolvedHelper(t, taskByIdForPrompt),
+    )
+    const blockedTasksAlert = unresolvedBlockedTasks.length > 0
+      ? [
+        `⚠️ CÓ ${unresolvedBlockedTasks.length} TASK ĐANG BLOCKED CẦN LEAD GỠ TẮC:`,
+        ...unresolvedBlockedTasks.map(t => {
+          const bi = t.blockInfo ?? {}
+          const reqParts = [
+            ...(Array.isArray(bi.requestedWriteScopes) && bi.requestedWriteScopes.length ? [`requested_write_scopes=[${bi.requestedWriteScopes.join(', ')}]`] : []),
+            ...(Array.isArray(bi.requestedToolGroups) && bi.requestedToolGroups.length ? [`requested_tool_groups=[${bi.requestedToolGroups.join(', ')}]`] : []),
+            ...(Array.isArray(bi.requestedSkills) && bi.requestedSkills.length ? [`requested_skills=[${bi.requestedSkills.join(', ')}]`] : []),
+            ...(bi.blockingDep ? [`blocking_dep=${bi.blockingDep}`] : []),
+          ].join('; ')
+          return `  - ${t.id} [${bi.reasonCode ?? 'blocked'}]: ${clipText(bi.summary ?? t.lastSummary ?? '', 260)}${reqParts ? ` (${reqParts})` : ''}`
+        }),
+        '  Gỡ tắc: needs_capability → mission_grant_capabilities + mission_dispatch; needs_scope → mission_dispatch({ task_ids, expand_write_scopes }) hoặc mission_add_fix_tasks({ supersedes_task_ids }); ambiguous_contract → làm rõ/re-dispatch.',
+      ].join('\n')
+      : null
+    const retryWarmHint = plan.phase !== 'planning' && plan.lastValidation?.verdict === 'RETRY' && plan.jobs.size === 0
+      ? 'Lưu ý Warm Retry sau Validator RETRY: các task đã completed thuộc milestone bị lỗi có thể chạy lại trực tiếp bằng mission_dispatch({ task_ids: [...], retry_notes }) (worktree & ngữ cảnh lỗi sẽ tự động nạp lại), hoặc tạo fix task bằng mission_add_fix_tasks.'
+      : null
 
     const roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? 0
     const attemptsRun = plan.attemptsRun ?? roundsUsed
@@ -3035,7 +3234,9 @@ export function createController(
       milestoneLines.length ? `Milestones (${milestoneLines.length}):\n${milestoneLines.join('\n')}` : null,
       assertionLine,
       isPlanningPhase ? null : validationLine,
+      retryWarmHint,
       integrationLine,
+      blockedTasksAlert,
       blockedLine,
       limitAlert,
       '</mission-state>',
@@ -3064,7 +3265,7 @@ export function createController(
     const ids = Array.isArray(taskIds) && taskIds.length > 0 ? new Set(taskIds) : null
     return topologicalTaskOrder(plan.tasks ?? [])
       .filter(task => task.mode === 'worktree' && task.status === 'completed')
-      .filter(task => (ids ? ids.has(task.id) : task.integrationStatus !== INTEGRATION_TASK_STATUS.superseded))
+      .filter(task => (ids ? ids.has(task.id) : (task.integrationStatus !== INTEGRATION_TASK_STATUS.superseded && !task.supersededBy)))
       .map(task => {
         const wt = plan.worktrees?.[task.id] ?? null
         return {
@@ -3139,6 +3340,16 @@ export function createController(
       skipped: [],
       auto,
     }
+    // Mark any superseded tasks (including `'blocked'` tasks with zero commits)
+    // as `superseded` cleanly so they never wedge integration or validation.
+    for (const candidate of plan.tasks ?? []) {
+      if (typeof candidate.supersededBy === 'string' && candidate.supersededBy) {
+        candidate.integrationStatus = INTEGRATION_TASK_STATUS.superseded
+        candidate.conflictFiles = []
+        candidate.scopeViolation = null
+        if (plan.integration?.conflicts) delete plan.integration.conflicts[candidate.id]
+      }
+    }
     const entries = completedWorktreeEntries(plan, taskIds)
     if (entries.length === 0) {
       return { ...result, integrationBranch: plan.integration?.branch ?? null, integrationHead: plan.integration?.headSha ?? null }
@@ -3174,7 +3385,8 @@ export function createController(
       for (const entry of entries) {
         const { task } = entry
         const head = entry.taskHead
-        if (task.integrationStatus === INTEGRATION_TASK_STATUS.superseded) {
+        if (task.integrationStatus === INTEGRATION_TASK_STATUS.superseded || task.supersededBy) {
+          task.integrationStatus = INTEGRATION_TASK_STATUS.superseded
           result.skipped.push({ taskId: entry.taskId, reason: `task đã được thay thế bởi ${task.supersededBy || 'fix task mới'}` })
           continue
         }
@@ -3346,9 +3558,30 @@ export function createController(
    * prerequisites block the dependent with an actionable message.
    */
   async function prepareWorktreeLineage(agent, plan, task) {
-    const deps = (task.blockedBy ?? [])
-      .map(id => (plan.tasks ?? []).find(candidate => candidate.id === id))
-      .filter(dep => dep && dep.mode === 'worktree' && dep.status === 'completed')
+    const blockedByIds = Array.isArray(task.blockedBy) ? task.blockedBy : []
+    if (blockedByIds.length === 0) return null
+    const byIdForDeps = new Map((plan.tasks ?? []).map(candidate => [candidate.id, candidate]))
+    const deps = []
+    const seenDeps = new Set()
+    for (const depId of blockedByIds) {
+      const chainSeen = new Set()
+      let cur = byIdForDeps.get(depId)
+      while (cur && !chainSeen.has(cur.id)) {
+        chainSeen.add(cur.id)
+        if (cur.status === 'completed') {
+          if (cur.mode === 'worktree' && !seenDeps.has(cur.id)) {
+            seenDeps.add(cur.id)
+            deps.push(cur)
+          }
+          break
+        }
+        if (typeof cur.supersededBy === 'string' && cur.supersededBy) {
+          cur = byIdForDeps.get(cur.supersededBy)
+        } else {
+          break
+        }
+      }
+    }
     if (deps.length === 0) return null
 
     const rootCwd = cwdOf(agent)
@@ -3646,7 +3879,16 @@ export function createController(
         && !plan.lastValidationDiagnostic
       const budgetExhaustedAtStart = !passedAtStart
         && isValidationBudgetExhausted(plan, { defaultMax: maxRoundsAtStart })
-      const incomplete = (plan.tasks ?? []).filter(t => t.status !== 'completed')
+      const taskByIdAtStart = new Map((plan.tasks ?? []).map(t => [t.id, t]))
+      const incomplete = (plan.tasks ?? []).filter(t => !isTaskResolvedHelper(t, taskByIdAtStart))
+      const unresolvedBlocked = incomplete.filter(t => t.status === 'blocked')
+      if (unresolvedBlocked.length > 0 && !budgetExhaustedAtStart) {
+        throw new Error(
+          `Còn ${unresolvedBlocked.length} task đang ở trạng thái blocked chưa được gỡ tắc hoặc supersede `
+          + `(${unresolvedBlocked.map(t => `${t.id}[${t.blockInfo?.reasonCode ?? 'blocked'}]`).join(', ')}). `
+          + 'Hãy xử lý task blocked (mission_grant_capabilities / expand_write_scopes / mission_add_fix_tasks với supersedes_task_ids) trước khi seal.',
+        )
+      }
       if (incomplete.length > 0 && !budgetExhaustedAtStart) {
         throw new Error(`Còn ${incomplete.length} task chưa hoàn tất (${incomplete.map(t => t.id).join(', ')}).`)
       }
@@ -3867,7 +4109,8 @@ export function createController(
         }
 
         // BUG-P1-04: Re-verify ALL invariants after await ask().
-        const allCompleted = (plan.tasks ?? []).every(t => t.status === 'completed')
+        const taskByIdNow = new Map((plan.tasks ?? []).map(t => [t.id, t]))
+        const allCompleted = (plan.tasks ?? []).every(t => isTaskResolvedHelper(t, taskByIdNow))
         const taskStatusesNow = (plan.tasks ?? []).map(t => `${t.id}:${t.status}`).join(',')
         const tasksInvariantBroken = incompleteAtStart.length === 0
           ? !allCompleted
@@ -5164,6 +5407,9 @@ export function createController(
     disposeChildIsolation,
     purgeQueuedMissionWakes,
     recordRecentJob,
+    claimTerminalSettlement,
+    hasChildEscalation,
+    consumeChildEscalation,
     armJobDeadline,
     finish,
     stopJob,
@@ -5200,7 +5446,9 @@ export function createController(
     }),
     isMissionLead,
     isMissionReadonlyChild,
+    isMissionWorkerChild,
     isCapabilityCuratorChild,
+    recordChildEscalation,
     isGitReadyForAgent,
     shouldAdmitFsInspect,
     isFsInspectActiveFor,

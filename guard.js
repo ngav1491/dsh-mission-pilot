@@ -133,6 +133,7 @@ const PLANNING_EXPLICIT_DENY = new Set([
   'mission_add_fix_tasks',
   'mission_complete',
   'mission_grant_capabilities',
+  'mission_worker_escalate',
 ])
 
 const PLANNING_SAFE_TOOLS = new Set([
@@ -1644,6 +1645,62 @@ export function checkRuntimeProtectedTool(toolName, input, opts = {}) {
   return { allowed: true }
 }
 
+/** Hard-denied tools/groups that a Worker escalation request may NEVER ask for (Rule R2, ADR-0006). */
+const ESCALATION_HARD_DENIED_TOOLS = Object.freeze(new Set([
+  ...MISSION_RAW_DELEGATION_TOOLS,
+  ...MISSION_TEAM_TASK_TOOLS,
+  ...GOAL_MUTATING_TOOLS,
+  'get_expert_team',
+  'list_expert_teams',
+  'open_custom_expert_editor',
+  'open_expert_team_editor',
+  'send_message',
+  'interrupt_agent',
+  'wait_agent',
+]))
+
+const ESCALATION_HARD_DENIED_GROUPS = Object.freeze(new Set([
+  'agency',
+  'undo',
+  'restricted',
+]))
+
+const ESCALATION_UNDO_RE = /^undo(?:_|$)/iu
+
+/**
+ * Validate requested capability groups/tools inside `mission_worker_escalate`
+ * against the Hard-Denylist (Rule R2). Pure and synchronous.
+ * @returns {{ ok: boolean, denied: string[] }}
+ */
+export function checkEscalationCapabilities({ requestedToolGroups = [], requestedTools = [] } = {}) {
+  const denied = []
+  const seen = new Set()
+  const addDenied = label => {
+    if (!seen.has(label)) {
+      seen.add(label)
+      denied.push(label)
+    }
+  }
+  for (const raw of Array.isArray(requestedToolGroups) ? requestedToolGroups : []) {
+    const clean = typeof raw === 'string' ? raw.trim() : ''
+    if (!clean) continue
+    const lower = clean.toLowerCase()
+    if (ESCALATION_HARD_DENIED_GROUPS.has(lower) || ESCALATION_UNDO_RE.test(lower)) {
+      addDenied(`group:${clean}`)
+    } else if (ESCALATION_HARD_DENIED_TOOLS.has(clean)) {
+      addDenied(clean)
+    }
+  }
+  for (const raw of Array.isArray(requestedTools) ? requestedTools : []) {
+    const clean = typeof raw === 'string' ? raw.trim() : ''
+    if (!clean) continue
+    if (ESCALATION_HARD_DENIED_TOOLS.has(clean) || ESCALATION_UNDO_RE.test(clean)) {
+      addDenied(clean)
+    }
+  }
+  return { ok: denied.length === 0, denied }
+}
+
 /**
  * Policy for the Mission Lead session (P1.6):
  *  - Denies manual `team_task_create` / `team_task_update` so Shared Tasks
@@ -1675,6 +1732,14 @@ export function checkMissionLeadTool(toolName, input, opts = {}) {
       allowed: false,
       code: 'MISSION_DELEGATION_MANAGED',
       reason: `Mission Pilot quản lý điều phối subagent; Lead không được gọi "${toolName}" trực tiếp. Hãy dùng \`mission_dispatch\` (cho Worker) hoặc \`mission_validate\` (cho Validator).`,
+    }
+  }
+
+  if (toolName === 'mission_worker_escalate') {
+    return {
+      allowed: false,
+      code: 'MISSION_LEAD_TOOL_DENIED',
+      reason: 'Công cụ "mission_worker_escalate" chỉ dành cho Worker subagent báo tắc nghẽn về Lead; Lead không được gọi công cụ này.',
     }
   }
 

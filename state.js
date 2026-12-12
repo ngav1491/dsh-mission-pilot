@@ -28,7 +28,7 @@ export const MAX_PLAN_VERSIONS = 32
 export const MAX_SNAPSHOT_BYTES = 512 * 1024
 
 export const VALID_PHASES = Object.freeze(['planning', 'executing', 'validating', 'completed'])
-export const VALID_TASK_STATUSES = Object.freeze(['pending', 'in_progress', 'completed', 'failed'])
+export const VALID_TASK_STATUSES = Object.freeze(['pending', 'in_progress', 'blocked', 'completed', 'failed'])
 export const VALID_TASK_MODES = Object.freeze(['readonly', 'worktree'])
 
 const VALID_PHASE_SET = new Set(VALID_PHASES)
@@ -388,7 +388,75 @@ function normalizeTaskRunHistoryEntry(raw) {
     startedAt: typeof raw.startedAt === 'number' && Number.isFinite(raw.startedAt) ? raw.startedAt : null,
     finishedAt: typeof raw.finishedAt === 'number' && Number.isFinite(raw.finishedAt) ? raw.finishedAt : null,
     reportName: typeof raw.reportName === 'string' && raw.reportName ? raw.reportName.slice(0, 200) : null,
+    ...(typeof raw.reusedWorktree === 'boolean' ? { reusedWorktree: raw.reusedWorktree } : {}),
   }
+}
+
+const VALID_BLOCK_REASON_CODES = new Set([
+  'needs_scope',
+  'needs_capability',
+  'missing_dependency',
+  'ambiguous_contract',
+  'external_blocker',
+])
+
+function normalizeTaskBlockInfo(raw) {
+  if (!isPlainObject(raw)) return null
+  const rawCode = typeof raw.reasonCode === 'string'
+    ? raw.reasonCode.trim()
+    : (typeof raw.reason_code === 'string' ? raw.reason_code.trim() : '')
+  const reasonCode = VALID_BLOCK_REASON_CODES.has(rawCode)
+    ? rawCode
+    : (rawCode ? rawCode.slice(0, 80) : '')
+  const summary = typeof raw.summary === 'string' ? raw.summary.trim().slice(0, 2_000) : ''
+  if (!reasonCode && !summary) return null
+  const requestedWriteScopes = normalizeOptionalStringArray(
+    raw.requestedWriteScopes ?? raw.requested_write_scopes,
+    20,
+  ).map(s => s.slice(0, 300))
+  const requestedToolGroups = normalizeOptionalStringArray(
+    raw.requestedToolGroups ?? raw.requested_tool_groups,
+    20,
+  ).map(s => s.slice(0, 120))
+  const requestedSkills = normalizeOptionalStringArray(
+    raw.requestedSkills ?? raw.requested_skills,
+    20,
+  ).map(s => s.slice(0, 120))
+  const rawDep = raw.blockingDep ?? raw.blocking_dep
+  const blockingDep = typeof rawDep === 'string' && rawDep.trim() ? rawDep.trim().slice(0, 200) : null
+  const rawPartial = raw.partialProgress ?? raw.partial_progress
+  const partialProgress = typeof rawPartial === 'string' && rawPartial.trim() ? rawPartial.trim().slice(0, 2_000) : null
+  const at = typeof raw.at === 'string' && raw.at.trim()
+    ? raw.at.trim()
+    : (typeof raw.at === 'number' && Number.isFinite(raw.at) ? raw.at : null)
+  return {
+    reasonCode: reasonCode || 'external_blocker',
+    summary,
+    requestedWriteScopes,
+    requestedToolGroups,
+    requestedSkills,
+    blockingDep,
+    partialProgress,
+    at,
+  }
+}
+
+function normalizeTaskScopeExpansions(raw) {
+  if (!Array.isArray(raw)) return []
+  const out = []
+  for (const item of raw) {
+    if (!isPlainObject(item)) continue
+    const addedScopes = normalizeOptionalStringArray(item.addedScopes ?? item.added_scopes, 32)
+      .map(s => s.slice(0, 300))
+    if (addedScopes.length === 0) continue
+    const at = typeof item.at === 'string' && item.at.trim()
+      ? item.at.trim()
+      : (typeof item.at === 'number' && Number.isFinite(item.at) ? item.at : null)
+    const reason = typeof item.reason === 'string' && item.reason.trim() ? item.reason.trim().slice(0, 1_000) : null
+    out.push({ addedScopes, at, reason })
+    if (out.length >= 32) break
+  }
+  return out
 }
 
 /**
@@ -957,6 +1025,8 @@ export function validateSnapshotTasks(rawTasks) {
         ? task.runHistory.map(normalizeTaskRunHistoryEntry).filter(Boolean).slice(-MAX_TASK_RUN_HISTORY)
         : [],
       route: normalizeTaskRoute(task.route),
+      blockInfo: normalizeTaskBlockInfo(task.blockInfo),
+      scopeExpansions: normalizeTaskScopeExpansions(task.scopeExpansions),
     }
     byId.set(id, entry)
     normalized.push(entry)
@@ -1377,11 +1447,20 @@ export function serializePlan(plan, { now = Date.now } = {}) {
     sealedWithWarning: Boolean(plan.sealedWithWarning),
     lastValidation: isPlainObject(plan.lastValidation) ? { ...plan.lastValidation } : null,
     tasks: Array.isArray(plan.tasks)
-      ? plan.tasks.map(task => ({
-        ...task,
-        blockedBy: Array.isArray(task?.blockedBy) ? [...task.blockedBy] : [],
-        writeScopes: Array.isArray(task?.writeScopes) ? [...task.writeScopes] : [],
-      }))
+      ? plan.tasks.map(task => {
+        const blockInfo = normalizeTaskBlockInfo(task?.blockInfo)
+        const scopeExpansions = normalizeTaskScopeExpansions(task?.scopeExpansions)
+        return {
+          ...task,
+          blockedBy: Array.isArray(task?.blockedBy) ? [...task.blockedBy] : [],
+          writeScopes: Array.isArray(task?.writeScopes) ? [...task.writeScopes] : [],
+          runHistory: Array.isArray(task?.runHistory)
+            ? task.runHistory.map(normalizeTaskRunHistoryEntry).filter(Boolean).slice(-MAX_TASK_RUN_HISTORY)
+            : [],
+          blockInfo,
+          scopeExpansions,
+        }
+      })
       : [],
     worktrees: isPlainObject(plan.worktrees)
       ? Object.fromEntries(
@@ -1424,6 +1503,11 @@ export function hydratePlan(snapshot, { now = Date.now } = {}) {
   }
 
   const tasks = migrated.tasks.map(task => {
+    const clonedBlockInfo = normalizeTaskBlockInfo(task.blockInfo)
+    const clonedScopeExpansions = normalizeTaskScopeExpansions(task.scopeExpansions)
+    const clonedRunHistory = Array.isArray(task.runHistory)
+      ? task.runHistory.map(entry => ({ ...entry }))
+      : []
     if (task.status === 'in_progress') {
       const preservedWorktree = task.worktree ?? null
       const preservedBranch = task.branch ?? null
@@ -1436,9 +1520,17 @@ export function hydratePlan(snapshot, { now = Date.now } = {}) {
         previousWorkerName: typeof task.workerName === 'string' && task.workerName ? task.workerName : null,
         interruptedAtHydration: true,
         needsWorktreeCheck: Boolean(preservedWorktree || preservedBranch),
+        blockInfo: clonedBlockInfo,
+        scopeExpansions: clonedScopeExpansions,
+        runHistory: clonedRunHistory,
       }
     }
-    return { ...task }
+    return {
+      ...task,
+      blockInfo: clonedBlockInfo,
+      scopeExpansions: clonedScopeExpansions,
+      runHistory: clonedRunHistory,
+    }
   })
 
   const wasValidating = migrated.phase === 'validating'

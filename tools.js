@@ -2,6 +2,8 @@
 // Admitted exclusively to the live root Lead session while an active Mission is open;
 // Worker and Validator subagents never see or execute these tools.
 import { importHostModule } from './schema.js'
+import { isHardDeniedGroup, isHardDeniedTool } from './capabilities.js'
+import { checkEscalationCapabilities } from './guard.js'
 
 const { defineTool } = await importHostModule('@deepseek-ai/dsh-tools')
 
@@ -19,6 +21,16 @@ export const MISSION_INSPECT_ARTIFACT = 'mission_inspect_artifact'
 export const MISSION_CATALOG_SEARCH = 'mission_catalog_search'
 export const MISSION_PLANNING_RESEARCH = 'mission_planning_research'
 export const MISSION_GRANT_CAPABILITIES = 'mission_grant_capabilities'
+export const MISSION_WORKER_ESCALATE = 'mission_worker_escalate'
+
+export const WORKER_ESCALATE_REASON_CODES = Object.freeze([
+  'needs_scope',
+  'needs_capability',
+  'missing_dependency',
+  'ambiguous_contract',
+  'external_blocker',
+])
+const WORKER_ESCALATE_REASON_SET = new Set(WORKER_ESCALATE_REASON_CODES)
 
 export const MISSION_PLANNING_POLICY = `Vai trò: **Principal Architect / Technical Lead** (pha \`planning\` — lập kế hoạch dựa trên bằng chứng thực tế, TUYỆT ĐỐI không phỏng đoán).
 
@@ -64,6 +76,11 @@ export const MISSION_EXECUTION_POLICY = `Quy trình thực thi, tích hợp & ki
 1. THỰC THI DÀN WORKER & MỞ RỘNG NĂNG LỰC (phase = executing):
    - Ngay khi \`mission_propose_plan\` trả về approved = true, gọi \`mission_dispatch\` để khởi chạy song song các task sẵn sàng (có thể truyền \`limit\` từ 1–8 để chủ động điều tiết số worker trong đợt chạy, luôn bị chặn bởi trần maxWorkers). Hệ thống tự quản lý bảng Shared Tasks và tự tạo Git worktree cô lập cho các task mode = "worktree".
    - Nếu trong quá trình thực thi phát hiện thiếu nhóm tool, skill hoặc cần gán/đổi Agency persona cho Lead hoặc Worker, gọi \`mission_grant_capabilities\` kèm lý do rõ ràng (hệ thống tự chặn tuyệt đối Hard-Denylist, không cấp quyền ghi cho task readonly, và hỏi xác nhận người dùng nếu yêu cầu nhóm nhạy cảm \`mcp:frida\`/\`mcp:windows\`/\`android\` khi \`leadAutoApproveSensitive=false\`).
+   - **Xử lý task báo tắc sớm (\`task.status === "blocked"\` qua \`mission_worker_escalate\`):** Worker bị chặn sẽ tự kết thúc lượt sớm, giữ nguyên commits/dirty files trong worktree và đánh thức Lead ngay kèm \`blockInfo\` (\`reasonCode\`, \`summary\`, \`requestedWriteScopes\`, \`requestedToolGroups\`, \`requestedSkills\`, \`blockingDep\`):
+     * \`needs_capability\`: kiểm tra yêu cầu hợp lệ (không thuộc Hard-Denylist), gọi \`mission_grant_capabilities({ target: "task:<id>", ... })\` rồi gọi \`mission_dispatch({ task_ids: ["<id>"], retry_notes })\` (Warm Retry tự động giữ worktree & nạp ngữ cảnh cũ).
+     * \`needs_scope\`: nếu phạm vi bổ sung không chồng lấn với các task song song khác trong cùng milestone, gọi \`mission_dispatch({ task_ids: ["<id>"], expand_write_scopes: [...], retry_notes })\`; nếu chồng lấn với task cùng milestone, đợi đợt đang chạy xong rồi dùng \`mission_add_fix_tasks({ tasks: [{ ..., supersedes_task_ids: ["<id>"] }] })\`.
+     * \`ambiguous_contract\` / \`missing_dependency\` / \`external_blocker\`: làm rõ hợp đồng (có thể hỏi người dùng qua \`ask_user_question\` vì Lead là phiên gốc), cập nhật \`retry_notes\` rồi gọi \`mission_dispatch({ task_ids: ["<id>"] })\`, hoặc thay thế bằng \`mission_add_fix_tasks({ supersedes_task_ids })\`.
+   - **Warm Retry sau Validator \`RETRY\`:** Khi gọi \`mission_dispatch({ task_ids: [...] })\` với \`reset_worktree: false\` (mặc định) và \`inherit_retry_context: true\` (mặc định), hệ thống tự động nạp commits/dirty files, \`git diff --stat\`, trích đoạn báo cáo trước và danh sách blockers/assertions bị lỗi vào prompt Worker mới — \`retry_notes\` chỉ cần ghi hướng dẫn bổ sung ngắn gọn. Chỉ đặt \`reset_worktree: true\` cho task bị \`out_of_scope\`/\`conflict\` nghiêm trọng.
    - Sau khi gọi \`mission_dispatch\`, nếu chỉ còn chờ các Worker đang chạy hoàn tất, hãy KẾT THÚC LƯỢT NGAY: TUYỆT ĐỐI KHÔNG dùng \`bash\` \`sleep\` hay lặp gọi \`job_output\` để chờ (polling). Hệ thống sẽ tự gộp kết quả và gửi thông báo đánh thức phiên Lead khi tác vụ hoàn tất.
    - Khi được đánh thức mà vẫn còn Worker khác đang chạy (runningJobs > 0):
      * Nếu có task mới vừa mở khóa phụ thuộc (ready) và còn slot trống, gọi \`mission_dispatch\` cho task đó rồi kết thúc lượt.
@@ -594,6 +611,15 @@ export function registerMissionTools(toolCtx, control) {
         type: 'boolean',
         description: 'Tùy chọn (mặc định false): khi chạy lại task worktree bị lỗi/out_of_scope, đặt true để reset nhánh worktree về gốc sạch trước khi Worker chạy lại.',
       },
+      expand_write_scopes: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Tùy chọn (chỉ dành cho task đang ở trạng thái blocked với reasonCode="needs_scope" và được chỉ định đích danh qua task_ids): mở rộng thêm danh sách đường dẫn tương đối vào write_scopes sau khi kiểm tra không chồng lấn với các task song song cùng milestone.',
+      },
+      inherit_retry_context: {
+        type: 'boolean',
+        description: 'Tùy chọn (mặc định true): tự động nạp bối cảnh Warm Retry (gitSummary, git diff --stat, trích đoạn báo cáo trước, blockers và assertions bị lỗi) khi chạy lại task trên worktree cũ.',
+      },
     },
     output: {
       schema: {
@@ -658,6 +684,8 @@ export function registerMissionTools(toolCtx, control) {
         limit: args.limit,
         retryNotes: args.retry_notes,
         resetWorktree: args.reset_worktree,
+        expandWriteScopes: args.expand_write_scopes,
+        inheritRetryContext: args.inherit_retry_context,
       }, exec.signal)
     },
   })
@@ -1446,6 +1474,155 @@ export function registerMissionTools(toolCtx, control) {
     },
   })
 
+  const workerEscalateTool = defineTool({
+    name: MISSION_WORKER_ESCALATE,
+    description: 'Báo tắc nghẽn có cấu trúc về Lead và kết thúc lượt Worker ngay lập tức (giữ nguyên commits/files làm dở trong worktree, không đốt thời gian chờ timeout) khi thiếu write_scopes, thiếu nhóm tool/skill, thiếu phụ thuộc, hoặc gặp mâu thuẫn hợp đồng.',
+    parameters: {
+      reason_code: {
+        type: 'string',
+        required: true,
+        enum: [...WORKER_ESCALATE_REASON_CODES],
+        description: 'Mã lý do tắc nghẽn: needs_scope | needs_capability | missing_dependency | ambiguous_contract | external_blocker.',
+      },
+      summary: {
+        type: 'string',
+        required: true,
+        description: 'Mô tả rõ ràng nguyên nhân bị chặn và hành động cần Lead hỗ trợ (10–2.000 ký tự).',
+      },
+      requested_write_scopes: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Tùy chọn (tối đa 20): các đường dẫn tương đối cần mở rộng thêm vào write_scopes (khi reason_code="needs_scope").',
+      },
+      requested_tool_groups: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Tùy chọn: các nhóm tool cần Lead cấp bổ sung (tuyệt đối không yêu cầu nhóm/tool thuộc Hard-Denylist như agency/undo/subagent).',
+      },
+      requested_skills: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Tùy chọn: các skill cần Lead nạp bổ sung cho task này.',
+      },
+      blocking_dep: {
+        type: 'string',
+        description: 'Tùy chọn: ID task hoặc thành phần phụ thuộc đang chặn tiến độ.',
+      },
+      partial_progress: {
+        type: 'string',
+        description: 'Tùy chọn (tối đa 2.000 ký tự): tóm tắt ngắn gọn phần việc đã làm dở hoặc đã commit trên worktree để lần Warm Retry tiếp nối.',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', required: true },
+          status: { type: 'string', required: true, enum: ['escalated'] },
+          reason_code: { type: 'string', required: true },
+          task_id: { type: 'string' },
+          message: { type: 'string', required: true },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.message }],
+    },
+    presentCall: args => ({
+      card: 'generic',
+      title: `Worker báo tắc nghẽn (${args?.reason_code ?? 'blocked'})`,
+      kind: 'other',
+    }),
+    presentResult: (_args, result) => ({
+      card: 'generic',
+      title: result?.isError ? 'Lỗi báo tắc nghẽn Worker' : 'Đã ghi nhận báo tắc nghẽn Worker',
+      content: Array.isArray(result?.content) ? result.content : [],
+    }),
+    async execute(args, exec) {
+      if (!exec?.agent) throw new Error('mission_worker_escalate yêu cầu phiên Worker hợp lệ.')
+      if (control.isMissionLead(exec.agent) || !control.isMissionWorkerChild?.(exec.agent)) {
+        throw new Error('Chỉ Worker subagent đang thực thi trong Mission mới được gọi mission_worker_escalate.')
+      }
+      if (typeof control.recordChildEscalation !== 'function') {
+        throw new Error('Controller chưa hỗ trợ mission_worker_escalate.')
+      }
+
+      const reasonCode = typeof args?.reason_code === 'string' ? args.reason_code.trim() : ''
+      if (!WORKER_ESCALATE_REASON_SET.has(reasonCode)) {
+        throw new Error(`reason_code "${reasonCode}" không hợp lệ (chỉ nhận: ${WORKER_ESCALATE_REASON_CODES.join(', ')}).`)
+      }
+      const summary = typeof args?.summary === 'string' ? args.summary.trim() : ''
+      if (summary.length < 10 || summary.length > 2_000) {
+        throw new Error('summary phải dài từ 10 đến 2.000 ký tự.')
+      }
+
+      const normalizeArgArray = (raw, label, { max = 20, maxLen = 300 } = {}) => {
+        if (raw === undefined || raw === null) return []
+        if (!Array.isArray(raw)) throw new Error(`${label} phải là một mảng chuỗi.`)
+        if (raw.length > max) throw new Error(`${label} tối đa ${max} phần tử.`)
+        const out = []
+        const seen = new Set()
+        for (const item of raw) {
+          if (typeof item !== 'string') throw new Error(`${label} chỉ chấp nhận chuỗi.`)
+          const clean = item.trim()
+          if (!clean) continue
+          if (clean.length > maxLen) throw new Error(`${label} có phần tử vượt quá ${maxLen} ký tự.`)
+          if (!seen.has(clean)) {
+            seen.add(clean)
+            out.push(clean)
+          }
+        }
+        return out
+      }
+
+      const requestedWriteScopes = normalizeArgArray(args?.requested_write_scopes, 'requested_write_scopes', { max: 20, maxLen: 300 })
+      const requestedToolGroups = normalizeArgArray(args?.requested_tool_groups, 'requested_tool_groups', { max: 20, maxLen: 120 })
+      const requestedSkills = normalizeArgArray(args?.requested_skills, 'requested_skills', { max: 20, maxLen: 120 })
+      const blockingDep = typeof args?.blocking_dep === 'string' && args.blocking_dep.trim()
+        ? args.blocking_dep.trim().slice(0, 200)
+        : null
+      const partialProgress = typeof args?.partial_progress === 'string' && args.partial_progress.trim()
+        ? args.partial_progress.trim()
+        : null
+      if (partialProgress && partialProgress.length > 2_000) {
+        throw new Error('partial_progress tối đa 2.000 ký tự.')
+      }
+
+      // Enforce Hard-Denylist immediately (Rule R2): Workers may never escalate to request denied capabilities.
+      const guardCheck = checkEscalationCapabilities({ requestedToolGroups })
+      const capDenied = requestedToolGroups
+        .filter(item => isHardDeniedGroup(item) || isHardDeniedTool(item))
+        .map(item => (isHardDeniedGroup(item) ? `group:${item}` : item))
+      const deniedAll = [...new Set([...guardCheck.denied, ...capDenied])]
+      if (deniedAll.length > 0) {
+        throw new Error(
+          `Từ chối yêu cầu năng lực thuộc Hard-Denylist trong mission_worker_escalate (cấm tuyệt đối trong Mission): ${deniedAll.join(', ')}.`,
+        )
+      }
+
+      const recorded = control.recordChildEscalation(exec.agent, {
+        reasonCode,
+        summary,
+        requestedWriteScopes,
+        requestedToolGroups,
+        requestedSkills,
+        blockingDep,
+        partialProgress,
+      })
+
+      // Terminate Worker turn immediately after this tool batch (dsh-tools exec.concludeTurn).
+      exec.concludeTurn?.()
+
+      const taskId = typeof recorded?.taskId === 'string' && recorded.taskId ? recorded.taskId : undefined
+      return {
+        ok: true,
+        status: 'escalated',
+        reason_code: reasonCode,
+        ...(taskId ? { task_id: taskId } : {}),
+        message: `Đã ghi nhận báo tắc nghẽn (${reasonCode}) và kết thúc lượt để đánh thức Lead xử lý; mọi commits/files làm dở trong worktree được giữ nguyên.`,
+      }
+    },
+  })
+
   const whenGitInspect = ({ agent }) => {
     if (control.isMissionLead(agent)) return true
     if (!control.isMissionReadonlyChild?.(agent)) return false
@@ -1458,6 +1635,9 @@ export function registerMissionTools(toolCtx, control) {
 
   const whenLeadOrCurator = ({ agent }) =>
     control.isMissionLead(agent) || Boolean(control.isCapabilityCuratorChild?.(agent))
+
+  const whenMissionWorker = ({ agent }) =>
+    !control.isMissionLead(agent) && Boolean(control.isMissionWorkerChild?.(agent))
 
   const disposers = [
     disposePolicy,
@@ -1474,6 +1654,7 @@ export function registerMissionTools(toolCtx, control) {
     toolCtx.tools.register(catalogSearchTool, { when: whenLeadOrCurator }),
     toolCtx.tools.register(planningResearchTool, { when: whenLead }),
     toolCtx.tools.register(grantCapabilitiesTool, { when: whenLead }),
+    toolCtx.tools.register(workerEscalateTool, { when: whenMissionWorker }),
   ]
 
   if (typeof toolCtx.tools?.guard === 'function' && typeof control.checkToolGuard === 'function') {

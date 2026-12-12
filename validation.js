@@ -20,6 +20,7 @@ import {
   evaluateFinalAcceptance,
   isMilestoneRecordUnlocked,
   isMilestoneValidOnHead,
+  isTaskResolved,
   milestoneOf,
   recordCumulativeValidation,
   recordMilestoneValidation,
@@ -34,6 +35,7 @@ import {
 } from './contract.js'
 import { inspectGitRepo, inspectUnmergedWorktrees } from './worktree.js'
 import {
+  INTEGRATION_TASK_STATUS,
   ensureIntegrationNodeModules,
   inspectMissionIntegration,
   inspectUserTestingMutations,
@@ -608,6 +610,7 @@ export function createValidatorRunner(svc) {
 
       const milestones = sortedMilestones(plan)
       if (milestones.length === 0) throw new Error('Mission chưa có milestone nào; hãy lập kế hoạch lại.')
+      const taskById = new Map((plan.tasks ?? []).map(task => [task.id, task]))
       if (milestoneId !== null && milestoneId !== undefined && String(milestoneId).trim() !== '') {
         const requested = String(milestoneId).trim()
         if (!milestones.some(m => m.id === requested)) {
@@ -619,7 +622,7 @@ export function createValidatorRunner(svc) {
         targetMilestoneId = defaultValidationMilestoneId(plan)
         if (!targetMilestoneId) {
           const allTasks = plan.tasks ?? []
-          const allTasksDone = allTasks.length > 0 && allTasks.every(task => task.status === 'completed')
+          const allTasksDone = allTasks.length > 0 && allTasks.every(task => isTaskResolved(task, taskById))
           const allMilestonesUnlocked = milestones.every(m => isMilestoneRecordUnlocked(plan.milestoneValidations?.[m.id]))
           if (!allTasksDone || !allMilestonesUnlocked) {
             throw new Error(
@@ -634,7 +637,7 @@ export function createValidatorRunner(svc) {
       if (targetMilestoneId) {
         const targetTasks = (plan.tasks ?? []).filter(task => (task.milestoneId ?? DEFAULT_MILESTONE_ID) === targetMilestoneId)
         if (targetTasks.length === 0) throw new Error(`Milestone ${targetMilestoneId} không có task nào để kiểm định.`)
-        const incomplete = targetTasks.filter(task => task.status !== 'completed')
+        const incomplete = targetTasks.filter(task => !isTaskResolved(task, taskById))
         if (incomplete.length > 0) {
           throw new Error(`Chưa thể kiểm định milestone ${targetMilestoneId}: còn ${incomplete.length} task chưa hoàn tất (${incomplete.map(t => `${t.id}:${t.status}`).join(', ')}).`)
         }
@@ -724,7 +727,12 @@ export function createValidatorRunner(svc) {
       // is integrated (or already merged into Lead HEAD).
       let unmergedWorktrees = []
       validatorCwd = rootCwd
-      const completedWorktreeTasks = (plan.tasks ?? []).filter(t => t.mode === 'worktree' && t.status === 'completed')
+      const completedWorktreeTasks = (plan.tasks ?? []).filter(
+        t => t.mode === 'worktree'
+          && t.status === 'completed'
+          && !t.supersededBy
+          && t.integrationStatus !== INTEGRATION_TASK_STATUS.superseded,
+      )
       if (completedWorktreeTasks.length > 0) {
         const entries = completedWorktreeTasks.map(t => ({
           taskId: t.id,
@@ -765,7 +773,15 @@ export function createValidatorRunner(svc) {
             }
           }
         } else if (Object.keys(plan.worktrees ?? {}).length > 0) {
-          const mergeCheck = await inspectUnmergedWorktrees(rootCwd, plan.worktrees)
+          const activeWorktrees = {}
+          for (const [tid, wt] of Object.entries(plan.worktrees ?? {})) {
+            const matched = (plan.tasks ?? []).find(t => t.id === tid)
+            if (matched && (matched.supersededBy || matched.integrationStatus === INTEGRATION_TASK_STATUS.superseded)) continue
+            activeWorktrees[tid] = wt
+          }
+          const mergeCheck = Object.keys(activeWorktrees).length > 0
+            ? await inspectUnmergedWorktrees(rootCwd, activeWorktrees)
+            : { ok: true, unmerged: [] }
           if (!usable(agent, plan, signal) || plan.generation !== startGen) {
             throw new Error('Mission đã đóng hoặc tạm dừng trong lúc kiểm tra worktree chưa gộp.')
           }
@@ -803,8 +819,9 @@ export function createValidatorRunner(svc) {
         : null
 
       const milestonesAtRun = sortedMilestones(plan)
+      const taskByIdAtRun = new Map((plan.tasks ?? []).map(task => [task.id, task]))
       const allMissionTasksCompleted = (plan.tasks ?? []).length > 0
-        && (plan.tasks ?? []).every(task => task.status === 'completed')
+        && (plan.tasks ?? []).every(task => isTaskResolved(task, taskByIdAtRun))
       const otherMilestonesUnlocked = milestonesAtRun.every(m =>
         m.id === targetMilestoneId || isMilestoneRecordUnlocked(plan.milestoneValidations?.[m.id]))
       const anyOtherMilestoneStale = milestonesAtRun.some(m =>

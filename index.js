@@ -84,6 +84,34 @@ function parseMissionProjectionView(value) {
   if (!Number.isInteger(value.attemptsRun)) throw new Error('mission projection attemptsRun must be an integer')
   if (!Number.isInteger(value.maxValidationRounds)) throw new Error('mission projection maxValidationRounds must be an integer')
   if (!Array.isArray(value.tasks)) throw new Error('mission projection tasks must be an array')
+  for (let i = 0; i < value.tasks.length; i++) {
+    const t = value.tasks[i]
+    if (!isPlainObject(t)) continue
+    if (t.blockInfo !== undefined && t.blockInfo !== null) {
+      if (!isPlainObject(t.blockInfo)) {
+        throw new Error(`mission projection tasks[${i}].blockInfo must be an object or null`)
+      }
+      for (const k of ['requestedWriteScopes', 'requestedToolGroups', 'requestedSkills']) {
+        if (t.blockInfo[k] !== undefined && !Array.isArray(t.blockInfo[k])) {
+          throw new Error(`mission projection tasks[${i}].blockInfo.${k} must be an array`)
+        }
+      }
+    }
+    if (t.scopeExpansions !== undefined && !Array.isArray(t.scopeExpansions)) {
+      throw new Error(`mission projection tasks[${i}].scopeExpansions must be an array`)
+    }
+    if (Array.isArray(t.runHistory)) {
+      for (let j = 0; j < t.runHistory.length; j++) {
+        const rh = t.runHistory[j]
+        if (rh && rh.reusedWorktree !== undefined && typeof rh.reusedWorktree !== 'boolean') {
+          throw new Error(`mission projection tasks[${i}].runHistory[${j}].reusedWorktree must be a boolean`)
+        }
+      }
+    }
+  }
+  if (value.blockedTasksCount !== undefined && (!Number.isInteger(value.blockedTasksCount) || value.blockedTasksCount < 0)) {
+    throw new Error('mission projection blockedTasksCount must be a non-negative integer')
+  }
   if (!Number.isInteger(value.keptWorktreesCount)) throw new Error('mission projection keptWorktreesCount must be an integer')
   if (typeof value.updatedAt !== 'number' || !Number.isFinite(value.updatedAt)) {
     throw new Error('mission projection updatedAt must be a finite number')

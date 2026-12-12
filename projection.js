@@ -1,4 +1,5 @@
 // Mission wire projection (WebUI view) plus Goal/Agent-Teams synchronisation.
+import * as contractMod from './contract.js'
 import {
   DEFAULT_MILESTONE_ID,
   assertionSummary,
@@ -87,6 +88,27 @@ function projectRoute(route) {
   }
 }
 
+function isTaskResolvedHelper(task, taskById) {
+  if (typeof contractMod.isTaskResolved === 'function') {
+    return contractMod.isTaskResolved(task, taskById)
+  }
+  if (!task || typeof task !== 'object') return false
+  if (task.status === 'completed') return true
+  const lookup = id => (taskById instanceof Map ? taskById.get(id) : taskById?.[id])
+  const visited = new Set([task.id])
+  let cursor = task
+  while (cursor && typeof cursor.supersededBy === 'string' && cursor.supersededBy) {
+    const nextId = cursor.supersededBy
+    if (visited.has(nextId)) return false
+    visited.add(nextId)
+    const replacement = lookup(nextId)
+    if (!replacement) return false
+    if (replacement.status === 'completed') return true
+    cursor = replacement
+  }
+  return false
+}
+
 function projectTask(task, nowMs) {
   return {
     id: task.id,
@@ -131,6 +153,38 @@ function projectTask(task, nowMs) {
         startedAt: typeof entry?.startedAt === 'number' && Number.isFinite(entry.startedAt) ? entry.startedAt : null,
         finishedAt: typeof entry?.finishedAt === 'number' && Number.isFinite(entry.finishedAt) ? entry.finishedAt : null,
         reportName: reportBaseName(entry?.reportName),
+        ...(entry?.reusedWorktree !== undefined ? { reusedWorktree: Boolean(entry.reusedWorktree) } : {}),
+      }))
+      : [],
+    blockInfo: isPlainObject(task.blockInfo)
+      ? {
+        reasonCode: String(task.blockInfo.reasonCode ?? 'external_blocker'),
+        summary: clipText(String(task.blockInfo.summary ?? ''), 1_000),
+        requestedWriteScopes: Array.isArray(task.blockInfo.requestedWriteScopes)
+          ? task.blockInfo.requestedWriteScopes.slice(0, 20).map(s => clipText(String(s ?? ''), 260))
+          : [],
+        requestedToolGroups: Array.isArray(task.blockInfo.requestedToolGroups)
+          ? task.blockInfo.requestedToolGroups.slice(0, 20).map(s => clipText(String(s ?? ''), 80))
+          : [],
+        requestedSkills: Array.isArray(task.blockInfo.requestedSkills)
+          ? task.blockInfo.requestedSkills.slice(0, 20).map(s => clipText(String(s ?? ''), 120))
+          : [],
+        blockingDep: typeof task.blockInfo.blockingDep === 'string' && task.blockInfo.blockingDep
+          ? clipText(task.blockInfo.blockingDep, 120)
+          : null,
+        partialProgress: typeof task.blockInfo.partialProgress === 'string' && task.blockInfo.partialProgress
+          ? clipText(task.blockInfo.partialProgress, 1_000)
+          : null,
+        at: typeof task.blockInfo.at === 'string' ? task.blockInfo.at : null,
+      }
+      : null,
+    scopeExpansions: Array.isArray(task.scopeExpansions)
+      ? task.scopeExpansions.slice(-16).map(item => ({
+        addedScopes: Array.isArray(item?.addedScopes)
+          ? item.addedScopes.slice(0, 20).map(s => clipText(String(s ?? ''), 260))
+          : [],
+        at: typeof item?.at === 'string' ? item.at : null,
+        reason: typeof item?.reason === 'string' ? clipText(item.reason, 400) : '',
       }))
       : [],
     integrationStatus: task.integrationStatus ?? null,
@@ -366,6 +420,10 @@ export function buildMissionWireView(plan, {
       }
       : null,
     tasks: (plan.tasks ?? []).map(task => projectTask(task, now())),
+    blockedTasksCount: (() => {
+      const byId = new Map((plan.tasks ?? []).map(t => [t.id, t]))
+      return (plan.tasks ?? []).filter(t => t.status === 'blocked' && !isTaskResolvedHelper(t, byId)).length
+    })(),
     integration: plan.integration
       ? {
         branch: plan.integration.branch ?? null,

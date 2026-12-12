@@ -16,6 +16,7 @@ const {
   MISSION_CATALOG_SEARCH,
   MISSION_PLANNING_RESEARCH,
   MISSION_GRANT_CAPABILITIES,
+  MISSION_WORKER_ESCALATE,
   MAX_MISSION_TASKS,
 } = await import('../tools.js')
 
@@ -174,6 +175,7 @@ test('apply registers /mission, orchestration tools, guard, projection, policy o
     MISSION_CATALOG_SEARCH,
     MISSION_PLANNING_RESEARCH,
     MISSION_GRANT_CAPABILITIES,
+    MISSION_WORKER_ESCALATE,
   ])
   assert.equal(h.guards.length, 1)
 
@@ -213,7 +215,7 @@ test('Cordis ctx.inject defers optional settings and sessionProjections without 
   apply(h.ctx, config)
 
   assert.equal(h.commands.length, 1)
-  assert.equal(h.tools.length, 12)
+  assert.equal(h.tools.length, 13)
   assert.equal(h.configured.length, 0)
   assert.equal(h.projections.length, 0)
 
@@ -327,4 +329,10 @@ test('T-03: tools.js presentCall and presentResult render safely for all 6 Missi
   assert.match(grantCaps.presentCall({ target: 'lead', reason: 'need web' }).title, /lead/)
   assert.equal(grantCaps.presentResult({ target: 'lead', reason: 'x' }, { isError: false, content: [] }).card, 'generic')
   assert.match(grantCaps.presentResult({ target: 'lead', reason: 'x' }, { isError: true, content: [] }).title, /Lỗi/)
+
+  // mission_worker_escalate
+  const workerEscalate = byName.get(MISSION_WORKER_ESCALATE)
+  assert.match(workerEscalate.presentCall({ reason_code: 'needs_scope', summary: 'Need extra file scope.' }).title, /needs_scope/)
+  assert.equal(workerEscalate.presentResult({ reason_code: 'needs_scope', summary: 'Need extra file scope.' }, { isError: false, content: [] }).card, 'generic')
+  assert.match(workerEscalate.presentResult({ reason_code: 'needs_scope', summary: 'Need extra file scope.' }, { isError: true, content: [] }).title, /Lỗi/)
 })

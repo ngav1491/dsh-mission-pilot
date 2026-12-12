@@ -438,7 +438,7 @@ function transitiveDependencies(tasks, taskId) {
   return seen
 }
 
-function findOverlaps(tasks) {
+export function findOverlaps(tasks) {
   const worktree = tasks.filter(task =>
     task.mode === 'worktree' && Array.isArray(task.writeScopes) && task.writeScopes.length > 0)
   const conflicts = []
@@ -790,11 +790,42 @@ export function isValidationBudgetExhausted(plan, { defaultMax = 3 } = {}) {
   return validationBudgetState(plan, blocked, { defaultMax }).exhausted
 }
 
+/**
+ * Pure cycle-safe resolution predicate (ADR-0006):
+ * True when `task.status === 'completed'` OR its `supersededBy` chain reaches a
+ * replacement task whose status is `'completed'`. Accepts a `Map`, task array,
+ * or plain id-keyed object for `taskById`.
+ */
+export function isTaskResolved(task, taskById) {
+  if (!task || typeof task !== 'object') return false
+  if (task.status === 'completed') return true
+  if (typeof task.supersededBy !== 'string' || !task.supersededBy.trim() || !taskById) return false
+  const lookup = id => (taskById instanceof Map
+    ? taskById.get(id)
+    : (Array.isArray(taskById) ? taskById.find(item => item?.id === id) : taskById[id]))
+  const visited = new Set()
+  if (typeof task.id === 'string' && task.id) visited.add(task.id)
+  let cursor = task
+  while (cursor && typeof cursor.supersededBy === 'string' && cursor.supersededBy.trim()) {
+    const nextId = cursor.supersededBy.trim()
+    if (visited.has(nextId)) return false
+    visited.add(nextId)
+    const replacement = lookup(nextId)
+    if (!replacement) return false
+    if (replacement.status === 'completed') return true
+    cursor = replacement
+  }
+  return false
+}
+
 export function milestoneProgress(plan) {
   const tasks = Array.isArray(plan?.tasks) ? plan.tasks : []
+  const taskById = new Map(tasks.map(task => [task.id, task]))
   return sortedMilestones(plan).map(milestone => {
     const group = tasks.filter(task => (task.milestoneId ?? DEFAULT_MILESTONE_ID) === milestone.id)
-    const completed = group.filter(task => task.status === 'completed').length
+    const resolved = group.filter(task => isTaskResolved(task, taskById)).length
+    const blocked = group.filter(task => task.status === 'blocked' && !isTaskResolved(task, taskById)).length
+    const completed = resolved
     const record = milestoneValidationRecord(plan, milestone.id)
     const unlocked = isMilestoneRecordUnlocked(record)
     // Mission-wide scope has a single bucket: every milestone reports the shared
@@ -818,7 +849,9 @@ export function milestoneProgress(plan) {
       unlocked,
       total: group.length,
       completed,
-      allTasksCompleted: group.length > 0 && completed === group.length,
+      resolved,
+      blocked,
+      allTasksCompleted: group.length > 0 && blocked === 0 && resolved === group.length,
       validatedAt: record?.validatedAt ?? null,
       validatedHeadSha: record?.validatedHeadSha ?? null,
       scrutiny: record?.scrutiny ?? null,
@@ -834,15 +867,19 @@ export function milestoneProgress(plan) {
 
 /**
  * The validation target a plain `mission_validate` call defaults to: the first
- * un-unlocked milestone whose own tasks are complete. Returns `null` once every
- * milestone is unlocked (final cumulative mission validation).
+ * un-unlocked milestone whose own tasks are all resolved (and none remain
+ * unresolved `'blocked'`). Returns `null` once every milestone is unlocked
+ * (final cumulative mission validation).
  */
 export function defaultValidationMilestoneId(plan) {
+  const tasks = Array.isArray(plan?.tasks) ? plan.tasks : []
+  const taskById = new Map(tasks.map(task => [task.id, task]))
   for (const milestone of sortedMilestones(plan)) {
     const record = milestoneValidationRecord(plan, milestone.id)
     if (isMilestoneRecordUnlocked(record)) continue
-    const group = (plan?.tasks ?? []).filter(task => (task.milestoneId ?? DEFAULT_MILESTONE_ID) === milestone.id)
-    const allDone = group.length > 0 && group.every(task => task.status === 'completed')
+    const group = tasks.filter(task => (task.milestoneId ?? DEFAULT_MILESTONE_ID) === milestone.id)
+    const hasUnresolvedBlocked = group.some(task => task.status === 'blocked' && !isTaskResolved(task, taskById))
+    const allDone = group.length > 0 && !hasUnresolvedBlocked && group.every(task => isTaskResolved(task, taskById))
     if (allDone) return milestone.id
   }
   return null
@@ -1261,9 +1298,15 @@ export function appendFixTasks(plan, rawTasks, { at = Date.now() } = {}) {
     added.push(task)
     byId.set(id, task)
   }
-  // Scope overlap among the projected (not-completed) tasks of the same milestone.
+  // Compute supersedesSet BEFORE overlap checks so a fix task superseding a
+  // failed/blocked task never self-conflicts on write_scopes (ADR-0006).
+  const supersedesSet = new Set(supersededLinks.map(({ target }) => target.id))
+  // Scope overlap among the projected active (non-completed, non-superseded) tasks of the same milestone.
   const milestoneGroups = new Map()
-  for (const task of [...existing.filter(task => task.status !== 'completed'), ...added]) {
+  for (const task of [
+    ...existing.filter(task => task.status !== 'completed' && !task.supersededBy && !supersedesSet.has(task.id)),
+    ...added,
+  ]) {
     const key = task.milestoneId ?? DEFAULT_MILESTONE_ID
     if (!milestoneGroups.has(key)) milestoneGroups.set(key, [])
     milestoneGroups.get(key).push(task)

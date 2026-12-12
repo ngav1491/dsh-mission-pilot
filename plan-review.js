@@ -321,12 +321,128 @@ export function buildPlanReviewMarkdown({
   return lines.join('\n')
 }
 
+export const MAX_WARM_RETRY_CONTEXT_CHARS = 8_000
+const MAX_WARM_DIFF_STAT_CHARS = 2_500
+const MAX_WARM_REPORT_EXCERPT_CHARS = 2_500
+const MAX_WARM_BLOCKERS_CHARS = 2_500
+const MAX_WARM_DIRTY_FILES = 30
+
+export function formatWarmRetryContext(retryContext) {
+  if (!retryContext || typeof retryContext !== 'object') return ''
+  const lines = ['BỐI CẢNH TIẾP NỐI TỪ LẦN CHẠY TRƯỚC (WARM RETRY CONTEXT):']
+  const hasReused = retryContext.reusedWorktree === true
+  if (hasReused) {
+    lines.push(
+      `- Worktree được tái sử dụng trực tiếp (reset_worktree=false${retryContext.branch ? `, nhánh "${retryContext.branch}"` : ''}${retryContext.head ? ` @ ${String(retryContext.head).slice(0, 12)}` : ''}). `
+      + 'Hãy kiểm tra ngay `git status` / `git diff` để tiếp tục từ tiến độ hiện có thay vì làm lại từ đầu.',
+    )
+  }
+
+  const violatingPaths = Array.isArray(retryContext.scopeViolationPaths)
+    ? retryContext.scopeViolationPaths.filter(p => typeof p === 'string' && p.trim())
+    : []
+  if (violatingPaths.length > 0) {
+    lines.push(
+      `- ⚠️ CẢNH BÁO OUT_OF_SCOPE TỪ LẦN TRƯỚC: các tệp vi phạm \`write_scopes\` gồm [${violatingPaths.slice(0, 20).join(', ')}]. `
+      + 'Hãy revert/restore sạch các tệp ngoài phạm vi (nếu phạm vi chưa được mở rộng) để net diff `base..HEAD` nằm gọn trong `write_scopes`, hoặc chờ Lead chạy lại với `reset_worktree: true`.',
+    )
+  }
+
+  const conflictFiles = Array.isArray(retryContext.conflictFiles)
+    ? retryContext.conflictFiles.filter(p => typeof p === 'string' && p.trim())
+    : []
+  if (conflictFiles.length > 0) {
+    lines.push(
+      `- ⚠️ CẢNH BÁO CONFLICT TỪ LẦN TRƯỚC: nhánh từng xung đột tích hợp tại [${conflictFiles.slice(0, 20).join(', ')}]. `
+      + 'Hãy đối chiếu kỹ phần giao tiếp với nhánh đã tích hợp (hoặc để Lead chạy với `reset_worktree: true` nếu cần làm sạch).',
+    )
+  }
+
+  const expandedScopes = Array.isArray(retryContext.expandedWriteScopes)
+    ? retryContext.expandedWriteScopes.filter(p => typeof p === 'string' && p.trim())
+    : []
+  if (expandedScopes.length > 0) {
+    lines.push(`- Phạm vi \`write_scopes\` vừa được Lead mở rộng thêm: ${expandedScopes.map(s => `\`${s}\``).join(', ')}.`)
+  }
+
+  if (retryContext.priorBlockInfo && typeof retryContext.priorBlockInfo === 'object' && retryContext.priorBlockInfo.summary) {
+    const reasonBit = retryContext.priorBlockInfo.reasonCode ? ` [${retryContext.priorBlockInfo.reasonCode}]` : ''
+    lines.push(`- Lý do escalation trước đó${reasonBit}: ${clipText(String(retryContext.priorBlockInfo.summary).trim(), 500)}`)
+  }
+
+  const commits = Array.isArray(retryContext.commits)
+    ? retryContext.commits.filter(c => typeof c === 'string' && c.trim())
+    : []
+  if (commits.length > 0) {
+    lines.push(`- Commits hiện có trên nhánh (${commits.length}):`)
+    for (const c of commits.slice(0, 15)) {
+      lines.push(`  * ${clipText(c.trim(), 160)}`)
+    }
+    if (commits.length > 15) lines.push(`  * … (+${commits.length - 15} commit khác)`)
+  }
+
+  const dirtyFiles = Array.isArray(retryContext.dirtyFiles)
+    ? retryContext.dirtyFiles.filter(f => typeof f === 'string' && f.trim())
+    : []
+  if (dirtyFiles.length > 0) {
+    lines.push(`- Tệp đang sửa dở chưa commit (${dirtyFiles.length}):`)
+    for (const f of dirtyFiles.slice(0, MAX_WARM_DIRTY_FILES)) {
+      lines.push(`  * ${clipText(f.trim(), 160)}`)
+    }
+    if (dirtyFiles.length > MAX_WARM_DIRTY_FILES) {
+      lines.push(`  * … (+${dirtyFiles.length - MAX_WARM_DIRTY_FILES} tệp khác)`)
+    }
+  }
+
+  const diffStat = typeof retryContext.diffStat === 'string' ? retryContext.diffStat.trim() : ''
+  if (diffStat) {
+    lines.push('- Tóm tắt `git diff --stat`:', '```text', clipText(diffStat, MAX_WARM_DIFF_STAT_CHARS), '```')
+  }
+
+  const blockers = Array.isArray(retryContext.validationBlockers)
+    ? retryContext.validationBlockers.filter(b => typeof b === 'string' && b.trim())
+    : []
+  if (blockers.length > 0) {
+    const blockerText = clipText(blockers.map(b => `- ${b.trim()}`).join('\n'), MAX_WARM_BLOCKERS_CHARS)
+    lines.push('- Blockers từ lần Validator gần nhất (`lastValidation.blockers`):', blockerText)
+  }
+
+  const failedAssertions = Array.isArray(retryContext.failedAssertions)
+    ? retryContext.failedAssertions.filter(a => a && typeof a === 'object' && a.id)
+    : []
+  if (failedAssertions.length > 0) {
+    lines.push('- Assertions đang fail/blocked cần khắc phục:')
+    for (const item of failedAssertions.slice(0, 16)) {
+      const desc = item.description ? `: ${clipText(String(item.description).trim(), 220)}` : ''
+      const ev = item.evidence ? ` _(bằng chứng: ${clipText(String(item.evidence).trim(), 180)})_` : ''
+      lines.push(`  * \`${item.id}\` (${item.status || 'fail'})${desc}${ev}`)
+    }
+  }
+
+  const excerpt = typeof retryContext.priorReportExcerpt === 'string' ? retryContext.priorReportExcerpt.trim() : ''
+  if (excerpt) {
+    const label = retryContext.priorReportName ? ` (${retryContext.priorReportName})` : ''
+    lines.push(`- Trích đoạn báo cáo lần chạy trước${label}:`, clipText(excerpt, MAX_WARM_REPORT_EXCERPT_CHARS))
+  }
+
+  if (lines.length <= 1) return ''
+  const rendered = lines.join('\n')
+  return rendered.length <= MAX_WARM_RETRY_CONTEXT_CHARS
+    ? rendered
+    : clipText(rendered, MAX_WARM_RETRY_CONTEXT_CHARS)
+}
+
 export function buildWorkerPrompt(
   plan,
   task,
   wtInfo,
   retryNotes,
-  { platform = process.platform, isGitReady = true, fsInspectActive = false } = {},
+  {
+    platform = process.platform,
+    isGitReady = true,
+    fsInspectActive = false,
+    retryContext = null,
+  } = {},
 ) {
   const shellLabel = platform === 'win32' ? '`pwsh`/PowerShell' : '`bash`/shell'
   const readToolsList = [
@@ -358,10 +474,12 @@ export function buildWorkerPrompt(
       '- Sau khi hoàn tất và chạy kiểm thử liên quan, hãy commit gọn gàng trên nhánh hiện tại (nếu có sửa tệp) và báo cáo rõ commit SHA, danh sách tệp đã đổi, kết quả kiểm thử và rủi ro còn lại.',
     ].join('\n')
 
+  const warmRetryBlock = formatWarmRetryContext(retryContext)
   const prompt = [
     `Bạn là Mission Worker thực hiện task "${task.id}" — ${task.subject}.`,
     'Không gọi subagent con, không đổi cấu hình hệ thống DSH.',
     'KHÔNG gửi tin nhắn tiến độ giữa chừng cho Lead (không dùng send_message để báo trạng thái tạm); chỉ trả một báo cáo kết quả hoàn chỉnh duy nhất khi kết thúc lượt.',
+    'Nếu gặp vật cản không thể tự giải quyết (thiếu quyền ghi tệp ngoài `write_scopes`, thiếu `tool_groups`/`skills`, phụ thuộc bị hỏng, mâu thuẫn hợp đồng hoặc lỗi môi trường bên ngoài), hãy giữ sạch tiến độ hiện có và gọi `mission_worker_escalate` kèm `reason_code` và tóm tắt cụ thể để nhường quyền xử lý ngay cho Lead (KHÔNG chờ hết timeout).',
     '',
     modeGuidance,
     '',
@@ -370,6 +488,7 @@ export function buildWorkerPrompt(
     '',
     `Nhiệm vụ được giao (${task.id} — ${task.subject}):`,
     clipText(task.description, 12_000),
+    ...(warmRetryBlock ? ['', warmRetryBlock] : []),
     ...(retryNotes ? ['', 'Yêu cầu bổ sung / chỉnh sửa từ lần kiểm định trước:', clipText(String(retryNotes).trim(), 8_000)] : []),
   ].join('\n')
   return prompt.length <= MAX_DISPATCH_PROMPT_CHARS ? prompt : clipText(prompt, MAX_DISPATCH_PROMPT_CHARS)

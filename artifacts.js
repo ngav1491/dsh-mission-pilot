@@ -18,7 +18,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { createHash } from 'node:crypto'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { sanitizeFileKey } from './state.js'
 import { sortedMilestones, milestoneProgress, assertionSummary } from './contract.js'
 import { atomicWriteSyncSafe, isPathInsideCrossPlatform } from './platform.js'
@@ -137,6 +137,149 @@ export function sanitizeReportTaskId(taskId) {
     .replace(/^_+|_+$/gu, '')
     .slice(0, 48)
   return cleaned || 'task'
+}
+
+export const DEFAULT_WORKER_REPORT_EXCERPT_CHARS = 2_500
+
+/**
+ * Safely read a bounded excerpt of a prior worker report stored inside
+ * `artifactsDir` (`$DSH_HOME/.../mission/reports/worker-*.md`). Enforces strict
+ * containment (`isPathInsideCrossPlatform`), symlink refusal, and `maxChars` cap.
+ * Returns `null` if missing, invalid, symlinked, or outside `artifactsDir`.
+ */
+export function readWorkerReportExcerpt(artifactsDir, reportPathOrName, maxChars = DEFAULT_WORKER_REPORT_EXCERPT_CHARS) {
+  if (typeof artifactsDir !== 'string' || !artifactsDir.trim()) return null
+  if (typeof reportPathOrName !== 'string' || !reportPathOrName.trim()) return null
+  const limit = Number.isSafeInteger(maxChars) && maxChars > 0 ? maxChars : DEFAULT_WORKER_REPORT_EXCERPT_CHARS
+  try {
+    const baseDir = resolve(artifactsDir.trim())
+    const rawTarget = reportPathOrName.trim()
+    let candidate
+    if (isAbsolute(rawTarget)) {
+      candidate = resolve(rawTarget)
+    } else if (/^reports[\\/]/u.test(rawTarget)) {
+      candidate = resolve(baseDir, rawTarget)
+    } else {
+      candidate = resolve(baseDir, ARTIFACT_FILES.reports, rawTarget)
+    }
+    if (!isPathInsideCrossPlatform(candidate, baseDir, { allowEqual: false })) return null
+    const link = lstatSync(candidate)
+    if (link.isSymbolicLink() || !link.isFile()) return null
+    const realBase = realpathSync(baseDir)
+    const realTarget = realpathSync(candidate)
+    if (!isPathInsideCrossPlatform(realTarget, realBase, { allowEqual: false })) return null
+    const stat = statSync(realTarget)
+    if (!stat.isFile() || stat.size > MAX_ARTIFACT_BYTES) return null
+    const text = readFileSync(realTarget, 'utf8').trim()
+    if (!text) return null
+    if (text.length <= limit) return text
+    const marker = '\n\n… (excerpt truncated) …\n\n'
+    if (limit <= marker.length + 40) {
+      return `${text.slice(0, Math.max(0, limit - 1)).trimEnd()}…`
+    }
+    const available = limit - marker.length
+    const headLen = Math.floor(available * 0.4)
+    const tailLen = available - headLen
+    return `${text.slice(0, headLen).trimEnd()}${marker}${text.slice(text.length - tailLen).trimStart()}`
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Format a `# [BLOCKED — ESCALATED] Worker report` Markdown artifact capturing
+ * structured escalation metadata, preserved `gitSummary` commits/dirty files,
+ * and optional worker output excerpt (ADR-0006).
+ */
+export function formatBlockedWorkerReport({
+  task = null,
+  job = null,
+  escalation = null,
+  gitSummary = null,
+  outputText = '',
+  at = Date.now(),
+} = {}) {
+  const esc = isPlainObject(escalation) ? escalation : {}
+  const taskId = task?.id ?? job?.taskId ?? 'unknown'
+  const subject = task?.subject ?? ''
+  const mode = task?.mode ?? job?.mode ?? 'worktree'
+  const attempt = Number.isInteger(task?.attempts) && task.attempts >= 1 ? task.attempts : 1
+  const reasonCode = String(esc.reasonCode ?? esc.reason_code ?? 'external_blocker')
+  const summary = String(esc.summary ?? '').trim() || '(no escalation summary provided)'
+  const reqScopes = Array.isArray(esc.requestedWriteScopes ?? esc.requested_write_scopes)
+    ? (esc.requestedWriteScopes ?? esc.requested_write_scopes).filter(Boolean)
+    : []
+  const reqGroups = Array.isArray(esc.requestedToolGroups ?? esc.requested_tool_groups)
+    ? (esc.requestedToolGroups ?? esc.requested_tool_groups).filter(Boolean)
+    : []
+  const reqSkills = Array.isArray(esc.requestedSkills ?? esc.requested_skills)
+    ? (esc.requestedSkills ?? esc.requested_skills).filter(Boolean)
+    : []
+  const blockingDep = esc.blockingDep ?? esc.blocking_dep ?? null
+  const partialProgress = String(esc.partialProgress ?? esc.partial_progress ?? '').trim()
+
+  const lines = [
+    `# [BLOCKED — ESCALATED] Worker report — \`${cell(taskId)}\``,
+    '',
+    `- **Task:** \`${cell(taskId)}\`${subject ? ` — ${cell(subject)}` : ''}`,
+    `- **Mode:** \`${cell(mode)}\` · **Attempt:** #${attempt}`,
+    `- **Worker:** ${job?.name ? `\`${cell(job.name)}\`` : '—'} · **Route:** \`${formatCompactRoute(job?.route)}\``,
+    `- **Reason code:** \`${cell(reasonCode)}\``,
+    `- **Escalated at:** ${formatTime(esc.at ?? at)}`,
+    '',
+    '## Blocker Summary',
+    '',
+    summary,
+  ]
+
+  if (reqScopes.length > 0) {
+    lines.push('', '## Requested Write Scopes', '', ...reqScopes.map(s => `- \`${cell(s)}\``))
+  }
+  if (reqGroups.length > 0) {
+    lines.push('', '## Requested Tool Groups', '', ...reqGroups.map(g => `- \`${cell(g)}\``))
+  }
+  if (reqSkills.length > 0) {
+    lines.push('', '## Requested Skills', '', ...reqSkills.map(s => `- \`${cell(s)}\``))
+  }
+  if (blockingDep) {
+    lines.push('', '## Blocking Dependency', '', `- \`${cell(blockingDep)}\``)
+  }
+  if (partialProgress) {
+    lines.push('', '## Partial Progress', '', partialProgress)
+  }
+
+  const gs = isPlainObject(gitSummary) ? gitSummary : (isPlainObject(task?.gitSummary) ? task.gitSummary : null)
+  if (gs) {
+    const commits = Array.isArray(gs.commits) ? gs.commits : []
+    const dirtyFiles = Array.isArray(gs.dirtyFiles) ? gs.dirtyFiles : []
+    lines.push(
+      '',
+      '## Preserved Worktree State (gitSummary)',
+      '',
+      `- **Branch:** ${gs.branch ? `\`${cell(gs.branch)}\`` : '—'}`,
+      `- **Base HEAD:** ${gs.baseHead ? `\`${cell(String(gs.baseHead).slice(0, 12))}\`` : '—'} · **Current HEAD:** ${gs.head ? `\`${cell(String(gs.head).slice(0, 12))}\`` : '—'}`,
+      `- **Commits (${commits.length}):** ${commits.length > 0 ? commits.slice(0, 20).map(c => `\`${cell(typeof c === 'string' ? c : (c?.sha || c?.subject || ''))}\``).join(', ') : 'none'}`,
+      `- **Dirty files (${dirtyFiles.length}):** ${dirtyFiles.length > 0 ? dirtyFiles.slice(0, 30).map(f => `\`${cell(typeof f === 'string' ? f : (f?.path || ''))}\``).join(', ') : 'none'}`,
+    )
+  }
+
+  const cleanOut = typeof outputText === 'string' ? outputText.trim() : ''
+  if (cleanOut) {
+    lines.push('', '## Worker Notes', '', cleanOut.slice(0, 8_000))
+  }
+
+  const structuredPayload = {
+    reasonCode,
+    summary,
+    ...(reqScopes.length > 0 ? { requestedWriteScopes: reqScopes } : {}),
+    ...(reqGroups.length > 0 ? { requestedToolGroups: reqGroups } : {}),
+    ...(reqSkills.length > 0 ? { requestedSkills: reqSkills } : {}),
+    ...(blockingDep ? { blockingDep } : {}),
+    ...(partialProgress ? { partialProgress } : {}),
+    at: esc.at ?? formatTime(at),
+  }
+  lines.push('', '## Escalation Payload', '', '```json', JSON.stringify(structuredPayload, null, 2), '```')
+  return `${lines.join('\n').trim()}\n`
 }
 
 /**
@@ -508,6 +651,10 @@ export function renderTasksJson(plan) {
       changedFiles: Array.isArray(task.changedFiles) ? task.changedFiles : [],
       lastSummary: task.lastSummary ?? null,
       lastReportPath: task.lastReportPath ?? null,
+      ...(task.blockInfo ? { blockInfo: task.blockInfo } : {}),
+      ...(Array.isArray(task.scopeExpansions) && task.scopeExpansions.length > 0
+        ? { scopeExpansions: task.scopeExpansions }
+        : {}),
     })),
     integration: plan?.integration
       ? {
@@ -939,6 +1086,10 @@ export function createMissionArtifacts({ stateDir, sessionId, now = Date.now, lo
     /** Persist full worker output to `reports/worker-<sanitized-taskId>-a<attempt>.md`. */
     writeWorkerReport({ taskId, attempt = 1, content } = {}) {
       return writeWorkerReport(dir, { taskId, attempt, content, logger })
+    },
+    /** Read a bounded, containment-checked excerpt of a prior worker report. */
+    readWorkerReportExcerpt(reportPathOrName, maxChars = DEFAULT_WORKER_REPORT_EXCERPT_CHARS) {
+      return readWorkerReportExcerpt(dir, reportPathOrName, maxChars)
     },
     /**
      * Write the combined Validator verdict for one round as a readable Markdown

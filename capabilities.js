@@ -179,7 +179,7 @@ export function isSensitiveTool(toolName) {
 export function isWriteOrMutatingTool(toolName) {
   if (typeof toolName !== 'string' || !toolName) return false
   if (CORE_READ_SET.has(toolName) || WEB_SET.has(toolName) || MNEMON_READ_SET.has(toolName)) return false
-  if (toolName === 'mission_catalog_search' || toolName === 'mission_inspect_artifact' || toolName === 'structured_output') {
+  if (toolName === 'mission_catalog_search' || toolName === 'mission_inspect_artifact' || toolName === 'structured_output' || toolName === 'mission_worker_escalate') {
     return false
   }
   if (READONLY_DENIED_TOOLS.has(toolName) || CORE_DEV_SET.has(toolName)) return true
@@ -192,6 +192,7 @@ export function isWriteOrMutatingTool(toolName) {
 export function classifyToolGroup(toolName) {
   if (typeof toolName !== 'string' || !toolName) return 'other'
   if (toolName === 'mission_git_inspect' || toolName === 'mission_fs_inspect') return 'core-read'
+  if (toolName === 'mission_worker_escalate') return 'mission-worker'
   if (MISSION_LEAD_SET.has(toolName)) return 'mission-lead'
   if (CORE_READ_SET.has(toolName)) return 'core-read'
   if (CORE_DEV_SET.has(toolName)) return 'core-dev'
@@ -692,10 +693,13 @@ export function buildRoleAllowlist(role, {
     if (Array.isArray(grant.addedTools)) grantTools.push(...grant.addedTools)
   }
 
-  const finalize = (list, { hideGitWhenNotReady = false } = {}) => {
+  const finalize = (list, { hideGitWhenNotReady = false, allowWorkerEscalate = false } = {}) => {
     const out = new Set(list)
     if (hideGitWhenNotReady && isGitReady === false) {
       out.delete('mission_git_inspect')
+    }
+    if (!allowWorkerEscalate) {
+      out.delete('mission_worker_escalate')
     }
     if (fsInspectActive === true) {
       out.add('mission_fs_inspect')
@@ -730,10 +734,10 @@ export function buildRoleAllowlist(role, {
       const groups = ['core-read', 'web', 'mnemon-read', ...planGroups, ...taskGroups, ...grantGroups]
       return finalize(expandToolAllowlist({
         groups,
-        extraTools: [...planExtraTools, ...taskExtraTools, ...grantTools],
+        extraTools: [...planExtraTools, ...taskExtraTools, ...grantTools, 'mission_worker_escalate'],
         catalog,
         readonly: true,
-      }).allow, { hideGitWhenNotReady: true })
+      }).allow, { hideGitWhenNotReady: true, allowWorkerEscalate: true })
     }
 
     case 'worker_worktree': {
@@ -743,10 +747,10 @@ export function buildRoleAllowlist(role, {
       }
       return finalize(expandToolAllowlist({
         groups,
-        extraTools: [...planExtraTools, ...taskExtraTools, ...grantTools],
+        extraTools: [...planExtraTools, ...taskExtraTools, ...grantTools, 'mission_worker_escalate'],
         catalog,
         readonly: false,
-      }).allow, { hideGitWhenNotReady: true })
+      }).allow, { hideGitWhenNotReady: true, allowWorkerEscalate: true })
     }
 
     case 'validator_scrutiny':
