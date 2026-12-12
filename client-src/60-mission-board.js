@@ -73,7 +73,7 @@
       }, [viewIntent, sessionId])
 
       const runningActive = isMissionRunning(mission)
-      const liveActivity = useLiveActivity(sessionId, runningActive)
+      const liveActivity = useLiveActivity(sessionId, shouldPollLiveActivity(mission))
       const mergedActiveJobs = mergeActiveJobs(mission, liveActivity)
       const selectedTaskObj = Array.isArray(mission?.tasks) && selectedTaskId
         ? mission.tasks.find(item => item?.id === selectedTaskId) ?? null

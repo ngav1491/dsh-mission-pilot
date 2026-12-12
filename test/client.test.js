@@ -5742,6 +5742,7 @@ test('0.5.0 blocked status styling, isProblemTask, and MissionDock stalledCount 
     taskStatusLabel,
     isProblemTask,
     filterMissionTasks,
+    shouldPollLiveActivity,
     MissionDock,
     MissionBoardTab,
     createLocalTranslator,
@@ -5783,6 +5784,7 @@ test('0.5.0 blocked status styling, isProblemTask, and MissionDock stalledCount 
   ctxEn.locale.setActive('vi')
   planDock.rerender()
   assert.ok(textOf(planDock.tree).includes('Chờ làm rõ'))
+  assert.equal(livePolls.filter(p => p.sessionId === 's-plan-ask').length, 1, 'MissionDock should poll live-activity in planning phase')
   planDock.unmount()
 
   // 3. MissionDock + MissionBoardTab share a single live-activity poll channel, surface stalledCount & blockedTasksCount,
@@ -5830,7 +5832,7 @@ test('0.5.0 blocked status styling, isProblemTask, and MissionDock stalledCount 
   board.rerender()
 
   // Shared live-activity channel: exactly 1 live-activity poll & 1 2000ms interval across Dock + Board.
-  assert.equal(livePolls.length, 1, 'MissionDock and MissionBoardTab should share a single live-activity poll')
+  assert.equal(livePolls.filter(p => p.sessionId === 's-dock-v05').length, 1, 'MissionDock and MissionBoardTab should share a single live-activity poll')
   assert.equal(intervals.filter(i => i.ms === 2000 && !i.cleared).length, 1)
 
   assert.equal(findAll(dock.tree, n => n.props?.['data-mission-dock-stalled'] === '2').length, 1)
@@ -6575,4 +6577,23 @@ test('0.5.1 Group A & B client UI: all 19 global-only Advanced fields validate b
   assert.equal(projText.includes('Plan Critic timeout (ms)'), false)
   assert.equal(projText.includes('Max proposed Mission tasks'), false)
   panel.unmount()
+})
+
+test('0.5.1 client fixes: shouldPollLiveActivity in planning/validating & clearing invalid baseDraft.planningMcpGroups', async () => {
+  const { React } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { shouldPollLiveActivity, operations, toDraft, DEFAULTS, createLocalTranslator } = mod.__internals
+
+  assert.equal(shouldPollLiveActivity(null), false)
+  assert.equal(shouldPollLiveActivity({ phase: 'planning', paused: false }), true)
+  assert.equal(shouldPollLiveActivity({ phase: 'validating', paused: false }), true)
+  assert.equal(shouldPollLiveActivity({ phase: 'planning', paused: true }), false)
+  assert.equal(shouldPollLiveActivity({ phase: 'completed', paused: false }), false)
+  assert.equal(shouldPollLiveActivity({ phase: 'executing', paused: false, runningWorkers: 1 }), true)
+
+  const t = createLocalTranslator('en')
+  const invalidBase = toDraft({ ...DEFAULTS, planningMcpGroups: ['mcp:frida'] })
+  const clearedDraft = { ...invalidBase, planningMcpGroups: '' }
+  const ops = operations(clearedDraft, invalidBase, t)
+  assert.deepEqual(plain(ops), [{ op: 'set', path: ['planningMcpGroups'], value: [] }])
 })

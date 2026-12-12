@@ -1021,21 +1021,41 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
   const validator = configuredValidator ? await resolveRole('Validator', configuredValidator) : { ...lead }
   // Optional independent validator overrides. Both inherit the single Validator
   // route by default, keeping one predictable "validator" route for reviewers.
+  const policyWarnings = []
   const scrutinyValidator = configuredScrutiny
     ? await resolveRole('Scrutiny Validator', configuredScrutiny)
     : { ...validator }
   const userTestingValidator = configuredUserTesting
     ? await resolveRole('User Testing Validator', configuredUserTesting)
     : { ...validator }
-  const planCritic = configuredPlanCritic
-    ? await resolveRole('Plan Critic', configuredPlanCritic)
-    : { ...scrutinyValidator }
+  let planCriticInherited = !configuredPlanCritic
+  let planCritic = { ...scrutinyValidator }
+  if (maxPlanCriticRounds > 0 && configuredPlanCritic) {
+    try {
+      planCritic = await resolveRole('Plan Critic', configuredPlanCritic)
+    } catch (error) {
+      planCriticInherited = true
+      const detail = error?.message || String(error)
+      const routeLabel = routeKey(configuredPlanCritic) || formatRoute(configuredPlanCritic)
+      const fallbackLabel = `${scrutinyValidator.provider}/${scrutinyValidator.model}`
+      policyWarnings.push({
+        role: 'planCritic',
+        route: routeLabel,
+        error: `${detail} (tự động dự phòng về ${fallbackLabel})`,
+        advisory: true,
+      })
+      ctx?.logger?.warn?.(
+        `Mission: Plan Critic route (${routeLabel}) không khả dụng (${detail}); tự động dự phòng về ${fallbackLabel}.`,
+      )
+    }
+  } else {
+    planCriticInherited = true
+  }
 
   const poolConfigured = configuredPool.length > 0
   let worker
   let workerPool
   let workerPoolWarnings = []
-  const policyWarnings = []
 
   if (!poolConfigured) {
     // Backward compatibility: one Worker route exactly as before (`worker || lead`).
@@ -1245,7 +1265,7 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
       // A configured pool supplies the Worker route, so it is not “inherited”.
       worker: poolConfigured ? false : !configuredWorker,
       validator: !configuredValidator,
-      planCritic: !configuredPlanCritic,
+      planCritic: planCriticInherited,
       scrutinyValidator: !configuredScrutiny,
       userTestingValidator: !configuredUserTesting,
     },

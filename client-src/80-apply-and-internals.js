@@ -278,6 +278,7 @@
         EnvironmentDoctorCard,
         MissionModelsPanel,
         useLiveActivity,
+        shouldPollLiveActivity,
         useChildSessionUsage,
         mergeActiveJobs,
         ElapsedTime,

@@ -763,17 +763,15 @@ export function createPlanReview(svc) {
       if (!title || title.length > 200) throw new Error('Tiêu đề kế hoạch không được rỗng và tối đa 200 ký tự.')
       if (!summary || summary.length > 8000) throw new Error('Tóm tắt khảo sát không được rỗng và tối đa 8.000 ký tự.')
 
-      const effectiveCfgForPlan = typeof svc.effectiveConfigFor === 'function'
-        ? svc.effectiveConfigFor(agent)
-        : safeConfigSnapshot(agent)
+      const cfgForPlan = safeConfigSnapshot(agent)
       const { tasks, milestones, validationContract } = normalizePlanContract({
         tasks: args?.tasks,
         milestones: args?.milestones,
         assertions: args?.assertions,
         deepPlanning: Boolean(plan.deepPlanning),
-        maxTasks: effectiveCfgForPlan?.maxMissionTasks,
-        maxMilestones: effectiveCfgForPlan?.maxMilestones,
-        maxAssertions: effectiveCfgForPlan?.maxAssertions,
+        maxTasks: cfgForPlan?.maxMissionTasks,
+        maxMilestones: cfgForPlan?.maxMilestones,
+        maxAssertions: cfgForPlan?.maxAssertions,
       })
       const designOptions = normalizeDesignOptions(coerceDesignOptionsInput(args?.design_options, { strict: true }))
       const risks = normalizePlanRisks(args?.risks)
@@ -810,8 +808,8 @@ export function createPlanReview(svc) {
         planningStats: plan.planningStats ?? null,
         clarifications,
         hasUserQuestions,
-        minDescStandard: effectiveCfgForPlan?.planQualityMinDescStandard,
-        minDescDeep: effectiveCfgForPlan?.planQualityMinDescDeep,
+        minDescStandard: cfgForPlan?.planQualityMinDescStandard,
+        minDescDeep: cfgForPlan?.planQualityMinDescDeep,
       })
       if (!quality.ok) {
         const stats = ensurePlanningStatsObj(plan)
@@ -835,7 +833,7 @@ export function createPlanReview(svc) {
       // - Auto mode: runs automatically when worktreeTasks >= 2
       // - Strictly AFTER evaluatePlanQuality and BEFORE Git Bootstrap & PlanReviewPanel.
       // - Bounded by configurable `maxPlanCriticRounds` (0..5, default 2; 0 disables Critic).
-      const maxCriticLoops = resolveMaxPlanCriticRounds(effectiveCfgForPlan)
+      const maxCriticLoops = resolveMaxPlanCriticRounds(cfgForPlan)
       const worktreeTasks = tasks.filter(t => t.mode === 'worktree')
       const shouldRunCritic = Boolean(
         maxCriticLoops > 0
@@ -1049,7 +1047,14 @@ export function createPlanReview(svc) {
           + 'Chạy /mission models để kiểm tra Lead/Worker/Validator, hoặc sửa lại trong Settings → Plugins → Mission Pilot.',
         )
       }
-      const displayNames = await resolveDisplayNames(ctx, [live.lead, live.worker, live.validator])
+      const displayNames = await resolveDisplayNames(ctx, [
+        live.lead,
+        live.worker,
+        live.validator,
+        live.planCritic,
+        live.scrutinyValidator,
+        live.userTestingValidator,
+      ])
       if (!usable(agent, plan, exec?.signal) || plan.generation !== startGen || plan.epoch !== startEpoch) {
         throw new Error('Phiên Mission đã thay đổi hoặc tạm dừng trước khi mở thẻ duyệt.')
       }

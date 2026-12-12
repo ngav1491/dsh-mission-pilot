@@ -871,7 +871,7 @@ export function buildRoleAllowlist(role, {
     case 'research_web_researcher':
       return finalize(expandToolAllowlist({
         groups: [],
-        extraTools: ['web_search', 'web_fetch', 'read', 'working_directory', ...researchMcpTools],
+        extraTools: ['web_search', 'web_fetch', 'read', 'grep', 'working_directory', ...researchMcpTools],
         catalog,
         readonly: true,
       }).allow)

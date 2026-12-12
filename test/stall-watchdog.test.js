@@ -12,6 +12,7 @@ const { APPROVE_LABEL, REVIEW_QUESTION_ID } = await import('../plan-review.js')
 const { buildMissionWireView } = await import('../projection.js')
 const { missionProjectionDefinition } = await import('../index.js')
 const { SCHEMA_VERSION, hydratePlan, migrateSnapshot, serializePlan } = await import('../state.js')
+const { resolveTransientRetryConfig } = await import('../worker-runner.js')
 
 const leadRoute = { provider: 'p', model: 'lead-1' }
 const workerRoute = { provider: 'p', model: 'worker-1' }
@@ -771,6 +772,118 @@ test('watchdog interval starts only while missionChildren is non-empty and clear
       assert.equal(h.control.isStallWatchdogActive(), false, 'timer must clear on controller.dispose()')
       assert.equal(mock2.listenerCount('agent/assistant-stream'), 0)
       assert.equal(mock2.listenerCount('agent/status'), 0)
+    } finally {
+      await h.control.dispose()
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('resolveTransientRetryConfig honors transientMaxRetries; globalConfigSnapshot survives bad planningMcpGroups; watchdog protects research/planning_critic', async () => {
+  assert.deepEqual(resolveTransientRetryConfig({ maxRetries: 0 }), {
+    maxRetries: 0,
+    baseDelayMs: 2_000,
+    maxBackoffMs: 15_000,
+    inStepMaxRetries: 0,
+    inStepMaxTotalPerChild: 0,
+  })
+  assert.deepEqual(resolveTransientRetryConfig({ maxRetries: 4 }), {
+    maxRetries: 4,
+    baseDelayMs: 2_000,
+    maxBackoffMs: 15_000,
+    inStepMaxRetries: 4,
+    inStepMaxTotalPerChild: 8,
+  })
+  assert.deepEqual(resolveTransientRetryConfig(), {
+    maxRetries: 2,
+    baseDelayMs: 2_000,
+    maxBackoffMs: 15_000,
+    inStepMaxRetries: 2,
+    inStepMaxTotalPerChild: 4,
+  })
+
+  const { base, repoDir, stateDir } = makeGitRepo('mission-wd-051-')
+  try {
+    // Part A: malformed planningMcpGroups in global config preserves other valid settings in safeConfigSnapshot()
+    const badMcpHarness = createWatchdogHarness({
+      repoDir,
+      stateDir,
+      config: {
+        maxWorkers: 6,
+        planningMcpGroups: ['mcp:frida'],
+      },
+      stallWatchdogIntervalMs: 0,
+    })
+    try {
+      const snap = badMcpHarness.control.safeConfigSnapshot(badMcpHarness.leadAgent)
+      assert.equal(snap.maxWorkers, 6, 'invalid planningMcpGroups must not wipe other valid global settings')
+      assert.deepEqual(snap.planningMcpGroups, [])
+    } finally {
+      await badMcpHarness.control.dispose()
+    }
+
+    // Part B: Watchdog role-specific guidance & stallAutoAbortMs protection for research/planning_critic
+    const h = createWatchdogHarness({
+      repoDir,
+      stateDir,
+      config: {
+        stallAutoAbortMs: 180_000,
+      },
+      stallWatchdogIntervalMs: 0,
+    })
+    try {
+      const started = await h.control.handler({ agent: h.leadAgent, rawInput: 'Test research watchdog', attachments: [], signal: new AbortController().signal })
+      assert.equal(started.kind, 'success')
+
+      // Start live research & critic children through controller
+      const resPromise = h.control.runPlanningResearch(
+        h.leadAgent,
+        { agents: [{ role: 'codebase_scout', focus: 'Check watchdog steer' }] },
+        new AbortController().signal,
+      )
+      for (let i = 0; i < 20 && h.pendingActivations.size < 1; i++) {
+        await new Promise(r => setTimeout(r, 10))
+      }
+      assert.equal(h.pendingActivations.size, 1)
+      const [resChildId, resPending] = [...h.pendingActivations.entries()][0]
+      const resMock = h.childMocks.get(resChildId)
+
+      h.advanceNow(200_000)
+      h.control.runStallWatchdogTick()
+      assert.equal(resMock.steers.length, 1)
+      assert.equal(resMock.cancels.length, 0, 'stallAutoAbortMs must not cancel curator-owned research child')
+      assert.ok(!resMock.steers[0].content[0].text.includes('biên bản kiểm định'))
+      assert.ok(resMock.steers[0].content[0].text.includes('báo cáo tóm tắt'))
+      resPending.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'Done research' }] })
+      await resPromise
+
+      const critPromise = h.control.runPlanCritic(
+        h.leadAgent,
+        {
+          title: 'Plan',
+          objective: 'Test critic watchdog',
+          tasks: [{ id: 't1', subject: 'Inspect', description: 'Read', mode: 'readonly' }],
+        },
+        new AbortController().signal,
+      )
+      for (let i = 0; i < 20 && h.pendingActivations.size < 2; i++) {
+        await new Promise(r => setTimeout(r, 10))
+      }
+      assert.equal(h.pendingActivations.size, 2)
+      const [critChildId, critPending] = [...h.pendingActivations.entries()][1]
+      const critMock = h.childMocks.get(critChildId)
+
+      h.advanceNow(200_000)
+      h.control.runStallWatchdogTick()
+      assert.equal(critMock.steers.length, 1)
+      assert.equal(critMock.cancels.length, 0, 'stallAutoAbortMs must not cancel curator-owned planning_critic child')
+      assert.ok(critMock.steers[0].content[0].text.includes('structured_output'))
+      critPending.resolve({
+        stopReason: 'completed',
+        structured: { verdict: 'APPROVE', summary: 'Ok', verified_paths: [], critical_findings: [], warnings: [], open_questions: [] },
+      })
+      await critPromise
     } finally {
       await h.control.dispose()
     }

@@ -2319,9 +2319,14 @@ window.__ModuleLoader__.load({
       }
 
       const planningMcpGroups = parsePlanningMcpGroupsDraft(draft.planningMcpGroups, t)
-      const basePlanningMcpGroups = baseDraft
-        ? parsePlanningMcpGroupsDraft(baseDraft.planningMcpGroups, t)
-        : DEFAULTS.planningMcpGroups
+      let basePlanningMcpGroups = DEFAULTS.planningMcpGroups
+      if (baseDraft) {
+        try {
+          basePlanningMcpGroups = parsePlanningMcpGroupsDraft(baseDraft.planningMcpGroups, t)
+        } catch {
+          basePlanningMcpGroups = null
+        }
+      }
       if (JSON.stringify(planningMcpGroups) !== JSON.stringify(basePlanningMcpGroups)) {
         ops.push({ op: 'set', path: ['planningMcpGroups'], value: planningMcpGroups })
       }
@@ -3776,6 +3781,12 @@ window.__ModuleLoader__.load({
       return Number(mission.runningWorkers ?? 0) > 0 || Number(mission.runningValidators ?? 0) > 0 || activeJobsCount > 0
     }
 
+    function shouldPollLiveActivity(mission) {
+      if (!mission || mission.phase === 'completed' || mission.paused) return false
+      if (isMissionRunning(mission)) return true
+      return mission.phase === 'planning' || mission.phase === 'validating'
+    }
+
     // Shared 1Hz clock ref-counted across all mounted <ElapsedTime /> leaf nodes,
     // so live timers never trigger full-tree re-renders of MissionBoardTab or MissionDock.
     const liveClockListeners = new Set()
@@ -4503,8 +4514,8 @@ window.__ModuleLoader__.load({
     function MissionDock({ ctx, sessionId, useProjection, missionFace, sessions, liveActivity: propLiveActivity, onRunCommand, onOpenBoard, onOpenPlan, onOpenModels, t: propT }) {
       const t = useMissionT(ctx, propT)
       const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
-      const runningActive = isMissionRunning(mission)
-      const polledLiveActivity = useLiveActivity(sessionId, !propLiveActivity && runningActive)
+      const pollLive = shouldPollLiveActivity(mission)
+      const polledLiveActivity = useLiveActivity(sessionId, !propLiveActivity && pollLive)
       const liveActivity = propLiveActivity ?? polledLiveActivity
       const [pending, setPending] = React.useState(false)
       const [actionError, setActionError] = React.useState(null)
@@ -7721,7 +7732,7 @@ window.__ModuleLoader__.load({
       }, [viewIntent, sessionId])
 
       const runningActive = isMissionRunning(mission)
-      const liveActivity = useLiveActivity(sessionId, runningActive)
+      const liveActivity = useLiveActivity(sessionId, shouldPollLiveActivity(mission))
       const mergedActiveJobs = mergeActiveJobs(mission, liveActivity)
       const selectedTaskObj = Array.isArray(mission?.tasks) && selectedTaskId
         ? mission.tasks.find(item => item?.id === selectedTaskId) ?? null
@@ -9287,6 +9298,7 @@ window.__ModuleLoader__.load({
         EnvironmentDoctorCard,
         MissionModelsPanel,
         useLiveActivity,
+        shouldPollLiveActivity,
         useChildSessionUsage,
         mergeActiveJobs,
         ElapsedTime,

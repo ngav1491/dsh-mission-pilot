@@ -307,10 +307,16 @@ export function resolveTransientRetryConfig(overrides = null) {
     baseDelayMs,
     clampInt(src.maxBackoffMs, TRANSIENT_RETRY_DEFAULTS.maxBackoffMs, 0, 60_000),
   )
-  const inStepMaxRetries = clampInt(src.inStepMaxRetries, TRANSIENT_RETRY_DEFAULTS.inStepMaxRetries, 0, 4)
+  const inStepDefault = Number.isSafeInteger(src.maxRetries)
+    ? Math.min(maxRetries, 4)
+    : TRANSIENT_RETRY_DEFAULTS.inStepMaxRetries
+  const totalDefault = Number.isSafeInteger(src.maxRetries)
+    ? (maxRetries === 0 ? 0 : Math.min(8, Math.max(4, maxRetries * 2)))
+    : TRANSIENT_RETRY_DEFAULTS.inStepMaxTotalPerChild
+  const inStepMaxRetries = clampInt(src.inStepMaxRetries, inStepDefault, 0, 4)
   const inStepMaxTotalPerChild = clampInt(
     src.inStepMaxTotalPerChild,
-    TRANSIENT_RETRY_DEFAULTS.inStepMaxTotalPerChild,
+    totalDefault,
     0,
     8,
   )

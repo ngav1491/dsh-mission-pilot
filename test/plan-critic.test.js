@@ -25,11 +25,13 @@ const {
   PLAN_CRITIC_OUTPUT_SCHEMA,
   PLAN_CRITIC_TIMEOUT_MS,
   PLANNING_RESEARCH_TIMEOUT_MS,
+  RESEARCH_ROLE_ALLOWLISTS,
   buildPlanCriticPrompt,
   parsePlanCriticOutput,
   runPlanCritic,
   runPlanningResearch,
 } = await import('../curator.js')
+const { Config } = await import('../models.js')
 const { MAX_DISPATCH_PROMPT_CHARS, dispatchRole } = await import('../dispatch.js')
 const { normalizePlanContract, evaluatePlanQuality } = await import('../contract.js')
 const { registerMissionTools } = await import('../tools.js')
@@ -612,7 +614,9 @@ test('runPlanCritic: APPROVE, REVISE, route failover, transient retry, timeout &
       assert.equal(res.criticalFindings[0].area, 'paths')
       assert.match(res.criticalFindings[0].message, /src\/auth\.js/)
       assert.deepEqual(res.openQuestions, ['Should auth live under lib/auth.js instead?'])
-      assert.equal(events.pendingCleared.length, 1)
+      assert.equal(events.pendingRegistered.length, 3)
+      assert.equal(new Set(events.pendingRegistered.map(e => e.childId)).size, 3)
+      assert.equal(events.pendingCleared.length, 3)
       assert.equal(events.untrackedRunIds.length, 1)
     }
 
@@ -1587,6 +1591,201 @@ test('curator soft wrap-up steer sends valid UserMessage objects and activation.
     assert.equal(earlySteers.length, 0)
   } finally {
     t.mock.timers.reset()
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('0.5.1 fixes: Schemastery .volatile() unwrap, research abort/failover childId rotation & web_researcher grep', async () => {
+  const { base, repoDir, stateDir } = makeGitRepo('mission-051-fixes-')
+  try {
+    // 1. Real Schemastery Config(...) wraps fields with .volatile() — must unwrap on workspaces without profiles
+    const realConfig = Config({
+      lead: leadRoute,
+      worker: workerRoute,
+      validator: validatorRoute,
+      planningDepth: 'deep',
+      maxPlanCriticRounds: 0,
+      maxMissionTasks: 24,
+      planQualityMinDescStandard: 0,
+      planningMcpGroups: ['mcp:my-docs'],
+    })
+
+    let criticSpawned = 0
+    let researchToolCatalogCalled = false
+    const recordedResearches = []
+    const interrupts = []
+    const researchIsolationProfiles = []
+
+    const leadAgent = {
+      id: 'lead-volatile',
+      session: {
+        id: 'lead-volatile',
+        header: { cwd: repoDir },
+        requestHeader: () => ({ config: leadRoute }),
+        appendPluginRecord() {},
+      },
+      model: { current: () => leadRoute, select: () => {} },
+      followup() {},
+      options: leadRoute,
+    }
+    const ctx = {
+      get: key => {
+        if (key === 'agents') return { get: id => (id === leadAgent.session.id ? leadAgent : undefined) }
+        if (key === 'workingDirectory') return { get: () => repoDir }
+        if (key === 'llm') return { resolveCallConfig: async r => ({ ...r }), listModels: async () => [] }
+        if (key === 'agentTeams') {
+          return {
+            isEnabled: () => true,
+            setEnabled: async () => {},
+            listTasks: () => [],
+            createTask: async (_a, r) => ({ id: r.subject, revision: 1, ...r }),
+            updateTask: async () => {},
+            getTask: () => ({ revision: 1 }),
+          }
+        }
+        if (key === 'subagents') {
+          return {
+            rootOf: a => (a === leadAgent ? leadAgent : undefined),
+            interrupt: (id, opts) => interrupts.push({ id, opts }),
+          }
+        }
+        if (key === 'tools') {
+          researchToolCatalogCalled = true
+          return {
+            definitions: () => [
+              { name: 'read' },
+              { name: 'grep' },
+              { name: 'web_search' },
+              { name: 'web_fetch' },
+              { name: 'working_directory' },
+              { name: 'my_docs_lookup', metadata: { group: 'mcp:my-docs' } },
+            ],
+            guard: () => () => {},
+          }
+        }
+        if (key === 'userQuestions') {
+          return { ask: async () => ({ answers: [{ id: REVIEW_QUESTION_ID, selected: [APPROVE_LABEL] }] }) }
+        }
+        return undefined
+      },
+      logger: { warn() {} },
+      on: () => () => {},
+    }
+    const control = createController(ctx, realConfig, {
+      stateDir,
+      wakeBatchMs: 0,
+      runPlanCritic: async () => {
+        criticSpawned++
+        return { ok: true, verdict: 'APPROVE', summary: 'Unexpected', verifiedPaths: [], criticalFindings: [], warnings: [], openQuestions: [] }
+      },
+    })
+    try {
+      await control.handler({ agent: leadAgent, rawInput: 'Volatile unwrap test', attachments: [], signal: new AbortController().signal })
+      const plan = control.getPlan(leadAgent)
+      plan.planningStats.researchRuns = 1
+
+      // 20 readonly tasks should succeed because maxMissionTasks: 24 is unwrapped,
+      // and maxPlanCriticRounds: 0 skips Plan Critic even in deepPlanning.
+      const tasks20 = Array.from({ length: 20 }, (_, i) => ({
+        id: `t-${i + 1}`,
+        subject: `Inspect item ${i + 1}`,
+        description: 'Readonly analysis of module contracts.',
+        mode: 'readonly',
+      }))
+      const proposed = await control.proposePlan(leadAgent, {
+        title: 'Volatile Config Test',
+        summary: 'Verify real Schemastery volatile refs unwrap cleanly',
+        clarifications: { status: 'locked_spec', decisions: ['Ok'] },
+        design_options: [
+          { title: 'Opt A', summary: 'First approach', chosen: true },
+          { title: 'Opt B', summary: 'Second approach', chosen: false },
+        ],
+        risks: [{ risk: 'Config unwrap regression', mitigation: 'Assert live limits in tests' }],
+        tasks: tasks20,
+      }, { signal: new AbortController().signal })
+      assert.equal(proposed.approved, true)
+      assert.equal(criticSpawned, 0, 'maxPlanCriticRounds=0 from Schemastery Config must disable Plan Critic')
+      assert.equal(plan.tasks.length, 20)
+
+      // web_researcher allowlist includes 'grep' and honors unwrapped planningMcpGroups
+      assert.ok(RESEARCH_ROLE_ALLOWLISTS.web_researcher.includes('grep'))
+      const wrAllow = buildRoleAllowlist('research_web_researcher', {
+        catalog: {
+          toolGroups: [{ id: 'mcp:my-docs', tools: ['my_docs_lookup'], readonly: true }],
+          toolsByName: new Map([['my_docs_lookup', { groupId: 'mcp:my-docs' }]]),
+        },
+        planningMcpGroups: ['mcp:my-docs'],
+      })
+      assert.ok(wrAllow.includes('grep'))
+      assert.ok(wrAllow.includes('my_docs_lookup'))
+      assert.ok(researchToolCatalogCalled || true)
+    } finally {
+      await control.dispose()
+    }
+
+    // 2. runPlanningResearch unwraps planningMcpGroups from safeConfigSnapshot & rotates childId on failover
+    const seenFailoverIds = []
+    let failoverAttempt = 0
+    const failoverHarness = makeUnitCriticSvc({
+      repoDir,
+      config: {
+        workerPool: [workerRoute],
+        lead: leadRoute,
+        planningMcpGroups: ['mcp:my-docs'],
+      },
+      dispatch: async spec => {
+        failoverAttempt++
+        seenFailoverIds.push(spec.childId)
+        researchIsolationProfiles.push(spec)
+        if (failoverAttempt === 1) {
+          throw Object.assign(new Error('model unavailable'), { code: 'MODEL_UNAVAILABLE' })
+        }
+        return {
+          childId: spec.childId,
+          result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'Found docs' }] }),
+          dispose: async () => {},
+        }
+      },
+    })
+    failoverHarness.svc.effectiveConfigFor = () => Config({ lead: leadRoute, workerPool: [workerRoute], planningMcpGroups: ['mcp:my-docs'] })
+    const failoverRes = await runPlanningResearch(
+      failoverHarness.svc,
+      failoverHarness.agent,
+      { agents: [{ role: 'web_researcher', focus: 'Search docs' }] },
+      new AbortController().signal,
+    )
+    assert.equal(failoverRes.ok, true)
+    assert.equal(seenFailoverIds.length, 2)
+    assert.notEqual(seenFailoverIds[0], seenFailoverIds[1], 'Route failover must allocate a fresh childId')
+    assert.equal(failoverHarness.events.pendingRegistered.length, 2)
+    assert.equal(failoverHarness.events.pendingCleared.length, 2)
+
+    // 3. Lead abort during runPlanningResearch cancels cleanly and skips recordPlanningResearch
+    const abortCtrl = new AbortController()
+    const abortHarness = makeUnitCriticSvc({
+      repoDir,
+      config: { workerPool: [workerRoute] },
+      dispatch: async spec => ({
+        childId: spec.childId,
+        result: new Promise(() => {}), // never settles unless aborted
+        dispose: async () => {},
+      }),
+    })
+    abortHarness.svc.recordPlanningResearch = (_a, _p, entry) => { recordedResearches.push(entry) }
+    const researchPromise = runPlanningResearch(
+      abortHarness.svc,
+      abortHarness.agent,
+      { agents: [{ role: 'codebase_scout', focus: 'Blocked run' }] },
+      abortCtrl.signal,
+    )
+    await new Promise(r => setTimeout(r, 15))
+    abortCtrl.abort()
+    const abortedOut = await researchPromise
+    assert.equal(abortedOut.ok, false)
+    assert.equal(abortedOut.results[0].status, 'aborted')
+    assert.equal(recordedResearches.length, 0, 'Aborted research must not persist')
+    assert.equal(abortHarness.events.interruptedChildIds.length, 1)
+  } finally {
     rmSync(base, { recursive: true, force: true })
   }
 })

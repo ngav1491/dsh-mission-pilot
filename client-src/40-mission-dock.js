@@ -1,8 +1,8 @@
     function MissionDock({ ctx, sessionId, useProjection, missionFace, sessions, liveActivity: propLiveActivity, onRunCommand, onOpenBoard, onOpenPlan, onOpenModels, t: propT }) {
       const t = useMissionT(ctx, propT)
       const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
-      const runningActive = isMissionRunning(mission)
-      const polledLiveActivity = useLiveActivity(sessionId, !propLiveActivity && runningActive)
+      const pollLive = shouldPollLiveActivity(mission)
+      const polledLiveActivity = useLiveActivity(sessionId, !propLiveActivity && pollLive)
       const liveActivity = propLiveActivity ?? polledLiveActivity
       const [pending, setPending] = React.useState(false)
       const [actionError, setActionError] = React.useState(null)

@@ -85,6 +85,12 @@
       return Number(mission.runningWorkers ?? 0) > 0 || Number(mission.runningValidators ?? 0) > 0 || activeJobsCount > 0
     }
 
+    function shouldPollLiveActivity(mission) {
+      if (!mission || mission.phase === 'completed' || mission.paused) return false
+      if (isMissionRunning(mission)) return true
+      return mission.phase === 'planning' || mission.phase === 'validating'
+    }
+
     // Shared 1Hz clock ref-counted across all mounted <ElapsedTime /> leaf nodes,
     // so live timers never trigger full-tree re-renders of MissionBoardTab or MissionDock.
     const liveClockListeners = new Set()

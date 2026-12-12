@@ -547,9 +547,14 @@
       }
 
       const planningMcpGroups = parsePlanningMcpGroupsDraft(draft.planningMcpGroups, t)
-      const basePlanningMcpGroups = baseDraft
-        ? parsePlanningMcpGroupsDraft(baseDraft.planningMcpGroups, t)
-        : DEFAULTS.planningMcpGroups
+      let basePlanningMcpGroups = DEFAULTS.planningMcpGroups
+      if (baseDraft) {
+        try {
+          basePlanningMcpGroups = parsePlanningMcpGroupsDraft(baseDraft.planningMcpGroups, t)
+        } catch {
+          basePlanningMcpGroups = null
+        }
+      }
       if (JSON.stringify(planningMcpGroups) !== JSON.stringify(basePlanningMcpGroups)) {
         ops.push({ op: 'set', path: ['planningMcpGroups'], value: planningMcpGroups })
       }

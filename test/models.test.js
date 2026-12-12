@@ -788,3 +788,34 @@ test('0.5.1 Group A & B: all 19 global-only Advanced settings validate bounds an
     assert.equal(live[key], validVal)
   }
 })
+
+test('validateLiveConfig skips offline planCritic when disabled and falls back with warning when enabled', async () => {
+  const brokenCritic = { provider: 'p', model: 'offline-critic' }
+  const scrutinyRoute = { provider: 'q', model: 'scrutiny-ok' }
+  const resolveWithOfflineCritic = async route => {
+    if (route.model === brokenCritic.model) {
+      throw new Error('model offline')
+    }
+    return route
+  }
+
+  // 1. maxPlanCriticRounds = 0 skips resolving broken planCritic route completely
+  const disabledLive = await validateLiveConfig(
+    context([worker, validator, scrutinyRoute], resolveWithOfflineCritic),
+    { worker, validator, scrutinyValidator: scrutinyRoute, planCritic: brokenCritic, maxPlanCriticRounds: 0 },
+    agent,
+  )
+  assert.deepEqual(disabledLive.planCritic, scrutinyRoute)
+  assert.equal(disabledLive.inherited.planCritic, true)
+  assert.equal(disabledLive.policyWarnings.some(w => w.role === 'planCritic'), false)
+
+  // 2. maxPlanCriticRounds > 0 warns and falls back cleanly when planCritic route is offline
+  const fallbackLive = await validateLiveConfig(
+    context([worker, validator, scrutinyRoute], resolveWithOfflineCritic),
+    { worker, validator, scrutinyValidator: scrutinyRoute, planCritic: brokenCritic, maxPlanCriticRounds: 2 },
+    agent,
+  )
+  assert.deepEqual(fallbackLive.planCritic, scrutinyRoute)
+  assert.equal(fallbackLive.inherited.planCritic, true)
+  assert.equal(fallbackLive.policyWarnings.some(w => w.role === 'planCritic' && w.advisory === true), true)
+})

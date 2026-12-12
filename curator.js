@@ -87,7 +87,7 @@ const RESEARCH_ROLE_SET = new Set(RESEARCH_ROLES)
 export const RESEARCH_ROLE_ALLOWLISTS = Object.freeze({
   capability_curator: Object.freeze(['mission_catalog_search', 'read', 'glob', 'working_directory', 'structured_output']),
   codebase_scout: Object.freeze(['read', 'glob', 'grep', 'mission_git_inspect', 'mnemon_recall', 'mnemon_document_search', 'working_directory']),
-  web_researcher: Object.freeze(['web_search', 'web_fetch', 'read', 'working_directory']),
+  web_researcher: Object.freeze(['web_search', 'web_fetch', 'read', 'grep', 'working_directory']),
 })
 
 function tokenizeQuery(raw) {
@@ -441,6 +441,8 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
     disposeChildIsolation,
     dispatch,
     planningResearchTimeoutMs,
+    getTrackedChildError,
+    transientRetryOptions,
   } = svc
 
   if (!rootIsLive(agent)) {
@@ -517,13 +519,22 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
     ? cfg.maxDispatchPromptChars
     : MAX_DISPATCH_PROMPT_CHARS
   const deepMode = Boolean(plan.deepPlanning || cfg.planningDepth === 'deep')
-  const planningMcpGroups = Array.isArray(effectiveCfg?.planningMcpGroups) ? effectiveCfg.planningMcpGroups : []
+  const planningMcpGroups = Array.isArray(cfg?.planningMcpGroups)
+    ? cfg.planningMcpGroups
+    : (Array.isArray(live?.planningMcpGroups) ? live.planningMcpGroups : [])
   const vettedResearchMcpTools = resolvePlanningResearchMcpTools(catalog, planningMcpGroups)
+  const maxTransientRetries = Number.isSafeInteger(cfg?.transientMaxRetries) && cfg.transientMaxRetries >= 0
+    ? Math.min(cfg.transientMaxRetries, 5)
+    : 2
+  const retryBaseDelayMs = Number.isSafeInteger(transientRetryOptions?.baseDelayMs)
+    ? transientRetryOptions.baseDelayMs
+    : 1_500
+  const deadlineAt = now() + timeoutMs
+  const remainingMs = () => deadlineAt - now()
   const fullEntries = new Array(specs.length)
 
   const runOne = async (spec, idx) => {
     const runId = `pr-${token()}`
-    const reservedChildId = randomUUID()
     const allowTools = buildRoleAllowlist(`research_${spec.role}`, {
       plan,
       catalog,
@@ -553,8 +564,6 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
       ...baseRoutes.slice(0, idx % baseRoutes.length),
     ]
 
-    const ctrl = new AbortController()
-    const childSignal = signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal
     const baseRoleTools = (RESEARCH_ROLE_ALLOWLISTS[spec.role] ?? [])
       .filter(name => (isGitReady || name !== 'mission_git_inspect'))
     const extraAllowedTools = [
@@ -564,27 +573,7 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
         ...(spec.role === 'web_researcher' ? vettedResearchMcpTools : []),
       ]),
     ]
-    const job = {
-      runId,
-      childId: reservedChildId,
-      sessionId,
-      name: subagentName,
-      role: 'research',
-      researchRole: spec.role,
-      mode: 'readonly',
-      isGitReady,
-      taskId: null,
-      milestoneId: null,
-      route: orderedRoutes[0],
-      cwd: rootCwd,
-      startedAt: now(),
-      deadlineMs: timeoutMs,
-      state: 'running',
-      isCapabilityCurator: spec.role === 'capability_curator',
-      extraAllowedTools,
-    }
-
-    registerPendingChildIsolation?.(reservedChildId, {
+    const researchIsolationProfile = {
       toolIsolation: cfg.toolIsolation,
       allowTools,
       allowMnemon: spec.role === 'codebase_scout',
@@ -594,88 +583,29 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
       skills: [],
       personaSlug: null,
       cwd: rootCwd,
-    })
-    trackMissionChild?.(job, plan)
+    }
 
-    let activation = null
-    let usedRoute = orderedRoutes[0]
-    let softTimer = null
-    try {
-      let lastErr = null
-      for (const route of orderedRoutes) {
-        childSignal.throwIfAborted()
-        if (!usable(agent, plan, childSignal) || plan.generation !== startGen) {
-          throw new Error('Phiên Mission đã đóng hoặc thay đổi trong lúc chạy planning research.')
+    let transientRetriesUsed = 0
+    while (true) {
+      if (signal?.aborted) {
+        const abortedEntry = {
+          role: spec.role,
+          focus: spec.focus,
+          status: 'aborted',
+          model: `${orderedRoutes[0].provider}/${orderedRoutes[0].model}`,
+          summary: '',
+          error: 'Planning research bị hủy bởi người dùng (aborted).',
         }
-        try {
-          usedRoute = route
-          job.route = route
-          activation = await dispatch(ctx, { agent }, {
-            role: 'worker',
-            mode: 'readonly',
-            route,
-            prompt,
-            name: subagentName,
-            label: `Mission · research · ${spec.role}`,
-            cwd: rootCwd,
-            delivery: 'caller',
-            childId: reservedChildId,
-            autoEnableTeams: live.autoEnableTeams,
-            maxPromptChars,
-            signal: childSignal,
-          })
-          break
-        } catch (error) {
-          lastErr = error
-          if (childSignal.aborted || !isRouteSelectionFailure(error)) throw error
-        }
+        fullEntries[idx] = { ...abortedEntry, fullText: '' }
+        return abortedEntry
       }
-      if (!activation) {
-        throw lastErr ?? new Error('Không thể khởi chạy research subagent trên bất kỳ route nào.')
-      }
-
-      if (activation.childId && activation.childId !== reservedChildId) {
-        job.childId = activation.childId
-        trackMissionChild?.(job, plan)
-      }
-
-      if (timeoutMs >= 45_000) {
-        const softAtMs = Math.max(Math.floor(timeoutMs * 0.75), timeoutMs - 45_000)
-        if (softAtMs > 0 && softAtMs < timeoutMs) {
-          softTimer = setTimeout(() => {
-            softTimer = null
-            const remSec = Math.max(1, Math.round((timeoutMs - softAtMs) / 1000))
-            sendCooperativeWrapUpSteer(
-              ctx,
-              job,
-              childSignal,
-              `[DSH Mission] Còn khoảng ${remSec}s trước timeout planning_research. `
-              + 'Hãy dừng gọi thêm tool đọc/tìm mới và xuất ngay báo cáo tóm tắt có trích dẫn bằng chứng đã kiểm chứng.',
-              `Planning research wrap-up (${remSec}s left)`,
-            )
-          }, softAtMs)
-          softTimer.unref?.()
-        }
-      }
-
-      const awaited = await withTimeout(activation.result, timeoutMs)
-      if (softTimer) {
-        clearTimeout(softTimer)
-        softTimer = null
-      }
-      if (awaited.timedOut) {
-        job.state = 'timed_out'
-        ctrl.abort()
-        const subagents = ctx.get('subagents')
-        if (job.childId && typeof subagents?.interrupt === 'function') {
-          try { subagents.interrupt(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
-        }
-        await disposeActivationBounded(activation, live.disposeGraceMs, ctx, job.childId)
+      const budgetLeft = remainingMs()
+      if (budgetLeft <= 0) {
         const timedEntry = {
           role: spec.role,
           focus: spec.focus,
           status: 'timed_out',
-          model: `${usedRoute.provider}/${usedRoute.model}`,
+          model: `${orderedRoutes[0].provider}/${orderedRoutes[0].model}`,
           summary: '',
           error: `Research agent "${spec.role}" vượt quá thời gian chờ (${Math.round(timeoutMs / 1000)}s).`,
         }
@@ -683,56 +613,267 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
         return timedEntry
       }
 
-      const sum = summarize(awaited.value)
-      job.state = sum.reason === 'completed' ? 'completed' : sum.reason
-      await disposeActivationBounded(activation, live.disposeGraceMs, ctx, job.childId)
-      const rawText = sum.fullText || sum.text || '(không có phản hồi)'
-      const doneEntry = {
-        role: spec.role,
-        focus: spec.focus,
-        status: sum.reason === 'completed' ? 'completed' : sum.reason,
-        model: `${usedRoute.provider}/${usedRoute.model}`,
-        summary: clipText(rawText, maxSummaryChars),
-        ...(sum.reason !== 'completed' ? { error: `stopReason=${sum.reason}` } : {}),
+      let activeChildId = randomUUID()
+      const allocatedChildIds = new Set([activeChildId])
+      const ctrl = new AbortController()
+      const childSignal = signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal
+      const job = {
+        runId,
+        childId: activeChildId,
+        sessionId,
+        name: subagentName,
+        role: 'research',
+        researchRole: spec.role,
+        mode: 'readonly',
+        isGitReady,
+        taskId: null,
+        milestoneId: null,
+        route: orderedRoutes[0],
+        cwd: rootCwd,
+        startedAt: now(),
+        deadlineMs: timeoutMs,
+        state: 'running',
+        isCapabilityCurator: spec.role === 'capability_curator',
+        extraAllowedTools,
       }
-      fullEntries[idx] = { ...doneEntry, fullText: rawText }
-      return doneEntry
-    } catch (error) {
-      if (softTimer) {
-        clearTimeout(softTimer)
-        softTimer = null
+
+      registerPendingChildIsolation?.(activeChildId, researchIsolationProfile)
+      trackMissionChild?.(job, plan)
+
+      let activation = null
+      let usedRoute = orderedRoutes[0]
+      let softTimer = null
+      let shouldRetryTransient = false
+      let retryLogMsg = ''
+
+      try {
+        let lastErr = null
+        for (let routeIdx = 0; routeIdx < orderedRoutes.length; routeIdx++) {
+          const route = orderedRoutes[routeIdx]
+          childSignal.throwIfAborted()
+          if (!usable(agent, plan, childSignal) || plan.generation !== startGen) {
+            throw new Error('Phiên Mission đã đóng hoặc thay đổi trong lúc chạy planning research.')
+          }
+          if (routeIdx > 0) {
+            const prevChildId = activeChildId
+            clearPendingChildIsolation?.(prevChildId)
+            disposeChildIsolation?.(prevChildId)
+            allocatedChildIds.delete(prevChildId)
+            activeChildId = randomUUID()
+            allocatedChildIds.add(activeChildId)
+            job.childId = activeChildId
+            registerPendingChildIsolation?.(activeChildId, researchIsolationProfile)
+            trackMissionChild?.(job, plan)
+          }
+          try {
+            usedRoute = route
+            job.route = route
+            activation = await dispatch(ctx, { agent }, {
+              role: 'worker',
+              mode: 'readonly',
+              route,
+              prompt,
+              name: subagentName,
+              label: `Mission · research · ${spec.role}`,
+              cwd: rootCwd,
+              delivery: 'caller',
+              childId: activeChildId,
+              autoEnableTeams: live.autoEnableTeams,
+              maxPromptChars,
+              signal: childSignal,
+            })
+            break
+          } catch (error) {
+            lastErr = error
+            if (childSignal.aborted || !isRouteSelectionFailure(error)) throw error
+          }
+        }
+        if (!activation) {
+          throw lastErr ?? new Error('Không thể khởi chạy research subagent trên bất kỳ route nào.')
+        }
+
+        if (activation.childId && activation.childId !== activeChildId) {
+          allocatedChildIds.add(activation.childId)
+          job.childId = activation.childId
+          trackMissionChild?.(job, plan)
+        }
+
+        const budgetBeforeAwait = Math.max(1, remainingMs())
+        if (budgetBeforeAwait >= 45_000) {
+          const softAtMs = Math.max(Math.floor(budgetBeforeAwait * 0.75), budgetBeforeAwait - 45_000)
+          if (softAtMs > 0 && softAtMs < budgetBeforeAwait) {
+            softTimer = setTimeout(() => {
+              softTimer = null
+              const remSec = Math.max(1, Math.round((budgetBeforeAwait - softAtMs) / 1000))
+              sendCooperativeWrapUpSteer(
+                ctx,
+                job,
+                childSignal,
+                `[DSH Mission] Còn khoảng ${remSec}s trước timeout planning_research. `
+                + 'Hãy dừng gọi thêm tool đọc/tìm mới và xuất ngay báo cáo tóm tắt có trích dẫn bằng chứng đã kiểm chứng.',
+                `Planning research wrap-up (${remSec}s left)`,
+              )
+            }, softAtMs)
+            softTimer.unref?.()
+          }
+        }
+
+        const awaited = await awaitCriticWithBudget(activation.result, budgetBeforeAwait, childSignal, signal)
+        if (softTimer) {
+          clearTimeout(softTimer)
+          softTimer = null
+        }
+        if (awaited.aborted) {
+          job.state = 'aborted'
+          ctrl.abort()
+          const subagents = ctx.get('subagents')
+          if (job.childId && typeof subagents?.interrupt === 'function') {
+            try { subagents.interrupt(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
+          }
+          await disposeActivationBounded(activation, live.disposeGraceMs, ctx, job.childId)
+          const abortedEntry = {
+            role: spec.role,
+            focus: spec.focus,
+            status: 'aborted',
+            model: `${usedRoute.provider}/${usedRoute.model}`,
+            summary: '',
+            error: 'Planning research bị hủy bởi người dùng (aborted).',
+          }
+          fullEntries[idx] = { ...abortedEntry, fullText: '' }
+          return abortedEntry
+        }
+        if (awaited.timedOut) {
+          job.state = 'timed_out'
+          ctrl.abort()
+          const subagents = ctx.get('subagents')
+          if (job.childId && typeof subagents?.interrupt === 'function') {
+            try { subagents.interrupt(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
+          }
+          await disposeActivationBounded(activation, live.disposeGraceMs, ctx, job.childId)
+          const timedEntry = {
+            role: spec.role,
+            focus: spec.focus,
+            status: 'timed_out',
+            model: `${usedRoute.provider}/${usedRoute.model}`,
+            summary: '',
+            error: `Research agent "${spec.role}" vượt quá thời gian chờ (${Math.round(timeoutMs / 1000)}s).`,
+          }
+          fullEntries[idx] = { ...timedEntry, fullText: '' }
+          return timedEntry
+        }
+
+        const sum = summarize(awaited.value)
+        await disposeActivationBounded(activation, live.disposeGraceMs, ctx, job.childId)
+        if (sum.reason !== 'completed') {
+          const capturedChildError = getTrackedChildError?.(runId, job.childId) ?? null
+          if (!signal?.aborted
+            && transientRetriesUsed < maxTransientRetries
+            && isTransientCriticError([awaited.value, sum.text, capturedChildError])
+            && remainingMs() > 3_000) {
+            shouldRetryTransient = true
+            retryLogMsg = `stopReason=${sum.reason}`
+          } else {
+            job.state = sum.reason
+            const rawText = sum.fullText || sum.text || '(không có phản hồi)'
+            const incompleteEntry = {
+              role: spec.role,
+              focus: spec.focus,
+              status: sum.reason,
+              model: `${usedRoute.provider}/${usedRoute.model}`,
+              summary: clipText(rawText, maxSummaryChars),
+              error: `stopReason=${sum.reason}`,
+            }
+            fullEntries[idx] = { ...incompleteEntry, fullText: rawText }
+            return incompleteEntry
+          }
+        } else {
+          job.state = 'completed'
+          const rawText = sum.fullText || sum.text || '(không có phản hồi)'
+          const doneEntry = {
+            role: spec.role,
+            focus: spec.focus,
+            status: 'completed',
+            model: `${usedRoute.provider}/${usedRoute.model}`,
+            summary: clipText(rawText, maxSummaryChars),
+          }
+          fullEntries[idx] = { ...doneEntry, fullText: rawText }
+          return doneEntry
+        }
+      } catch (error) {
+        if (softTimer) {
+          clearTimeout(softTimer)
+          softTimer = null
+        }
+        job.state = 'error'
+        ctrl.abort()
+        if (activation) await disposeActivationBounded(activation, live.disposeGraceMs, ctx, job.childId)
+        if (!signal?.aborted
+          && transientRetriesUsed < maxTransientRetries
+          && isTransientCriticError(error)
+          && remainingMs() > 3_000) {
+          shouldRetryTransient = true
+          retryLogMsg = clipText(error?.message || String(error), 200)
+        } else {
+          const errEntry = {
+            role: spec.role,
+            focus: spec.focus,
+            status: 'error',
+            model: `${usedRoute.provider}/${usedRoute.model}`,
+            summary: '',
+            error: clipText(error?.message || String(error), 400),
+          }
+          fullEntries[idx] = { ...errEntry, fullText: '' }
+          return errEntry
+        }
+      } finally {
+        if (softTimer) clearTimeout(softTimer)
+        if (job.childId) allocatedChildIds.add(job.childId)
+        for (const cid of allocatedChildIds) {
+          clearPendingChildIsolation?.(cid)
+          disposeChildIsolation?.(cid)
+        }
+        untrackMissionChild?.(runId)
       }
-      job.state = 'error'
-      ctrl.abort()
-      if (activation) await disposeActivationBounded(activation, live.disposeGraceMs, ctx, job.childId)
-      const errEntry = {
-        role: spec.role,
-        focus: spec.focus,
-        status: 'error',
-        model: `${usedRoute.provider}/${usedRoute.model}`,
-        summary: '',
-        error: clipText(error?.message || String(error), 400),
+
+      if (shouldRetryTransient) {
+        transientRetriesUsed++
+        const delayMs = Math.min(retryBaseDelayMs, Math.max(0, remainingMs() - 50))
+        ctx?.logger?.warn?.(
+          `Mission: research "${spec.role}" gặp lỗi upstream tạm thời (${retryLogMsg}); thử lại (${transientRetriesUsed}/${maxTransientRetries}) sau ${delayMs}ms.`,
+        )
+        const slept = await cancellableCriticSleep(delayMs, signal)
+        if (!slept || signal?.aborted) {
+          const abortedEntry = {
+            role: spec.role,
+            focus: spec.focus,
+            status: 'aborted',
+            model: `${usedRoute.provider}/${usedRoute.model}`,
+            summary: '',
+            error: 'Planning research bị hủy trong lúc chờ thử lại (aborted).',
+          }
+          fullEntries[idx] = { ...abortedEntry, fullText: '' }
+          return abortedEntry
+        }
+        continue
       }
-      fullEntries[idx] = { ...errEntry, fullText: '' }
-      return errEntry
-    } finally {
-      if (softTimer) clearTimeout(softTimer)
-      clearPendingChildIsolation?.(reservedChildId)
-      disposeChildIsolation?.(job.childId ?? reservedChildId)
-      untrackMissionChild?.(runId)
+      break
     }
   }
 
   const settled = await Promise.all(specs.map((spec, idx) => runOne(spec, idx)))
   const okCount = settled.filter(r => r.status === 'completed').length
-  const persistedArtifact = await Promise.resolve(
-    svc.recordPlanningResearch?.(agent, plan, {
-      results: settled,
-      fullEntries: fullEntries.filter(Boolean),
-      okCount,
-      at: now(),
-    }),
-  ).catch(() => null)
+  const canPersistResearch = !signal?.aborted
+    && (typeof usable !== 'function' || (usable(agent, plan, signal) && plan.generation === startGen))
+  const persistedArtifact = canPersistResearch
+    ? await Promise.resolve(
+      svc.recordPlanningResearch?.(agent, plan, {
+        results: settled,
+        fullEntries: fullEntries.filter(Boolean),
+        okCount,
+        at: now(),
+      }),
+    ).catch(() => null)
+    : null
   const sections = settled.map(entry => [
     `### [${entry.role}] (${entry.status} · ${entry.model}) — ${entry.focus}`,
     entry.summary || (entry.error ? `Error: ${entry.error}` : '(trống)'),
@@ -871,10 +1012,12 @@ function cancellableCriticSleep(ms, signal) {
 function awaitCriticWithBudget(promise, ms, childSignal, outerSignal) {
   return new Promise((resolve, reject) => {
     if (outerSignal?.aborted) {
+      Promise.resolve(promise).catch(ignore)
       resolve({ timedOut: false, aborted: true })
       return
     }
     if (childSignal?.aborted) {
+      Promise.resolve(promise).catch(ignore)
       resolve({ timedOut: true, aborted: false })
       return
     }
@@ -1447,7 +1590,8 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
       }
 
       const runId = `pc-${token()}`
-      const reservedChildId = randomUUID()
+      let activeChildId = randomUUID()
+      const allocatedChildIds = new Set([activeChildId])
       const subagentName = makeSubagentName('validator', 'plan-critic')
       const ctrl = new AbortController()
       const childSignal = signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal
@@ -1459,7 +1603,7 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
       let softTimer = null
       const job = {
         runId,
-        childId: reservedChildId,
+        childId: activeChildId,
         sessionId,
         name: subagentName,
         role: 'planning_critic',
@@ -1475,7 +1619,7 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
         extraAllowedTools: [],
       }
 
-      registerPendingChildIsolation?.(reservedChildId, {
+      const criticIsolationProfile = {
         role: 'planning_critic',
         toolIsolation: cfg?.toolIsolation ?? 'strict',
         allowTools,
@@ -1489,10 +1633,11 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
         isGitReady,
         fsInspectActive,
         plan,
-      })
+      }
+      registerPendingChildIsolation?.(activeChildId, criticIsolationProfile)
       trackMissionChild?.(job, plan)
 
-      const startChild = async route => {
+      const startChild = async (route, childIdForAttempt) => {
         if (typeof dispatch === 'function') {
           return dispatch(ctx, { agent }, {
             role: 'validator',
@@ -1504,7 +1649,7 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
             cwd: rootCwd,
             delivery: 'caller',
             outputSchema: PLAN_CRITIC_OUTPUT_SCHEMA,
-            childId: reservedChildId,
+            childId: childIdForAttempt,
             autoEnableTeams: live.autoEnableTeams ?? cfg?.autoEnableTeams ?? true,
             maxPromptChars,
             signal: childSignal,
@@ -1531,7 +1676,7 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
           delivery: 'caller',
           outputSchema: PLAN_CRITIC_OUTPUT_SCHEMA,
           suppressRuntimeContext: true,
-          childId: reservedChildId,
+          childId: childIdForAttempt,
         })
       }
 
@@ -1540,7 +1685,8 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
 
       try {
         let lastRouteErr = null
-        for (const route of candidateRoutes) {
+        for (let routeIdx = 0; routeIdx < candidateRoutes.length; routeIdx++) {
+          const route = candidateRoutes[routeIdx]
           childSignal.throwIfAborted()
           if (typeof usable === 'function' && plan && (!usable(agent, plan, childSignal) || (startGen !== undefined && plan.generation !== startGen))) {
             throw Object.assign(
@@ -1548,10 +1694,21 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
               { code: 'MISSION_SESSION_CHANGED' },
             )
           }
+          if (routeIdx > 0) {
+            const prevChildId = activeChildId
+            clearPendingChildIsolation?.(prevChildId)
+            disposeChildIsolation?.(prevChildId)
+            allocatedChildIds.delete(prevChildId)
+            activeChildId = randomUUID()
+            allocatedChildIds.add(activeChildId)
+            job.childId = activeChildId
+            registerPendingChildIsolation?.(activeChildId, criticIsolationProfile)
+            trackMissionChild?.(job, plan)
+          }
           try {
             usedRoute = route
             job.route = route
-            activation = await startChild(route)
+            activation = await startChild(route, activeChildId)
             break
           } catch (error) {
             lastRouteErr = error
@@ -1562,7 +1719,8 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
           throw lastRouteErr ?? new Error('Không thể khởi chạy Plan Critic trên bất kỳ route nào.')
         }
 
-        if (activation.childId && activation.childId !== reservedChildId) {
+        if (activation.childId && activation.childId !== activeChildId) {
+          allocatedChildIds.add(activation.childId)
           job.childId = activation.childId
           trackMissionChild?.(job, plan)
         }
@@ -1706,10 +1864,10 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
       } finally {
         clearTimeout(attemptTimer)
         if (softTimer) clearTimeout(softTimer)
-        clearPendingChildIsolation?.(reservedChildId)
-        disposeChildIsolation?.(reservedChildId)
-        if (job.childId && job.childId !== reservedChildId) {
-          disposeChildIsolation?.(job.childId)
+        if (job.childId) allocatedChildIds.add(job.childId)
+        for (const cid of allocatedChildIds) {
+          clearPendingChildIsolation?.(cid)
+          disposeChildIsolation?.(cid)
         }
         untrackMissionChild?.(runId)
       }

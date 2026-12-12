@@ -444,10 +444,25 @@ export function createController(
     return next
   }
 
+  let invalidGlobalConfigWarned = false
+
   function globalConfigSnapshot() {
     try {
       return inspectConfigLocal(config)
-    } catch {
+    } catch (error) {
+      if (!invalidGlobalConfigWarned) {
+        invalidGlobalConfigWarned = true
+        ctx.logger?.warn?.(
+          `Mission: cấu hình Global không hợp lệ (${error?.message || String(error)}); thử giữ nguyên các trường hợp lệ còn lại.`,
+        )
+      }
+      if (config && typeof config === 'object' && config.planningMcpGroups !== undefined) {
+        try {
+          return inspectConfigLocal({ ...config, planningMcpGroups: [] })
+        } catch {
+          // fall through to hardcoded safe defaults
+        }
+      }
       return {
         lead: {},
         worker: {},
@@ -745,9 +760,19 @@ export function createController(
 
   function resetChildStallState(entry, { preserveRepeatErrors = false } = {}) {
     if (!entry) return
-    const liveWd = currentWatchdogCfg()
-    if (preserveRepeatErrors && (entry.repeatErrorStreak ?? 0) >= liveWd.repeatErrorStreakThreshold) {
+    if (
+      entry.stallState === 'healthy'
+      && !entry.stallReason
+      && !entry.stalledAt
+      && !entry.stallSteered
+    ) {
       return
+    }
+    if (preserveRepeatErrors && (entry.repeatErrorStreak ?? 0) > 0) {
+      const liveWd = currentWatchdogCfg()
+      if ((entry.repeatErrorStreak ?? 0) >= liveWd.repeatErrorStreakThreshold) {
+        return
+      }
     }
     entry.stallState = 'healthy'
     entry.stallReason = null
@@ -1061,7 +1086,11 @@ export function createController(
           const targetLabel = entry.taskId ? `task "${entry.taskId}"` : (entry.name || entry.runId)
           const guidance = entry.role === 'worker'
             ? 'Hãy tóm tắt ngắn gọn tiến độ hoặc gọi ngay `mission_worker_escalate` nếu đang gặp vật cản/lặp lỗi để nhường Lead xử lý.'
-            : 'Hãy sớm chốt biên bản kiểm định có bằng chứng cụ thể và kết thúc lượt.'
+            : entry.role === 'planning_critic'
+              ? 'Hãy dừng đọc thêm file và xuất ngay kết quả `structured_output` (`verdict`, `summary`, `verified_paths`, `critical_findings`, `warnings`, `open_questions`) từ các bằng chứng đã kiểm chứng.'
+              : entry.role === 'research'
+                ? 'Hãy dừng gọi thêm tool mới và xuất ngay báo cáo tóm tắt có trích dẫn bằng chứng đã kiểm chứng.'
+                : 'Hãy sớm chốt biên bản kiểm định có bằng chứng cụ thể và kết thúc lượt.'
           try {
             childAgent.steer(requireMissionMessage(
               `[DSH Mission Watchdog] Phát hiện chậm tiến độ (${nextReason}) trên ${targetLabel}. ${guidance}`,
@@ -1073,11 +1102,13 @@ export function createController(
         }
       }
 
-      // Stage 2: default stallAutoAbortMs === 0 NEVER auto-kills; opt-in > 0 triggers clean abort.
+      // Stage 2: default stallAutoAbortMs === 0 NEVER auto-kills; opt-in > 0 triggers clean abort
+      // for tracked Worker/Validator jobs (curator-owned research/planning_critic have dedicated deadlines).
       if (
         nextState === 'stalled'
         && autoAbortMs > 0
         && !entry.stallAborting
+        && (liveJob || (entry.role !== 'research' && entry.role !== 'planning_critic'))
         && (idleMs >= autoAbortMs || nextReason === 'repeat_tool_errors')
       ) {
         entry.stallAborting = true
@@ -2298,6 +2329,7 @@ export function createController(
         if (typeof leadErrCode === 'string' && leadErrCode.startsWith('MISSION_')) {
           return
         }
+        // Always clear pendingAskInFlight on result (DSH `timed`-mode `{ pending: true }` does not emit a second onToolResult).
         leadPlan.pendingAskInFlight = false
         recordLeadClarificationResult(exec.agent, leadPlan, exec, result)
       }
@@ -5938,7 +5970,14 @@ export function createController(
       if (!Array.isArray(plan.capabilityGrants)) plan.capabilityGrants = []
       plan.capabilityGrants.push(grantRecord)
 
-      const activeLeadTools = buildRoleAllowlist('lead_executing', { plan, catalog })
+      const grantIsGitReady = isGitReadyForAgent(agent)
+      const grantFsInspectActive = isFsInspectActiveFor(agent)
+      const activeLeadTools = buildRoleAllowlist('lead_executing', {
+        plan,
+        catalog,
+        isGitReady: grantIsGitReady,
+        fsInspectActive: grantFsInspectActive,
+      })
       const taskToolsUnion = expandToolAllowlist({
         groups: [
           ...(plan.tasks ?? []).flatMap(t => t.toolGroups ?? []),
@@ -5955,6 +5994,8 @@ export function createController(
         extraTools: plan.capabilities.extraTools,
         skills: plan.capabilities.skills,
         catalog,
+        isGitReady: grantIsGitReady,
+        fsInspectActive: grantFsInspectActive,
         reason: plan.capabilities.reason ?? null,
       })
 
@@ -6031,8 +6072,6 @@ export function createController(
     resolveWorktreeRoot,
     maybeRunLazyGc,
     artifactsFor,
-    isGitReadyForAgent,
-    isFsInspectActiveFor,
     recordPlanningResearch,
     runPlanCritic,
     syncMissionArtifacts,
