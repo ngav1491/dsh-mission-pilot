@@ -60,3 +60,11 @@ A forensic audit of `0.5.1` sessions against real DSH `0.2.2-rc.5` runtime packa
 - Lead, Workers, and Validators recover native `read`/`glob`/`grep`/`core-dev` under Preset-scoped DSH `0.2.2-rc.5` without false FS fallback or blinding.
 - `planning_critic` and Validators never fail `structured_output` with `Process pending messages before submitting structured output.`, `auto` mode plans skip Plan Critic cleanly, and `deep` mode defaults to 1 fast bounded Critic round (`12/18` reads, non-throwing `REVISE`).
 - Active Missions recover strict `tools.restrict` isolation seamlessly after WebUI config updates (`dsh-hmr`).
+
+---
+
+## v0.6.0 Phase 0 Amendment — Volatile Settings Lifecycle Correction & Host-Safety Hardening
+
+> **Correction (2026-12-13, v0.6.0 Phase 0).** §3/Context item 3 above implies that a WebUI settings save restarts the Cordis plugin fiber. That is inaccurate for volatile-only updates: DSH commits volatile configuration **in place** via `_commitVolatile` (the plugin `Config` object is mutated and readers observe new values on their next `inspectConfig`/unwrap) **without disposing/re-mounting the fiber**. Fiber restarts (HMR) happen only on code/bundle changes, not on volatile setting writes. The HMR isolation-recovery mechanism in §3 remains necessary for genuine reloads; it is not the settings-save path.
+>
+> Phase 0 additionally: (a) unifies config reads behind the single unwrapped `safeConfigSnapshot` path (workspace overrides merge only after unwrap; the raw-merge `effectiveConfigFor` bypass is removed), (b) adds a Mission-side activation budget (ceiling `<=` host pool `8`, default `6` with validator/planning headroom) with bounded backpressure on `ACTIVATION_LIMIT_REACHED` and stopping-unconfirmed budget accounting, (c) recovers isolation for resumed Mission children fail-closed, (d) makes `rootOf()`/`checkToolGuard` throw-proof for foreign agents, (e) hardens HMR-overlap registration and bounds child cleanup on `controller.dispose()`, (f) centralizes the zero-`steer()` invariant in `canSteerChild`, and (g) disables the blocking Plan Critic by default (`DEFAULT_MAX_PLAN_CRITIC_ROUNDS = 0`) with separated `inFlightReview`/`inFlightCritic` locks.

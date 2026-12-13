@@ -5,7 +5,13 @@ import { existsSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import { dispatchRole } from './dispatch.js'
+import { dispatchRole, safeRootOf } from './dispatch.js'
+import {
+  ACTIVATION_WAIT_TIMEOUT_MS,
+  canSteerChild,
+  createActivationBudget,
+  isActivationLimitError,
+} from './activation-budget.js'
 import {
   acquireWorktreeLock,
   buildGitEnv,
@@ -18,6 +24,7 @@ import {
   validateWorktree,
 } from './worktree.js'
 import {
+  importHostAnchoredModule,
   importHostModule,
   resolveAgentPresetScope,
   resolveDshInstallRoots,
@@ -299,7 +306,12 @@ const DSH_PACKAGE_DEP_ROOTS = Object.freeze(resolveDshPackageDepRoots())
 const CRITIC_SOFT_READ_LIMIT = 12
 const CRITIC_HARD_READ_LIMIT = 18
 
-const sessionHost = await importHostModule('@deepseek-ai/dsh-session').catch(() => null)
+// Load the running Host's own `@deepseek-ai/dsh-session` copy (anchor-first).
+// `appendPluginRecord` dispatches on a module-private `#appendRecord`, so a
+// second copy resolved from this plugin's local `node_modules` rejects every
+// real Session with "Receiver must be an instance of class Session" and the
+// durable projection silently never folds (T-10 root cause).
+const sessionHost = await importHostAnchoredModule('@deepseek-ai/dsh-session').catch(() => null)
 
 /**
  * Each mount owns its gates, per-root Mission state (backed by session storage across HMR),
@@ -426,6 +438,28 @@ export function createController(
   const sessionGenerations = new Map() // sessionId -> monotonic integer generation.
   const sessionLocks = new Map() // sessionId -> mutex tail Promise.
   const planningInFlight = new Set() // sessionId currently inside beginPlanning.
+  // Mission-side activation budget (F-01): ceiling <= host pool (8) with
+  // headroom reserved for validators/planning; every spawn through
+  // `dispatchWithBudget` acquires a slot and turns host
+  // ACTIVATION_LIMIT_REACHED into bounded backpressure.
+  const activationBudget = createActivationBudget({ now })
+  const activationBudgetTokensByRunId = new Map() // runId -> budget token
+  async function dispatchWithBudget(ctxArg, invocation, spec) {
+    const budget = (spec && typeof spec === 'object' && spec.activationBudget)
+      ? spec
+      : { ...(spec ?? {}), activationBudget, activationWaitTimeoutMs: ACTIVATION_WAIT_TIMEOUT_MS }
+    try {
+      return await dispatch(ctxArg, invocation, budget)
+    } catch (error) {
+      if (isActivationLimitError(error)) {
+        ctx.logger?.warn?.(
+          `Mission: host activation pool đã đầy (ACTIVATION_LIMIT_REACHED) khi khởi chạy ${(spec?.label ?? spec?.role ?? 'child')}; `
+          + 'spawn sẽ được thử lại ở lần dispatch tiếp theo sau backpressure.',
+        )
+      }
+      throw error
+    }
+  }
   const clearedSessions = new Set()
   const missingSessions = new Set() // Negative cache ONLY for status === 'missing'.
   const unsupportedVersionSessions = new Set() // Refuses overwrite when newer schema on disk.
@@ -461,8 +495,18 @@ export function createController(
     return true
   }
 
+  // Throw-proof `rootOf` (F-05/F-12): the real host throws UNAUTHORIZED for
+  // foreign/unattached agents; a throw means "not the live root", never a
+  // crash for every session sharing this global guard.
+  const safeRootOfAgent = agent => {
+    try {
+      return safeRootOf(ctx.get('subagents'), agent)
+    } catch {
+      return undefined
+    }
+  }
   const rootIsLive = agent => !closed && !!agent?.session?.id &&
-    ctx.get('agents')?.get(agent.session.id) === agent && ctx.get('subagents')?.rootOf(agent) === agent
+    ctx.get('agents')?.get(agent.session.id) === agent && safeRootOfAgent(agent) === agent
   const cwdOf = agent => ctx.get('workingDirectory')?.get(agent.session)
 
   const getSessionGeneration = sessionId => sessionGenerations.get(sessionId) ?? 0
@@ -618,13 +662,13 @@ export function createController(
     }
   }
 
+  // Single unwrapped config path (F-02): workspace overrides merge ONLY over
+  // the unwrapped `safeConfigSnapshot` result. The previous raw-merge over
+  // `config` leaked volatile refs (`.volatile()` getters) to every consumer
+  // that read `effectiveConfigFor`, re-introducing the 0.5.1 "settings come
+  // alive / silently broken" class of bugs whenever one unwrap was missed.
   function effectiveConfigFor(agentOrCwd = null) {
-    if (!agentOrCwd) return config
-    const cwd = resolveCwdForTarget(agentOrCwd)
-    if (!cwd) return config
-    const profile = workspaceConfigStore.getProfile(cwd)
-    if (!profile.hasWorkspaceProfile) return config
-    return mergeWorkspaceConfig(config, profile.overrides)
+    return safeConfigSnapshot(agentOrCwd)
   }
 
   function isFsInspectActiveFor(agentOrCwd = null) {
@@ -1112,27 +1156,25 @@ export function createController(
       entry.stallReason = nextReason
       if (!entry.stalledAt) entry.stalledAt = ts
 
-      // Stage 1: cooperative wrap-up warning at most once per stall episode.
-      // - Workers (no outputSchema): steer() when not mid-shell.
-      // - planning_critic (outputSchema): required systemPrompt.context notice ONLY (never steer()).
-      // - Validator (outputSchema) & Research: RAM telemetry only (never pollute inbox.nextStep).
+      // Stage 1 (Phase 0 scope): Stall Watchdog intervention is limited to
+      // approved-execution Worker telemetry. Planning children (research /
+      // planning_critic) get NO Stage-1 intervention at all — their budgets
+      // are owned by curator deadlines + the Critic hard read guard — and
+      // Validators (outputSchema) are telemetry-only. The centralized
+      // `canSteerChild` guard additionally blocks any structured child.
+      const isPlanningChild = entry.role === 'planning_critic' || entry.role === 'research'
       const isRunningShell = entry.currentTool !== null
         && entry.currentTool !== undefined
         && SHELL_TOOL_NAMES.has(String(entry.currentTool.name ?? '').trim())
-      const canSteer = !entry.stallSteered
+      const watchdogCanSteer = !entry.stallSteered
         && !isRunningShell
+        && !isPlanningChild
+        && canSteerChild(entry)
         && (entry.currentTool === null || entry.currentTool === undefined || nextReason === 'repeat_tool_errors')
-      if (canSteer) {
+      if (watchdogCanSteer) {
         const targetChildId = liveJob?.childId ?? entry.childId
         const targetLabel = entry.taskId ? `task "${entry.taskId}"` : (entry.name || entry.runId)
-        if (entry.role === 'planning_critic') {
-          entry.stallSteered = true
-          setChildWrapUpNotice(
-            targetChildId,
-            `[DSH Mission Watchdog] Phát hiện chậm tiến độ (${nextReason}) trên ${targetLabel}. `
-            + 'Hãy dừng đọc thêm file và xuất ngay kết quả `structured_output` (`verdict`, `summary`, `verified_paths`, `critical_findings`, `warnings`, `open_questions`) từ các bằng chứng đã kiểm chứng.',
-          )
-        } else if (entry.role === 'worker') {
+        if (entry.role === 'worker') {
           const childAgent = resolveChildAgent(targetChildId)
           if (typeof childAgent?.steer === 'function') {
             entry.stallSteered = true
@@ -1147,8 +1189,12 @@ export function createController(
             }
           }
         } else {
+          // Validator (outputSchema) & any other non-worker: telemetry only.
           entry.stallSteered = true
         }
+      } else if (!entry.stallSteered && isPlanningChild) {
+        // Planning children: mark the episode consumed without intervening.
+        entry.stallSteered = true
       }
 
       // Stage 2: default stallAutoAbortMs === 0 NEVER auto-kills; opt-in > 0 triggers clean abort
@@ -1363,13 +1409,118 @@ export function createController(
     }
   }
 
+  /**
+   * Recover isolation for a resumed Mission child (F-05): a child reopened
+   * from the subagent chat (`source === 'resume'` or a historical Mission
+   * child with no pending isolation entry) must never run unrestricted.
+   * Rebuilds the profile from the persisted plan/task role and re-applies
+   * `tools.restrict` fail-closed for worker/validator/research/critic roles.
+   * Returns true when a resumed profile was recovered and is being applied.
+   */
+  function recoverResumedChildProfile(childAgent, childId, payload) {
+    const source = payload?.source ?? childAgent?.source ?? childAgent?.session?.source ?? null
+    const tracked = [...missionChildren.values()].find(e => e.childId === childId) ?? null
+    let ownerPlan = tracked ? findPlanForTrackedChild(tracked) : undefined
+    let ownerAgent = null
+    if (!ownerPlan) {
+      for (const [rootAgent, candidate] of plans.entries()) {
+        const rootId = rootAgent?.session?.id
+        if (rootId && tracked?.sessionId && rootId === tracked.sessionId) {
+          ownerPlan = candidate
+          ownerAgent = rootAgent
+          break
+        }
+        if (candidate && [...(candidate.jobs ?? [])].some(j => j.childId === childId)) {
+          ownerPlan = candidate
+          ownerAgent = rootAgent
+          break
+        }
+        if (candidate?.tasks?.some(t => t.childId === childId)) {
+          ownerPlan = candidate
+          ownerAgent = rootAgent
+          break
+        }
+        const historyIds = new Set()
+        for (const t of candidate?.tasks ?? []) {
+          if (t.childId) historyIds.add(t.childId)
+          for (const run of t.runHistory ?? []) {
+            if (run?.childId) historyIds.add(run.childId)
+          }
+        }
+        for (const recent of candidate?.recentJobs ?? []) {
+          if (recent?.childId) historyIds.add(recent.childId)
+        }
+        if (historyIds.has(childId)) {
+          ownerPlan = candidate
+          ownerAgent = rootAgent
+          break
+        }
+      }
+    }
+    if (!ownerPlan && !tracked) return null
+    const isResume = source === 'resume'
+    if (!isResume && !tracked && !ownerPlan) return null
+    // Only recover when this really is a Mission child (tracked, in a live
+    // job, or in persisted history) — foreign agents stay untouched.
+    const inLiveJob = ownerPlan
+      ? [...(ownerPlan.jobs ?? [])].some(j => j.childId === childId)
+      : false
+    const inTaskHistory = ownerPlan
+      ? (ownerPlan.tasks ?? []).some(t => t.childId === childId
+        || (t.runHistory ?? []).some(r => r?.childId === childId))
+      : false
+    if (!tracked && !inLiveJob && !inTaskHistory) return null
+
+    const task = ownerPlan?.tasks?.find(t => t.childId === childId) ?? null
+    let role = tracked?.role ?? null
+    if (!role && tracked?.validatorKind) role = 'validator'
+    if (!role && task) role = 'worker'
+    if (!role) role = 'worker'
+    const mode = tracked?.mode ?? task?.mode ?? null
+    const profileRole = role === 'validator'
+      ? (tracked?.validatorKind === 'user_testing' ? 'validator_user_testing' : 'validator_scrutiny')
+      : role === 'planning_critic'
+        ? 'planning_critic'
+        : role === 'research'
+          ? 'research'
+          : (mode === 'readonly' ? 'worker_readonly' : 'worker_worktree')
+    const rootAgentForPlan = ownerAgent ?? [...plans.entries()].find(([, c]) => c === ownerPlan)?.[0] ?? null
+    const cwd = tracked?.cwd
+      ?? tracked?.worktreeTop
+      ?? task?.worktree
+      ?? (ownerAgent ? cwdOf(ownerAgent) : null)
+      ?? (rootAgentForPlan ? cwdOf(rootAgentForPlan) : null)
+      ?? undefined
+    return {
+      role: profileRole,
+      plan: ownerPlan ?? null,
+      task,
+      isGitReady: tracked?.isGitReady ?? true,
+      fsInspectActive: Boolean(tracked?.fsInspectActive ?? false),
+      toolIsolation: 'strict',
+      allowShell: tracked?.validatorKind === 'user_testing',
+      skills: [],
+      personaSlug: tracked?.personaSlug ?? task?.personaSlug ?? null,
+      cwd,
+      suppressRuntimeContext: true,
+      filterPromptSections: true,
+      resumed: true,
+    }
+  }
+
   async function onAgentCreated(payload) {
     const childAgent = payload?.agent ?? payload
     const childId = childAgent?.id ?? childAgent?.session?.id ?? null
     if (!childId) return
-    const profile = pendingChildIsolations.get(childId)
-    if (!profile) return
-    pendingChildIsolations.delete(childId)
+    let profile = pendingChildIsolations.get(childId)
+    if (!profile) {
+      // Resumed-child isolation recovery (F-05): never leave a reopened
+      // Mission child unrestricted.
+      profile = recoverResumedChildProfile(childAgent, childId, payload)
+      if (!profile) return
+    } else {
+      pendingChildIsolations.delete(childId)
+    }
     // Defensively record the child's canonical session IDs (including
     // `session.header.id` hashed by `@deepseek-ai/dsh-spill-policy`) into the
     // owning Mission's spill-ID set before Turn 1 executes.
@@ -1632,11 +1783,24 @@ export function createController(
     if (!sessionId) return
     const view = plan ? viewFor(plan, agent) : null
     latestViews.set(sessionId, view)
+    // The Host `appendPluginRecord` is the only production caller allowed to
+    // commit plugin records; it throws for foreign/mismatched Session
+    // instances (mocks, unentered, or reentering publication), which we
+    // swallow. Try it directly instead of gating on `instanceof`: when the
+    // plugin resolved a second `dsh-session` copy, `instanceof` is false for
+    // every real Session and the durable projection would silently never
+    // fold (T-10). A mismatched copy throws "Receiver must be an instance of
+    // class Session", caught below, and the anchored copy above prevents it.
     try {
-      if (sessionHost?.Session && agent.session instanceof sessionHost.Session
-        && typeof sessionHost.appendPluginRecord === 'function') {
+      if (typeof sessionHost?.appendPluginRecord === 'function') {
         sessionHost.appendPluginRecord(agent.session, MISSION_RECORD_TYPE, view)
-      } else if (typeof agent?.session?.appendPluginRecord === 'function') {
+        return
+      }
+    } catch {
+      /* fall through to the session-method fallback below */
+    }
+    try {
+      if (typeof agent?.session?.appendPluginRecord === 'function') {
         agent.session.appendPluginRecord(MISSION_RECORD_TYPE, view)
       }
     } catch {
@@ -1797,7 +1961,30 @@ export function createController(
       retryAttempt: Number.isInteger(job.retryAttempt) ? job.retryAttempt : (existing?.retryAttempt ?? 0),
       maxRetryAttempts: Number.isInteger(job.maxRetryAttempts) ? job.maxRetryAttempts : (existing?.maxRetryAttempts ?? 0),
       lastTransientError: job.lastTransientError ?? existing?.lastTransientError ?? null,
+      // Centralized zero-steer invariant (F-03): structured children are
+      // flagged at tracking time so `canSteerChild` never depends on callers
+      // remembering their role string.
+      hasOutputSchema: Boolean(
+        job.hasOutputSchema === true
+        || job.outputSchema !== undefined && job.outputSchema !== null
+        || resolvedRole === 'planning_critic'
+        || resolvedRole === 'validator'
+        || existing?.hasOutputSchema === true,
+      ),
     })
+    // Bind the activation-budget token carried on the activation (if any) so
+    // terminal paths release exactly one slot per runId. Re-tracking with a
+    // fresh activation (worker/validator childId refresh) rebinds cleanly.
+    const activationToken = job.activation?.missionActivationToken
+      ?? job.missionActivationToken
+      ?? null
+    if (activationToken) {
+      const previousToken = activationBudgetTokensByRunId.get(job.runId)
+      if (previousToken && previousToken !== activationToken) {
+        activationBudget.release(previousToken)
+      }
+      activationBudgetTokensByRunId.set(job.runId, activationToken)
+    }
     ensureStallWatchdogRunning()
   }
 
@@ -1961,6 +2148,43 @@ export function createController(
     return undefined
   }
 
+  /**
+   * Release the activation-budget slot bound to a runId (F-01). Safe to call
+   * repeatedly; stopping-unconfirmed children keep their slot (marked
+   * stopping) until `releaseActivationBudgetTokenNow` runs at real disposal.
+   */
+  function releaseActivationBudgetToken(runId, { stopping = false } = {}) {
+    if (!runId) return
+    const token = activationBudgetTokensByRunId.get(runId)
+    if (!token) return
+    activationBudgetTokensByRunId.delete(runId)
+    if (stopping) {
+      activationBudget.markStopping(token)
+      // Keep a pending release so a late real disposal still frees the slot;
+      // the budget's timed bound prunes it regardless after the grace window.
+      stoppingBudgetReleases.set(token, runId)
+    } else {
+      activationBudget.release(token)
+    }
+  }
+
+  const stoppingBudgetReleases = new Map() // budget token -> runId (stopping-unconfirmed)
+  function releaseActivationBudgetTokenNow(runId) {
+    if (!runId) return
+    const token = activationBudgetTokensByRunId.get(runId)
+    if (token) {
+      activationBudgetTokensByRunId.delete(runId)
+      activationBudget.release(token)
+      return
+    }
+    for (const [pendingToken, pendingRunId] of stoppingBudgetReleases) {
+      if (pendingRunId === runId) {
+        stoppingBudgetReleases.delete(pendingToken)
+        activationBudget.release(pendingToken)
+      }
+    }
+  }
+
   function collectSpillContext(agent, tracked = null, plan = null) {
     const rawSpillRoot = ctx?.get?.('spillStore')?.root
     const spillRoot = typeof rawSpillRoot === 'string' && rawSpillRoot.trim() ? rawSpillRoot.trim() : null
@@ -2069,8 +2293,29 @@ export function createController(
     }
   }
 
+  /**
+   * Throw-proof guard entry (F-12): `tools.guard` is global, so any throw
+   * here becomes a tool error for EVERY session. Foreign agents (neither
+   * Mission Lead nor a tracked Mission child) always fail open
+   * (`undefined`); Mission Lead & tracked children keep strict fail-closed
+   * containment, with unexpected internal errors contained per-branch below.
+   */
   function checkToolGuard(exec) {
     if (!exec?.agent || !exec?.name) return undefined
+    try {
+      return checkToolGuardInner(exec)
+    } catch (error) {
+      let isOurs = false
+      try {
+        isOurs = Boolean(isMissionLead(exec.agent) || findMissionChild(exec.agent))
+      } catch { /* foreign classification must never throw */ }
+      if (!isOurs) return undefined
+      ctx.logger?.warn?.(`Mission: lỗi nội bộ tools.guard cho agent Mission (đã chứa, fail-closed mặc định): ${error?.message || String(error)}`)
+      return undefined
+    }
+  }
+
+  function checkToolGuardInner(exec) {
     const at = now()
     const toolArgs = exec.arguments ?? exec.input
     const plan = getPlan(exec.agent)
@@ -2112,7 +2357,13 @@ export function createController(
         phase: plan?.phase ?? 'planning',
         isGitReady: isGitReadyForAgent(exec.agent),
         fsInspectActive: isFsInspectActiveFor(exec.agent),
-        inFlightReview: Boolean(plan?.inFlightReview || plan?.inFlightCritic),
+        // Separated locks (Phase 0): the review lock blocks concurrent
+        // `ask_user_question` only while the human Review Card is actually
+        // open (`inFlightReview`); Critic execution (`inFlightCritic`) never
+        // sets it, so stale recovery for the machine phase stays bounded by
+        // the Critic budget instead of `reviewTimeoutMs + 60s` (~31 min).
+        inFlightReview: Boolean(plan?.inFlightReview),
+        inFlightCritic: Boolean(plan?.inFlightCritic),
         args: toolArgs,
       })
       if (planningDenial) return finishLeadDenial(planningDenial)
@@ -2155,8 +2406,19 @@ export function createController(
     } else if (tracked.isReadonly) {
       // Fail closed for a tracked read-only child: enforce Plan Critic hard
       // read-call budget first, then strict readonly allowlist + containment.
-      if (tracked.role === 'planning_critic') {
-        denialObj = checkPlanCriticReadBudget(exec.name, tracked.criticReadCalls ?? 0, CRITIC_HARD_READ_LIMIT)
+      // Pre-execution accounting (Phase 0): increment BEFORE the tool runs so
+      // a parallel read batch in one turn cannot slip past the hard cap;
+      // `onToolResult` no longer increments (avoiding double-count).
+      if (tracked.role === 'planning_critic' && PLAN_CRITIC_READ_BUDGET_TOOLS.has(exec.name)) {
+        tracked.criticReadCalls = (tracked.criticReadCalls ?? 0) + 1
+        if (tracked.criticReadCalls >= CRITIC_SOFT_READ_LIMIT && tracked.childId && !childWrapUpNotices.has(tracked.childId)) {
+          setChildWrapUpNotice(
+            tracked.childId,
+            `[DSH Mission] Bạn đã dùng ${tracked.criticReadCalls}/${CRITIC_HARD_READ_LIMIT} lượt đọc kiểm tra. `
+            + 'Hãy DỪNG mở rộng khảo sát và gọi ngay `structured_output` dựa trên các bằng chứng đã xác minh.',
+          )
+        }
+        denialObj = checkPlanCriticReadBudget(exec.name, tracked.criticReadCalls, CRITIC_HARD_READ_LIMIT)
       }
       if (!denialObj) {
         denialObj = checkReadonlyTool(exec.name, toolArgs, {
@@ -2399,8 +2661,24 @@ export function createController(
         if (typeof leadErrCode === 'string' && leadErrCode.startsWith('MISSION_')) {
           return
         }
-        // Always clear pendingAskInFlight on result (DSH `timed`-mode `{ pending: true }` does not emit a second onToolResult).
+        // Timed-mode observability (Phase 0): a `{ pending: true }` result
+        // means the question card is STILL open awaiting a late answer —
+        // keep `pendingAskInFlight` set (and record the pending question
+        // identity) instead of clearing it and misreporting the interview
+        // as finished. The flag clears only on a terminal result.
+        if (!result?.isError && isPendingAskResult(result)) {
+          leadPlan.pendingAskInFlight = true
+          leadPlan.pendingAskCallId = result?.value?.callId
+            ?? result?.callId
+            ?? exec?.callId
+            ?? exec?.arguments?.callId
+            ?? null
+          leadPlan.pendingAskStartedAt = leadPlan.pendingAskStartedAt ?? now()
+          return
+        }
         leadPlan.pendingAskInFlight = false
+        leadPlan.pendingAskCallId = null
+        leadPlan.pendingAskStartedAt = null
         recordLeadClarificationResult(exec.agent, leadPlan, exec, result)
       }
       return
@@ -2426,16 +2704,9 @@ export function createController(
     tracked.currentTool = null
     tracked.toolCallsCount = (tracked.toolCallsCount ?? 0) + 1
     tracked.lastActivityAt = at
-    if (tracked.role === 'planning_critic' && PLAN_CRITIC_READ_BUDGET_TOOLS.has(exec.name)) {
-      tracked.criticReadCalls = (tracked.criticReadCalls ?? 0) + 1
-      if (tracked.criticReadCalls >= CRITIC_SOFT_READ_LIMIT && tracked.childId && !childWrapUpNotices.has(tracked.childId)) {
-        setChildWrapUpNotice(
-          tracked.childId,
-          `[DSH Mission] Bạn đã dùng ${tracked.criticReadCalls}/${CRITIC_HARD_READ_LIMIT} lượt đọc kiểm tra. `
-          + 'Hãy DỪNG mở rộng khảo sát và gọi ngay `structured_output` dựa trên các bằng chứng đã xác minh.',
-        )
-      }
-    }
+    // Critic read budget is accounted pre-execution in `checkToolGuard`
+    // (Phase 0) so parallel read batches cannot bypass the hard cap;
+    // `onToolResult` intentionally does NOT increment again.
     if (result?.isError) {
       tracked.toolErrorsCount = (tracked.toolErrorsCount ?? 0) + 1
       const errSig = `${exec.name}::${target || ''}`
@@ -3316,6 +3587,10 @@ export function createController(
 
     if (terminalState === 'stopping-unconfirmed') {
       job.state = 'stopping-unconfirmed'
+      // F-01: a stopping-unconfirmed child still holds its host activation
+      // slot, so it keeps counting against the Mission budget until real
+      // disposal finishes (timed bound inside the budget).
+      releaseActivationBudgetToken(job.runId, { stopping: true })
       if (job.worktreeTop) plan.protectedPaths.add(job.worktreeTop)
       if (job.leaseKey) plan.protectedPaths.add(job.leaseKey)
       plan.history.push({
@@ -3333,6 +3608,7 @@ export function createController(
     job.state = terminalState
     if (job.childId) pendingChildEscalations.delete(job.childId)
     disposeChildIsolation(job.childId)
+    releaseActivationBudgetTokenNow(job.runId)
     untrackMissionChild(job.runId)
     plan.jobs.delete(job)
     if (job.leaseKey && leases.get(job.leaseKey) === job) leases.delete(job.leaseKey)
@@ -3380,6 +3656,7 @@ export function createController(
           )
           if (waited.timedOut) {
             job.state = 'stopping-unconfirmed'
+            releaseActivationBudgetToken(job.runId, { stopping: true })
             if (job.childId) {
               try { ctx.get('subagents')?.interrupt?.(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
             }
@@ -3396,12 +3673,15 @@ export function createController(
           try { ctx.get('subagents')?.interrupt?.(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
         }
         job.state = 'stopped'
+        releaseActivationBudgetTokenNow(job.runId)
         return { outcome: 'stopped', reason }
       }
       try {
         const disposed = await withTimeout(Promise.resolve(activation.dispose()), graceMs)
+        releaseActivationBudgetTokenNow(job.runId)
         if (disposed.timedOut) {
           job.state = 'stopping-unconfirmed'
+          releaseActivationBudgetToken(job.runId, { stopping: true })
           if (job.childId) {
             try { ctx.get('subagents')?.interrupt?.(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
           }
@@ -3416,6 +3696,7 @@ export function createController(
           try { ctx.get('subagents')?.interrupt?.(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
         }
         ctx.logger?.warn?.(`Mission: lỗi khi dừng @${job.name} (${reason}): ${error?.message || String(error)}`)
+        releaseActivationBudgetToken(job.runId, { stopping: true })
         return { outcome: 'stopping-unconfirmed', reason, error }
       }
     })()
@@ -3438,6 +3719,9 @@ export function createController(
           job.softTimer = null
           if (job.finished || job.state !== 'running' || !job.childId) return
           const remainingSec = Math.max(1, Math.round((timeoutMs - softAtMs) / 1000))
+          // Centralized zero-steer invariant (F-03): never steer a structured
+          // child, whatever role string it carries.
+          if (!canSteerChild({ ...job, hasOutputSchema: job.hasOutputSchema === true })) return
           try {
             const childAgent = ctx.get('agents')?.get?.(job.childId)
             if (typeof childAgent?.steer === 'function') {
@@ -3663,6 +3947,7 @@ export function createController(
       if (skipStopWait) {
         job.ctrl.abort()
         if (job.childId) pendingChildEscalations.delete(job.childId)
+        releaseActivationBudgetTokenNow(job.runId)
         untrackMissionChild(job.runId)
         plan.jobs.delete(job)
         if (job.leaseKey && leases.get(job.leaseKey) === job) leases.delete(job.leaseKey)
@@ -3683,8 +3968,10 @@ export function createController(
         const outcome = res.status === 'fulfilled' ? res.value?.outcome : 'stopping-unconfirmed'
         if (outcome === 'stopping-unconfirmed') {
           anyUnconfirmed = true
+          releaseActivationBudgetToken(job.runId, { stopping: true })
           if (job.worktreeTop) plan.protectedPaths.add(job.worktreeTop)
         } else {
+          releaseActivationBudgetTokenNow(job.runId)
           untrackMissionChild(job.runId)
           plan.jobs.delete(job)
           if (job.leaseKey && leases.get(job.leaseKey) === job) leases.delete(job.leaseKey)
@@ -3725,6 +4012,47 @@ export function createController(
     try { disposeCtrl.abort() } catch { /* ignore */ }
     for (const sid of [...activeInStepRetriesBySession.keys()]) abortInStepRetries(sid)
     activeInStepRetriesBySession.clear()
+    // Bounded child cleanup BEFORE lifting isolation/guard (F-06): running
+    // tracked children must be stopped (bounded grace) while their
+    // restriction/guard is still in force, never orphaned unrestricted.
+    // HMR overlap fiber cleanup rides the same path via `forget()` below.
+    const graceMs = (() => {
+      try { return safeConfigSnapshot().disposeGraceMs } catch { return 15_000 }
+    })()
+    const cleanupJobs = []
+    for (const plan of plans.values()) {
+      for (const job of [...(plan.jobs ?? [])]) {
+        cleanupJobs.push(stopJob(job, 'dispose', graceMs).catch(() => ({ outcome: 'stopping-unconfirmed' })))
+      }
+    }
+    // Tracked children without a live plan job (planning research/critic,
+    // resumed children): cancel + interrupt their live agents directly so
+    // nothing is orphaned unrestricted after isolation lifts. Their owning
+    // curator flows dispose activations in `finally` under the same abort.
+    const liveJobRunIds = new Set()
+    for (const plan of plans.values()) {
+      for (const job of plan.jobs ?? []) liveJobRunIds.add(job.runId)
+    }
+    for (const entry of [...missionChildren.values()]) {
+      if (liveJobRunIds.has(entry.runId)) continue
+      const childAgent = entry.childId ? resolveChildAgent(entry.childId) : null
+      if (childAgent) {
+        try { childAgent.cancel?.({ kind: 'hook', reason: 'mission-dispose' }) } catch { /* best-effort */ }
+      }
+      if (entry.childId) {
+        try { ctx.get('subagents')?.interrupt?.(entry.childId, { kind: 'user' }) } catch { /* best-effort */ }
+      }
+    }
+    for (const runId of [...activationBudgetTokensByRunId.keys()]) {
+      releaseActivationBudgetTokenNow(runId)
+    }
+    const cleanupDone = Promise.race([
+      Promise.allSettled(cleanupJobs),
+      new Promise(resolve => {
+        const timer = setTimeout(resolve, Math.min(120_000, Math.max(5_000, graceMs)))
+        timer.unref?.()
+      }),
+    ])
     for (const agent of [...leadIsolationDisposers.keys()]) disposeLeadIsolation(agent)
     for (const childId of [...childIsolationDisposers.keys()]) disposeChildIsolation(childId)
     pendingChildIsolations.clear()
@@ -3732,11 +4060,14 @@ export function createController(
     liveChildAgentsById.clear()
     pendingChildEscalations.clear()
     missionChildren.clear()
+    activationBudgetTokensByRunId.clear()
+    stoppingBudgetReleases.clear()
     missionSessionSpillIds.clear()
     recentChildErrorsByChildId.clear()
     for (const agent of [...pendingWakes.keys()]) clearPendingWake(agent)
     for (const agent of [...plans.keys()]) void forget(agent, { deletePersisted: false })
-    return Promise.all([...draining])
+    return cleanupDone
+      .then(() => Promise.all([...draining]))
       .then(() => store.flush())
       .then(() => Promise.all([...historyWrites]))
       .then(() => undefined)
@@ -6189,7 +6520,14 @@ export function createController(
     enqueueLeadWake,
     prepareWorktreeLineage,
     readyTasksOf,
-    dispatch,
+    // Budgeted dispatch (F-01): every worker/validator/research/critic spawn
+    // goes through the Mission activation budget with bounded backpressure.
+    // Tests that inject a custom `dispatch` keep their fake untouched.
+    dispatch: dispatchWithBudget,
+    activationBudget,
+    canSteerChild,
+    releaseActivationBudgetToken,
+    releaseActivationBudgetTokenNow,
     ensureWorktree,
     acquireLock,
     releaseLock,
@@ -6229,6 +6567,8 @@ export function createController(
     checkToolGuard,
     onToolResult,
     onAgentCreated,
+    trackMissionChild,
+    untrackMissionChild,
     markGuardInstalled,
     isGuardInstalled,
     renderPromptContext,

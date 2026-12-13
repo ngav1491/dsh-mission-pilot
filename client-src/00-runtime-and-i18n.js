@@ -44,7 +44,9 @@
       repoMirrorMaxKeep: 10,
       fsInspectFallback: 'auto',
       planningDepth: 'auto',
-      maxPlanCriticRounds: 1,
+      // Phase 0 (v0.6.0): blocking Plan Critic disabled by default (0);
+      // set >= 1 to opt back into the hardened deep-mode Critic path.
+      maxPlanCriticRounds: 0,
       planningMcpGroups: [],
       planCriticTimeoutMs: 240_000,
       planningResearchTimeoutMs: 300_000,
@@ -260,7 +262,7 @@
       'advanced.planningDepth.auto': 'Adaptive (standard)',
       'advanced.planningDepth.deep': 'Deep planning (research + trade-offs + strict gate)',
       'advanced.maxPlanCriticRounds.label': 'Max Plan Critic rounds',
-      'advanced.maxPlanCriticRounds.hint': 'Maximum deep-mode adversarial Critic->Lead revision cycles before user approval (0–5, default 1; 0 disables Plan Critic).',
+      'advanced.maxPlanCriticRounds.hint': 'Maximum deep-mode adversarial Critic->Lead revision cycles before user approval (0–5, default 0 = Plan Critic disabled; set 1+ to enable).',
       'advanced.planningMcpGroups.label': 'Additional planning MCP groups',
       'advanced.planningMcpGroups.hint': 'Comma-separated extra MCP groups (e.g. mcp:my-docs, mcp:search) admitted during planning & web research alongside vetted search MCPs (exa, tavily, context7, brave, perplexity, firecrawl, fetch, deepwiki).',
       'advanced.stallAutoAbortMs.label': 'Stall watchdog auto-abort (ms)',
@@ -907,7 +909,7 @@
       'advanced.planningDepth.auto': 'Thích ứng (mặc định)',
       'advanced.planningDepth.deep': 'Lập kế hoạch chuyên sâu (khảo sát + đánh đổi + cổng kiểm soát chặt)',
       'advanced.maxPlanCriticRounds.label': 'Số vòng Plan Critic tối đa',
-      'advanced.maxPlanCriticRounds.hint': 'Số vòng phản biện & tự sửa kế hoạch tối đa trong deep mode trước khi gửi người dùng duyệt (0–5, mặc định 1; 0 để tắt Plan Critic).',
+      'advanced.maxPlanCriticRounds.hint': 'Số vòng phản biện & tự sửa kế hoạch tối đa trong deep mode trước khi gửi người dùng duyệt (0–5, mặc định 0 = tắt Plan Critic; đặt 1+ để bật).',
       'advanced.planningMcpGroups.label': 'Nhóm MCP bổ sung khi lập kế hoạch',
       'advanced.planningMcpGroups.hint': 'Danh sách nhóm MCP cách nhau bởi dấu phẩy (vd: mcp:my-docs, mcp:search) được nạp khi lập kế hoạch & nghiên cứu ngoài các MCP tìm kiếm mặc định (exa, tavily, context7, brave, perplexity, firecrawl, fetch, deepwiki).',
       'advanced.stallAutoAbortMs.label': 'Tự ngắt agent treo (ms)',

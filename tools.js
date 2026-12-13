@@ -135,7 +135,7 @@ export function buildMissionPolicy({
   if (phase === 'planning' && planningDepth === 'deep') {
     extras.push('- Chế độ **DEEP PLANNING** đang BẬT (`--deep` hoặc `planningDepth="deep"`): BẮT BUỘC chạy `mission_planning_research` cho kế hoạch có `worktree`, thực hiện phỏng vấn bám mã nguồn (hoặc khai báo `clarifications: { status: "locked_spec" }` nếu đặc tả đã khóa), khai báo ≥2 `design_options` (có `chosen: true`), ≥1 `risks`, `assertions` có `verify_hint` cụ thể, và mô tả chi tiết ≥120 ký tự theo chuẩn 5 phần cho mỗi task `worktree`. Kế hoạch đạt Quality Gate sẽ qua **Adversarial Plan Critic** đối chiếu độc lập với mã nguồn trước khi mở Thẻ Duyệt (số vòng REVISE theo cấu hình `maxPlanCriticRounds`, đặt 0 để tắt).')
   } else if (phase === 'planning') {
-    extras.push('- Chế độ **AUTO PLANNING**: Với kế hoạch có ≥2 task `mode="worktree"`, hệ thống cũng tự động chạy **Adversarial Plan Critic** (trừ khi `maxPlanCriticRounds=0`) trước khi mở Thẻ Duyệt để bắt sớm sai lệch đường dẫn, symbol và interface contract.')
+    extras.push('- Chế độ **AUTO PLANNING**: không chạy Adversarial Plan Critic tự động (Critic mặc định tắt từ v0.6.0 Phase 0; chỉ chạy khi `maxPlanCriticRounds ≥ 1` được đặt tường minh và kế hoạch ở chế độ `deep`). Hãy tự đối chiếu đường dẫn, symbol và interface contract với mã nguồn trước khi gọi `mission_propose_plan`.')
   }
   if (phase === 'planning' && hasUserQuestions === false) {
     extras.push('- Dịch vụ hỏi tương tác `userQuestions` không khả dụng trên môi trường này: không bắt buộc gọi `ask_user_question`; hãy chốt giả định an toàn rõ ràng trong `clarifications` (`status: "locked_spec"`).')
@@ -1656,22 +1656,38 @@ export function registerMissionTools(toolCtx, control) {
   const whenMissionWorker = ({ agent }) =>
     !control.isMissionLead(agent) && Boolean(control.isMissionWorkerChild?.(agent))
 
+  // HMR overlap hardening (F-06): during a plugin reload the old fiber may
+  // still hold registrations when the new fiber mounts; a duplicate-
+  // registration throw must never abort the whole registration effect.
+  // Already-registered duplicates are logged and skipped gracefully.
+  const registerToolSafe = (tool, options) => {
+    try {
+      return toolCtx.tools.register(tool, options)
+    } catch (error) {
+      const message = String(error?.message ?? error ?? '')
+      if (/already|duplicate|exists/i.test(message) || error?.code === 'DUPLICATE_TOOL' || error?.code === 'ALREADY_REGISTERED') {
+        toolCtx.logger?.warn?.(`Mission: bỏ qua đăng ký tool trùng trong lúc HMR overlap: ${tool?.name ?? '(unknown)'} (${message})`)
+        return () => {}
+      }
+      throw error
+    }
+  }
   const disposers = [
     disposePolicy,
     disposeContext,
-    toolCtx.tools.register(proposePlanTool, { when: whenLead }),
-    toolCtx.tools.register(dispatchTool, { when: whenLead }),
-    toolCtx.tools.register(integrateTool, { when: whenLead }),
-    toolCtx.tools.register(validateTool, { when: whenLead }),
-    toolCtx.tools.register(fixTasksTool, { when: whenLead }),
-    toolCtx.tools.register(completeTool, { when: whenLead }),
-    toolCtx.tools.register(gitInspectTool, { when: whenGitInspect }),
-    toolCtx.tools.register(fsInspectTool, { when: whenFsInspect }),
-    toolCtx.tools.register(inspectArtifactTool, { when: whenLead }),
-    toolCtx.tools.register(catalogSearchTool, { when: whenLeadOrCurator }),
-    toolCtx.tools.register(planningResearchTool, { when: whenLead }),
-    toolCtx.tools.register(grantCapabilitiesTool, { when: whenLead }),
-    toolCtx.tools.register(workerEscalateTool, { when: whenMissionWorker }),
+    registerToolSafe(proposePlanTool, { when: whenLead }),
+    registerToolSafe(dispatchTool, { when: whenLead }),
+    registerToolSafe(integrateTool, { when: whenLead }),
+    registerToolSafe(validateTool, { when: whenLead }),
+    registerToolSafe(fixTasksTool, { when: whenLead }),
+    registerToolSafe(completeTool, { when: whenLead }),
+    registerToolSafe(gitInspectTool, { when: whenGitInspect }),
+    registerToolSafe(fsInspectTool, { when: whenFsInspect }),
+    registerToolSafe(inspectArtifactTool, { when: whenLead }),
+    registerToolSafe(catalogSearchTool, { when: whenLeadOrCurator }),
+    registerToolSafe(planningResearchTool, { when: whenLead }),
+    registerToolSafe(grantCapabilitiesTool, { when: whenLead }),
+    registerToolSafe(workerEscalateTool, { when: whenMissionWorker }),
   ]
 
   if (typeof toolCtx.tools?.guard === 'function' && typeof control.checkToolGuard === 'function') {

@@ -890,7 +890,10 @@ test('resolveTransientRetryConfig honors transientMaxRetries; globalConfigSnapsh
       const wrapSpec = critMock.promptContexts.get('mission:wrapup-notice')
       assert.ok(wrapSpec, 'planning_critic must register mission:wrapup-notice context')
       assert.equal(wrapSpec.required, true, 'mission:wrapup-notice must set required: true')
-      assert.ok(wrapSpec.text().includes('structured_output'), 'mission:wrapup-notice must instruct emitting structured_output')
+      // Phase 0: Watchdog Stage-1 no longer intervenes on planning children
+      // at all — the wrap-up notice stays empty (Critic soft guidance comes
+      // from the 12-read budget / curator soft timer, never the Watchdog).
+      assert.equal(wrapSpec.text(), '', 'Phase 0: watchdog must not populate wrap-up notice for planning_critic')
       critPending.resolve({
         stopReason: 'completed',
         structured: { verdict: 'APPROVE', summary: 'Ok', verified_paths: [], critical_findings: [], warnings: [], open_questions: [] },

@@ -1190,6 +1190,7 @@ export function checkPlanningTool(toolName, {
   isGitReady = true,
   fsInspectActive = false,
   inFlightReview = false,
+  inFlightCritic = false,
   args = undefined,
 } = {}) {
   if (approved || phase !== 'planning') return undefined
@@ -1205,6 +1206,11 @@ export function checkPlanningTool(toolName, {
       'MISSION_PLANNING_DENIED',
     )
   }
+  // Separated locks (Phase 0): `inFlightReview` (card actually open) blocks
+  // concurrent questions with MISSION_PLANNING_REVIEW_LOCKED; a running
+  // Critic (`inFlightCritic`, machine-only pre-card phase) blocks them with
+  // its own code so telemetry/UI can tell "waiting for you" from "machine
+  // is checking" — never conflating the two flags.
   if (inFlightReview && toolName === 'ask_user_question') {
     return denial(
       'Thẻ Duyệt Kế Hoạch (PlanReviewPanel) đang mở (`inFlightReview=true`); '
@@ -1212,6 +1218,15 @@ export function checkPlanningTool(toolName, {
       + 'Hãy hoàn tất phỏng vấn làm rõ trước khi gọi `mission_propose_plan` hoặc chờ người dùng phản hồi trên Thẻ Duyệt.',
       'MissionPlanningReviewLockError',
       'MISSION_PLANNING_REVIEW_LOCKED',
+    )
+  }
+  if (inFlightCritic && toolName === 'ask_user_question') {
+    return denial(
+      'Adversarial Plan Critic đang chạy ở giai đoạn trước thẻ (`inFlightCritic=true`); '
+      + 'không được mở `ask_user_question` trong lúc Critic đang kiểm chứng. '
+      + 'Hãy chờ Critic hoàn tất (nó sẽ trả kết quả hoặc fail-open) rồi mới phỏng vấn tiếp.',
+      'MissionPlanningCriticLockError',
+      'MISSION_PLANNING_CRITIC_LOCKED',
     )
   }
   if (PLANNING_SAFE_TOOLS.has(toolName)) return undefined

@@ -705,7 +705,7 @@ test('planningDepth validates default "auto", accepts "auto" | "deep", and rejec
 })
 
 test('0.5.1: planCritic route inheritance, maxPlanCriticRounds (0..5), and planningMcpGroups validation', async () => {
-  assert.equal(DEFAULT_MAX_PLAN_CRITIC_ROUNDS, 1)
+  assert.equal(DEFAULT_MAX_PLAN_CRITIC_ROUNDS, 0) // v0.6.0 Phase 0: blocking Critic disabled by default
   assert.equal(MIN_PLAN_CRITIC_ROUNDS, 0)
   assert.equal(MAX_PLAN_CRITIC_ROUNDS, 5)
   assert.equal(MAX_PLANNING_MCP_GROUPS, 16)
@@ -733,7 +733,7 @@ test('0.5.1: planCritic route inheritance, maxPlanCriticRounds (0..5), and plann
   const criticRoute = { provider: 'p', model: 'critic-1' }
   const scrutinyRoute = { provider: 'p', model: 'scrutiny-1' }
   const ctx = context([worker, validator, criticRoute, scrutinyRoute])
-  const liveExplicit = await validateLiveConfig(ctx, { worker, validator, scrutinyValidator: scrutinyRoute, planCritic: criticRoute }, agent)
+  const liveExplicit = await validateLiveConfig(ctx, { worker, validator, scrutinyValidator: scrutinyRoute, planCritic: criticRoute, maxPlanCriticRounds: 1 }, agent)
   assert.deepEqual(liveExplicit.planCritic, criticRoute)
   assert.equal(liveExplicit.inherited.planCritic, false)
 

@@ -469,7 +469,7 @@ test('evaluatePlanQuality & proposePlan enforce 1-time non-deadlocking interview
     const h = createHarness({
       repoDir,
       stateDir,
-      config: { planningDepth: 'deep' },
+      config: { planningDepth: 'deep', maxPlanCriticRounds: 1 },
       planCritic: async () => ({
         ok: true,
         verdict: 'APPROVE',
@@ -637,7 +637,8 @@ test('timed-mode ask_user_question { pending: true } does not increment clarific
         value: { pending: true, callId: 'call-123', message: 'Still waiting for user' },
         content: [{ type: 'text', text: JSON.stringify({ pending: true, callId: 'call-123', message: 'Still waiting for user' }) }],
       })
-      assert.equal(plan.pendingAskInFlight, false)
+      assert.equal(plan.pendingAskInFlight, true, 'Phase 0: timed-mode pending result keeps pendingAskInFlight (card still open)')
+      assert.equal(plan.pendingAskCallId, 'call-123')
       assert.equal(plan.planningStats?.clarificationsAsked ?? 0, 0)
       assert.equal(plan.planningStats?.lastClarifications ?? null, null)
       assert.equal(readArtifact(stateDir, { sessionId: h.leadAgent.session.id, kind: 'research' }).ok, false)
@@ -680,7 +681,7 @@ test('timed-mode ask_user_question { pending: true } does not increment clarific
 })
 
 test('plan-review.js Plan Critic loop: deep-only gating, configurable REVISE cap (default 1, test with 1), planHash cache, fail-open on error, research.md persistence, and inFlightReview cleanup', async () => {
-  assert.equal(MAX_CRITIC_LOOPS, 1)
+  assert.equal(MAX_CRITIC_LOOPS, 0) // v0.6.0 Phase 0 default; Critic tests opt in with maxPlanCriticRounds: 1
   const { base, repoDir, stateDir } = makeGitRepo('mission-critic-loop-')
   try {
     let criticCalls = 0
@@ -900,7 +901,7 @@ test('plan-review.js aborts cleanly on epoch change during async Plan Critic awa
     const h = createHarness({
       repoDir,
       stateDir,
-      config: { planningDepth: 'deep' },
+      config: { planningDepth: 'deep', maxPlanCriticRounds: 1 },
       planCritic: async () => {
         await criticGate
         return {
@@ -931,7 +932,8 @@ test('plan-review.js aborts cleanly on epoch change during async Plan Critic awa
         { signal: new AbortController().signal },
       )
       await new Promise(r => setTimeout(r, 15))
-      assert.equal(plan.inFlightReview, true)
+      assert.equal(plan.inFlightCritic, true, 'Critic runs under inFlightCritic, not inFlightReview (Phase 0 lock separation)')
+      assert.equal(plan.inFlightReview, false, 'inFlightReview is set only when the human Review Card actually opens')
       // Simulate concurrent pause / epoch bump while Plan Critic is running
       plan.epoch++
       releaseCritic()

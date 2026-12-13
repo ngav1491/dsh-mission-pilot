@@ -49,8 +49,18 @@ const GIT_BOOTSTRAP_CANCEL_LABEL = 'Hủy — không khởi tạo Git'
 // Extra slack on top of `reviewTimeoutMs` before a still-set `inFlightReview`
 // flag is treated as orphaned (the wait itself is aborted at the timeout).
 const REVIEW_STALE_GRACE_MS = 60_000
+// Pre-card (machine-only) stale bound: derived from the Critic timeout budget
+// instead of `reviewTimeoutMs + 60s` (~31 min). A wedged Critic/Git-bootstrap
+// phase self-heals within roughly one Critic budget + slack.
+const CRITIC_STALE_GRACE_MS = 60_000
 export const DEFAULT_REVIEW_TIMEOUT_MS = 1_800_000
 export const MAX_CRITIC_LOOPS = DEFAULT_MAX_PLAN_CRITIC_ROUNDS
+
+export function criticStaleThresholdMs(cfg, { fallbackTimeoutMs = 240_000 } = {}) {
+  const raw = cfg?.planCriticTimeoutMs
+  const timeoutMs = Number.isSafeInteger(raw) && raw > 0 ? raw : fallbackTimeoutMs
+  return timeoutMs + CRITIC_STALE_GRACE_MS
+}
 
 export function computeCriticInputHash({
   planHash,
@@ -762,6 +772,10 @@ export function createPlanReview(svc) {
       if (plan.approved) throw new Error('Kế hoạch Mission đã được duyệt; hãy gọi mission_dispatch hoặc mission_validate.')
       if (plan.paused) throw new Error('Mission đang tạm dừng (/mission pause). Hãy mở lại bằng /mission resume trước.')
       if (plan.jobs.size > 0) throw new Error('Đang có Worker/Validator chạy; không thể thay đổi kế hoạch lúc này.')
+      // Separated locks (Phase 0): `inFlightReview` means ONLY "the human
+      // Review Card is actually open" (set at `userQuestions.ask` below);
+      // `inFlightCritic` covers machine-only pre-card work. Stale recovery
+      // uses the threshold matching whichever phase wedged.
       if (plan.inFlightReview) {
         // A request that never settled (client gone, swallowed promise, reload race)
         // would otherwise keep refusing every plan for the rest of the process.
@@ -773,9 +787,19 @@ export function createPlanReview(svc) {
         plan.inFlightReview = false
         plan.reviewStartedAt = null
       }
-      plan.inFlightReview = true
+      if (plan.inFlightCritic) {
+        const startedAt = Number(plan.criticStartedAt)
+        const staleMs = criticStaleThresholdMs(safeConfigSnapshot(agent))
+        const stale = Number.isFinite(startedAt) && now() - startedAt > staleMs
+        if (!stale) throw new Error('Adversarial Plan Critic đang chạy ở giai đoạn trước thẻ; hãy chờ lượt phản biện hoàn tất hoặc hủy bằng /mission clear.')
+        ctx.logger?.warn?.('Mission: tự động giải phóng khóa Critic treo (inFlightCritic quá hạn theo ngân sách Critic).')
+        plan.inFlightCritic = false
+        plan.criticStartedAt = null
+      }
+      // Pre-card phase: do NOT set `inFlightReview` yet — it is set when the
+      // human Review Card actually opens (see below).
       plan.pendingAskInFlight = false
-      plan.reviewStartedAt = now()
+      plan.proposeStartedAt = now()
       startEpoch = plan.epoch
       startGen = plan.generation
     })
@@ -851,10 +875,11 @@ export function createPlanReview(svc) {
         )
       }
 
-      // Adversarial Plan Critic (ADR-0005 / 0.5.2):
+      // Adversarial Plan Critic (ADR-0005 / 0.5.2; Phase 0 default-0):
       // - Deep mode ONLY (`plan.deepPlanning && (worktreeTasks >= 1 || tasks >= 3)`).
       // - Strictly AFTER evaluatePlanQuality and BEFORE Git Bootstrap & PlanReviewPanel.
-      // - Bounded by configurable `maxPlanCriticRounds` (0..5, default 1; 0 disables Critic).
+      // - Bounded by configurable `maxPlanCriticRounds` (0..5, default 0 —
+      //   blocking Critic disabled by default in Phase 0; `>= 1` opts back in).
       const maxCriticLoops = resolveMaxPlanCriticRounds(cfgForPlan)
       const worktreeTasks = tasks.filter(t => t.mode === 'worktree')
       const shouldRunCritic = Boolean(
@@ -906,6 +931,7 @@ export function createPlanReview(svc) {
           }
           let rawCritic
           plan.inFlightCritic = true
+          plan.criticStartedAt = now()
           try {
             rawCritic = await svc.runPlanCritic(agent, candidatePlan, exec?.signal)
           } catch (error) {
@@ -924,6 +950,7 @@ export function createPlanReview(svc) {
             }
           } finally {
             plan.inFlightCritic = false
+            plan.criticStartedAt = null
           }
           if (!usable(agent, plan, exec?.signal) || plan.generation !== startGen || plan.epoch !== startEpoch) {
             throw new Error('Phiên Mission đã thay đổi hoặc tạm dừng trong lúc chạy Adversarial Plan Critic.')
@@ -952,8 +979,22 @@ export function createPlanReview(svc) {
         if (criticResult && criticResult.verdict === 'REVISE') {
           const hasCritical = Array.isArray(criticResult.criticalFindings) && criticResult.criticalFindings.length > 0
           const loopsUsed = Number.isInteger(stats.criticLoopsUsed) ? stats.criticLoopsUsed : 0
+          // REVISE cache + loop-cap guard (Phase 0): resubmitting the
+          // identical unchanged plan (same input hash) after a REVISE with
+          // unresolved critical findings must NOT silently jump past the
+          // Critic into the approval card. It returns the same structured
+          // revise feedback — unless the loop cap is already exhausted, in
+          // which case it fails open with a prominent warning (below).
+          const isCachedRevise = Boolean(
+            prevCritic
+            && prevCritic.planHash === candidatePlanHash
+            && prevCritic.verdict === 'REVISE'
+            && stats.lastCritic === criticResult,
+          )
           if (hasCritical && loopsUsed < maxCriticLoops) {
-            stats.criticLoopsUsed = loopsUsed + 1
+            if (!isCachedRevise) {
+              stats.criticLoopsUsed = loopsUsed + 1
+            }
             persist(agent, plan)
             const feedback = formatPlanCriticRejection(criticResult)
             return {
@@ -1166,6 +1207,12 @@ export function createPlanReview(svc) {
       if (typeof interaction?.ask !== 'function') {
         throw new Error('Không tìm thấy dịch vụ thẻ tương tác WebUI (userQuestions) trên phiên này.')
       }
+
+      // The human Review Card is about to open: ONLY now does
+      // `inFlightReview` become true (Phase 0 lock separation — Critic and
+      // Git-bootstrap machine phases above never set it).
+      plan.inFlightReview = true
+      plan.reviewStartedAt = now()
 
       // Bound the human review wait: a request that never settles must not keep
       // the Lead turn running forever or leave `inFlightReview` orphaned.
@@ -1406,8 +1453,10 @@ export function createPlanReview(svc) {
     } finally {
       if (plan) {
         plan.inFlightCritic = false
+        plan.criticStartedAt = null
         plan.inFlightReview = false
         plan.reviewStartedAt = null
+        plan.proposeStartedAt = null
       }
     }
   }

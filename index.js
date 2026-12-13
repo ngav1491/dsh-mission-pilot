@@ -265,12 +265,25 @@ function safeService(scopeCtx, fallbackCtx, name) {
 
 export function apply(ctx, config) {
   const control = createController(ctx, config)
-  ctx.effect(() => ctx.commands.register({
-    name: 'mission',
-    description: 'Khởi chạy và điều phối Mission tự động trên WebUI (Lead · Worker · Validator)',
-    input: { hint: '[--deep <mục tiêu> | <mục tiêu> | plan | doctor | models | board | pause | resume | history | rescue | clear | cancel | worktrees | gc]', attachments: true },
-    handler: control.handler,
-  }), 'mission command')
+  // HMR overlap hardening (F-06): a duplicate `/mission` registration from
+  // the still-mounted old fiber must not abort the new fiber's activation.
+  ctx.effect(() => {
+    try {
+      return ctx.commands.register({
+        name: 'mission',
+        description: 'Khởi chạy và điều phối Mission tự động trên WebUI (Lead · Worker · Validator)',
+        input: { hint: '[--deep <mục tiêu> | <mục tiêu> | plan | doctor | models | board | pause | resume | history | rescue | clear | cancel | worktrees | gc]', attachments: true },
+        handler: control.handler,
+      })
+    } catch (error) {
+      const message = String(error?.message ?? error ?? '')
+      if (/already|duplicate|exists/i.test(message) || error?.code === 'DUPLICATE_COMMAND' || error?.code === 'ALREADY_REGISTERED') {
+        ctx.logger?.warn?.(`Mission: bỏ qua đăng ký lệnh /mission trùng trong lúc HMR overlap: ${message}`)
+        return () => {}
+      }
+      throw error
+    }
+  }, 'mission command')
 
   ctx.on('goal/changed', payload => {
     control.onGoalChanged(payload)

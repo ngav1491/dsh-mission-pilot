@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto'
+import { isActivationLimitError } from './activation-budget.js'
 import { validateLiveRoute } from './models.js'
 import { canonicalDirectory, isPathInside, validateWorktree } from './worktree.js'
 
@@ -16,6 +17,21 @@ function isDuplicateAgentNameError(error) {
   if (!error || typeof error !== 'object') return false
   if (error.code === 'DUPLICATE_AGENT_NAME') return true
   return /\bDUPLICATE_AGENT_NAME\b/.test(String(error.message ?? ''))
+}
+
+/**
+ * Safe `subagents.rootOf()` wrapper (F-05/F-12): the real host throws
+ * `UNAUTHORIZED` (or worse) for foreign/unattached agents instead of
+ * returning `undefined`, so every call site must treat a throw as "not the
+ * root" instead of crashing the guard/dispatch path.
+ */
+export function safeRootOf(subagents, agent) {
+  if (!subagents || typeof subagents.rootOf !== 'function' || !agent) return undefined
+  try {
+    return subagents.rootOf(agent)
+  } catch {
+    return undefined
+  }
 }
 
 function deriveRetryLabel(role, originalName, label) {
@@ -76,6 +92,8 @@ export async function dispatchRole(
     autoEnableTeams = true,
     maxPromptChars = MAX_DISPATCH_PROMPT_CHARS,
     signal,
+    activationBudget = undefined,
+    activationWaitTimeoutMs = undefined,
   },
 ) {
   signal?.throwIfAborted()
@@ -110,7 +128,7 @@ export async function dispatchRole(
   const teams = ctx.get('agentTeams')
   if (typeof subagents?.startActivation !== 'function') throw reject('dịch vụ subagent không khả dụng')
   if (agents?.get(parent?.session?.id) !== parent) throw reject('phiên Lead không còn hoạt động')
-  if (subagents.rootOf(parent) !== parent) throw reject('chỉ cấp việc từ phiên gốc (Lead)')
+  if (safeRootOf(subagents, parent) !== parent) throw reject('chỉ cấp việc từ phiên gốc (Lead)')
 
   if (teams?.isEnabled(parent) !== true) {
     if (!autoEnableTeams) {
@@ -154,42 +172,121 @@ export async function dispatchRole(
 
   let currentName = name
   const retryLabel = deriveRetryLabel(role, name, label)
+  const budgetKey = childId ?? currentName
+  let budgetToken = null
+  let limitRetriesUsed = 0
 
-  for (let attempt = 0; attempt < MAX_START_ATTEMPTS; attempt++) {
-    signal?.throwIfAborted()
-    if (agents?.get(parent?.session?.id) !== parent) throw reject('phiên Lead không còn hoạt động')
-    if (subagents.rootOf(parent) !== parent) throw reject('chỉ cấp việc từ phiên gốc (Lead)')
-    if (teams?.isEnabled(parent) !== true) {
-      throw reject('Agent Teams đã bị tắt trước khi khởi tạo subagent; hãy bật lại Enable agent teamwork rồi thử lại')
-    }
-    if (directory?.get(parent.session) !== rootCwd) throw reject('thư mục làm việc của Lead đã thay đổi')
+  const tryStartOnce = () => subagents.startActivation({
+    provider: 'spawn',
+    parent,
+    name: currentName,
+    label: label || `Mission · ${role}`,
+    cwd: checkedCwd,
+    // Depth 1 allows this child to execute (0 + 1 <= 1) while blocking grandchildren (2 > 1).
+    maxDepth: 1,
+    agentOptions: {
+      provider: resolved.provider,
+      model: resolved.model,
+      reasoningEffort: resolved.reasoningEffort,
+    },
+    prompt: [{ type: 'text', text: prompt }],
+    signal,
+    delivery,
+    ...(outputSchema !== undefined ? { outputSchema } : {}),
+    ...(childId ? { childId } : {}),
+  })
 
-    try {
-      return await subagents.startActivation({
-        provider: 'spawn',
-        parent,
-        name: currentName,
-        label: label || `Mission · ${role}`,
-        cwd: checkedCwd,
-        // Depth 1 allows this child to execute (0 + 1 <= 1) while blocking grandchildren (2 > 1).
-        maxDepth: 1,
-        agentOptions: {
-          provider: resolved.provider,
-          model: resolved.model,
-          reasoningEffort: resolved.reasoningEffort,
-        },
-        prompt: [{ type: 'text', text: prompt }],
+  try {
+    // Mission-side activation budget with bounded backpressure (F-01): wait
+    // for a free slot instead of failing the wave, then retry once on a host
+    // ACTIVATION_LIMIT_REACHED rejection (foreign activations may hold the
+    // host pool). Without a budget (legacy direct callers/tests) this is a
+    // transparent pass-through.
+    if (activationBudget && typeof activationBudget.acquireWithWait === 'function') {
+      budgetToken = await activationBudget.acquireWithWait({
+        key: budgetKey,
         signal,
-        delivery,
-        ...(outputSchema !== undefined ? { outputSchema } : {}),
-        ...(childId ? { childId } : {}),
+        waitTimeoutMs: activationWaitTimeoutMs,
       })
-    } catch (error) {
-      if (isDuplicateAgentNameError(error) && attempt < MAX_START_ATTEMPTS - 1) {
-        currentName = makeSubagentName(role, retryLabel, randomBytes(5).toString('hex'))
-        continue
+      if (!budgetToken) {
+        const error = new Error(
+          'Mission: hết ngân sách kích hoạt subagent (activation budget) trong khi chờ slot trống; '
+          + 'hãy giảm số Worker đồng thời (maxWorkers) hoặc chờ các child hiện tại kết thúc.',
+        )
+        error.code = 'MISSION_ACTIVATION_BUDGET_EXHAUSTED'
+        throw error
       }
-      throw error
     }
+
+    for (let attempt = 0; attempt < MAX_START_ATTEMPTS; attempt++) {
+      signal?.throwIfAborted()
+      if (agents?.get(parent?.session?.id) !== parent) throw reject('phiên Lead không còn hoạt động')
+      if (safeRootOf(subagents, parent) !== parent) throw reject('chỉ cấp việc từ phiên gốc (Lead)')
+      if (teams?.isEnabled(parent) !== true) {
+        throw reject('Agent Teams đã bị tắt trước khi khởi tạo subagent; hãy bật lại Enable agent teamwork rồi thử lại')
+      }
+      if (directory?.get(parent.session) !== rootCwd) throw reject('thư mục làm việc của Lead đã thay đổi')
+
+      try {
+        const activation = await tryStartOnce()
+        // Hand slot ownership to the caller-visible activation: the budget
+        // token rides on the activation so dispose paths can release it (or
+        // keep counting stopping-unconfirmed children, F-01).
+        if (budgetToken && activation && typeof activation === 'object') {
+          // Capture the handed-off token NOW: `budgetToken` is nulled below
+          // (and may be re-acquired on a limit retry), so the dispose wrapper
+          // must close over this exact token, never the mutable variable.
+          const handedOffToken = budgetToken
+          try {
+            activation.missionActivationToken = handedOffToken
+            if (typeof activationBudget?.markStopping === 'function'
+              && typeof activation.dispose === 'function') {
+              const originalDispose = activation.dispose.bind(activation)
+              activation.dispose = async (...disposeArgs) => {
+                activationBudget.markStopping(handedOffToken)
+                try {
+                  return await originalDispose(...disposeArgs)
+                } finally {
+                  activationBudget.release(handedOffToken)
+                }
+              }
+            }
+          } catch { /* budget bookkeeping must never break a live spawn */ }
+          budgetToken = null
+        }
+        return activation
+      } catch (error) {
+        if (isActivationLimitError(error)) {
+          // Host pool is full (possibly foreign activations): release our
+          // Mission slot, wait bounded for room, and retry the spawn once.
+          if (activationBudget && typeof activationBudget.release === 'function' && budgetToken) {
+            activationBudget.release(budgetToken)
+            budgetToken = null
+          }
+          if (limitRetriesUsed < 1 && !signal?.aborted) {
+            limitRetriesUsed++
+            if (activationBudget && typeof activationBudget.acquireWithWait === 'function') {
+              budgetToken = await activationBudget.acquireWithWait({
+                key: budgetKey,
+                signal,
+                waitTimeoutMs: activationWaitTimeoutMs,
+              })
+              if (budgetToken) continue
+            }
+          }
+          throw error
+        }
+        if (isDuplicateAgentNameError(error) && attempt < MAX_START_ATTEMPTS - 1) {
+          currentName = makeSubagentName(role, retryLabel, randomBytes(5).toString('hex'))
+          continue
+        }
+        throw error
+      }
+    }
+  } catch (error) {
+    if (budgetToken && activationBudget && typeof activationBudget.release === 'function') {
+      activationBudget.release(budgetToken)
+    }
+    throw error
   }
 }

@@ -531,13 +531,9 @@ test('Contract 6: computeCriticInputHash sensitivity, Critic 12/18 read budget, 
         }
       }
 
-      // Call 18: allowed by pre-count 17, brings count to 18; next read (#19 attempt) is hard-blocked
-      assert.equal(
-        control.checkToolGuard({ agent: pendingCritic.child, name: 'read', arguments: { file_path: readmePath } }),
-        undefined,
-      )
-      control.onToolResult({ agent: pendingCritic.child, name: 'read', arguments: { file_path: readmePath } }, { isError: false })
-
+      // Phase 0 pre-execution accounting: the 18th read attempt itself is
+      // hard-blocked (count increments in checkToolGuard before execution,
+      // so a parallel batch can never slip past the cap).
       const blocked = control.checkToolGuard({ agent: pendingCritic.child, name: 'read', arguments: { file_path: readmePath } })
       assert.equal(blocked?.info?.code, 'MISSION_CRITIC_READ_BUDGET_EXCEEDED')
       assert.equal(

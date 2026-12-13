@@ -222,6 +222,74 @@ export function resolveHostModule(specifier, input) {
 }
 
 /**
+ * Resolve a DSH-owned module entry from the *running Host's* install tree,
+ * preferring Host-entry anchors (`argv1`, `DSH_INSTALL_DIR`, profile anchors)
+ * over the plugin's own directory. In repo/test layouts the plugin dir
+ * contains a second local copy under `node_modules`; identity-sensitive
+ * modules (`@deepseek-ai/dsh-session` private `#appendRecord`,
+ * `@deepseek-ai/dsh-scope` Symbol registries) must load the Host's copy or
+ * `instanceof`/private dispatch fails against every real Host instance.
+ * Falls back to standard anchor resolution when no Host-tree copy resolves.
+ * @param {string} specifier exact package specifier
+ * @returns {{entry: string, anchor: string}}
+ */
+export function resolveHostInstallModule(specifier, input) {
+  const opts = input && typeof input === 'object' ? input : {}
+  const moduleDir = (() => {
+    try { return safeRealpath(DEFAULT_MODULE_DIR) } catch { return DEFAULT_MODULE_DIR }
+  })()
+  const anchors = schemaAnchors(opts)
+  const isInside = (entry, dir) => {
+    if (!entry || !dir) return false
+    const e = (() => { try { return safeRealpath(entry) } catch { return entry } })()
+    const d = (() => { try { return safeRealpath(dir) } catch { return dir } })()
+    return e === d || e.startsWith(d.endsWith(sep) ? d : d + sep)
+  }
+  let firstOutside = null
+  for (const anchor of anchors) {
+    let entry
+    try {
+      entry = createRequire(join(anchor, 'noop.js')).resolve(specifier)
+    } catch { continue }
+    if (!isInside(entry, moduleDir)) return { entry, anchor }
+    if (!firstOutside) firstOutside = { entry, anchor }
+  }
+  if (firstOutside) return firstOutside
+  return resolveHostModule(specifier, { ...opts, tryStandard: false })
+}
+
+/**
+ * Import the running Host's own copy of a DSH-owned module (see
+ * `resolveHostInstallModule`). Falls back to the standard
+ * `importHostModule` path when no Host-tree copy resolves.
+ * @param {string} specifier exact package specifier
+ * @returns {Promise<Record<string, any>>}
+ */
+export function importHostAnchoredModule(specifier) {
+  if (typeof specifier !== 'string' || !specifier.trim()) {
+    const error = new Error('Mission: specifier của host module phải là chuỗi không rỗng.')
+    error.code = 'MISSION_INVALID_SPECIFIER'
+    return Promise.reject(error)
+  }
+  const cacheKey = `${specifier}::anchored`
+  let pending = hostImports.get(cacheKey)
+  if (!pending) {
+    pending = Promise.resolve()
+      .then(() => {
+        const { entry } = resolveHostInstallModule(specifier)
+        return import(pathToFileURL(entry).href)
+      })
+      .catch(() => importHostModule(specifier))
+      .catch(error => {
+        hostImports.delete(cacheKey)
+        throw error
+      })
+    hostImports.set(cacheKey, pending)
+  }
+  return pending
+}
+
+/**
  * Dynamically import and cache a DSH-owned module.
  * Tries bare ESM `import(specifier)` first (for DSH `routeLinked` via `peerDependencies`),
  * then falls back to Host anchor resolution.

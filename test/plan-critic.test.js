@@ -615,7 +615,9 @@ test('runPlanCritic: APPROVE, REVISE, route failover, transient retry, timeout &
       assert.deepEqual(res.openQuestions, ['Should auth live under lib/auth.js instead?'])
       assert.equal(events.pendingRegistered.length, 3)
       assert.equal(new Set(events.pendingRegistered.map(e => e.childId)).size, 3)
-      assert.equal(events.pendingCleared.length, 3)
+      // Phase 0 retained cleanup set: rotate-time clear/dispose + final sweep
+      // re-clears every attempted id (idempotent in the real controller).
+      assert.equal(events.pendingCleared.length, 5)
       assert.equal(events.untrackedRunIds.length, 1)
     }
 
@@ -795,7 +797,7 @@ function createE2EHarness({ repoDir, stateDir, onDispatch, onAsk = null, config 
 }
 
 test('E2E proposePlan + Plan Critic: REVISE returns structured revise once when maxPlanCriticRounds=1, 2nd pass fails open into PlanReviewPanel with warning', async () => {
-  assert.equal(MAX_CRITIC_LOOPS, 1)
+  assert.equal(MAX_CRITIC_LOOPS, 0) // v0.6.0 Phase 0 default; Critic tests opt in with maxPlanCriticRounds: 1
   const { base, repoDir, stateDir } = makeGitRepo('mission-e2e-critic-revise-')
   try {
     let criticCalls = 0
@@ -893,6 +895,7 @@ test('E2E proposePlan + Plan Critic: APPROVE renders critic summary and planHash
     const h = createE2EHarness({
       repoDir,
       stateDir,
+      config: { maxPlanCriticRounds: 1 },
       onAsk: async () => (
         askMode === 'revise'
           ? { answers: [{ id: REVIEW_QUESTION_ID, selected: [REVISE_LABEL], custom: 'Looks almost ready' }] }
@@ -968,6 +971,7 @@ test('E2E proposePlan + Plan Critic: critic error fails open with warning and al
     const h = createE2EHarness({
       repoDir,
       stateDir,
+      config: { maxPlanCriticRounds: 1 },
       onDispatch: async () => {
         throw new Error('Upstream critic gateway 400 malformed schema')
       },
@@ -1102,7 +1106,7 @@ test('0.5.2 Plan Critic: deep-only gating (skips auto mode), respects maxPlanCri
       const hDeep = createE2EHarness({
         repoDir,
         stateDir: join(stateDir, 'deep-route'),
-        config: { planningDepth: 'deep', planCritic: planCriticRoute },
+        config: { planningDepth: 'deep', maxPlanCriticRounds: 1, planCritic: planCriticRoute },
         onDispatch: async spec => {
           deepSpecs.push(spec)
           return {
@@ -1788,7 +1792,7 @@ test('0.5.1 fixes: Schemastery .volatile() unwrap, research abort/failover child
     assert.equal(seenFailoverIds.length, 2)
     assert.notEqual(seenFailoverIds[0], seenFailoverIds[1], 'Route failover must allocate a fresh childId')
     assert.equal(failoverHarness.events.pendingRegistered.length, 2)
-    assert.equal(failoverHarness.events.pendingCleared.length, 2)
+    assert.equal(failoverHarness.events.pendingCleared.length, 3) // Phase 0 retained cleanup set (rotate + final sweep)
 
     // 3. Lead abort during runPlanningResearch cancels cleanly and skips recordPlanningResearch
     const abortCtrl = new AbortController()

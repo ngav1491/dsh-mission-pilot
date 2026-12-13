@@ -85,7 +85,10 @@ export const DEFAULT_FS_INSPECT_FALLBACK = 'auto'
 export const FS_INSPECT_FALLBACK_MODES = Object.freeze(['auto', 'always', 'off'])
 export const DEFAULT_PLANNING_DEPTH = 'auto'
 export const PLANNING_DEPTH_MODES = Object.freeze(['auto', 'deep'])
-export const DEFAULT_MAX_PLAN_CRITIC_ROUNDS = 1
+// Phase 0 (v0.6.0): blocking Plan Critic is disabled by default. Users who
+// explicitly set `maxPlanCriticRounds >= 1` keep the hardened Critic path
+// until Phase 2 replaces it with Post-Card Advisory.
+export const DEFAULT_MAX_PLAN_CRITIC_ROUNDS = 0
 export const MIN_PLAN_CRITIC_ROUNDS = 0
 export const MAX_PLAN_CRITIC_ROUNDS = 5
 export const MAX_PLANNING_MCP_GROUPS = 16

@@ -638,7 +638,9 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
             const prevChildId = activeChildId
             clearPendingChildIsolation?.(prevChildId)
             disposeChildIsolation?.(prevChildId)
-            allocatedChildIds.delete(prevChildId)
+            // Keep the failed attempt's id in the cleanup set (Phase 0):
+            // deleting it here leaked its tracking/isolation entry when the
+            // `finally` block swept only the surviving id.
             activeChildId = randomUUID()
             allocatedChildIds.add(activeChildId)
             job.childId = activeChildId
@@ -1649,7 +1651,9 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
             const prevChildId = activeChildId
             clearPendingChildIsolation?.(prevChildId)
             disposeChildIsolation?.(prevChildId)
-            allocatedChildIds.delete(prevChildId)
+            // Keep the failed attempt's id in the cleanup set (Phase 0):
+            // deleting it here leaked its tracking/isolation entry when the
+            // `finally` block swept only the surviving id.
             activeChildId = randomUUID()
             allocatedChildIds.add(activeChildId)
             job.childId = activeChildId
