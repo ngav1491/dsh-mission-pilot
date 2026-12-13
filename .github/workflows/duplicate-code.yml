@@ -1,0 +1,30 @@
+name: Duplicate Code
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  jscpd:
+    name: Detect duplicate code (jscpd)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install tooling
+        run: npm install --omit=peer --no-audit --no-fund
+      - name: Run duplication gate
+        run: npm run check:dupes
+      - name: Upload duplication report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jscpd-report
+          path: coverage/jscpd
+          if-no-files-found: ignore

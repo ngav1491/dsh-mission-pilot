@@ -323,32 +323,12 @@ function formatCompactRoute(route) {
 }
 
 /**
- * Render an immutable approved plan snapshot (`plan-v<N>.md`), including
- * Objective, Survey/Strategy, Approved Routing Snapshot, Milestones,
- * Validation Contract assertions, and full Task details.
+ * Append the plan narrative sections shared by the immutable plan snapshot
+ * (`renderPlanVersionMarkdown`) and the mutable plan markdown
+ * (`renderPlanMarkdown`): clarifications, design options, risks, and
+ * capabilities. A single renderer keeps both documents in sync.
  */
-export function renderPlanVersionMarkdown(plan, { version = null, routingSnapshot = null } = {}) {
-  const ver = Number.isInteger(version) && version >= 1 ? version : (plan?.planVersion || 1)
-  const title = String(plan?.title || plan?.objective || 'Mission')
-  const routing = routingSnapshot ?? plan?.approvedRoutingSnapshot ?? null
-  const lines = [
-    `# Kế hoạch Mission (v${ver}): ${title}`,
-    '',
-    `- **Mission ID:** \`${plan?.id ?? '—'}\``,
-    `- **Plan version:** v${ver}`,
-    `- **Approved:** ${plan?.approved ? 'yes' : 'no'}`,
-    `- **Approved at:** ${formatTime(plan?.approvedAt)}`,
-    `- **Plan hash:** ${plan?.planHash ? `\`${plan.planHash}\`` : '—'}`,
-    `- **Validation mode:** \`${plan?.validationMode ?? 'dual'}\``,
-    '',
-    '## Objective',
-    '',
-    String(plan?.objective ?? ''),
-    '',
-  ]
-  if (plan?.summary) {
-    lines.push('## Survey & strategy', '', String(plan.summary), '')
-  }
+function appendPlanContextSections(lines, plan) {
   if (isPlainObject(plan?.clarifications) && plan.clarifications.status) {
     lines.push('## Clarifications & assumptions', '', `- **Status:** \`${cell(plan.clarifications.status)}\``)
     if (Array.isArray(plan.clarifications.decisions) && plan.clarifications.decisions.length > 0) {
@@ -400,6 +380,36 @@ export function renderPlanVersionMarkdown(plan, { version = null, routingSnapsho
     if (cap.reason) lines.push(`- **Reason:** ${cap.reason}`)
     lines.push('')
   }
+}
+
+/**
+ * Render an immutable approved plan snapshot (`plan-v<N>.md`), including
+ * Objective, Survey/Strategy, Approved Routing Snapshot, Milestones,
+ * Validation Contract assertions, and full Task details.
+ */
+export function renderPlanVersionMarkdown(plan, { version = null, routingSnapshot = null } = {}) {
+  const ver = Number.isInteger(version) && version >= 1 ? version : (plan?.planVersion || 1)
+  const title = String(plan?.title || plan?.objective || 'Mission')
+  const routing = routingSnapshot ?? plan?.approvedRoutingSnapshot ?? null
+  const lines = [
+    `# Kế hoạch Mission (v${ver}): ${title}`,
+    '',
+    `- **Mission ID:** \`${plan?.id ?? '—'}\``,
+    `- **Plan version:** v${ver}`,
+    `- **Approved:** ${plan?.approved ? 'yes' : 'no'}`,
+    `- **Approved at:** ${formatTime(plan?.approvedAt)}`,
+    `- **Plan hash:** ${plan?.planHash ? `\`${plan.planHash}\`` : '—'}`,
+    `- **Validation mode:** \`${plan?.validationMode ?? 'dual'}\``,
+    '',
+    '## Objective',
+    '',
+    String(plan?.objective ?? ''),
+    '',
+  ]
+  if (plan?.summary) {
+    lines.push('## Survey & strategy', '', String(plan.summary), '')
+  }
+  appendPlanContextSections(lines, plan)
   if (routing && typeof routing === 'object') {
     lines.push('## Approved routing snapshot', '')
     if (routing.lead) lines.push(`- **Lead:** \`${formatCompactRoute(routing.lead)}\``)
@@ -480,57 +490,7 @@ export function renderPlanMarkdown(plan) {
     '',
   ]
   if (plan?.summary) lines.push('## Survey & strategy', '', String(plan.summary), '')
-  if (isPlainObject(plan?.clarifications) && plan.clarifications.status) {
-    lines.push('## Clarifications & assumptions', '', `- **Status:** \`${cell(plan.clarifications.status)}\``)
-    if (Array.isArray(plan.clarifications.decisions) && plan.clarifications.decisions.length > 0) {
-      lines.push('- **Decisions:**')
-      for (const d of plan.clarifications.decisions) lines.push(`  - ${d}`)
-    }
-    if (Array.isArray(plan.clarifications.assumptions) && plan.clarifications.assumptions.length > 0) {
-      lines.push('- **Assumptions:**')
-      for (const a of plan.clarifications.assumptions) lines.push(`  - ${a}`)
-    }
-    lines.push('')
-  }
-  if (Array.isArray(plan?.designOptions) && plan.designOptions.length > 0) {
-    lines.push('## Design options & trade-offs', '')
-    for (const opt of plan.designOptions) {
-      lines.push(`### ${opt.chosen ? '✅ ' : ''}${opt.title}`, '', opt.summary || '')
-      if (Array.isArray(opt.pros) && opt.pros.length > 0) lines.push(`- **Pros:** ${opt.pros.join('; ')}`)
-      if (Array.isArray(opt.cons) && opt.cons.length > 0) lines.push(`- **Cons:** ${opt.cons.join('; ')}`)
-      lines.push('')
-    }
-  }
-  if (Array.isArray(plan?.risks) && plan.risks.length > 0) {
-    lines.push('## Risks & mitigations', '')
-    for (const item of plan.risks) {
-      lines.push(`- **Risk:** ${item.risk} — **Mitigation:** ${item.mitigation}`)
-    }
-    lines.push('')
-  }
-  if (plan?.capabilities && typeof plan.capabilities === 'object') {
-    const cap = plan.capabilities
-    lines.push('## Capabilities & isolation', '')
-    lines.push(`- **Mode:** \`${cap.mode ?? 'strict'}\``)
-    if (Array.isArray(cap.toolGroups) && cap.toolGroups.length > 0) {
-      lines.push(`- **Tool groups:** ${cap.toolGroups.map(g => `\`${cell(g)}\``).join(', ')}`)
-    }
-    if (Array.isArray(cap.extraTools) && cap.extraTools.length > 0) {
-      lines.push(`- **Extra tools:** ${cap.extraTools.map(t => `\`${cell(t)}\``).join(', ')}`)
-    }
-    if (Array.isArray(cap.skills) && cap.skills.length > 0) {
-      lines.push(`- **Approved skills:** ${cap.skills.map(s => `\`${cell(s)}\``).join(', ')}`)
-    }
-    if (Array.isArray(cap.hiddenGroups) && cap.hiddenGroups.length > 0) {
-      const hiddenText = cap.hiddenGroups.map(g => `\`${cell(g.id)}\` (${g.toolCount})`).join(', ')
-      const savedText = Number.isInteger(cap.estimatedSavedTokens) && cap.estimatedSavedTokens > 0
-        ? ` (~${cap.estimatedSavedTokens} tok saved)`
-        : ''
-      lines.push(`- **Hidden groups:** ${hiddenText}${savedText}`)
-    }
-    if (cap.reason) lines.push(`- **Reason:** ${cap.reason}`)
-    lines.push('')
-  }
+  appendPlanContextSections(lines, plan)
   if (Array.isArray(plan?.capabilityGrants) && plan.capabilityGrants.length > 0) {
     lines.push('## Capability grants', '')
     for (const grant of plan.capabilityGrants) {

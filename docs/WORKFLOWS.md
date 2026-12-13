@@ -183,7 +183,7 @@ Standard deployment procedure on the DSH host (`/mnt/data/dsh-mission-pilot` →
 ```mermaid
 flowchart LR
   Code["1. Implement on branch\nfeat/mission-pilot-<ver>\n(baseline tag v<prev>-baseline)"] --> Build["2. Build & Verify Client\nnpm run build:client\nnpm run check:client"]
-  Build --> Test["3. Full Automated Suite & Doctor\nnpm test (100% PASS)\nnpm run doctor"]
+  Build --> Test["3. Full Automated Suite, Doctor & DRY Gate\nnpm test (100% PASS)\nnpm run doctor\nnpm run check:dupes"]
   Test --> Trial["4. Live Smoke Check\nmission-trial session\n(plan → isolate → dispatch → validate → seal)"]
   Trial --> Bundle["5. Package Versioned Bundle\n/root/.dsh/bundles/dsh-mission-pilot-<ver>\n(keep previous version directory intact!)"]
   Bundle --> Profile["6. Update web Profile\n/root/.dsh/profiles/web/package.json\n→ file:/root/.dsh/bundles/dsh-mission-pilot-<ver>\nnpm install / link check"]
@@ -192,10 +192,10 @@ flowchart LR
 ```
 
 ### Release & Rollback Checklist
-1. **Client sync, tests & environment diagnostics**:
+1. **Client sync, tests, DRY gate & environment diagnostics**:
    ```bash
    cd /mnt/data/dsh-mission-pilot
-   npm run build:client && npm run check:client && npm test && npm run doctor
+   npm run build:client && npm run check:client && npm test && npm run doctor && npm run check:dupes
    ```
 2. **Pre-packaging sanity checks**:
    - Confirm `package.json` `version` matches the target release and every runtime `.js` module is listed in both `exports` and `files`.
