@@ -88,6 +88,57 @@ function historyLine(entry) {
     + ` | cập nhật ${formatTimestamp(entry.updatedAt)}`
 }
 
+export const COMMANDS_PORT_KEYS = Object.freeze([
+  'ctx',
+  'config',
+  'now',
+  'store',
+  'rootIsLive',
+  'cwdOf',
+  'withPlanLock',
+  'getPlan',
+  'safeConfigSnapshot',
+  'persist',
+  'forget',
+  'stopJob',
+  'artifactsFor',
+  'publishProjection',
+  'syncGoalStart',
+  'syncGoalClear',
+  'syncGoalPause',
+  'syncGoalResume',
+  'maybeRunLazyGc',
+  'ensureTeamsEnabled',
+  'resolveWorktreeRoot',
+  'getProtectedPaths',
+  'plans',
+  'sessionGenerations',
+  'clearedSessions',
+  'missingSessions',
+  'unsupportedVersionSessions',
+  'bumpSessionGeneration',
+  'adoptPlan',
+  'isClosed',
+  'defaultMaxValidationRounds',
+  'applyLeadIsolation',
+  'cancelInFlightCritic',
+  'disposeChildIsolation',
+  'disposeLeadIsolation',
+  'effectiveConfigFor',
+  'explicitMaxValidationRounds',
+  'getWorkspaceProfileFor',
+  'leases',
+  'planningInFlight',
+  'probeHostModuleIdentity',
+  'releaseLock',
+  'runPlanCritic',
+  'syncTeamTaskOnFinish',
+  'untrackMissionChild',
+  'untrackReadonlyChild',
+])
+// Narrow port contract (ADR-0011): freeze the exact keys above so
+// renaming a port field breaks loudly in tests instead of silently.
+
 export function createCommands(svc) {
   const {
     ctx,

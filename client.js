@@ -280,6 +280,22 @@ window.__ModuleLoader__.load({
       'planning.state.stalled': 'Stalled (Lead turn ended)',
       'planning.advisoryCritic': 'Advisory Critic: {verdict}',
       'planning.criticRunning': 'Plan Critic running in background',
+      'planning.blockedTitle': 'Planning needs attention',
+      'planning.blockedReason.lead_turn_ended_without_propose': 'Lead turn ended without proposing a plan — planning is stalled.',
+      'planning.blockedReason.card_timeout': 'Review card timed out; the candidate plan is saved and can be re-proposed.',
+      'planning.blockedReason.card_dismissed': 'Review card was dismissed; the candidate plan is saved and can be re-proposed.',
+      'planning.blockedReason.contract_validation_failed': 'Plan contract validation failed — revise and re-propose.',
+      'planning.blockedReason.critic_cancelled': 'Advisory Critic was cancelled.',
+      'planning.blockedReason.unknown': 'Planning is blocked: {reason}',
+      'planning.resumeHint': 'Resume planning by asking Lead to continue and re-propose the plan.',
+      'planning.resumeAction': 'Copy resume prompt',
+      'planning.resumeCopied': 'Resume prompt copied',
+      'planning.cancelCritic': 'Cancel Critic',
+      'planning.cancelCriticDone': 'Critic cancelled',
+      'planning.budget': 'Planning budget used: {elapsed} / {budget}',
+      'planning.diagnosticsGate': 'Gate: {gate}',
+      'dock.planningState.stalled': 'Planning stalled',
+      'dock.planningState.resumable': 'Planning resumable',
       'advanced.maxPlanCriticRounds.label': 'Max Plan Critic rounds',
       'advanced.maxPlanCriticRounds.hint': 'Blocking-mode Critic->Lead revision cycles before failing open (0–5; in blocking mode 0 means 1). Advisory/on-demand ignore this.',
       'advanced.planningMcpGroups.label': 'Additional planning MCP groups',
@@ -941,6 +957,22 @@ window.__ModuleLoader__.load({
       'planning.state.stalled': 'Stalled (lượt Lead kết thúc)',
       'planning.advisoryCritic': 'Critic tư vấn (advisory): {verdict}',
       'planning.criticRunning': 'Plan Critic đang chạy nền',
+      'planning.blockedTitle': 'Lập kế hoạch cần chú ý',
+      'planning.blockedReason.lead_turn_ended_without_propose': 'Lượt Lead kết thúc mà chưa đề xuất kế hoạch — lập kế hoạch bị dừng.',
+      'planning.blockedReason.card_timeout': 'Thẻ duyệt hết hạn; bản kế hoạch ứng viên đã lưu và có thể đề xuất lại.',
+      'planning.blockedReason.card_dismissed': 'Thẻ duyệt đã bị đóng; bản kế hoạch ứng viên đã lưu và có thể đề xuất lại.',
+      'planning.blockedReason.contract_validation_failed': 'Validate hợp đồng kế hoạch thất bại — sửa và đề xuất lại.',
+      'planning.blockedReason.critic_cancelled': 'Critic tư vấn đã bị hủy.',
+      'planning.blockedReason.unknown': 'Lập kế hoạch bị chặn: {reason}',
+      'planning.resumeHint': 'Tiếp tục lập kế hoạch bằng cách yêu cầu Lead tiếp tục và đề xuất lại kế hoạch.',
+      'planning.resumeAction': 'Sao chép lệnh tiếp tục',
+      'planning.resumeCopied': 'Đã sao chép lệnh tiếp tục',
+      'planning.cancelCritic': 'Hủy Critic',
+      'planning.cancelCriticDone': 'Đã hủy Critic',
+      'planning.budget': 'Ngân sách lập kế hoạch đã dùng: {elapsed} / {budget}',
+      'planning.diagnosticsGate': 'Cổng: {gate}',
+      'dock.planningState.stalled': 'Lập kế hoạch bị dừng',
+      'dock.planningState.resumable': 'Lập kế hoạch có thể tiếp tục',
       'advanced.maxPlanCriticRounds.label': 'Số vòng Plan Critic tối đa',
       'advanced.maxPlanCriticRounds.hint': 'Số vòng phản biện ở chế độ blocking trước khi fail-open (0–5; ở blocking, 0 nghĩa là 1). Advisory/on-demand bỏ qua giá trị này.',
       'advanced.planningMcpGroups.label': 'Nhóm MCP bổ sung khi lập kế hoạch',
@@ -1594,11 +1626,18 @@ window.__ModuleLoader__.load({
     }
 
     function useMissionProjection({ useProjection, missionFace, sessions, sessionId }) {
+      // Snapshot-primary projection reading (Audit F-11): the face store's
+      // `getSnapshot()` is the reliable primary path; `useProjection` hook
+      // value and `faceOf` are fallbacks. `faceOf` may be absent on some
+      // hosts — never throw, just fall through to the hook/snapshot.
       const fromHook = typeof useProjection === 'function' ? useProjection('mission') : undefined
-      const resolvedFace = missionFace
-        ?? (sessionId && typeof sessions?.binding === 'function'
-          ? sessions.binding(sessionId)?.session?.projections?.faceOf?.('mission')
-          : null)
+      let resolvedFace = missionFace ?? null
+      if (!resolvedFace && sessionId && typeof sessions?.binding === 'function') {
+        try {
+          const projections = sessions.binding(sessionId)?.session?.projections
+          resolvedFace = typeof projections?.faceOf === 'function' ? projections.faceOf('mission') : null
+        } catch { resolvedFace = null }
+      }
       const store = resolvedFace && typeof resolvedFace.subscribe === 'function' && typeof resolvedFace.getSnapshot === 'function'
         ? resolvedFace
         : NOOP_STORE
@@ -1607,7 +1646,12 @@ window.__ModuleLoader__.load({
         React.useCallback(() => store.getSnapshot(), [store]),
         React.useCallback(() => store.getSnapshot(), [store]),
       )
-      return fromHook !== undefined ? fromHook : fromFace
+      // Primary: live snapshot value from the face store — including an
+      // explicit cleared (`null`) snapshot, which must win over stale
+      // hook/list fallbacks. Only when NO live face store exists (absent
+      // `faceOf`) does the hook value serve as fallback.
+      if (store !== NOOP_STORE) return fromFace ?? null
+      return fromHook
     }
 
     let fallbackPanelSeq = 0
@@ -4789,6 +4833,21 @@ window.__ModuleLoader__.load({
                 'data-mission-dock-clarification': '',
               }, t('dock.awaitingClarification'))
               : null,
+            (mission.planningState === 'stalled' || mission.planningState === 'resumable')
+              ? h('span', {
+                style: { ...S.pill, ...S.pillWarn, ...S.dockPill },
+                role: 'alert',
+                'data-mission-dock-planning-state': String(mission.planningState),
+                'data-mission-planning-blocked-reason': mission.planningBlockedReason || '',
+              }, t(`dock.planningState.${mission.planningState}`))
+              : null,
+            mission.inFlightCritic
+              ? h('span', {
+                style: { ...S.pill, ...S.dockPill },
+                role: 'status',
+                'data-mission-dock-critic-running': '',
+              }, t('planning.criticRunning'))
+              : null,
             h('span', { style: S.dockTitle, title: mission.objective || mission.title || '' }, titleText),
             mission.lastValidation?.verdict
               ? h('span', { style: { ...verdictPillStyle(mission.lastValidation.verdict), ...S.dockPill } },
@@ -5547,8 +5606,80 @@ window.__ModuleLoader__.load({
         }
       }, [effectiveMode, sessionId, fetchKey, isHistorical, selectedEntry?.artifactName])
 
+      const renderPlanningDiagnostics = () => {
+        const pState = typeof mission?.planningState === 'string' && mission.planningState ? mission.planningState : null
+        const blockedReason = typeof mission?.planningBlockedReason === 'string' && mission.planningBlockedReason
+          ? mission.planningBlockedReason : null
+        const diagnostics = mission?.planningDiagnostics && typeof mission.planningDiagnostics === 'object'
+          ? mission.planningDiagnostics : null
+        const stats = mission?.planningStats && typeof mission.planningStats === 'object' ? mission.planningStats : null
+        const budgetMs = Number.isInteger(stats?.planningBudgetMs) && stats.planningBudgetMs > 0 ? stats.planningBudgetMs : null
+        const elapsedMs = Number.isInteger(diagnostics?.elapsedMs) && diagnostics.elapsedMs >= 0
+          ? diagnostics.elapsedMs
+          : (Number.isInteger(stats?.researchElapsedMs) ? stats.researchElapsedMs : null)
+        const running = Boolean(mission?.inFlightCritic || mission?.pendingReview?.inFlightCritic)
+        const showBanner = Boolean(pState === 'stalled' || pState === 'resumable' || blockedReason)
+        const reasonKey = blockedReason ? `planning.blockedReason.${blockedReason}` : null
+        const reasonText = reasonKey && Object.prototype.hasOwnProperty.call(DICT_EN, reasonKey)
+          ? t(reasonKey)
+          : (blockedReason ? t('planning.blockedReason.unknown', { reason: blockedReason }) : null)
+        const handleResumeCopy = () => {
+          const prompt = `Continue planning for mission "${mission?.title || mission?.objective || ''}" and call mission_propose_plan. ${t('planning.resumeHint')}`
+          void copyToClipboard(prompt).then(ok => { if (ok) flashCopy('resume', true) })
+        }
+        const handleCancelCritic = () => {
+          void executeMissionCommand(ctx, sessionId, '/mission critic cancel')
+            .then(() => flashCopy('critic-cancel', true))
+            .catch(() => {})
+        }
+        return (showBanner || running || budgetMs !== null || diagnostics?.gate)
+          ? h('section', {
+            style: S.section,
+            'data-mission-planning-diagnostics': '',
+            'data-mission-planning-state-banner': pState || '',
+          },
+            showBanner
+              ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' }, role: 'alert' },
+                h('span', { style: { ...S.pill, ...S.pillWarn }, 'data-mission-planning-blocked': blockedReason || pState || '' },
+                  t('planning.blockedTitle')),
+                reasonText ? h('p', { style: S.note, 'data-mission-planning-blocked-reason': blockedReason || '' }, reasonText) : null,
+                diagnostics?.gate
+                  ? h('p', { style: S.note, 'data-mission-planning-gate': String(diagnostics.gate) },
+                    t('planning.diagnosticsGate', { gate: String(diagnostics.gate) })
+                    + (diagnostics.detail ? ` — ${diagnostics.detail}` : ''))
+                  : null,
+                h('div', { style: S.row },
+                  h('button', {
+                    type: 'button',
+                    className: 'mp-control',
+                    style: S.buttonCompact,
+                    'data-mission-planning-resume': '',
+                    onClick: handleResumeCopy,
+                  }, copyFeedback === 'resume' ? t('planning.resumeCopied') : t('planning.resumeAction'))))
+              : null,
+            h('div', { style: S.row },
+              running
+                ? h('span', { style: S.pill, 'data-mission-critic-running-banner': '' }, t('planning.criticRunning'))
+                : null,
+              running
+                ? h('button', {
+                  type: 'button',
+                  className: 'mp-control',
+                  style: S.buttonCompact,
+                  'data-mission-critic-cancel': '',
+                  onClick: handleCancelCritic,
+                }, copyFeedback === 'critic-cancel' ? t('planning.cancelCriticDone') : t('planning.cancelCritic'))
+                : null,
+              budgetMs !== null && elapsedMs !== null
+                ? h('span', { style: S.pill, 'data-mission-planning-budget': '' },
+                  t('planning.budget', { elapsed: formatWireDuration(elapsedMs), budget: formatWireDuration(budgetMs) }))
+                : null))
+          : null
+      }
+
       if (!mission?.approved && !(Number(mission?.planVersion ?? 0) > 0)) {
         return h('div', { style: S.boardInner, 'data-mission-plan-view': 'empty' },
+          renderPlanningDiagnostics(),
           h('p', { style: S.note }, t('planView.noPlanYet')))
       }
 
@@ -5785,6 +5916,7 @@ window.__ModuleLoader__.load({
               mission.summary
                 ? renderMarkdownBlock({ text: mission.summary, raw: false, t })
                 : h('p', { style: S.note }, t('planView.noStrategy'))),
+            renderPlanningDiagnostics(),
             showPlanningGovernance
               ? h('section', { style: S.section, 'data-mission-plan-governance': '' },
                 h('p', { style: S.title }, t('planView.planningGovernanceHeading')),

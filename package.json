@@ -65,7 +65,11 @@
     "./package.json": "./package.json",
     "./activation-budget": "./activation-budget.js",
     "./host-adapter": "./host-adapter.js",
-    "./plan-critic": "./plan-critic.js"
+    "./plan-critic": "./plan-critic.js",
+    "./session-lifecycle": "./session-lifecycle.js",
+    "./planning-orchestrator": "./planning-orchestrator.js",
+    "./watchdog": "./watchdog.js",
+    "./ports": "./ports.js"
   },
   "files": [
     "index.js",
@@ -104,7 +108,11 @@
     "client-src",
     "scripts",
     "docs",
-    "GLOSSARY.md"
+    "GLOSSARY.md",
+    "session-lifecycle.js",
+    "planning-orchestrator.js",
+    "watchdog.js",
+    "ports.js"
   ],
   "dsh": {
     "bundle": {

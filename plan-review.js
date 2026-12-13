@@ -758,8 +758,40 @@ export function buildEscalationMarkdown({ plan, summary }) {
   ].join('\n')
 }
 
+export const PLAN_REVIEW_PORT_KEYS = Object.freeze([
+  'ctx',
+  'config',
+  'now',
+  'store',
+  'rootIsLive',
+  'cwdOf',
+  'withPlanLock',
+  'getPlan',
+  'safeConfigSnapshot',
+  'usable',
+  'isCurrentPlan',
+  'persist',
+  'artifactsFor',
+  'syncGoalDisarm',
+  'syncGoalOnApprove',
+  'ensureTeamsEnabled',
+  'readyTasksOf',
+  'isClosed',
+  'applyLeadIsolation',
+  'cancelInFlightCritic',
+  'effectiveConfigFor',
+  'hasInFlightCritic',
+  'isFsInspectActiveFor',
+  'isGitReadyForAgent',
+  'runPlanCritic',
+  'syncRepoMirrorForPlan',
+  'trackAdvisoryCritic',
+])
+// Narrow port contract (ADR-0011): freeze the exact keys above so
+// renaming a port field breaks loudly in tests instead of silently.
+
 /**
- * @param {object} svc controller services (see controller.js `svc`).
+ * @param {object} svc narrow frozen port (see PLAN_REVIEW_PORT_KEYS above; ADR-0011).
  */
 export function createPlanReview(svc) {
   const {

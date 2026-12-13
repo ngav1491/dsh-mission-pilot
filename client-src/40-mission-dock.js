@@ -216,6 +216,21 @@
                 'data-mission-dock-clarification': '',
               }, t('dock.awaitingClarification'))
               : null,
+            (mission.planningState === 'stalled' || mission.planningState === 'resumable')
+              ? h('span', {
+                style: { ...S.pill, ...S.pillWarn, ...S.dockPill },
+                role: 'alert',
+                'data-mission-dock-planning-state': String(mission.planningState),
+                'data-mission-planning-blocked-reason': mission.planningBlockedReason || '',
+              }, t(`dock.planningState.${mission.planningState}`))
+              : null,
+            mission.inFlightCritic
+              ? h('span', {
+                style: { ...S.pill, ...S.dockPill },
+                role: 'status',
+                'data-mission-dock-critic-running': '',
+              }, t('planning.criticRunning'))
+              : null,
             h('span', { style: S.dockTitle, title: mission.objective || mission.title || '' }, titleText),
             mission.lastValidation?.verdict
               ? h('span', { style: { ...verdictPillStyle(mission.lastValidation.verdict), ...S.dockPill } },

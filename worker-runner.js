@@ -559,6 +559,57 @@ export function computeTransientRetryDelayMs({
   return delay
 }
 
+export const WORKER_RUNNER_PORT_KEYS = Object.freeze([
+  'ctx',
+  'config',
+  'now',
+  'rootIsLive',
+  'cwdOf',
+  'withPlanLock',
+  'getPlan',
+  'safeConfigSnapshot',
+  'usable',
+  'persist',
+  'resolveWorktreeRoot',
+  'ensureTeamsEnabled',
+  'syncTeamTaskOnStart',
+  'syncTeamTaskOnFinish',
+  'syncGoalDisarm',
+  'purgeQueuedMissionWakes',
+  'recordRecentJob',
+  'requireGuardForReadonly',
+  'trackReadonlyChild',
+  'untrackReadonlyChild',
+  'trackMissionChild',
+  'untrackMissionChild',
+  'registerPendingChildIsolation',
+  'clearPendingChildIsolation',
+  'disposeChildIsolation',
+  'armJobDeadline',
+  'finish',
+  'enqueueLeadWake',
+  'prepareWorktreeLineage',
+  'artifactsFor',
+  'syncMissionArtifacts',
+  'readyTasksOf',
+  'dispatch',
+  'ensureWorktree',
+  'acquireLock',
+  'releaseLock',
+  'leases',
+  'isClosed',
+  'claimTerminalSettlement',
+  'consumeChildEscalation',
+  'effectiveConfigFor',
+  'getTrackedChildError',
+  'hasChildEscalation',
+  'isFsInspectActiveFor',
+  'stopJob',
+  'transientRetryOptions',
+])
+// Narrow port contract (ADR-0011): freeze the exact keys above so
+// renaming a port field breaks loudly in tests instead of silently.
+
 /**
  * Sleep for `ms` milliseconds, resolving immediately to `false` when `signal`
  * aborts (and clearing the timer cleanly so nothing leaks).

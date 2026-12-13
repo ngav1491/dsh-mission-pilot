@@ -406,8 +406,80 @@
         }
       }, [effectiveMode, sessionId, fetchKey, isHistorical, selectedEntry?.artifactName])
 
+      const renderPlanningDiagnostics = () => {
+        const pState = typeof mission?.planningState === 'string' && mission.planningState ? mission.planningState : null
+        const blockedReason = typeof mission?.planningBlockedReason === 'string' && mission.planningBlockedReason
+          ? mission.planningBlockedReason : null
+        const diagnostics = mission?.planningDiagnostics && typeof mission.planningDiagnostics === 'object'
+          ? mission.planningDiagnostics : null
+        const stats = mission?.planningStats && typeof mission.planningStats === 'object' ? mission.planningStats : null
+        const budgetMs = Number.isInteger(stats?.planningBudgetMs) && stats.planningBudgetMs > 0 ? stats.planningBudgetMs : null
+        const elapsedMs = Number.isInteger(diagnostics?.elapsedMs) && diagnostics.elapsedMs >= 0
+          ? diagnostics.elapsedMs
+          : (Number.isInteger(stats?.researchElapsedMs) ? stats.researchElapsedMs : null)
+        const running = Boolean(mission?.inFlightCritic || mission?.pendingReview?.inFlightCritic)
+        const showBanner = Boolean(pState === 'stalled' || pState === 'resumable' || blockedReason)
+        const reasonKey = blockedReason ? `planning.blockedReason.${blockedReason}` : null
+        const reasonText = reasonKey && Object.prototype.hasOwnProperty.call(DICT_EN, reasonKey)
+          ? t(reasonKey)
+          : (blockedReason ? t('planning.blockedReason.unknown', { reason: blockedReason }) : null)
+        const handleResumeCopy = () => {
+          const prompt = `Continue planning for mission "${mission?.title || mission?.objective || ''}" and call mission_propose_plan. ${t('planning.resumeHint')}`
+          void copyToClipboard(prompt).then(ok => { if (ok) flashCopy('resume', true) })
+        }
+        const handleCancelCritic = () => {
+          void executeMissionCommand(ctx, sessionId, '/mission critic cancel')
+            .then(() => flashCopy('critic-cancel', true))
+            .catch(() => {})
+        }
+        return (showBanner || running || budgetMs !== null || diagnostics?.gate)
+          ? h('section', {
+            style: S.section,
+            'data-mission-planning-diagnostics': '',
+            'data-mission-planning-state-banner': pState || '',
+          },
+            showBanner
+              ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' }, role: 'alert' },
+                h('span', { style: { ...S.pill, ...S.pillWarn }, 'data-mission-planning-blocked': blockedReason || pState || '' },
+                  t('planning.blockedTitle')),
+                reasonText ? h('p', { style: S.note, 'data-mission-planning-blocked-reason': blockedReason || '' }, reasonText) : null,
+                diagnostics?.gate
+                  ? h('p', { style: S.note, 'data-mission-planning-gate': String(diagnostics.gate) },
+                    t('planning.diagnosticsGate', { gate: String(diagnostics.gate) })
+                    + (diagnostics.detail ? ` — ${diagnostics.detail}` : ''))
+                  : null,
+                h('div', { style: S.row },
+                  h('button', {
+                    type: 'button',
+                    className: 'mp-control',
+                    style: S.buttonCompact,
+                    'data-mission-planning-resume': '',
+                    onClick: handleResumeCopy,
+                  }, copyFeedback === 'resume' ? t('planning.resumeCopied') : t('planning.resumeAction'))))
+              : null,
+            h('div', { style: S.row },
+              running
+                ? h('span', { style: S.pill, 'data-mission-critic-running-banner': '' }, t('planning.criticRunning'))
+                : null,
+              running
+                ? h('button', {
+                  type: 'button',
+                  className: 'mp-control',
+                  style: S.buttonCompact,
+                  'data-mission-critic-cancel': '',
+                  onClick: handleCancelCritic,
+                }, copyFeedback === 'critic-cancel' ? t('planning.cancelCriticDone') : t('planning.cancelCritic'))
+                : null,
+              budgetMs !== null && elapsedMs !== null
+                ? h('span', { style: S.pill, 'data-mission-planning-budget': '' },
+                  t('planning.budget', { elapsed: formatWireDuration(elapsedMs), budget: formatWireDuration(budgetMs) }))
+                : null))
+          : null
+      }
+
       if (!mission?.approved && !(Number(mission?.planVersion ?? 0) > 0)) {
         return h('div', { style: S.boardInner, 'data-mission-plan-view': 'empty' },
+          renderPlanningDiagnostics(),
           h('p', { style: S.note }, t('planView.noPlanYet')))
       }
 
@@ -644,6 +716,7 @@
               mission.summary
                 ? renderMarkdownBlock({ text: mission.summary, raw: false, t })
                 : h('p', { style: S.note }, t('planView.noStrategy'))),
+            renderPlanningDiagnostics(),
             showPlanningGovernance
               ? h('section', { style: S.section, 'data-mission-plan-governance': '' },
                 h('p', { style: S.title }, t('planView.planningGovernanceHeading')),

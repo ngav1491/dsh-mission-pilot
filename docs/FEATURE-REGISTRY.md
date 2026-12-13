@@ -1,4 +1,4 @@
-# Mission Pilot Feature Registry & Anti-Overlap Governance (`0.5.1`)
+# Mission Pilot Feature Registry & Anti-Overlap Governance (`0.6.0`)
 
 Canonical ownership index of every tool, HTTP endpoint, slash command, WebUI surface, configuration key, and projection contract in `@local/dsh-mission-pilot`.
 
@@ -218,6 +218,18 @@ Single owner of every mechanical DSH host contract (imports only `node:*` builti
 
 ---
 
+## 6.2 Controller Decomposition & Narrow Ports (v0.6.0 Phase 3 · ADR-0011)
+
+| Primitive | Single Owner | Purpose & Boundary |
+|---|---|---|
+| `session-lifecycle.js` | Session state/lifecycle | Session-keyed maps, single mission store, `persist()`/`getPlan()`, HMR rehydration, `applyLeadIsolation`, resumed-child recovery/tracking, `withPlanLock`, wake coalescing, bounded `dispose()`. |
+| `planning-orchestrator.js` | Planning coordination | Interviewer observer, planning-stats, stalled detection, advisory Critic registry (`cancelInFlightCritic`). |
+| `watchdog.js` | RAM Stall Watchdog | Tick/hooks/live-activity; zero-steer via `host-adapter.js` `safeSteerChild` (worker-only Stage-1). |
+| Narrow frozen ports (`build*Port` in `controller.js`; `*_PORT_KEYS` in consumers + `ports.js`) | `controller.js` wiring | Each consumer receives ONLY its declared keys (frozen); replaces the shared `svc` god-object. Contract-tested in `test/phase3-decomposition.test.js`. |
+| WebUI planning diagnostics (`planningState` badge, blocked banner + resume-copy, Cancel Critic via `/mission critic cancel`, budget chip, Dock pill; snapshot-primary projection) | `client-src/55-plan-and-agents.js`, `40-mission-dock.js`, `10-i18n-helpers-and-styles.js` | Read-only projection of durable planning state (ADR-0010); Cancel Critic reuses the existing command owner — no new route. |
+
+---
+
 ## 7. Mandatory Pre-Feature Checklist & Do-Not-Duplicate Rules
 
 ### Pre-Feature Checklist (Required Before Any PR / Proposal)
@@ -242,6 +254,6 @@ Single owner of every mechanical DSH host contract (imports only `node:*` builti
 | **R8. Scrollport Discipline** | NEVER render a right-sidebar tab or view (including `Board`, `Plan`, `Models`, and empty pre-mission state) without a bounded flex shell (`height: 100%; min-height: 0; overflow: hidden`) and dedicated inner scrollport (`overflow-y: auto; overscroll-behavior: contain`). | Required by DSH `.P3OORG_tabBody` layout contract. |
 | **R9. Validation Budget Single Source** | NEVER check `plan.attemptsRun >= plan.maxValidationRounds` directly to decide exhaustion or escalation, NEVER reserve or consume validation budget on Warm Worker Retry (`mission_dispatch`), and NEVER bypass ADR-0001 `ERROR` settlement on Watchdog auto-abort. | Always go through `isValidationBudgetExhausted(plan)` and bucket helpers in `contract.js` (ADR-0001, ADR-0006, ADR-0007). |
 | **R10. Lead Checkout Immutability** | NEVER merge into, reset, or checkout the user's Lead working tree from Host code or allow User Testing (including adversarial negative/boundary probes) to mutate tracked files. | All merges happen in `$DSH_HOME/storages/mission-pilot/worktrees/` on `mission/<slug>/integration`; Lead receives an explicit `git merge` handoff on seal (ADR-0007). |
-| **R11. Option B Clean Seam** | NEVER introduce imports from `controller.js`, `plan-review.js`, `worker-runner.js`, `validation.js`, `worktree.js`, `integration.js`, `projection.js`, `repo-mirror.js`, `plan-critic.js`, or `host-adapter.js` into `capabilities.js` or `curator.js` *(importing pure/fs `platform.js` IS clean and allowed; `host-adapter.js` and `plan-critic.js` sit on the Mission side of the seam and are consumed via `controller.js` descriptors only; budget helpers are deliberately duplicated, ADR-0010)*. | Preserves clean extraction into a standalone `dsh-capability-curator` plugin (ADR-0002, ADR-0004, ADR-0005, ADR-0006, ADR-0009). |
+| **R11. Option B Clean Seam** | NEVER introduce imports from `controller.js`, `session-lifecycle.js`, `planning-orchestrator.js`, `watchdog.js`, `ports.js`, `plan-review.js`, `worker-runner.js`, `validation.js`, `worktree.js`, `integration.js`, `projection.js`, `repo-mirror.js`, `plan-critic.js`, or `host-adapter.js` into `capabilities.js` or `curator.js` *(test-enforced by `test/phase3-decomposition.test.js` §Option-B seam gate, ADR-0011)* *(importing pure/fs `platform.js` IS clean and allowed; `host-adapter.js` and `plan-critic.js` sit on the Mission side of the seam and are consumed via `controller.js` descriptors only; budget helpers are deliberately duplicated, ADR-0010)*. | Preserves clean extraction into a standalone `dsh-capability-curator` plugin (ADR-0002, ADR-0004, ADR-0005, ADR-0006, ADR-0009). |
 | **R13. Host-Adapter Single Owner** | NEVER re-implement DSH host mechanics (pool budgeting, `rootOf` safety, zero-steer gating, host anchoring, volatile unwrap, duplicate-tolerant registration, bounded disposal, `tools/change`, projection publishing) outside `host-adapter.js`; NEVER call `steer()`/`followup()` except through `safeSteerChild`. | `host-adapter.js` is the only sanctioned host seam (ADR-0009); scattered re-implementations caused F-01–F-18. |
 | **R12. Safe Git Bootstrap & Server-Derived Workspace Root** | NEVER run `git add -A` inside `bootstrapGitBaseline` or bootstrap Git without explicit `userQuestions.ask()` confirmation; NEVER accept a client-supplied filesystem path in `POST /api/mission-pilot/workspace-config`. | Prevents committing untracked/sensitive files and blocks path-traversal writes; workspace root is always derived on the Host from `sessionId` and/or a Host-verified opaque DSH `workspaceId` via `workspaceRegistry` (ADR-0004). |

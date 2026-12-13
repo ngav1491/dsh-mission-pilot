@@ -510,6 +510,50 @@ function readReportFileSingleFd(rawReportPath) {
   }
 }
 
+export const VALIDATOR_RUNNER_PORT_KEYS = Object.freeze([
+  'ctx',
+  'config',
+  'now',
+  'store',
+  'rootIsLive',
+  'cwdOf',
+  'withPlanLock',
+  'getPlan',
+  'safeConfigSnapshot',
+  'usable',
+  'isCurrentPlan',
+  'persist',
+  'artifactsFor',
+  'syncMissionArtifacts',
+  'ensureTeamsEnabled',
+  'syncGoalDisarm',
+  'purgeQueuedMissionWakes',
+  'recordRecentJob',
+  'requireGuardForReadonly',
+  'trackReadonlyChild',
+  'untrackReadonlyChild',
+  'trackMissionChild',
+  'untrackMissionChild',
+  'registerPendingChildIsolation',
+  'clearPendingChildIsolation',
+  'disposeChildIsolation',
+  'syncRepoMirrorForPlan',
+  'armJobDeadline',
+  'finish',
+  'enqueueLeadWake',
+  'dispatch',
+  'defaultMaxValidationRounds',
+  'isClosed',
+  'onBudgetExhausted',
+  'effectiveConfigFor',
+  'getTrackedChildError',
+  'isFsInspectActiveFor',
+  'stopJob',
+  'transientRetryOptions',
+])
+// Narrow port contract (ADR-0011): freeze the exact keys above so
+// renaming a port field breaks loudly in tests instead of silently.
+
 /**
  * Create the dual-kind validator run chain. `plan.validatingStarting` is held
  * true across the Scrutiny → User Testing handoff and released on every exit

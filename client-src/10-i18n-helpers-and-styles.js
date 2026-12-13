@@ -125,11 +125,18 @@
     }
 
     function useMissionProjection({ useProjection, missionFace, sessions, sessionId }) {
+      // Snapshot-primary projection reading (Audit F-11): the face store's
+      // `getSnapshot()` is the reliable primary path; `useProjection` hook
+      // value and `faceOf` are fallbacks. `faceOf` may be absent on some
+      // hosts — never throw, just fall through to the hook/snapshot.
       const fromHook = typeof useProjection === 'function' ? useProjection('mission') : undefined
-      const resolvedFace = missionFace
-        ?? (sessionId && typeof sessions?.binding === 'function'
-          ? sessions.binding(sessionId)?.session?.projections?.faceOf?.('mission')
-          : null)
+      let resolvedFace = missionFace ?? null
+      if (!resolvedFace && sessionId && typeof sessions?.binding === 'function') {
+        try {
+          const projections = sessions.binding(sessionId)?.session?.projections
+          resolvedFace = typeof projections?.faceOf === 'function' ? projections.faceOf('mission') : null
+        } catch { resolvedFace = null }
+      }
       const store = resolvedFace && typeof resolvedFace.subscribe === 'function' && typeof resolvedFace.getSnapshot === 'function'
         ? resolvedFace
         : NOOP_STORE
@@ -138,7 +145,12 @@
         React.useCallback(() => store.getSnapshot(), [store]),
         React.useCallback(() => store.getSnapshot(), [store]),
       )
-      return fromHook !== undefined ? fromHook : fromFace
+      // Primary: live snapshot value from the face store — including an
+      // explicit cleared (`null`) snapshot, which must win over stale
+      // hook/list fallbacks. Only when NO live face store exists (absent
+      // `faceOf`) does the hook value serve as fallback.
+      if (store !== NOOP_STORE) return fromFace ?? null
+      return fromHook
     }
 
     let fallbackPanelSeq = 0

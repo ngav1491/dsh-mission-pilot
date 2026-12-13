@@ -77,7 +77,7 @@ import {
   validationBudgetKey,
   validationBudgetState,
 } from './contract.js'
-import { createValidatorRunner, extractValidatorOutcome, isPassingValidatorVerdict } from './validation.js'
+import { createValidatorRunner, extractValidatorOutcome, isPassingValidatorVerdict, VALIDATOR_RUNNER_PORT_KEYS } from './validation.js'
 import { createMissionArtifacts, readArtifact } from './artifacts.js'
 import {
   DEFAULT_MAX_VALIDATION_ROUNDS,
@@ -110,15 +110,16 @@ import {
   ensureLegacyMilestones,
   jobCountsOf,
 } from './projection.js'
-import { DEFAULT_REVIEW_TIMEOUT_MS, buildEscalationMarkdown, createPlanReview } from './plan-review.js'
+import { DEFAULT_REVIEW_TIMEOUT_MS, buildEscalationMarkdown, createPlanReview, PLAN_REVIEW_PORT_KEYS } from './plan-review.js'
 import {
   cancellableSleep,
   classifyTransientUpstreamError,
   computeTransientRetryDelayMs,
   createWorkerRunner,
   resolveTransientRetryConfig,
+  WORKER_RUNNER_PORT_KEYS,
 } from './worker-runner.js'
-import { createCommands } from './commands.js'
+import { createCommands, COMMANDS_PORT_KEYS } from './commands.js'
 import { recordMissionHistory } from './history.js'
 import {
   clipText,
@@ -170,6 +171,11 @@ import {
   lookupAgencyExpert,
 } from './capabilities.js'
 import * as planCriticModule from './plan-critic.js'
+import { CRITIC_PORT_KEYS, CURATOR_PORT_KEYS } from './ports.js'
+import { createSessionLifecycle } from './session-lifecycle.js'
+import { createPlanningOrchestrator } from './planning-orchestrator.js'
+import { PLANNING_ORCHESTRATOR_PORT_KEYS, WATCHDOG_PORT_KEYS } from './ports.js'
+import { createWatchdog } from './watchdog.js'
 import {
   runPlanningResearch as runCuratorPlanningResearch,
   searchCapabilitiesCatalog,
@@ -315,6 +321,54 @@ const DSH_PACKAGE_DEP_ROOTS = Object.freeze(resolveDshPackageDepRoots())
 const CRITIC_SOFT_READ_LIMIT = 12
 const CRITIC_HARD_READ_LIMIT = 18
 
+
+// ---------------------------------------------------------------------------
+// Narrow per-consumer port contracts (Phase 3 · ADR-0011)
+//
+// Each builder picks ONLY its consumer's declared PORT_KEYS from the
+// internal host object and freezes the result. Tests that pass minimal
+// fake ports to `createPlanReview` / `createWorkerRunner` / etc. keep
+// working because consumers read their port defensively (`svc.x?.()` /
+// `typeof svc.x === 'function'` guards) and never require the full set.
+// The canonical key lists live with each consumer module as
+// `<CONSUMER>_PORT_KEYS` (plan-review.js, worker-runner.js,
+// validation.js, commands.js) and are re-exported here for the seam tests.
+// ---------------------------------------------------------------------------
+
+function pickPort(host, keys) {
+  const out = {}
+  for (const key of keys) {
+    if (Object.hasOwn(host, key)) out[key] = host[key]
+  }
+  return Object.freeze(out)
+}
+
+export function buildPlanReviewPort(host) {
+  return pickPort(host, PLAN_REVIEW_PORT_KEYS)
+}
+export function buildWorkerRunnerPort(host) {
+  return pickPort(host, WORKER_RUNNER_PORT_KEYS)
+}
+export function buildValidatorRunnerPort(host) {
+  return pickPort(host, VALIDATOR_RUNNER_PORT_KEYS)
+}
+export function buildCommandsPort(host) {
+  return pickPort(host, COMMANDS_PORT_KEYS)
+}
+export function buildPlanningOrchestratorPort(host) {
+  return pickPort(host, PLANNING_ORCHESTRATOR_PORT_KEYS)
+}
+export function buildWatchdogPort(host) {
+  return pickPort(host, WATCHDOG_PORT_KEYS)
+}
+export function buildCriticPort(host) {
+  return pickPort(host, CRITIC_PORT_KEYS)
+}
+export function buildCuratorPort(host) {
+  return pickPort(host, CURATOR_PORT_KEYS)
+}
+
+
 // The running Host's own `@deepseek-ai/dsh-session` copy is loaded lazily
 // through `host-adapter.js` (`loadHostSessionModule`, anchor-first) at first
 // projection publish — see `publishProjection` below (ADR-0009). Loading it
@@ -407,52 +461,106 @@ export function createController(
   const resolvedStateDir = stateDir !== undefined
     ? stateDir
     : (typeof ctx?.effect === 'function' ? defaultStorageRoot(ctx) : null)
-  const store = createMissionStore(resolvedStateDir, { logger: ctx?.logger, now })
-  const workspaceConfigStore = createWorkspaceConfigStore(store.stateDir, { now, logger: ctx?.logger })
-  const artifactsBySession = new Map()
-  const historyWrites = new Set()
+  // Single mission store, owned by session-lifecycle.js (created below);
+  // `store` is bound from the lifecycle return. Workspace config store is
+  // created here from the same resolved dir (no second mission store).
+  const workspaceConfigStore = createWorkspaceConfigStore(resolvedStateDir, { now, logger: ctx?.logger })
 
-  function artifactsFor(sessionId) {
-    if (!store.stateDir || !sessionId) return null
-    let artifacts = artifactsBySession.get(sessionId)
-    if (!artifacts) {
-      artifacts = createMissionArtifacts({ stateDir: store.stateDir, sessionId, now, logger: ctx?.logger })
-      artifactsBySession.set(sessionId, artifacts)
-    }
-    return artifacts
-  }
+  // ---------------------------------------------------------------------------
+  // Phase 3 decomposition (ADR-0011): session state/lifecycle, planning
+  // coordination, and the RAM stall watchdog moved into focused modules
+  // (`session-lifecycle.js`, `planning-orchestrator.js`, `watchdog.js`).
+  // This factory now wires them together; every map/function below is the
+  // SAME live object the extracted modules close over (no copies), so all
+  // pre-existing call sites observe identical state.
+  // ---------------------------------------------------------------------------
+  const lifecycleCallbacks = {}
+  const lifecycle = createSessionLifecycle({
+    ctx,
+    config,
+    now,
+    stateDir: resolvedStateDir,
+    defaultMaxValidationRounds,
+    resolvedWakeBatchMs,
+    workspaceConfigStore,
+    rootIsLive: agent => !closed && isLiveRoot(ctx.get('subagents'), ctx.get('agents'), agent),
+    cwdOf: agent => ctx.get('workingDirectory')?.get(agent.session),
+    callbacks: lifecycleCallbacks,
+  })
+  const {
+    store: lifecycleStore,
+    plans,
+    sessionGenerations,
+    sessionLocks,
+    planningInFlight,
+    activationBudget,
+    activationBudgetTokensByRunId,
+    clearedSessions,
+    missingSessions,
+    unsupportedVersionSessions,
+    leases,
+    draining,
+    missionChildren,
+    missionSessionSpillIds,
+    recentChildErrorsByChildId,
+    activeInStepRetriesBySession,
+    recentGuardDenialsBySession,
+    denialStreaksByKey,
+    denialStreaksByRef,
+    pendingWakes,
+    latestViews,
+    leadIsolationDisposers,
+    rehydratingIsolation,
+    pendingChildIsolations,
+    childIsolationDisposers,
+    childWrapUpNotices,
+    liveChildAgentsById,
+    pendingChildEscalations,
+    stoppingBudgetReleases,
+    artifactsFor,
+    syncMissionArtifacts,
+    removeSessionArtifacts,
+    disposeLeadIsolation,
+    applyLeadIsolation,
+    registerPendingChildIsolation,
+    clearPendingChildIsolation,
+    disposeChildIsolation,
+    recoverResumedChildProfile,
+    withPlanLock,
+    ensureRuntimeFields,
+    viewFor,
+    publishProjection,
+    isCurrentPlan,
+    recordRecentJob,
+    resolveRootCwdForSession,
+    buildReadonlyDepRoots,
+    trackMissionChild,
+    untrackMissionChild,
+    trackReadonlyChild,
+    untrackReadonlyChild,
+    findMissionChild,
+    isMissionReadonlyChild,
+    isMissionWorkerChild,
+    hasChildEscalation,
+    consumeChildEscalation,
+    recordChildEscalation,
+    isCapabilityCuratorChild,
+    findPlanForTrackedChild,
+    releaseActivationBudgetToken,
+    releaseActivationBudgetTokenNow,
+    findLiveJobByChildId,
+    getTrackedChildError,
+    recordMissionSpillId,
+    abortInStepRetries,
+    getPlan,
+    persist,
+    findAgentForPlan,
+    clearPendingWake,
+    purgeQueuedMissionWakes,
+    enqueueLeadWake,
+  } = lifecycle
+  const store = lifecycleStore
 
-  /** Best-effort artifact sync; never allowed to break orchestration. */
-  function syncMissionArtifacts(agent, plan, kind = 'plan') {
-    try {
-      const artifacts = artifactsFor(agent?.session?.id)
-      if (!artifacts || !plan) return
-      plan.artifactsDir = artifacts.dir
-      if (kind === 'validation') artifacts.syncValidation(plan)
-      else artifacts.syncPlan(plan)
-    } catch (error) {
-      ctx.logger?.warn?.(`Mission: đồng bộ mission artifacts thất bại: ${error?.message || String(error)}`)
-    }
-  }
-
-  function removeSessionArtifacts(sessionId) {
-    const artifacts = artifactsBySession.get(sessionId)
-    if (artifacts) {
-      artifacts.remove()
-      artifactsBySession.delete(sessionId)
-    }
-  }
-
-  const plans = new Map() // Keyed by exact live root Agent instance.
-  const sessionGenerations = new Map() // sessionId -> monotonic integer generation.
-  const sessionLocks = new Map() // sessionId -> mutex tail Promise.
-  const planningInFlight = new Set() // sessionId currently inside beginPlanning.
-  // Mission-side activation budget (F-01): ceiling <= host pool (8) with
-  // headroom reserved for validators/planning; every spawn through
-  // `dispatchWithBudget` acquires a slot and turns host
-  // ACTIVATION_LIMIT_REACHED into bounded backpressure.
-  const activationBudget = createActivationBudget({ now })
-  const activationBudgetTokensByRunId = new Map() // runId -> budget token
   async function dispatchWithBudget(ctxArg, invocation, spec) {
     const budget = (spec && typeof spec === 'object' && spec.activationBudget)
       ? spec
@@ -469,54 +577,12 @@ export function createController(
       throw error
     }
   }
-  const clearedSessions = new Set()
-  const missingSessions = new Set() // Negative cache ONLY for status === 'missing'.
-  const unsupportedVersionSessions = new Set() // Refuses overwrite when newer schema on disk.
-  const leases = new Map() // Exclusive worktree path -> running job.
-  const draining = new Set()
-  const missionChildren = new Map() // runId -> unified child tracking + live telemetry entry
-  const missionSessionSpillIds = new Map() // rootSessionId -> Set<string> of Mission-tree session/child IDs
-  const recentChildErrorsByChildId = new Map() // childId -> latest agent/error payload (RAM-only)
-  const activeInStepRetriesBySession = new Map() // sessionId -> Set<AbortController>
-  const recentGuardDenialsBySession = new Map() // sessionId -> bounded last 20 guard denials
-  const denialStreaksByKey = new Map() // agentKey -> { key, count }
-  const denialStreaksByRef = new WeakMap() // fallback for anonymous agent mocks
-  let guardInstalled = false
-  const pendingWakes = new Map() // agent -> { events: [], timer }
-  const latestViews = new Map() // sessionId -> MissionWireView | null
-  const leadIsolationDisposers = new Map() // agent -> () => void
-  const rehydratingIsolation = new WeakSet() // agent -> async recovery in flight
-  const pendingChildIsolations = new Map() // childId -> isolation profile
-  const childIsolationDisposers = new Map() // childId -> () => void
-  const childWrapUpNotices = new Map() // childId -> required non-inbox wrap-up notice
-  const liveChildAgentsById = new Map() // childId -> live childAgent ref (RAM-only, cleared on finish/dispose)
-  const pendingChildEscalations = new Map() // childId -> structured Worker escalation payload (RAM-only)
-  let stallWatchdogTimer = null
 
-  function setChildWrapUpNotice(childId, text) {
-    if (typeof childId !== 'string' || !childId) return false
-    const clean = typeof text === 'string' ? text.trim() : ''
-    if (!clean) {
-      childWrapUpNotices.delete(childId)
-      return false
-    }
-    childWrapUpNotices.set(childId, clean)
-    return true
-  }
 
-  // Throw-proof `rootOf` (F-05/F-12, ADR-0009): the real host throws
-  // UNAUTHORIZED for foreign/unattached agents; `isLiveRoot` in
-  // `host-adapter.js` treats a throw as "not the live root", never a crash
-  // for every session sharing this global guard.
-  const rootIsLive = agent => !closed && isLiveRoot(ctx.get('subagents'), ctx.get('agents'), agent)
-  const cwdOf = agent => ctx.get('workingDirectory')?.get(agent.session)
-
-  const getSessionGeneration = sessionId => sessionGenerations.get(sessionId) ?? 0
-  const bumpSessionGeneration = sessionId => {
-    const next = getSessionGeneration(sessionId) + 1
-    sessionGenerations.set(sessionId, next)
-    return next
-  }
+  const rootIsLive = lifecycle.rootIsLive ?? (agent => !closed && isLiveRoot(ctx.get('subagents'), ctx.get('agents'), agent))
+  const cwdOf = lifecycle.cwdOf ?? (agent => ctx.get('workingDirectory')?.get(agent.session))
+  const getSessionGeneration = lifecycle.getSessionGeneration
+  const bumpSessionGeneration = lifecycle.bumpSessionGeneration
 
   let invalidGlobalConfigWarned = false
 
@@ -739,779 +805,6 @@ export function createController(
     })
   }
 
-  function disposeLeadIsolation(agent) {
-    if (!agent) return
-    const dispose = leadIsolationDisposers.get(agent)
-    if (dispose) {
-      leadIsolationDisposers.delete(agent)
-      try { dispose() } catch { /* ignore late disposal */ }
-    }
-  }
-
-  async function applyLeadIsolation(agent, plan, role = 'lead_planning') {
-    if (!agent) return
-    // Always lift any prior restriction before re-applying (DSH tools.restrict calls intersect).
-    disposeLeadIsolation(agent)
-    const cfg = safeConfigSnapshot(agent)
-    if (cfg.toolIsolation !== 'strict') return
-    const rootCwd = cwdOf(agent)
-    const catalog = await discoverCapabilitiesCatalog(ctx, rootCwd, undefined, { scope: agent }).catch(() => null)
-    const allowTools = buildRoleAllowlist(role, {
-      plan,
-      catalog,
-      isGitReady: isGitReadyForAgent(agent),
-      fsInspectActive: isFsInspectActiveFor(agent),
-      planningMcpGroups: cfg.planningMcpGroups,
-    })
-    const dispose = await applyAgentIsolation(agent, {
-      toolIsolation: cfg.toolIsolation,
-      allowTools,
-      filterPromptSections: true,
-      suppressRuntimeContext: false,
-      skills: [],
-      personaSlug: null,
-    }, { ctx, cwd: rootCwd, logger: ctx?.logger })
-    if (closed || !rootIsLive(agent)) {
-      try { dispose?.() } catch { /* ignore late disposal */ }
-      return
-    }
-    leadIsolationDisposers.set(agent, dispose)
-  }
-
-  function registerPendingChildIsolation(childId, profile) {
-    if (typeof childId !== 'string' || !childId || !profile) return
-    pendingChildIsolations.set(childId, profile)
-  }
-
-  function clearPendingChildIsolation(childId) {
-    if (typeof childId !== 'string' || !childId) return
-    pendingChildIsolations.delete(childId)
-  }
-
-  function disposeChildIsolation(childId) {
-    if (typeof childId !== 'string' || !childId) return
-    pendingChildIsolations.delete(childId)
-    pendingChildEscalations.delete(childId)
-    recentChildErrorsByChildId.delete(childId)
-    childWrapUpNotices.delete(childId)
-    liveChildAgentsById.delete(childId)
-    const dispose = childIsolationDisposers.get(childId)
-    if (dispose) {
-      childIsolationDisposers.delete(childId)
-      try { dispose() } catch { /* ignore late disposal */ }
-    }
-  }
-
-  function recordMissionSpillId(rootSessionId, id) {
-    if (typeof rootSessionId !== 'string' || !rootSessionId.trim()) return
-    if (typeof id !== 'string' || !id.trim()) return
-    let set = missionSessionSpillIds.get(rootSessionId)
-    if (!set) {
-      if (missionSessionSpillIds.size >= MAX_SESSION_CACHE_ENTRIES) {
-        const oldest = missionSessionSpillIds.keys().next().value
-        if (oldest !== undefined) missionSessionSpillIds.delete(oldest)
-      }
-      set = new Set()
-      missionSessionSpillIds.set(rootSessionId, set)
-    }
-    boundedAdd(set, id.trim(), 256)
-  }
-
-  function abortInStepRetries(sessionId) {
-    if (typeof sessionId !== 'string' || !sessionId) return
-    const set = activeInStepRetriesBySession.get(sessionId)
-    if (!set) return
-    activeInStepRetriesBySession.delete(sessionId)
-    for (const ctrl of [...set]) {
-      try { ctrl.abort() } catch { /* ignore */ }
-    }
-  }
-
-  function findLiveJobByChildId(childId) {
-    if (!childId) return null
-    for (const plan of plans.values()) {
-      for (const job of plan.jobs ?? []) {
-        if (job.childId === childId) return { plan, job }
-      }
-    }
-    return null
-  }
-
-  function getTrackedChildError(runId, childId = null) {
-    const entry = runId ? missionChildren.get(runId) : null
-    if (entry?.lastAgentError) return entry.lastAgentError
-    const cid = childId ?? entry?.childId ?? null
-    if (cid && recentChildErrorsByChildId.has(cid)) return recentChildErrorsByChildId.get(cid)
-    return null
-  }
-
-  function resetChildStallState(entry, { preserveRepeatErrors = false } = {}) {
-    if (!entry) return
-    if (
-      entry.stallState === 'healthy'
-      && !entry.stallReason
-      && !entry.stalledAt
-      && !entry.stallSteered
-    ) {
-      return
-    }
-    if (preserveRepeatErrors && (entry.repeatErrorStreak ?? 0) > 0) {
-      const liveWd = currentWatchdogCfg()
-      if ((entry.repeatErrorStreak ?? 0) >= liveWd.repeatErrorStreakThreshold) {
-        return
-      }
-    }
-    entry.stallState = 'healthy'
-    entry.stallReason = null
-    entry.stalledAt = null
-    entry.stallSteered = false
-  }
-
-  function resolveChildAgent(childId) {
-    if (!childId) return null
-    return ctx.get('agents')?.get?.(childId) ?? liveChildAgentsById.get(childId) ?? null
-  }
-
-  function findOwnerForPlan(targetPlan) {
-    if (!targetPlan) return null
-    for (const [rootAgent, candidate] of plans.entries()) {
-      if (candidate === targetPlan) return rootAgent
-    }
-    return null
-  }
-
-  function isChildExemptFromStall(entry) {
-    if (closed || !entry) return true
-    const ownerPlan = findPlanForTrackedChild(entry)
-    const liveJob = ownerPlan
-      ? [...(ownerPlan.jobs ?? [])].find(j => j.runId === entry.runId) ?? null
-      : null
-    const effectiveState = liveJob?.state ?? entry.state ?? 'running'
-    if (effectiveState !== 'running') return true
-    if (liveJob && (liveJob.finished || liveJob.terminalSettled || liveJob.stopping !== null || liveJob.timedOut)) {
-      return true
-    }
-    if (ownerPlan && (
-      ownerPlan.paused === true
-      || (entry.role !== 'planning_critic' && ownerPlan.inFlightReview === true)
-      || ownerPlan.grantPromptInFlight === true
-      || ownerPlan.phase === 'completed'
-    )) {
-      return true
-    }
-    return false
-  }
-
-  function abortStalledJob(ownerAgent, ownerPlan, liveJob, entry, reason, idleMs) {
-    if (!liveJob || !ownerPlan || !ownerAgent) {
-      const orphanChild = resolveChildAgent(entry?.childId)
-      try { orphanChild?.cancel?.({ kind: 'hook', reason: 'mission-stall-watchdog' }) } catch { /* best-effort */ }
-      return
-    }
-    if (!claimTerminalSettlement(liveJob)) return
-    liveJob.stalledAborted = true
-    const childAgent = resolveChildAgent(liveJob.childId ?? entry?.childId)
-    try { childAgent?.cancel?.({ kind: 'hook', reason: 'mission-stall-watchdog' }) } catch { /* best-effort */ }
-
-    const liveWd = currentWatchdogCfg()
-    const idleSec = Math.max(1, Math.round(idleMs / 1000))
-    const stallDetail = reason === 'repeat_tool_errors'
-      ? `lặp lỗi công cụ ${entry?.repeatErrorStreak ?? liveWd.repeatErrorStreakThreshold} lần liên tiếp`
-      : `im lặng ${idleSec}s (${reason})`
-    const stallMsg = `Tác vụ @${liveJob.name} bị ngắt tự động bởi Stall Watchdog do ${stallDetail}.`
-    const graceMs = safeConfigSnapshot(ownerAgent).disposeGraceMs
-
-    liveJob.stallAbortSettled = stopJob(liveJob, 'stalled', graceMs).then(async stopRes => {
-      if (liveJob.finished) return
-      const unconfirmed = stopRes?.outcome === 'stopping-unconfirmed'
-      const finishedAt = now()
-      let wakeBranch = liveJob.branch ?? null
-      let wakeCommits = 0
-      let wakeDirtyCount = 0
-      let wakeReportPath = null
-      let wakeSummary = stallMsg
-      if (liveJob.role === 'worker' && liveJob.taskId) {
-        const task = (ownerPlan.tasks ?? []).find(t => t.id === liveJob.taskId)
-        if (task && task.status === 'in_progress') {
-          const baseHead = ownerPlan.worktrees?.[liveJob.taskId]?.baseHead ?? task.gitSummary?.baseHead ?? null
-          const partialGit = liveJob.worktreeTop && existsSync(liveJob.worktreeTop)
-            ? await summarizeWorktreeState(liveJob.worktreeTop, baseHead).catch(() => null)
-            : null
-          if (partialGit) {
-            task.gitSummary = {
-              branch: partialGit.branch ?? task.branch ?? liveJob.branch ?? null,
-              head: partialGit.head ?? null,
-              baseHead: baseHead ?? partialGit.head ?? null,
-              commits: partialGit.commits ?? [],
-              dirtyFiles: partialGit.dirtyFiles ?? [],
-            }
-            wakeBranch = task.gitSummary.branch
-            wakeCommits = task.gitSummary.commits.length
-            wakeDirtyCount = task.gitSummary.dirtyFiles.length
-          }
-          const progressParts = []
-          if (wakeCommits > 0) progressParts.push(`${wakeCommits} commit đã ghi`)
-          if (wakeDirtyCount > 0) progressParts.push(`${wakeDirtyCount} tệp đang sửa dở`)
-          wakeSummary = progressParts.length > 0
-            ? `${stallMsg} Tiến độ từng phần trong worktree: ${progressParts.join(', ')}.`
-            : stallMsg
-          const artifacts = artifactsFor(ownerAgent?.session?.id)
-          if (artifacts) {
-            const partialLines = [
-              `# [STALLED — PARTIAL] Worker report: \`${task.id}\``,
-              '',
-              `- **Worker:** @${liveJob.name}`,
-              `- **Stall reason:** \`${reason}\``,
-              `- **Idle duration:** ${idleSec}s`,
-              `- **Mode:** ${task.mode}`,
-              `- **Branch:** ${wakeBranch ?? '—'}`,
-              `- **Commits ahead:** ${wakeCommits}`,
-              `- **Dirty files:** ${wakeDirtyCount}`,
-              '',
-              '## Trạng thái khi Stall Watchdog ngắt',
-              '',
-              wakeSummary,
-              '',
-              '## Gợi ý tiếp theo',
-              '',
-              '- Có thể gọi `mission_dispatch` để tiếp tục trên worktree hiện tại (Warm Retry), hoặc truyền `reset_worktree: true` để bắt đầu lại từ gốc sạch.',
-            ]
-            wakeReportPath = artifacts.writeWorkerReport({
-              taskId: task.id,
-              attempt: Number.isInteger(task.attempts) && task.attempts > 0 ? task.attempts : 1,
-              content: `${partialLines.join('\n').trim()}\n`,
-            })
-          }
-          task.status = 'failed'
-          task.finishedAt = finishedAt
-          task.lastSummary = wakeSummary
-          task.lastError = clipText(wakeSummary, 400)
-          if (wakeReportPath) task.lastReportPath = wakeReportPath
-          if (!Array.isArray(task.runHistory)) task.runHistory = []
-          task.runHistory = [
-            ...task.runHistory,
-            {
-              attempt: Number.isInteger(task.attempts) && task.attempts > 0 ? task.attempts : 1,
-              workerName: liveJob.name ?? task.workerName ?? null,
-              childId: liveJob.childId ?? task.childId ?? null,
-              route: projectCompactRoute(liveJob.route ?? task.route),
-              status: 'stalled',
-              startedAt: liveJob.startedAt ?? task.startedAt ?? null,
-              finishedAt,
-              reportName: wakeReportPath ? basename(wakeReportPath) : null,
-              reusedWorktree: Boolean(liveJob.reusedWorktree),
-            },
-          ].slice(-MAX_TASK_RUN_HISTORY)
-          recordRecentJob(ownerPlan, liveJob, {
-            state: 'stalled',
-            finishedAt,
-            reportName: wakeReportPath ? basename(wakeReportPath) : null,
-            error: wakeSummary,
-          })
-          await syncTeamTaskOnFinish(ownerAgent, task, false).catch(ignore)
-          syncMissionArtifacts(ownerAgent, ownerPlan, 'plan')
-        }
-      } else if (liveJob.role === 'validator') {
-        // ADR-0001: validation attempt was already reserved; settle cleanly as ERROR.
-        ownerPlan.lastValidation = {
-          validatorName: liveJob.name,
-          validatorKind: liveJob.validatorKind ?? null,
-          childId: liveJob.childId ?? null,
-          stopReason: 'stalled',
-          verdict: 'ERROR',
-          summary: stallMsg,
-          blockers: [],
-          notes: [],
-          cycle: ownerPlan.validationCycle,
-          round: ownerPlan.roundsUsed ?? 0,
-          attempt: ownerPlan.attemptsRun ?? 0,
-          snapshotPath: liveJob.snapshotPath ?? null,
-          at: finishedAt,
-        }
-        recordRecentJob(ownerPlan, liveJob, {
-          state: 'stalled',
-          finishedAt,
-          reportName: null,
-          error: stallMsg,
-        })
-        if (ownerPlan.phase === 'validating') ownerPlan.phase = 'executing'
-      }
-      finish(ownerAgent, ownerPlan, liveJob, { reason: 'stalled', text: wakeSummary }, {
-        terminalState: unconfirmed ? 'stopping-unconfirmed' : 'stopped',
-      })
-      if (liveJob.lockReleasePromise) {
-        await liveJob.lockReleasePromise.catch(ignore)
-      }
-      if (unconfirmed && isCurrentPlan(ownerAgent, ownerPlan)) {
-        syncGoalBlock(
-          ownerAgent,
-          ownerPlan,
-          'stopping-unconfirmed',
-          `Tác vụ @${liveJob.name} ở trạng thái stopping-unconfirmed sau Stall Watchdog; cần chạy /mission rescue hoặc /mission clear --force.`,
-        )
-      }
-      if (typeof liveJob.onTimeout === 'function') {
-        try {
-          liveJob.onTimeout({
-            stopReason: 'stalled',
-            summaryText: stallMsg,
-            blocker: `${liveJob.validatorKind ?? 'validator'} stalled (${reason})`,
-          })
-        } catch (error) {
-          ctx.logger?.warn?.(`Mission: lỗi xử lý stall abort Validator: ${error?.message || String(error)}`)
-        }
-      } else if (liveJob.role === 'validator') {
-        if (ownerPlan.jobs.size === 0) {
-          const maxRounds = ownerPlan.maxValidationRounds ?? defaultMaxValidationRounds
-          if (isValidationBudgetExhausted(ownerPlan, { defaultMax: maxRounds })) {
-            onBudgetExhausted(ownerAgent, ownerPlan, stallMsg)
-          }
-        }
-        enqueueLeadWake(ownerAgent, ownerPlan, {
-          role: 'validator',
-          name: liveJob.name,
-          taskId: liveJob.taskId,
-          mode: liveJob.mode,
-          stopReason: 'stalled',
-          verdict: 'ERROR',
-          summary: stallMsg,
-        }, { immediate: true })
-      } else if (liveJob.role === 'worker') {
-        enqueueLeadWake(ownerAgent, ownerPlan, {
-          role: 'worker',
-          name: liveJob.name,
-          taskId: liveJob.taskId,
-          mode: liveJob.mode,
-          ...(wakeReportPath ? { reportPath: wakeReportPath } : {}),
-          stopReason: 'stalled',
-          summary: wakeSummary,
-          model: modelLabel(liveJob.route),
-          branch: wakeBranch,
-          commits: wakeCommits,
-          dirtyCount: wakeDirtyCount,
-        }, { immediate: true })
-      }
-    }).catch(error => {
-      ctx.logger?.warn?.(`Mission: lỗi khi Stall Watchdog ngắt @${liveJob.name}: ${error?.message || String(error)}`)
-    })
-  }
-
-  function runStallWatchdogTick() {
-    if (closed) {
-      stopStallWatchdog()
-      return
-    }
-    if (missionChildren.size === 0) {
-      stopStallWatchdog()
-      return
-    }
-    const ts = now()
-    const autoAbortMs = resolveStallAutoAbortMs()
-    for (const entry of [...missionChildren.values()]) {
-      if (isChildExemptFromStall(entry)) continue
-      const ownerPlan = findPlanForTrackedChild(entry)
-      const liveJob = ownerPlan
-        ? [...(ownerPlan.jobs ?? [])].find(j => j.runId === entry.runId) ?? null
-        : null
-      const liveWd = currentWatchdogCfg()
-      const lastPulseAt = Math.max(
-        entry.lastActivityAt ?? 0,
-        entry.lastStreamAt ?? 0,
-        entry.lastAgentErrorAt ?? 0,
-        entry.startedAt ?? 0,
-      )
-      const idleMs = Math.max(0, ts - lastPulseAt)
-      let nextState = 'healthy'
-      let nextReason = null
-
-      if ((entry.repeatErrorStreak ?? 0) >= liveWd.repeatErrorStreakThreshold) {
-        nextState = 'stalled'
-        nextReason = 'repeat_tool_errors'
-      } else if (entry.currentTool !== null && entry.currentTool !== undefined) {
-        const toolName = String(entry.currentTool.name ?? '').trim()
-        const isShell = SHELL_TOOL_NAMES.has(toolName)
-        const warnMs = isShell ? liveWd.warnShellMs : liveWd.warnToolMs
-        const stallMs = isShell ? liveWd.thresholdShellMs : liveWd.thresholdToolMs
-        const reason = isShell ? 'shell_tool_hang' : 'tool_hang'
-        if (idleMs >= stallMs) {
-          nextState = 'stalled'
-          nextReason = reason
-        } else if (idleMs >= warnMs) {
-          nextState = 'warning'
-          nextReason = reason
-        }
-      } else {
-        if (idleMs >= liveWd.thresholdIdleMs) {
-          nextState = 'stalled'
-          nextReason = 'idle_no_stream'
-        } else if (idleMs >= liveWd.warnIdleMs) {
-          nextState = 'warning'
-          nextReason = 'idle_no_stream'
-        }
-      }
-
-      if (nextState === 'healthy') {
-        resetChildStallState(entry)
-        continue
-      }
-
-      entry.stallState = nextState
-      entry.stallReason = nextReason
-      if (!entry.stalledAt) entry.stalledAt = ts
-
-      // Stage 1 (Phase 0 scope): Stall Watchdog intervention is limited to
-      // approved-execution Worker telemetry. Planning children (research /
-      // planning_critic) get NO Stage-1 intervention at all — their budgets
-      // are owned by curator deadlines + the Critic hard read guard — and
-      // Validators (outputSchema) are telemetry-only. The centralized
-      // `canSteerChild` guard additionally blocks any structured child.
-      const isPlanningChild = entry.role === 'planning_critic' || entry.role === 'research'
-      const isRunningShell = entry.currentTool !== null
-        && entry.currentTool !== undefined
-        && SHELL_TOOL_NAMES.has(String(entry.currentTool.name ?? '').trim())
-      const watchdogCanSteer = !entry.stallSteered
-        && !isRunningShell
-        && !isPlanningChild
-        && canSteerChild(entry)
-        && (entry.currentTool === null || entry.currentTool === undefined || nextReason === 'repeat_tool_errors')
-      if (watchdogCanSteer) {
-        const targetChildId = liveJob?.childId ?? entry.childId
-        const targetLabel = entry.taskId ? `task "${entry.taskId}"` : (entry.name || entry.runId)
-        if (entry.role === 'worker') {
-          const childAgent = resolveChildAgent(targetChildId)
-          if (typeof childAgent?.steer === 'function') {
-            entry.stallSteered = true
-            // Centralized zero-steer enforcement point (ADR-0009):
-            // `safeSteerChild` re-checks `canSteerChild` and never throws.
-            const steered = safeSteerChild(childAgent, entry, requireMissionMessage(
-              `[DSH Mission Watchdog] Phát hiện chậm tiến độ (${nextReason}) trên ${targetLabel}. `
-              + 'Hãy tóm tắt ngắn gọn tiến độ hoặc gọi ngay `mission_worker_escalate` nếu đang gặp vật cản/lặp lỗi để nhường Lead xử lý.',
-              `Stall watchdog nudge (${nextReason})`,
-            ))
-            if (!steered) {
-              ctx.logger?.warn?.(`Mission: không thể gửi watchdog steer tới @${entry.name || entry.childId}`)
-            }
-          }
-        } else {
-          // Validator (outputSchema) & any other non-worker: telemetry only.
-          entry.stallSteered = true
-        }
-      } else if (!entry.stallSteered && isPlanningChild) {
-        // Planning children: mark the episode consumed without intervening.
-        entry.stallSteered = true
-      }
-
-      // Stage 2: default stallAutoAbortMs === 0 NEVER auto-kills; opt-in > 0 triggers clean abort
-      // for tracked Worker/Validator jobs (curator-owned research/planning_critic have dedicated deadlines).
-      if (
-        nextState === 'stalled'
-        && autoAbortMs > 0
-        && !entry.stallAborting
-        && (liveJob || (entry.role !== 'research' && entry.role !== 'planning_critic'))
-        && (idleMs >= autoAbortMs || nextReason === 'repeat_tool_errors')
-      ) {
-        entry.stallAborting = true
-        const ownerAgent = findOwnerForPlan(ownerPlan)
-        abortStalledJob(ownerAgent, ownerPlan, liveJob, entry, nextReason, idleMs)
-      }
-    }
-  }
-
-  function ensureStallWatchdogRunning() {
-    if (closed || stallWatchdogTimer !== null || missionChildren.size === 0 || watchdogCfg.intervalMs <= 0) return
-    stallWatchdogTimer = setInterval(() => {
-      runStallWatchdogTick()
-    }, watchdogCfg.intervalMs)
-    stallWatchdogTimer.unref?.()
-  }
-
-  function stopStallWatchdog() {
-    if (stallWatchdogTimer !== null) {
-      clearInterval(stallWatchdogTimer)
-      stallWatchdogTimer = null
-    }
-  }
-
-  function attachChildResilienceHooks(childAgent, childId) {
-    const disposers = []
-    if (childId && childAgent) {
-      liveChildAgentsById.set(childId, childAgent)
-      disposers.push(() => {
-        if (liveChildAgentsById.get(childId) === childAgent) {
-          liveChildAgentsById.delete(childId)
-        }
-      })
-    }
-    if (typeof childAgent?.ctx?.on !== 'function') {
-      return () => {
-        for (let i = disposers.length - 1; i >= 0; i--) {
-          try { disposers[i]() } catch { /* ignore */ }
-        }
-      }
-    }
-
-    const liveTransientMax = globalConfigSnapshot()?.transientMaxRetries
-    const transientCfg = resolveTransientRetryConfig({
-      ...(Number.isSafeInteger(liveTransientMax) ? { maxRetries: liveTransientMax } : {}),
-      ...(transientRetryOptions ?? {}),
-    })
-    const stepRetries = new Map() // `${turn}:${step}` -> count
-    let totalInStepRetries = 0
-
-    // Zero-LLM RAM stream telemetry (ADR-0007 / Rule R6): update ONLY integer
-    // counters in RAM; NEVER store chunk text or write to session.v4.jsonl.
-    try {
-      const disposeStream = childAgent.ctx.on('agent/assistant-stream', payload => {
-        if (payload?.agent && payload.agent !== childAgent) return
-        const ts = now()
-        for (const entry of missionChildren.values()) {
-          if (entry.childId === childId) {
-            entry.lastStreamAt = ts
-            entry.streamFramesCount = (entry.streamFramesCount ?? 0) + 1
-            resetChildStallState(entry, { preserveRepeatErrors: true })
-          }
-        }
-      })
-      if (typeof disposeStream === 'function') disposers.push(disposeStream)
-    } catch { /* host may not support agent/assistant-stream */ }
-
-    try {
-      const disposeStatus = childAgent.ctx.on('agent/status', payload => {
-        if (payload?.agent && payload.agent !== childAgent) return
-        const nextStatus = typeof payload === 'string'
-          ? payload
-          : (typeof payload?.status === 'string'
-            ? payload.status
-            : (typeof payload?.state === 'string' ? payload.state : null))
-        if (!nextStatus) return
-        for (const entry of missionChildren.values()) {
-          if (entry.childId === childId) {
-            entry.agentLoopStatus = nextStatus
-          }
-        }
-      })
-      if (typeof disposeStatus === 'function') disposers.push(disposeStatus)
-    } catch { /* host may not support agent/status */ }
-
-    try {
-      const disposeErr = childAgent.ctx.on('agent/error', payload => {
-        if (payload?.agent && payload.agent !== childAgent) return
-        const err = payload?.error
-        if (!err) return
-        recentChildErrorsByChildId.set(childId, err)
-        for (const entry of missionChildren.values()) {
-          if (entry.childId === childId) {
-            entry.lastAgentError = err
-            entry.lastAgentErrorAt = now()
-          }
-        }
-      })
-      if (typeof disposeErr === 'function') disposers.push(disposeErr)
-    } catch { /* host may not support agent/error */ }
-
-    if (transientCfg.inStepMaxRetries > 0 && transientCfg.inStepMaxTotalPerChild > 0) {
-      try {
-        const disposeReq = childAgent.ctx.on('agent/request-error', async (reqPayload, next) => {
-          const upstream = typeof next === 'function' ? await next() : undefined
-          if (upstream?.kind === 'retry') return upstream
-          if (closed || reqPayload?.signal?.aborted) return upstream
-          if (reqPayload?.agent && reqPayload.agent !== childAgent) return upstream
-
-          const transient = classifyTransientUpstreamError(reqPayload?.failure)
-          if (!transient) return upstream
-
-          const live = findLiveJobByChildId(childId)
-          const tracked = [...missionChildren.values()].find(e => e.childId === childId) ?? null
-          const activePlan = live?.plan ?? (tracked ? findPlanForTrackedChild(tracked) : null)
-          if (!activePlan || activePlan.paused || activePlan.phase === 'completed') return upstream
-          if (live?.job && (live.job.stopping || live.job.timedOut || live.job.finished || live.job.ctrl?.signal?.aborted)) {
-            return upstream
-          }
-
-          const stepKey = `${reqPayload?.turn ?? 0}:${reqPayload?.step ?? 0}`
-          const currentStepCount = stepRetries.get(stepKey) ?? 0
-          if (currentStepCount >= transientCfg.inStepMaxRetries || totalInStepRetries >= transientCfg.inStepMaxTotalPerChild) {
-            return upstream
-          }
-
-          const deadlineMs = live?.job?.deadlineMs ?? tracked?.deadlineMs ?? 0
-          const startedAt = live?.job?.startedAt ?? tracked?.startedAt ?? null
-          const remainingDeadlineMs = Number.isSafeInteger(deadlineMs) && deadlineMs > 0 && Number.isFinite(startedAt)
-            ? Math.max(0, (startedAt + deadlineMs) - now())
-            : null
-          const nextAttempt = currentStepCount + 1
-          const delayMs = computeTransientRetryDelayMs({
-            attempt: nextAttempt,
-            retryAfterMs: transient.retryAfterMs,
-            baseDelayMs: transientCfg.baseDelayMs,
-            maxBackoffMs: transientCfg.maxBackoffMs,
-            remainingDeadlineMs,
-          })
-          if (delayMs === null) return upstream
-
-          stepRetries.set(stepKey, nextAttempt)
-          totalInStepRetries++
-          if (tracked) {
-            tracked.retryAttempt = totalInStepRetries
-            tracked.maxRetryAttempts = transientCfg.inStepMaxTotalPerChild
-            tracked.lastTransientError = transient.summary
-            tracked.lastActivityAt = now()
-          }
-          ctx.logger?.warn?.(
-            `Mission: child @${tracked?.name || childId} (${tracked?.role || 'child'}) gặp lỗi upstream tạm thời `
-            + `(${transient.summary}); thử lại bước ${stepKey} (${nextAttempt}/${transientCfg.inStepMaxRetries}) sau ${delayMs}ms.`,
-          )
-
-          const retryCtrl = new AbortController()
-          const rootSid = tracked?.sessionId
-            ?? (() => {
-              for (const [rootAgent, candidate] of plans.entries()) {
-                if (candidate === activePlan) return rootAgent?.session?.id ?? null
-              }
-              return null
-            })()
-          let sessionRetries = null
-          if (rootSid) {
-            sessionRetries = activeInStepRetriesBySession.get(rootSid)
-            if (!sessionRetries) {
-              sessionRetries = new Set()
-              activeInStepRetriesBySession.set(rootSid, sessionRetries)
-            }
-            sessionRetries.add(retryCtrl)
-          }
-
-          const fusedSignal = AbortSignal.any(
-            [reqPayload?.signal, live?.job?.ctrl?.signal, retryCtrl.signal, disposeCtrl.signal].filter(Boolean),
-          )
-          let slept = false
-          try {
-            slept = await cancellableSleep(delayMs, fusedSignal)
-          } finally {
-            if (sessionRetries) {
-              sessionRetries.delete(retryCtrl)
-              if (sessionRetries.size === 0 && activeInStepRetriesBySession.get(rootSid) === sessionRetries) {
-                activeInStepRetriesBySession.delete(rootSid)
-              }
-            }
-          }
-          if (!slept || closed || fusedSignal.aborted || activePlan.paused || activePlan.phase === 'completed') {
-            return undefined
-          }
-          if (live?.job && (live.job.stopping || live.job.timedOut || live.job.finished)) {
-            return undefined
-          }
-          return { kind: 'retry' }
-        })
-        if (typeof disposeReq === 'function') disposers.push(disposeReq)
-      } catch { /* host may not support agent/request-error */ }
-    }
-
-    return () => {
-      for (let i = disposers.length - 1; i >= 0; i--) {
-        try { disposers[i]() } catch { /* ignore */ }
-      }
-    }
-  }
-
-  /**
-   * Recover isolation for a resumed Mission child (F-05): a child reopened
-   * from the subagent chat (`source === 'resume'` or a historical Mission
-   * child with no pending isolation entry) must never run unrestricted.
-   * Rebuilds the profile from the persisted plan/task role and re-applies
-   * `tools.restrict` fail-closed for worker/validator/research/critic roles.
-   * Returns true when a resumed profile was recovered and is being applied.
-   */
-  function recoverResumedChildProfile(childAgent, childId, payload) {
-    const source = payload?.source ?? childAgent?.source ?? childAgent?.session?.source ?? null
-    const tracked = [...missionChildren.values()].find(e => e.childId === childId) ?? null
-    let ownerPlan = tracked ? findPlanForTrackedChild(tracked) : undefined
-    let ownerAgent = null
-    if (!ownerPlan) {
-      for (const [rootAgent, candidate] of plans.entries()) {
-        const rootId = rootAgent?.session?.id
-        if (rootId && tracked?.sessionId && rootId === tracked.sessionId) {
-          ownerPlan = candidate
-          ownerAgent = rootAgent
-          break
-        }
-        if (candidate && [...(candidate.jobs ?? [])].some(j => j.childId === childId)) {
-          ownerPlan = candidate
-          ownerAgent = rootAgent
-          break
-        }
-        if (candidate?.tasks?.some(t => t.childId === childId)) {
-          ownerPlan = candidate
-          ownerAgent = rootAgent
-          break
-        }
-        const historyIds = new Set()
-        for (const t of candidate?.tasks ?? []) {
-          if (t.childId) historyIds.add(t.childId)
-          for (const run of t.runHistory ?? []) {
-            if (run?.childId) historyIds.add(run.childId)
-          }
-        }
-        for (const recent of candidate?.recentJobs ?? []) {
-          if (recent?.childId) historyIds.add(recent.childId)
-        }
-        if (historyIds.has(childId)) {
-          ownerPlan = candidate
-          ownerAgent = rootAgent
-          break
-        }
-      }
-    }
-    if (!ownerPlan && !tracked) return null
-    const isResume = source === 'resume'
-    if (!isResume && !tracked && !ownerPlan) return null
-    // Only recover when this really is a Mission child (tracked, in a live
-    // job, or in persisted history) — foreign agents stay untouched.
-    const inLiveJob = ownerPlan
-      ? [...(ownerPlan.jobs ?? [])].some(j => j.childId === childId)
-      : false
-    const inTaskHistory = ownerPlan
-      ? (ownerPlan.tasks ?? []).some(t => t.childId === childId
-        || (t.runHistory ?? []).some(r => r?.childId === childId))
-      : false
-    if (!tracked && !inLiveJob && !inTaskHistory) return null
-
-    const task = ownerPlan?.tasks?.find(t => t.childId === childId) ?? null
-    let role = tracked?.role ?? null
-    if (!role && tracked?.validatorKind) role = 'validator'
-    if (!role && task) role = 'worker'
-    if (!role) role = 'worker'
-    const mode = tracked?.mode ?? task?.mode ?? null
-    const profileRole = role === 'validator'
-      ? (tracked?.validatorKind === 'user_testing' ? 'validator_user_testing' : 'validator_scrutiny')
-      : role === 'planning_critic'
-        ? 'planning_critic'
-        : role === 'research'
-          ? 'research'
-          : (mode === 'readonly' ? 'worker_readonly' : 'worker_worktree')
-    const rootAgentForPlan = ownerAgent ?? [...plans.entries()].find(([, c]) => c === ownerPlan)?.[0] ?? null
-    const cwd = tracked?.cwd
-      ?? tracked?.worktreeTop
-      ?? task?.worktree
-      ?? (ownerAgent ? cwdOf(ownerAgent) : null)
-      ?? (rootAgentForPlan ? cwdOf(rootAgentForPlan) : null)
-      ?? undefined
-    return {
-      role: profileRole,
-      plan: ownerPlan ?? null,
-      task,
-      isGitReady: tracked?.isGitReady ?? true,
-      fsInspectActive: Boolean(tracked?.fsInspectActive ?? false),
-      toolIsolation: 'strict',
-      allowShell: tracked?.validatorKind === 'user_testing',
-      skills: [],
-      personaSlug: tracked?.personaSlug ?? task?.personaSlug ?? null,
-      cwd,
-      suppressRuntimeContext: true,
-      filterPromptSections: true,
-      resumed: true,
-    }
-  }
-
   async function onAgentCreated(payload) {
     const childAgent = payload?.agent ?? payload
     const childId = childAgent?.id ?? childAgent?.session?.id ?? null
@@ -1724,519 +1017,7 @@ export function createController(
     }
   }
 
-  async function withPlanLock(sessionId, fn) {
-    if (!sessionId) return fn()
-    const prev = sessionLocks.get(sessionId) ?? Promise.resolve()
-    let release
-    const gate = new Promise(resolve => { release = resolve })
-    const tail = prev.then(() => gate, () => gate)
-    sessionLocks.set(sessionId, tail)
-    await prev.catch(ignore)
-    try {
-      return await fn()
-    } finally {
-      release()
-      if (sessionLocks.get(sessionId) === tail) sessionLocks.delete(sessionId)
-    }
-  }
-
-  function ensureRuntimeFields(plan, sessionId) {
-    if (!(plan.jobs instanceof Set)) plan.jobs = new Set()
-    if (!(plan.dispatchingTasks instanceof Set)) plan.dispatchingTasks = new Set()
-    if (!(plan.protectedPaths instanceof Set)) plan.protectedPaths = new Set()
-    if (!(plan.queuedWakeIds instanceof Set)) plan.queuedWakeIds = new Set()
-    if (!(plan.queuedWakeEvents instanceof Map)) plan.queuedWakeEvents = new Map()
-    if (!Array.isArray(plan.activeJobs)) plan.activeJobs = []
-    if (!Array.isArray(plan.recentJobs)) plan.recentJobs = []
-    if (!Array.isArray(plan.keptWorktrees)) plan.keptWorktrees = []
-    if (!Array.isArray(plan.history)) plan.history = []
-    if (!Array.isArray(plan.planVersions)) plan.planVersions = []
-    if (plan.approvedRoutingSnapshot === undefined) plan.approvedRoutingSnapshot = null
-    if (!isPlainObject(plan.worktrees)) plan.worktrees = {}
-    if (!isPlainObject(plan.poolDegraded)) plan.poolDegraded = {}
-    if (!Number.isInteger(plan.roundsUsed)) plan.roundsUsed = Number.isInteger(plan.validationAttempts) ? plan.validationAttempts : 0
-    if (!Number.isInteger(plan.attemptsRun)) plan.attemptsRun = Number.isInteger(plan.validationAttempts) ? plan.validationAttempts : 0
-    if (!Number.isInteger(plan.validationAttempts)) plan.validationAttempts = plan.roundsUsed
-    if (plan.generation === undefined) plan.generation = getSessionGeneration(sessionId)
-    if (plan.inFlightReview === undefined) plan.inFlightReview = false
-    if (plan.inFlightCritic === undefined) plan.inFlightCritic = false
-    if (plan.criticStartedAt === undefined) plan.criticStartedAt = null
-    if (plan.planningState === undefined) plan.planningState = plan.phase === 'planning' ? 'drafting' : null
-    if (plan.planningBlockedReason === undefined) plan.planningBlockedReason = null
-    if (plan.planningDiagnostics === undefined) plan.planningDiagnostics = null
-    if (plan.pendingReview === undefined) plan.pendingReview = null
-    if (plan.pendingAskInFlight === undefined) plan.pendingAskInFlight = false
-    if (plan.clarifications === undefined) plan.clarifications = null
-    if (plan.completing === undefined) plan.completing = false
-    if (plan.validatingStarting === undefined) plan.validatingStarting = false
-    if (plan.blockedReason === undefined) plan.blockedReason = null
-    if (plan.planHash === undefined) plan.planHash = null
-    if (plan.approvedAt === undefined) plan.approvedAt = null
-    if (plan.integration === undefined) plan.integration = null
-    if (plan.validatedHeadSha === undefined) plan.validatedHeadSha = null
-    if (plan.validatedPlanHash === undefined) plan.validatedPlanHash = null
-    if (!Number.isInteger(plan.planVersion) || plan.planVersion < 0) plan.planVersion = 0
-    if (plan.pendingReapproval === undefined) plan.pendingReapproval = false
-    if (plan.grantPromptInFlight === undefined) plan.grantPromptInFlight = false
-    if (plan.lastValidationDiagnostic === undefined) plan.lastValidationDiagnostic = false
-    if (!Array.isArray(plan.milestones)) plan.milestones = []
-    if (!Array.isArray(plan.validationContract)) plan.validationContract = []
-    if (!isPlainObject(plan.milestoneValidations)) plan.milestoneValidations = {}
-    if (plan.cumulativeValidation === undefined) plan.cumulativeValidation = null
-    if (!Array.isArray(plan.validationHistory)) plan.validationHistory = []
-    if (plan.scrutinyValidation === undefined) plan.scrutinyValidation = null
-    if (plan.userTestingValidation === undefined) plan.userTestingValidation = null
-    if (plan.artifactsDir === undefined) plan.artifactsDir = null
-    if (plan.validationMode === undefined) plan.validationMode = 'dual'
-    if (!Array.isArray(plan.designOptions)) plan.designOptions = []
-    if (!Array.isArray(plan.risks)) plan.risks = []
-    if (plan.capabilities === undefined) plan.capabilities = null
-    if (!Array.isArray(plan.capabilityGrants)) plan.capabilityGrants = []
-    if (plan.repoMirror === undefined) plan.repoMirror = null
-    // Backward compatibility: pre-Wave-C snapshots have tasks but no milestones.
-    if (plan.milestones.length === 0 && plan.tasks.length > 0) {
-      plan.milestones = [{ id: DEFAULT_MILESTONE_ID, title: 'Default Milestone', description: '', order: 0, status: 'active' }]
-    }
-    for (const task of plan.tasks) {
-      if (!task.milestoneId) task.milestoneId = DEFAULT_MILESTONE_ID
-      if (!Array.isArray(task.assertionIds)) task.assertionIds = []
-      if (!task.origin) task.origin = 'plan'
-      if (!Array.isArray(task.fixForAssertions)) task.fixForAssertions = []
-      if (task.childId === undefined) task.childId = null
-      if (task.lastError === undefined) task.lastError = null
-      if (!Array.isArray(task.runHistory)) task.runHistory = []
-      if (!Array.isArray(task.supersedesTaskIds)) task.supersedesTaskIds = []
-      if (task.supersededBy === undefined) task.supersededBy = null
-      if (task.personaSlug === undefined) task.personaSlug = null
-      if (task.personaName === undefined) task.personaName = null
-      if (task.personaEmoji === undefined) task.personaEmoji = null
-      if (!Array.isArray(task.skills)) task.skills = []
-      if (!Array.isArray(task.toolGroups)) task.toolGroups = []
-      if (task.blockInfo === undefined) task.blockInfo = null
-      if (!Array.isArray(task.scopeExpansions)) task.scopeExpansions = []
-    }
-    if (plan.milestones.length > 0) syncMilestoneStatuses(plan)
-    return plan
-  }
-
-  function viewFor(plan, agent = null) {
-    if (!plan) return null
-    return buildMissionWireView(plan, {
-      maxWorkers: safeConfigSnapshot(agent).maxWorkers,
-      maxValidationRounds: plan.maxValidationRounds ?? defaultMaxValidationRounds,
-      keptWorktreesCount: store.listKeptWorktrees().length,
-      now,
-    })
-  }
-
-  let sessionHostModule = null
-  let sessionHostLoadStarted = false
-  function publishProjection(agent, plan) {
-    const sessionId = agent?.session?.id
-    if (!sessionId) return
-    const view = plan ? viewFor(plan, agent) : null
-    latestViews.set(sessionId, view)
-    // Host-anchored publishing (ADR-0009, T-10 root cause): the Host
-    // `appendPluginRecord` dispatches on a module-private `#appendRecord`,
-    // so a second plugin-local `dsh-session` copy rejects every real
-    // Session. `publishHostProjectionRecord` tries the anchored copy
-    // directly (never gated on `instanceof`) and falls back to the
-    // session-method path for mocks. The anchored module loads lazily on
-    // first publish so controller import never blocks on the host tree.
-    if (!sessionHostLoadStarted) {
-      sessionHostLoadStarted = true
-      void loadHostSessionModule().then(mod => {
-        sessionHostModule = mod
-        // Republish the latest view once the anchored copy is ready so the
-        // very first projection of a fresh mount is not lost.
-        try {
-          if (!closed && sessionId) {
-            const current = plans.get(agent)
-            if (current) publishProjection(agent, current)
-          }
-        } catch { /* ignore late republish */ }
-      }).catch(() => { sessionHostModule = null })
-    }
-    publishHostProjectionRecord({ sessionHost: sessionHostModule }, agent.session, MISSION_RECORD_TYPE, view)
-  }
-
-  function isCurrentPlan(agent, plan) {
-    const sessionId = agent?.session?.id
-    if (!sessionId || !plan) return false
-    return plans.get(agent) === plan
-      && !clearedSessions.has(sessionId)
-      && !unsupportedVersionSessions.has(sessionId)
-      && plan.generation === getSessionGeneration(sessionId)
-  }
-
-  function recordRecentJob(plan, job, { state = 'settled', finishedAt = now(), reportName = null, error = null } = {}) {
-    if (!plan || !job) return
-    if (!Array.isArray(plan.recentJobs)) plan.recentJobs = []
-    const safeReport = typeof reportName === 'string' && reportName.trim()
-      ? basename(reportName.trim())
-      : null
-    const entry = {
-      runId: job.runId ?? null,
-      childId: job.childId ?? job.activation?.childId ?? null,
-      name: job.name ?? null,
-      role: job.role ?? 'worker',
-      mode: job.mode ?? null,
-      validatorKind: job.validatorKind ?? null,
-      taskId: job.taskId ?? null,
-      milestoneId: job.milestoneId ?? null,
-      state,
-      route: projectCompactRoute(job.route),
-      startedAt: typeof job.startedAt === 'number' && Number.isFinite(job.startedAt) ? job.startedAt : null,
-      finishedAt: typeof finishedAt === 'number' && Number.isFinite(finishedAt) ? finishedAt : now(),
-      reportName: safeReport,
-      error: typeof error === 'string' && error.trim() ? clipText(error.trim(), 400) : null,
-      personaSlug: job.personaSlug ?? null,
-      personaName: job.personaName ?? null,
-      ...(job.reusedWorktree === true ? { reusedWorktree: true } : {}),
-    }
-    plan.recentJobs = [
-      ...plan.recentJobs.filter(item => !entry.runId || item?.runId !== entry.runId),
-      entry,
-    ].slice(-MAX_RECENT_JOBS)
-  }
-
-  function resolveRootCwdForSession(sessionId, plan = null) {
-    if (sessionId) {
-      for (const [rootAgent] of plans.entries()) {
-        if (rootAgent?.session?.id === sessionId) {
-          const dir = cwdOf(rootAgent)
-          if (typeof dir === 'string' && dir) return dir
-        }
-      }
-    }
-    if (plan) {
-      const rootAgent = findAgentForPlan(plan)
-      if (rootAgent) {
-        const dir = cwdOf(rootAgent)
-        if (typeof dir === 'string' && dir) return dir
-      }
-      if (typeof plan.integration?.repoRoot === 'string' && plan.integration.repoRoot) {
-        return plan.integration.repoRoot
-      }
-    }
-    return null
-  }
-
-  function buildReadonlyDepRoots(dirs) {
-    const depRoots = new Set(DSH_PACKAGE_DEP_ROOTS)
-    for (const dir of dirs) {
-      if (typeof dir !== 'string' || !dir) continue
-      const nm = join(dir, 'node_modules')
-      if (existsSync(nm)) depRoots.add(nm)
-    }
-    return [...depRoots]
-  }
-
-  function trackMissionChild(job, plan = null) {
-    if (!job?.runId) return
-    const sessionId = job.sessionId ?? job.agentSessionId ?? null
-    const isReadonly = job.role === 'validator'
-      || job.role === 'planning_critic'
-      || job.mode === 'readonly'
-      || job.validatorKind === 'user_testing'
-    const allowedRoots = []
-    if (typeof job.cwd === 'string' && job.cwd) allowedRoots.push(job.cwd)
-    if (typeof job.integrationWorktree === 'string' && job.integrationWorktree) {
-      allowedRoots.push(job.integrationWorktree)
-    }
-    if (typeof store.reportsDir === 'string' && store.reportsDir) allowedRoots.push(store.reportsDir)
-    const artifacts = artifactsFor(sessionId)
-    if (artifacts?.dir) allowedRoots.push(artifacts.dir)
-    const rootCwd = resolveRootCwdForSession(sessionId, plan)
-    const readonlyDepRoots = buildReadonlyDepRoots([job.cwd, job.integrationWorktree, rootCwd])
-
-    const existing = missionChildren.get(job.runId)
-    const resolvedChildId = job.childId ?? job.activation?.childId ?? existing?.childId ?? null
-    const resolvedSessionId = sessionId ?? existing?.sessionId ?? null
-    if (resolvedSessionId) {
-      recordMissionSpillId(resolvedSessionId, resolvedSessionId)
-      if (resolvedChildId) recordMissionSpillId(resolvedSessionId, resolvedChildId)
-    }
-    const resolvedRole = job.role ?? existing?.role ?? 'worker'
-    const resolvedMode = job.mode ?? existing?.mode ?? null
-    const baseExtras = Array.isArray(job.extraAllowedTools)
-      ? [...job.extraAllowedTools]
-      : (Array.isArray(existing?.extraAllowedTools) ? [...existing.extraAllowedTools] : [])
-    const normalizedExtras = resolvedRole === 'worker'
-      ? (resolvedMode === 'readonly' ? [...new Set([...baseExtras, 'mission_worker_escalate'])] : baseExtras)
-      : baseExtras.filter(name => name !== 'mission_worker_escalate')
-    missionChildren.set(job.runId, {
-      runId: job.runId,
-      childId: resolvedChildId,
-      sessionId: resolvedSessionId,
-      name: job.name ?? existing?.name ?? null,
-      role: resolvedRole,
-      mode: resolvedMode,
-      validatorKind: job.validatorKind ?? existing?.validatorKind ?? null,
-      taskId: job.taskId ?? existing?.taskId ?? null,
-      milestoneId: job.milestoneId ?? existing?.milestoneId ?? null,
-      personaSlug: job.personaSlug ?? existing?.personaSlug ?? null,
-      personaName: job.personaName ?? existing?.personaName ?? null,
-      isGitReady: typeof job.isGitReady === 'boolean' ? job.isGitReady : (existing?.isGitReady ?? true),
-      isCapabilityCurator: Boolean(job.isCapabilityCurator ?? existing?.isCapabilityCurator),
-      extraAllowedTools: normalizedExtras,
-      state: job.state ?? existing?.state ?? 'running',
-      route: job.route ?? existing?.route ?? null,
-      cwd: job.cwd ?? existing?.cwd ?? null,
-      worktreeTop: job.worktreeTop ?? existing?.worktreeTop ?? null,
-      reusedWorktree: Boolean(job.reusedWorktree ?? existing?.reusedWorktree),
-      integrationWorktree: job.integrationWorktree ?? existing?.integrationWorktree ?? null,
-      targetHeadSource: job.targetHeadSource ?? existing?.targetHeadSource ?? null,
-      startedAt: job.startedAt ?? existing?.startedAt ?? now(),
-      deadlineMs: Number.isFinite(job.deadlineMs) ? job.deadlineMs : (existing?.deadlineMs ?? 0),
-      isReadonly,
-      allowedRoots: [...new Set(allowedRoots)],
-      readonlyDepRoots,
-      currentTool: existing?.currentTool ?? null,
-      toolCallsCount: existing?.toolCallsCount ?? 0,
-      toolErrorsCount: existing?.toolErrorsCount ?? 0,
-      guardDenialsCount: existing?.guardDenialsCount ?? 0,
-      lastActivityAt: existing?.lastActivityAt ?? (job.startedAt ?? now()),
-      lastStreamAt: existing?.lastStreamAt ?? null,
-      streamFramesCount: existing?.streamFramesCount ?? 0,
-      agentLoopStatus: existing?.agentLoopStatus ?? null,
-      repeatErrorStreak: existing?.repeatErrorStreak ?? 0,
-      lastErrorSignature: existing?.lastErrorSignature ?? null,
-      stallState: existing?.stallState ?? 'healthy',
-      stallReason: existing?.stallReason ?? null,
-      stalledAt: existing?.stalledAt ?? null,
-      stallSteered: Boolean(existing?.stallSteered),
-      stallAborting: Boolean(existing?.stallAborting),
-      recentTools: Array.isArray(existing?.recentTools) ? existing.recentTools : [],
-      lastAgentError: existing?.lastAgentError ?? null,
-      lastAgentErrorAt: existing?.lastAgentErrorAt ?? null,
-      retryAttempt: Number.isInteger(job.retryAttempt) ? job.retryAttempt : (existing?.retryAttempt ?? 0),
-      maxRetryAttempts: Number.isInteger(job.maxRetryAttempts) ? job.maxRetryAttempts : (existing?.maxRetryAttempts ?? 0),
-      lastTransientError: job.lastTransientError ?? existing?.lastTransientError ?? null,
-      // Centralized zero-steer invariant (F-03): structured children are
-      // flagged at tracking time so `canSteerChild` never depends on callers
-      // remembering their role string.
-      hasOutputSchema: Boolean(
-        job.hasOutputSchema === true
-        || job.outputSchema !== undefined && job.outputSchema !== null
-        || resolvedRole === 'planning_critic'
-        || resolvedRole === 'validator'
-        || existing?.hasOutputSchema === true,
-      ),
-    })
-    // Bind the activation-budget token carried on the activation (if any) so
-    // terminal paths release exactly one slot per runId. Re-tracking with a
-    // fresh activation (worker/validator childId refresh) rebinds cleanly.
-    const activationToken = job.activation?.missionActivationToken
-      ?? job.missionActivationToken
-      ?? null
-    if (activationToken) {
-      const previousToken = activationBudgetTokensByRunId.get(job.runId)
-      if (previousToken && previousToken !== activationToken) {
-        activationBudget.release(previousToken)
-      }
-      activationBudgetTokensByRunId.set(job.runId, activationToken)
-    }
-    ensureStallWatchdogRunning()
-  }
-
-  function untrackMissionChild(runId) {
-    const existing = missionChildren.get(runId)
-    missionChildren.delete(runId)
-    if (existing?.childId) {
-      const stillReferenced = [...missionChildren.values()].some(e => e.childId === existing.childId)
-      if (!stillReferenced) liveChildAgentsById.delete(existing.childId)
-    }
-    if (missionChildren.size === 0) {
-      stopStallWatchdog()
-    }
-  }
-
-  function trackReadonlyChild(job, plan = null) {
-    if (job.role === 'validator' || job.mode === 'readonly' || job.validatorKind === 'user_testing') {
-      trackMissionChild(job, plan)
-    }
-  }
-
-  function untrackReadonlyChild(runId) {
-    untrackMissionChild(runId)
-  }
-
-  function findMissionChild(targetAgent) {
-    if (!targetAgent) return null
-    const id = targetAgent.id ?? targetAgent.session?.id ?? null
-    const agentName = targetAgent.name ?? null
-    for (const entry of missionChildren.values()) {
-      if (id && entry.childId && entry.childId === id) return entry
-      if (agentName && entry.name && entry.name === agentName) return entry
-    }
-    return null
-  }
-
-  function isMissionReadonlyChild(targetAgent) {
-    const tracked = findMissionChild(targetAgent)
-    return Boolean(tracked?.isReadonly)
-  }
-
-  function isMissionWorkerChild(targetAgent) {
-    const tracked = findMissionChild(targetAgent)
-    return Boolean(tracked && tracked.role === 'worker')
-  }
-
-  function hasChildEscalation(childId) {
-    return Boolean(typeof childId === 'string' && childId && pendingChildEscalations.has(childId))
-  }
-
-  function consumeChildEscalation(childId) {
-    if (typeof childId !== 'string' || !childId || !pendingChildEscalations.has(childId)) return null
-    const entry = pendingChildEscalations.get(childId)
-    pendingChildEscalations.delete(childId)
-    return entry
-  }
-
-  function recordChildEscalation(targetAgent, payload = {}) {
-    if (!targetAgent || isMissionLead(targetAgent)) {
-      throw new Error('mission_worker_escalate chỉ dành cho Worker subagent đang thực thi task.')
-    }
-    const tracked = findMissionChild(targetAgent)
-    if (!tracked || tracked.role !== 'worker') {
-      throw new Error('mission_worker_escalate chỉ được gọi bởi Worker subagent (cấm Lead, Validator và Planning Research).')
-    }
-    const ownerPlan = findPlanForTrackedChild(tracked)
-    const activeJob = ownerPlan
-      ? [...(ownerPlan.jobs ?? [])].find(j => j.runId === tracked.runId || (tracked.childId && j.childId === tracked.childId))
-      : null
-    if (activeJob && (activeJob.finished || activeJob.terminalSettled)) {
-      throw new Error('Tác vụ Worker đã kết thúc; không thể gửi escalation nữa.')
-    }
-
-    const reasonCode = String(payload?.reason_code ?? payload?.reasonCode ?? '').trim()
-    if (!VALID_ESCALATION_REASON_CODES.has(reasonCode)) {
-      throw new Error(
-        `reason_code "${reasonCode}" không hợp lệ (chỉ nhận: ${[...VALID_ESCALATION_REASON_CODES].join(', ')}).`,
-      )
-    }
-    const summary = String(payload?.summary ?? '').trim()
-    if (summary.length < 10 || summary.length > 2_000) {
-      throw new Error('summary của mission_worker_escalate phải dài từ 10 đến 2.000 ký tự.')
-    }
-    const cleanList = (raw, max, maxLen) => (Array.isArray(raw)
-      ? [...new Set(raw.filter(s => typeof s === 'string' && s.trim()).map(s => s.trim().slice(0, maxLen)))].slice(0, max)
-      : [])
-    const requestedWriteScopes = cleanList(payload?.requested_write_scopes ?? payload?.requestedWriteScopes, 20, 260)
-    const requestedToolGroups = cleanList(payload?.requested_tool_groups ?? payload?.requestedToolGroups, 20, 80)
-    const requestedTools = cleanList(payload?.requested_tools ?? payload?.requestedTools, 32, 120)
-    const requestedSkills = cleanList(payload?.requested_skills ?? payload?.requestedSkills, 20, 120)
-    const blockingDepRaw = String(payload?.blocking_dep ?? payload?.blockingDep ?? '').trim()
-    const blockingDep = blockingDepRaw ? blockingDepRaw.slice(0, 120) : null
-    const partialProgressRaw = String(payload?.partial_progress ?? payload?.partialProgress ?? '').trim()
-    const partialProgress = partialProgressRaw ? partialProgressRaw.slice(0, 2_000) : null
-
-    // Enforce Hard-Denylist unconditionally on Worker escalations (Rule R2).
-    if (typeof guardMod.checkEscalationCapabilities === 'function') {
-      const capCheck = guardMod.checkEscalationCapabilities({ requestedToolGroups, requestedTools })
-      if (capCheck && capCheck.ok === false) {
-        const deniedList = Array.isArray(capCheck.denied) && capCheck.denied.length > 0
-          ? capCheck.denied.join(', ')
-          : [...requestedToolGroups, ...requestedTools].join(', ')
-        throw new Error(
-          `Từ chối escalation: yêu cầu công cụ/nhóm thuộc Hard-Denylist không bao giờ được cấp trong Mission: ${deniedList}.`,
-        )
-      }
-    } else {
-      const deniedHard = [
-        ...requestedToolGroups.filter(g => isHardDeniedGroup(g) || isHardDeniedTool(g)),
-        ...requestedTools.filter(isHardDeniedTool),
-      ]
-      if (deniedHard.length > 0) {
-        throw new Error(
-          `Từ chối escalation: yêu cầu công cụ/nhóm thuộc Hard-Denylist không bao giờ được cấp trong Mission: ${[...new Set(deniedHard)].join(', ')}.`,
-        )
-      }
-    }
-
-    const childId = tracked.childId ?? targetAgent.id ?? targetAgent.session?.id ?? null
-    if (!childId) {
-      throw new Error('Không xác định được childId của Worker để ghi nhận escalation.')
-    }
-    const escalation = {
-      reasonCode,
-      summary,
-      requestedWriteScopes,
-      requestedToolGroups,
-      requestedSkills,
-      blockingDep,
-      partialProgress,
-      at: new Date(now()).toISOString(),
-    }
-    pendingChildEscalations.set(childId, escalation)
-    return {
-      ok: true,
-      childId,
-      taskId: tracked.taskId ?? null,
-      escalation,
-    }
-  }
-
-  function isCapabilityCuratorChild(targetAgent) {
-    const tracked = findMissionChild(targetAgent)
-    return Boolean(tracked?.isCapabilityCurator)
-  }
-
-  function findPlanForTrackedChild(tracked) {
-    if (!tracked) return undefined
-    if (tracked.sessionId) {
-      for (const [rootAgent, candidate] of plans.entries()) {
-        if (rootAgent?.session?.id === tracked.sessionId) return candidate
-      }
-    }
-    for (const candidate of plans.values()) {
-      for (const job of candidate.jobs ?? []) {
-        if ((tracked.childId && job.childId === tracked.childId) || (tracked.name && job.name === tracked.name)) {
-          return candidate
-        }
-      }
-    }
-    return undefined
-  }
-
-  /**
-   * Release the activation-budget slot bound to a runId (F-01). Safe to call
-   * repeatedly; stopping-unconfirmed children keep their slot (marked
-   * stopping) until `releaseActivationBudgetTokenNow` runs at real disposal.
-   */
-  function releaseActivationBudgetToken(runId, { stopping = false } = {}) {
-    if (!runId) return
-    const token = activationBudgetTokensByRunId.get(runId)
-    if (!token) return
-    activationBudgetTokensByRunId.delete(runId)
-    if (stopping) {
-      activationBudget.markStopping(token)
-      // Keep a pending release so a late real disposal still frees the slot;
-      // the budget's timed bound prunes it regardless after the grace window.
-      stoppingBudgetReleases.set(token, runId)
-    } else {
-      activationBudget.release(token)
-    }
-  }
-
-  const stoppingBudgetReleases = new Map() // budget token -> runId (stopping-unconfirmed)
-  function releaseActivationBudgetTokenNow(runId) {
-    if (!runId) return
-    const token = activationBudgetTokensByRunId.get(runId)
-    if (token) {
-      activationBudgetTokensByRunId.delete(runId)
-      activationBudget.release(token)
-      return
-    }
-    for (const [pendingToken, pendingRunId] of stoppingBudgetReleases) {
-      if (pendingRunId === runId) {
-        stoppingBudgetReleases.delete(pendingToken)
-        activationBudget.release(pendingToken)
-      }
-    }
-  }
-
+  // `stoppingBudgetReleases` is owned by session-lifecycle.js (destructured above).
   function collectSpillContext(agent, tracked = null, plan = null) {
     const rawSpillRoot = ctx?.get?.('spillStore')?.root
     const spillRoot = typeof rawSpillRoot === 'string' && rawSpillRoot.trim() ? rawSpillRoot.trim() : null
@@ -2546,155 +1327,6 @@ export function createController(
     return undefined
   }
 
-  function extractToolResultText(result) {
-    if (!result) return ''
-    if (typeof result.content === 'string') return result.content
-    if (Array.isArray(result.content)) {
-      return result.content
-        .map(part => (part && typeof part === 'object' && typeof part.text === 'string' ? part.text : (typeof part === 'string' ? part : '')))
-        .filter(Boolean)
-        .join('\n')
-    }
-    if (typeof result.text === 'string') return result.text
-    return ''
-  }
-
-  function parseAskUserAnswers(result) {
-    if (result && typeof result === 'object' && isPlainObject(result.value) && Array.isArray(result.value.answers)) {
-      return result.value.answers
-    }
-    if (result && typeof result === 'object' && Array.isArray(result.answers)) {
-      return result.answers
-    }
-    const text = extractToolResultText(result).trim()
-    if (!text) return null
-    try {
-      const parsed = JSON.parse(text)
-      if (isPlainObject(parsed) && Array.isArray(parsed.answers)) return parsed.answers
-    } catch { /* non-JSON content */ }
-    return null
-  }
-
-  function isPendingAskResult(result) {
-    if (!result || typeof result !== 'object') return false
-    if (result.pending === true || result.value?.pending === true) return true
-    const text = extractToolResultText(result).trim()
-    if (!text) return false
-    try {
-      const parsed = JSON.parse(text)
-      if (isPlainObject(parsed) && parsed.pending === true) return true
-    } catch { /* non-JSON content */ }
-    return false
-  }
-
-  function recordLeadClarificationResult(agent, plan, exec, result) {
-    if (!agent || !plan || plan.phase !== 'planning' || plan.approved) return
-    // In DSH `dsh-tool-ask-user` `timed` mode, foreground timeout returns
-    // `{ isError: false, value: { pending: true, callId, message } }` while the
-    // UI card remains open — never misclassify this as answered/clarified.
-    if (!result?.isError && isPendingAskResult(result)) return
-    const at = now()
-    const isoAt = new Date(at).toISOString()
-    const stats = ensurePlanningStats(plan)
-    stats.clarificationsAsked = (Number.isInteger(stats.clarificationsAsked) ? stats.clarificationsAsked : 0) + 1
-
-    const toolArgs = exec?.arguments ?? exec?.input
-    const rawQuestions = Array.isArray(toolArgs?.questions) ? toolArgs.questions : []
-    const questionById = new Map()
-    for (const q of rawQuestions) {
-      if (q && typeof q === 'object' && typeof q.id === 'string' && q.id.trim()) {
-        questionById.set(q.id.trim(), q)
-      }
-    }
-
-    let entry
-    if (result?.isError) {
-      stats.interviewDismissed = true
-      const rawCode = result?.error?.code ?? result?.error?.info?.code ?? result?.info?.code ?? ''
-      const errText = extractToolResultText(result) || result?.error?.message || rawCode || 'ASK_CANCELLED'
-      const summary = clipText(
-        `Phỏng vấn làm rõ bị hủy/đóng (${rawCode || 'error'}): ${String(errText).replace(/\s+/gu, ' ').trim()}`,
-        4_000,
-      )
-      entry = {
-        status: 'cancelled',
-        summary,
-        answeredCount: 0,
-        skippedCount: rawQuestions.length,
-        cancelled: true,
-        at: isoAt,
-      }
-    } else {
-      const answers = parseAskUserAnswers(result)
-      let answeredCount = 0
-      let skippedCount = 0
-      const lines = []
-      const decisions = []
-      if (Array.isArray(answers) && answers.length > 0) {
-        for (const item of answers) {
-          if (!item || typeof item !== 'object') continue
-          const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `q${lines.length + 1}`
-          const qMeta = questionById.get(id)
-          const label = typeof qMeta?.question === 'string' && qMeta.question.trim()
-            ? clipText(qMeta.question.trim().replace(/\s+/gu, ' '), 160)
-            : (typeof qMeta?.header === 'string' && qMeta.header.trim() ? qMeta.header.trim() : id)
-          const selected = Array.isArray(item.selected)
-            ? item.selected.filter(s => typeof s === 'string' && s.trim()).map(s => s.trim())
-            : []
-          const custom = typeof item.custom === 'string' && item.custom.trim() ? item.custom.trim() : ''
-          if (selected.length === 0 && !custom) {
-            skippedCount++
-            lines.push(`- **${label}**: _(skipped by user)_`)
-          } else {
-            answeredCount++
-            const answerParts = [
-              ...(selected.length > 0 ? [selected.join(', ')] : []),
-              ...(custom ? [`custom: ${custom}`] : []),
-            ]
-            const answerStr = clipText(answerParts.join(' · '), 320)
-            lines.push(`- **${label}**: ${answerStr}`)
-            decisions.push(clipText(`${label}: ${answerStr}`, 480))
-          }
-        }
-      } else {
-        const fallbackText = extractToolResultText(result).trim()
-        if (fallbackText) {
-          answeredCount = 1
-          lines.push(clipText(fallbackText, 3_600))
-        }
-      }
-      const status = answeredCount === 0 && skippedCount > 0 ? 'skipped_by_user' : 'clarified'
-      const summary = clipText(lines.join('\n') || '(no clarification details)', 4_000)
-      entry = {
-        status,
-        summary,
-        answeredCount,
-        skippedCount,
-        ...(decisions.length > 0 ? { decisions: decisions.slice(0, 24) } : {}),
-        at: isoAt,
-      }
-    }
-
-    stats.lastClarifications = entry
-    // Append strictly to `$DSH_HOME/.../mission/research.md` (NEVER `<repo>/.mission/` during planning — Rule R5).
-    const sessionId = agent?.session?.id
-    const artifacts = sessionId ? artifactsFor(sessionId) : null
-    if (artifacts && typeof artifacts.appendClarifications === 'function') {
-      const artName = artifacts.appendClarifications({
-        objective: plan.objective,
-        ...entry,
-        at,
-      })
-      if (artName) {
-        if (!plan.artifactsDir && artifacts.dir) plan.artifactsDir = artifacts.dir
-        stats.researchArtifact = artName
-      }
-    }
-    if (isCurrentPlan(agent, plan)) {
-      persist(agent, plan)
-    }
-  }
-
   function onToolResult(exec, result) {
     if (!exec?.agent || !exec?.name) return
     if (!result?.isError) {
@@ -2784,93 +1416,16 @@ export function createController(
     }
   }
 
-  function getLiveActivity(sessionId) {
-    const sid = typeof sessionId === 'string' ? sessionId : ''
-    let livePlan = null
-    if (sid) {
-      for (const [rootAgent, candidate] of plans.entries()) {
-        if (rootAgent?.session?.id === sid) {
-          livePlan = candidate
-          break
-        }
-      }
-    }
-    const liveJobsByRunId = new Map()
-    for (const job of livePlan?.jobs ?? []) {
-      if (job?.runId) liveJobsByRunId.set(job.runId, job)
-    }
-    const ts = now()
-    const activeJobs = []
-    for (const entry of missionChildren.values()) {
-      if (!sid || entry.sessionId !== sid) continue
-      const liveJob = liveJobsByRunId.get(entry.runId)
-      const lastPulseAt = Math.max(
-        entry.lastActivityAt ?? 0,
-        entry.lastStreamAt ?? 0,
-        entry.lastAgentErrorAt ?? 0,
-        entry.startedAt ?? 0,
-      )
-      const idleMs = Math.max(0, ts - lastPulseAt)
-      activeJobs.push({
-        runId: entry.runId,
-        childId: liveJob?.childId ?? entry.childId ?? null,
-        name: liveJob?.name ?? entry.name ?? null,
-        role: liveJob?.role ?? entry.role ?? 'worker',
-        validatorKind: liveJob?.validatorKind ?? entry.validatorKind ?? null,
-        taskId: liveJob?.taskId ?? entry.taskId ?? null,
-        milestoneId: liveJob?.milestoneId ?? entry.milestoneId ?? null,
-        personaSlug: liveJob?.personaSlug ?? entry.personaSlug ?? null,
-        personaName: liveJob?.personaName ?? entry.personaName ?? null,
-        state: liveJob?.state ?? entry.state ?? 'running',
-        route: projectCompactRoute(liveJob?.route ?? entry.route),
-        startedAt: liveJob?.startedAt ?? entry.startedAt ?? null,
-        deadlineMs: Number.isFinite(liveJob?.deadlineMs) ? liveJob.deadlineMs : (entry.deadlineMs ?? 0),
-        currentTool: entry.currentTool ? { ...entry.currentTool } : null,
-        toolCallsCount: entry.toolCallsCount ?? 0,
-        toolErrorsCount: entry.toolErrorsCount ?? 0,
-        guardDenialsCount: entry.guardDenialsCount ?? 0,
-        lastActivityAt: entry.lastActivityAt ?? entry.startedAt ?? null,
-        lastStreamAt: entry.lastStreamAt ?? null,
-        idleMs,
-        stallState: entry.stallState ?? 'healthy',
-        stallReason: entry.stallReason ?? null,
-        stalledAt: entry.stalledAt ?? null,
-        repeatErrorStreak: entry.repeatErrorStreak ?? 0,
-        ...(Boolean(liveJob?.reusedWorktree ?? entry.reusedWorktree) ? { reusedWorktree: true } : {}),
-        recentTools: entry.recentTools.map(item => ({ ...item })),
-        ...(Number.isInteger(liveJob?.retryAttempt ?? entry.retryAttempt) && (liveJob?.retryAttempt ?? entry.retryAttempt) > 0
-          ? {
-            retryAttempt: liveJob?.retryAttempt ?? entry.retryAttempt,
-            maxRetryAttempts: liveJob?.maxRetryAttempts ?? entry.maxRetryAttempts ?? 0,
-            lastTransientError: liveJob?.lastTransientError ?? entry.lastTransientError ?? null,
-          }
-          : {}),
-      })
-    }
-    const stalledCount = activeJobs.filter(item => item.stallState === 'stalled').length
-    const recentGuardDenials = (recentGuardDenialsBySession.get(sid) ?? []).map(item => ({ ...item }))
-    const pendingAskInFlight = Boolean(livePlan?.phase === 'planning' && !livePlan?.approved && livePlan?.pendingAskInFlight)
-    return {
-      ok: true,
-      sessionId: sid,
-      timestamp: ts,
-      stalledCount,
-      pendingAskInFlight,
-      activeJobs,
-      recentGuardDenials,
-    }
-  }
-
   function markGuardInstalled() {
-    guardInstalled = true
+    lifecycle.markGuardInstalled?.()
   }
 
   function isGuardInstalled() {
-    return guardInstalled
+    return lifecycle.isGuardInstalled?.() ?? false
   }
 
   function requireGuardForReadonly(roleLabel) {
-    if (guardInstalled) return
+    if (lifecycle.isGuardInstalled?.()) return
     throw new Error(
       `Không thể khởi chạy ${roleLabel} ở chế độ chỉ đọc vì host chưa cài đặt tools.guard (không thể cưỡng chế read-only). `
       + 'Mission từ chối chạy không có guard bảo vệ; hãy cập nhật DSH hoặc tắt các task chỉ đọc.',
@@ -3310,75 +1865,153 @@ export function createController(
     return pendingSettlements.length > 0 ? Promise.all(pendingSettlements).then(() => undefined) : undefined
   }
 
-  function getPlan(agent) {
-    if (!agent?.session?.id) return undefined
-    const existing = plans.get(agent)
-    if (existing) {
-      if (existing.pendingAskInFlight === undefined) existing.pendingAskInFlight = false
-      return existing
-    }
-    const sessionId = agent.session.id
-    if (clearedSessions.has(sessionId) || missingSessions.has(sessionId) || !rootIsLive(agent)) return undefined
-    const detailed = store.loadDetailed(sessionId)
-    if (detailed.status === 'missing') {
-      boundedAdd(missingSessions, sessionId, MAX_SESSION_CACHE_ENTRIES)
-      return undefined
-    }
-    if (detailed.status === 'unsupported-version') {
-      boundedAdd(unsupportedVersionSessions, sessionId, MAX_SESSION_CACHE_ENTRIES)
-      ctx.logger?.warn?.(`Mission: phiên "${sessionId}" có schema mới hơn phiên bản hiện tại; từ chối nạp/ghi đè.`)
-      return undefined
-    }
-    if (detailed.status === 'corrupt' || detailed.status === 'io-error') {
-      ctx.logger?.warn?.(`Mission: không thể nạp trạng thái phiên "${sessionId}" (${detailed.status}): ${detailed.error?.message || 'lỗi đọc dữ liệu'}`)
-      return undefined
-    }
-    const loaded = hydratePlan(detailed.plan, { now })
-    if (loaded) {
-      ensureRuntimeFields(loaded, sessionId)
-      plans.set(agent, loaded)
-      publishProjection(agent, loaded)
-      if (!closed && loaded.phase !== 'completed' && !leadIsolationDisposers.has(agent) && !rehydratingIsolation.has(agent)) {
-        rehydratingIsolation.add(agent)
-        const targetRole = loaded.phase === 'planning' ? 'lead_planning' : 'lead_executing'
-        void applyLeadIsolation(agent, loaded, targetRole)
-          .catch(ignore)
-          .finally(() => rehydratingIsolation.delete(agent))
+  // Watchdog (Phase 3 · watchdog.js): RAM stall telemetry + resilience
+  // hooks. Created before goalSync so lifecycle callbacks can delegate to it.
+  const watchdog = createWatchdog({
+    maps: {
+      missionChildren,
+      recentChildErrorsByChildId,
+      liveChildAgentsById,
+      childWrapUpNotices,
+      activeInStepRetriesBySession,
+      plans,
+      recentGuardDenialsBySession,
+    },
+    ports: {
+      isClosed: () => closed,
+      now,
+      ctx,
+      disposeCtrl,
+      transientRetryOptions,
+      currentWatchdogCfg: (...a) => currentWatchdogCfg(...a),
+      resolveStallAutoAbortMs: (...a) => resolveStallAutoAbortMs(...a),
+      watchdogIntervalMs: watchdogCfg.intervalMs,
+      safeConfigSnapshot: (...a) => safeConfigSnapshot(...a),
+      claimTerminalSettlement: (...a) => claimTerminalSettlement(...a),
+      stopJob: (...a) => stopJob(...a),
+      finish: (...a) => finish(...a),
+      enqueueLeadWake: (...a) => enqueueLeadWake(...a),
+      recordRecentJob: (...a) => recordRecentJob(...a),
+      onBudgetExhausted: (...a) => onBudgetExhausted(...a),
+      syncGoalBlock: (...a) => syncGoalBlock(...a),
+      syncTeamTaskOnFinish: (...a) => syncTeamTaskOnFinish(...a),
+      artifactsFor: (...a) => artifactsFor(...a),
+      syncMissionArtifacts: (...a) => syncMissionArtifacts(...a),
+      findPlanForTrackedChild: (...a) => findPlanForTrackedChild(...a),
+      findLiveJobByChildId: (...a) => findLiveJobByChildId(...a),
+      defaultMaxValidationRounds,
+      globalConfigSnapshot: (...a) => globalConfigSnapshot(...a),
+    },
+  })
+  const {
+    resetChildStallState,
+    resolveChildAgent,
+    findOwnerForPlan,
+    isChildExemptFromStall,
+    abortStalledJob,
+    runStallWatchdogTick,
+    ensureStallWatchdogRunning,
+    stopStallWatchdog,
+    attachChildResilienceHooks,
+    getLiveActivity,
+    setChildWrapUpNotice,
+  } = watchdog
+
+  // Planning orchestrator (Phase 3 · planning-orchestrator.js): Interviewer
+  // observation, planning-stats accounting, stalled-turn detection, and the
+  // Post-Card Advisory Critic registry. `runCritic` delegates to the real
+  // plan-critic.js runner (or an injected override) with the controller svc
+  // port, exactly as the pre-decomposition `runPlanCritic` did.
+  const planningOrchestrator = createPlanningOrchestrator({
+    ports: {
+      now,
+      ctx,
+      getPlan: (...a) => getPlan(...a),
+      persist: (...a) => persist(...a),
+      isCurrentPlan: (...a) => isCurrentPlan(...a),
+      isMissionLead: (...a) => isMissionLead(...a),
+      findMissionChild: (...a) => findMissionChild(...a),
+      findPlanForTrackedChild: (...a) => findPlanForTrackedChild(...a),
+      findAgentForPlan: (...a) => findAgentForPlan(...a),
+      artifactsFor: (...a) => artifactsFor(...a),
+      safeConfigSnapshot: (...a) => safeConfigSnapshot(...a),
+      cwdOf: (...a) => cwdOf(...a),
+      resolveRootCwdForSession: (...a) => resolveRootCwdForSession(...a),
+    },
+    runCritic: (agent, candidatePlan, signal, opts) => {
+      if (typeof planCritic === 'function') {
+        return planCritic(criticSvcPort, agent, candidatePlan, signal, opts)
       }
-      if (loaded.activeJobs.length > 0) {
-        void reconcileSurvivingChildren(agent, loaded)
+      if (typeof planCriticModule.runPlanCritic === 'function') {
+        return planCriticModule.runPlanCritic(criticSvcPort, agent, candidatePlan, signal, opts)
       }
-      return loaded
-    }
-    ctx.logger?.warn?.(`Mission: dữ liệu trạng thái của phiên "${sessionId}" không hợp lệ sau hydrate.`)
-    return undefined
+      return {
+        ok: false,
+        verdict: 'SKIPPED',
+        summary: 'Plan critic module is not available.',
+        verifiedPaths: [],
+        criticalFindings: [],
+        warnings: [],
+        openQuestions: [],
+        childId: null,
+        modelLabel: null,
+        error: null,
+        at: new Date(now()).toISOString(),
+      }
+    },
+  })
+  const {
+    extractToolResultText,
+    parseAskUserAnswers,
+    isPendingAskResult,
+    recordLeadClarificationResult,
+    ensurePlanningStats,
+    recordPlanningResearch,
+    searchCatalog,
+    runPlanCritic,
+    trackAdvisoryCritic,
+    hasInFlightCritic,
+    cancelInFlightCritic,
+    noteLeadPlanningActivity,
+    noteLeadTurnEnded,
+  } = planningOrchestrator
+
+  // Planning research dispatch (curator.js): the curator reads its narrow
+  // CURATOR_PORT_KEYS subset; `criticSvcPort`/`curatorSvcPort` are built
+  // from the internal host at wiring time below (declared here via closure
+  // variables assigned before first use).
+  let curatorSvcPort = null
+  async function runPlanningResearch(agent, args = {}, signal = undefined) {
+    return runCuratorPlanningResearch(curatorSvcPort ?? svc, agent, args, signal)
   }
 
-  function persist(agent, plan) {
-    const sessionId = agent?.session?.id
-    if (!sessionId || !plan) return Promise.resolve({ ok: false })
-    if (!isCurrentPlan(agent, plan)) return Promise.resolve({ ok: false })
-    if (plan.paused) abortInStepRetries(sessionId)
-    missingSessions.delete(sessionId)
-    publishProjection(agent, plan)
-    const snapshot = serializePlan(plan, { now })
-    const promise = store.save(sessionId, snapshot)
-    void Promise.resolve(promise).then(result => {
-      if (result && result.ok === false && result.error?.code !== 'SAVE_CANCELLED') {
-        ctx.logger?.warn?.(`Mission: lưu trạng thái phiên "${sessionId}" thất bại: ${result.error?.message || String(result.error)}`)
-      }
-    })
-    // Non-blocking mission index receipt (latest 100). Never breaks orchestration.
-    if (store.stateDir) {
-      const write = recordMissionHistory(store.stateDir, plan, { now, sessionId })
-        .catch(ignore)
-        .finally(() => historyWrites.delete(write))
-      historyWrites.add(write)
-    }
-    return promise
-  }
 
-  // Goal and Agent Teams synchronisation live in projection.js.
+  // Late-bound lifecycle callbacks: session-lifecycle.js was created before
+  // watchdog/planning/finish existed; fill the shared callbacks object now
+  // that every function is defined (function declarations hoist, so direct
+  // references are safe at call time).
+  Object.assign(lifecycleCallbacks, {
+    safeConfigSnapshot: (...a) => safeConfigSnapshot(...a),
+    isFsInspectActiveFor: (...a) => isFsInspectActiveFor(...a),
+    isMissionLead: (...a) => isMissionLead(...a),
+    isGitReadyForAgent: (...a) => isGitReadyForAgent(...a),
+    reconcileSurvivingChildren: (...a) => reconcileSurvivingChildren(...a),
+    stopJob: (...a) => stopJob(...a),
+    forget: (...a) => forget(...a),
+    stopStallWatchdog: (...a) => stopStallWatchdog(...a),
+    ensureStallWatchdogRunning: (...a) => ensureStallWatchdogRunning(...a),
+    resolveChildAgent: (...a) => resolveChildAgent(...a),
+    disposeCtrl,
+    cancelAdvisoryCritics: () => {
+      for (const entry of [...planningOrchestrator.advisoryCriticControllers.values()]) {
+        try { entry.controller.abort() } catch { /* best-effort */ }
+      }
+      planningOrchestrator.advisoryCriticControllers.clear()
+    },
+    onToolsChangeUnsubscribe: () => toolsChangeUnsubscribe,
+  })
+
+
   const goalSync = createGoalSync({
     ctx,
     now,
@@ -3401,14 +2034,6 @@ export function createController(
     onGoalChanged,
   } = goalSync
   const { ensureTeamsEnabled, syncTeamTaskOnStart, syncTeamTaskOnFinish } = createTeamSync({ ctx })
-
-  function findAgentForPlan(targetPlan) {
-    if (!targetPlan) return null
-    for (const [candidateAgent, candidatePlan] of plans.entries()) {
-      if (candidatePlan === targetPlan) return candidateAgent
-    }
-    return null
-  }
 
   function onBudgetExhausted(first, second, third) {
     // Accepts (plan, reason, agent?), (plan, reason), or (agent, plan, reason).
@@ -3440,177 +2065,6 @@ export function createController(
     if (!rootIsLive(agent)) return false
     const plan = getPlan(agent)
     return Boolean(plan && plan.phase !== 'completed')
-  }
-
-  function clearPendingWake(agent) {
-    const buf = pendingWakes.get(agent)
-    if (!buf) return
-    if (buf.timer) clearTimeout(buf.timer)
-    pendingWakes.delete(agent)
-  }
-
-  function purgeQueuedMissionWakes(agent, plan) {
-    const inbox = agent?.inbox
-    const canRemove = typeof inbox?.remove === 'function'
-    const idsToRemove = new Set()
-    if (plan?.queuedWakeIds instanceof Set) {
-      for (const id of plan.queuedWakeIds) {
-        if (typeof id === 'string' && id) idsToRemove.add(id)
-      }
-      plan.queuedWakeIds.clear()
-    }
-    if (plan?.queuedWakeEvents instanceof Map) {
-      plan.queuedWakeEvents.clear()
-    }
-    const nextTurn = Array.isArray(inbox?.nextTurn) ? inbox.nextTurn : []
-    for (const item of nextTurn) {
-      if (item?.source?.kind === 'mission-pilot' && typeof item.id === 'string' && item.id) {
-        idsToRemove.add(item.id)
-      }
-    }
-    let removed = 0
-    if (canRemove) {
-      for (const id of idsToRemove) {
-        try {
-          if (inbox.remove(id)) removed++
-        } catch { /* already claimed or absent */ }
-      }
-    }
-    return removed
-  }
-
-  function flushLeadWake(agent, plan) {
-    const buf = pendingWakes.get(agent)
-    if (!buf) return
-    if (buf.timer) clearTimeout(buf.timer)
-    pendingWakes.delete(agent)
-    if (buf.events.length === 0) return
-    if (closed || !rootIsLive(agent) || !isCurrentPlan(agent, plan) || plan.phase === 'completed') return
-    if (typeof agent.followup !== 'function') return
-
-    // Coalesce any still-unread mission-pilot wake notice in `agent.inbox.nextTurn`
-    // so rapid completions produce ONE combined wakeup turn with zero lost events.
-    let events = [...buf.events]
-    const inbox = agent?.inbox
-    if (typeof inbox?.remove === 'function') {
-      const priorEvents = []
-      const idsToCheck = new Set()
-      if (plan.queuedWakeIds instanceof Set) {
-        for (const id of plan.queuedWakeIds) {
-          if (typeof id === 'string' && id) idsToCheck.add(id)
-        }
-        plan.queuedWakeIds.clear()
-      }
-      const nextTurn = Array.isArray(inbox.nextTurn) ? inbox.nextTurn : []
-      for (const item of nextTurn) {
-        if (item?.source?.kind === 'mission-pilot' && typeof item.id === 'string' && item.id) {
-          idsToCheck.add(item.id)
-        }
-      }
-      for (const oldId of idsToCheck) {
-        let removed = false
-        try {
-          removed = Boolean(inbox.remove(oldId))
-        } catch { /* ignore */ }
-        if (removed && plan.queuedWakeEvents instanceof Map && plan.queuedWakeEvents.has(oldId)) {
-          priorEvents.push(...plan.queuedWakeEvents.get(oldId))
-        }
-      }
-      if (plan.queuedWakeEvents instanceof Map) plan.queuedWakeEvents.clear()
-      if (priorEvents.length > 0) {
-        events = [...priorEvents, ...events].slice(-24)
-      }
-    }
-
-    const lines = ['[DSH Mission] Cập nhật kết quả từ tác vụ nền:']
-    for (const ev of events) {
-      if (ev.role === 'validator') {
-        lines.push(`- Validator @${ev.name}: verdict=${ev.verdict ?? 'ERROR'} (stopReason=${ev.stopReason})`)
-        if (ev.blockers?.length) lines.push(`  Blockers: ${ev.blockers.join(' | ')}`)
-        if (ev.notes?.length) lines.push(`  Notes: ${ev.notes.join(' | ')}`)
-        if (ev.reportPath) {
-          lines.push(`  Biên bản đầy đủ: ${ev.reportPath}`)
-        } else if (ev.reportName) {
-          lines.push(`  Biên bản đầy đủ: reports/${ev.reportName}`)
-        }
-        if (ev.verdict === 'RETRY') {
-          lines.push('  → Gợi ý Warm Retry: các task đã completed thuộc milestone bị RETRY có thể chạy lại trực tiếp bằng `mission_dispatch({ task_ids: [...], retry_notes })` (tự nạp ngữ cảnh worktree/diff/blockers), hoặc dùng `mission_add_fix_tasks` để thêm fix task.')
-        }
-        if (ev.summary) lines.push(`  Tóm tắt: ${clipText(ev.summary, 1200)}`)
-      } else {
-        const gitBit = ev.branch
-          ? ` [branch=${ev.branch}${ev.commits ? `, ${ev.commits} commit` : ''}${ev.dirtyCount ? `, ${ev.dirtyCount} dirty` : ''}]`
-          : ''
-        lines.push(`- Worker @${ev.name}${ev.taskId ? ` (task ${ev.taskId})` : ''}: ${ev.stopReason}${ev.model ? ` [model=${ev.model}]` : ''}${gitBit}`)
-        const isWorktreeTask = ev.mode === 'worktree' || (ev.mode == null && Boolean(ev.branch))
-        if (ev.status === 'blocked' || ev.stopReason === 'blocked') {
-          const esc = ev.escalation ?? {}
-          lines.push(`  ⚠️ BLOCKED — ESCALATED (${esc.reasonCode ?? 'blocked'}): ${clipText(esc.summary ?? ev.summary ?? '', 500)}`)
-          if (Array.isArray(esc.requestedWriteScopes) && esc.requestedWriteScopes.length > 0) {
-            lines.push(`  Requested write_scopes: ${esc.requestedWriteScopes.join(', ')} → xử lý bằng mission_dispatch({ task_ids: ["${ev.taskId}"], expand_write_scopes: [...] }) (nếu không trùng sibling) hoặc mission_add_fix_tasks({ supersedes_task_ids: ["${ev.taskId}"] }).`)
-          }
-          if ((Array.isArray(esc.requestedToolGroups) && esc.requestedToolGroups.length > 0)
-            || (Array.isArray(esc.requestedSkills) && esc.requestedSkills.length > 0)) {
-            lines.push(`  Requested capabilities: groups=[${(esc.requestedToolGroups ?? []).join(', ')}], skills=[${(esc.requestedSkills ?? []).join(', ')}] → gọi mission_grant_capabilities({ target: "task:${ev.taskId}", ... }) rồi mission_dispatch({ task_ids: ["${ev.taskId}"] }).`)
-          }
-          if (esc.blockingDep) {
-            lines.push(`  Blocking dependency: ${esc.blockingDep}`)
-          }
-        } else if (ev.integrationStatus === INTEGRATION_TASK_STATUS.outOfScope) {
-          lines.push(`  ⚠️ OUT_OF_SCOPE: task sửa tệp ngoài write_scopes — ${ev.violatingPaths?.join(', ') || 'không rõ tệp'}. Hãy sửa/re-run trong phạm vi hoặc re-plan; task này bị giữ ngoài integration và chặn validation.`)
-        } else if (ev.integrationStatus === INTEGRATION_TASK_STATUS.conflict) {
-          lines.push(`  ⚠️ INTEGRATION CONFLICT: ${ev.conflictFiles?.join(', ') || 'không rõ tệp'}. Nhánh Worker vẫn được giữ nguyên; hãy xử lý rồi chạy mission_integrate.`)
-        } else if (ev.taskId && ev.stopReason === 'completed' && isWorktreeTask) {
-          lines.push('  → Hãy gọi `mission_integrate` để gộp task này vào integration branch trước khi kiểm định.')
-        }
-        if (ev.reportPath) {
-          lines.push(`  Báo cáo đầy đủ: ${ev.reportPath}`)
-        }
-        if (ev.summary) lines.push(`  Tóm tắt: ${clipText(ev.summary, 1000)}`)
-      }
-    }
-    const { runningWorkers, runningValidators, stoppingUnconfirmed } = jobCountsOf(plan)
-    const activeTotal = runningWorkers + runningValidators + stoppingUnconfirmed
-    if (activeTotal > 0) {
-      lines.push('', `Trạng thái hiện tại: còn ${activeTotal} tác vụ nền (${runningWorkers} worker, ${runningValidators} validator${stoppingUnconfirmed ? `, ${stoppingUnconfirmed} stopping-unconfirmed` : ''}).`)
-    } else {
-      lines.push('', 'Trạng thái hiện tại: không còn tác vụ nền đang chạy (runningJobs = 0).')
-    }
-
-    const summaryTitle = events.length === 1
-      ? `${events[0].role === 'validator' ? 'Validator' : 'Worker'} @${events[0].name} settled`
-      : `${events.length} Mission jobs settled`
-
-    try {
-      const msg = requireMissionMessage(lines.join('\n'), summaryTitle)
-      agent.followup(msg)
-      if (typeof msg?.id === 'string' && msg.id) {
-        if (!(plan.queuedWakeIds instanceof Set)) plan.queuedWakeIds = new Set()
-        if (!(plan.queuedWakeEvents instanceof Map)) plan.queuedWakeEvents = new Map()
-        plan.queuedWakeIds.add(msg.id)
-        plan.queuedWakeEvents.set(msg.id, events)
-      }
-    } catch (error) {
-      ctx.logger?.warn?.(`Mission: không thể đánh thức Lead qua followup: ${error?.message || String(error)}`)
-    }
-  }
-
-  function enqueueLeadWake(agent, plan, event, { immediate = false } = {}) {
-    if (closed || !rootIsLive(agent) || !isCurrentPlan(agent, plan) || plan.phase === 'completed') return
-    let buf = pendingWakes.get(agent)
-    if (!buf) {
-      buf = { events: [], timer: null }
-      pendingWakes.set(agent, buf)
-    }
-    buf.events.push(event)
-    if (immediate || resolvedWakeBatchMs <= 0) {
-      flushLeadWake(agent, plan)
-      return
-    }
-    if (!buf.timer) {
-      buf.timer = setTimeout(() => flushLeadWake(agent, plan), resolvedWakeBatchMs)
-      buf.timer.unref?.()
-    }
   }
 
   function claimTerminalSettlement(job) {
@@ -4054,79 +2508,6 @@ export function createController(
       missionSessionSpillIds.delete(sessionId)
     }
     return res
-  }
-
-  function dispose() {
-    closed = true
-    for (const entry of [...advisoryCriticControllers.values()]) {
-      try { entry.controller.abort() } catch { /* best-effort */ }
-    }
-    advisoryCriticControllers.clear()
-    try { toolsChangeUnsubscribe?.() } catch { /* ignore late disposal */ }
-    toolsChangeUnsubscribe = null
-    stopStallWatchdog()
-    try { disposeCtrl.abort() } catch { /* ignore */ }
-    for (const sid of [...activeInStepRetriesBySession.keys()]) abortInStepRetries(sid)
-    activeInStepRetriesBySession.clear()
-    // Bounded child cleanup BEFORE lifting isolation/guard (F-06): running
-    // tracked children must be stopped (bounded grace) while their
-    // restriction/guard is still in force, never orphaned unrestricted.
-    // HMR overlap fiber cleanup rides the same path via `forget()` below.
-    const graceMs = (() => {
-      try { return safeConfigSnapshot().disposeGraceMs } catch { return 15_000 }
-    })()
-    const cleanupJobs = []
-    for (const plan of plans.values()) {
-      for (const job of [...(plan.jobs ?? [])]) {
-        cleanupJobs.push(stopJob(job, 'dispose', graceMs).catch(() => ({ outcome: 'stopping-unconfirmed' })))
-      }
-    }
-    // Tracked children without a live plan job (planning research/critic,
-    // resumed children): cancel + interrupt their live agents directly so
-    // nothing is orphaned unrestricted after isolation lifts. Their owning
-    // curator flows dispose activations in `finally` under the same abort.
-    const liveJobRunIds = new Set()
-    for (const plan of plans.values()) {
-      for (const job of plan.jobs ?? []) liveJobRunIds.add(job.runId)
-    }
-    for (const entry of [...missionChildren.values()]) {
-      if (liveJobRunIds.has(entry.runId)) continue
-      const childAgent = entry.childId ? resolveChildAgent(entry.childId) : null
-      if (childAgent) {
-        try { childAgent.cancel?.({ kind: 'hook', reason: 'mission-dispose' }) } catch { /* best-effort */ }
-      }
-      if (entry.childId) {
-        try { ctx.get('subagents')?.interrupt?.(entry.childId, { kind: 'user' }) } catch { /* best-effort */ }
-      }
-    }
-    for (const runId of [...activationBudgetTokensByRunId.keys()]) {
-      releaseActivationBudgetTokenNow(runId)
-    }
-    const cleanupDone = Promise.race([
-      Promise.allSettled(cleanupJobs),
-      new Promise(resolve => {
-        const timer = setTimeout(resolve, Math.min(120_000, Math.max(5_000, graceMs)))
-        timer.unref?.()
-      }),
-    ])
-    for (const agent of [...leadIsolationDisposers.keys()]) disposeLeadIsolation(agent)
-    for (const childId of [...childIsolationDisposers.keys()]) disposeChildIsolation(childId)
-    pendingChildIsolations.clear()
-    childWrapUpNotices.clear()
-    liveChildAgentsById.clear()
-    pendingChildEscalations.clear()
-    missionChildren.clear()
-    activationBudgetTokensByRunId.clear()
-    stoppingBudgetReleases.clear()
-    missionSessionSpillIds.clear()
-    recentChildErrorsByChildId.clear()
-    for (const agent of [...pendingWakes.keys()]) clearPendingWake(agent)
-    for (const agent of [...plans.keys()]) void forget(agent, { deletePersisted: false })
-    return cleanupDone
-      .then(() => Promise.all([...draining]))
-      .then(() => store.flush())
-      .then(() => Promise.all([...historyWrites]))
-      .then(() => undefined)
   }
 
   function readyTasksOf(plan) {
@@ -6125,207 +4506,6 @@ export function createController(
     }
   }
 
-  function ensurePlanningStats(plan) {
-    if (!plan || typeof plan !== 'object') return null
-    if (!isPlainObject(plan.planningStats)) {
-      plan.planningStats = {
-        researchRuns: 0,
-        catalogSearches: 0,
-        researchArtifact: null,
-        qualityRetries: 0,
-        clarificationsAsked: 0,
-        criticRuns: 0,
-        criticLoopsUsed: 0,
-        planningBudgetMs: 0,
-        researchElapsedMs: 0,
-        criticElapsedMs: 0,
-      }
-    }
-    return plan.planningStats
-  }
-
-  function recordPlanningResearch(agent, plan, { fullEntries = [], at = now() } = {}) {
-    if (!plan || !agent?.session?.id) return null
-    const stats = ensurePlanningStats(plan)
-    stats.researchRuns = (Number.isInteger(stats.researchRuns) ? stats.researchRuns : 0) + 1
-    if (!Number.isInteger(stats.planningStartedAtMs)) stats.planningStartedAtMs = at
-    if (!Number.isInteger(stats.planningBudgetMs) || stats.planningBudgetMs <= 0) {
-      stats.planningBudgetMs = Number.isInteger(safeConfigSnapshot(agent)?.planningResearchTimeoutMs)
-        ? safeConfigSnapshot(agent).planningResearchTimeoutMs : 300_000
-    }
-    stats.researchElapsedMs = Math.max(0, at - stats.planningStartedAtMs)
-    if (plan.phase === 'planning' && plan.planningState === 'stalled') {
-      plan.planningState = 'drafting'
-      plan.planningBlockedReason = null
-    }
-    let artifactName = null
-    const artifacts = artifactsFor(agent.session.id)
-    if (artifacts && typeof artifacts.appendResearch === 'function') {
-      artifactName = artifacts.appendResearch({
-        runNumber: stats.researchRuns,
-        objective: plan.objective,
-        entries: fullEntries,
-        at,
-      })
-      if (artifactName) {
-        if (!plan.artifactsDir && artifacts.dir) plan.artifactsDir = artifacts.dir
-        stats.researchArtifact = artifactName
-      }
-    }
-    if (isCurrentPlan(agent, plan)) {
-      persist(agent, plan)
-    }
-    return artifactName
-  }
-
-  async function searchCatalog(agent, args = {}, signal = undefined) {
-    const isLead = isMissionLead(agent)
-    const tracked = isLead ? null : findMissionChild(agent)
-    if (!isLead && !tracked?.isCapabilityCurator) {
-      throw new Error('Chỉ phiên Lead hoặc capability_curator trong Mission mới được gọi mission_catalog_search.')
-    }
-    const cwd = (isLead ? cwdOf(agent) : tracked?.cwd) ?? resolveRootCwdForSession(tracked?.sessionId)
-    const res = await searchCapabilitiesCatalog(ctx, args, { cwd, signal, scope: agent })
-    const ownerPlan = isLead ? getPlan(agent) : (tracked ? findPlanForTrackedChild(tracked) : null)
-    if (ownerPlan && ownerPlan.phase === 'planning') {
-      const stats = ensurePlanningStats(ownerPlan)
-      stats.catalogSearches = (Number.isInteger(stats.catalogSearches) ? stats.catalogSearches : 0) + 1
-      const ownerAgent = isLead ? agent : findAgentForPlan(ownerPlan)
-      if (ownerAgent && isCurrentPlan(ownerAgent, ownerPlan)) {
-        persist(ownerAgent, ownerPlan)
-      }
-    }
-    return res
-  }
-
-  async function runPlanningResearch(agent, args = {}, signal = undefined) {
-    return runCuratorPlanningResearch(svc, agent, args, signal)
-  }
-
-  async function runPlanCritic(agent, candidatePlan, signal = undefined, opts = undefined) {
-    // Link an advisory cancel (trackAdvisoryCritic) into this run's signal:
-    // trackAdvisoryCritic registers AFTER runPlanCritic starts (plan-review
-    // fires the promise), so combine lazily via the live registry entry.
-    const sessionId = agent?.session?.id
-    let effectiveSignal = signal
-    const entry = sessionId ? advisoryCriticControllers.get(sessionId) : null
-    if (entry?.controller?.signal) {
-      effectiveSignal = signal ? AbortSignal.any([signal, entry.controller.signal]) : entry.controller.signal
-    } else if (sessionId) {
-      // Advisory path registers its controller synchronously right after the
-      // promise is created; poll-free approach: create a linked controller
-      // now and adopt it in trackAdvisoryCritic via this map entry.
-      const controller = new AbortController()
-      advisoryCriticControllers.set(sessionId, { controller, candidatePlanHash: candidatePlan?.planHash ?? null, promise: null })
-      effectiveSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
-    }
-    if (typeof planCritic === 'function') {
-      return planCritic(svc, agent, candidatePlan, effectiveSignal, opts)
-    }
-    if (typeof planCriticModule.runPlanCritic === 'function') {
-      return planCriticModule.runPlanCritic(svc, agent, candidatePlan, effectiveSignal, opts)
-    }
-    return {
-      ok: false,
-      verdict: 'SKIPPED',
-      summary: 'Plan critic module is not available.',
-      verifiedPaths: [],
-      criticalFindings: [],
-      warnings: [],
-      openQuestions: [],
-      childId: null,
-      modelLabel: null,
-      error: null,
-      at: new Date(now()).toISOString(),
-    }
-  }
-
-  // Post-card advisory Critic tracking (ADR-0010): one AbortController per
-  // session; cancel via /mission critic cancel or supersede/approve.
-  const advisoryCriticControllers = new Map() // sessionId -> { controller, candidatePlanHash, promise }
-
-  function trackAdvisoryCritic(agent, plan, promise, candidatePlanHash) {
-    const sessionId = agent?.session?.id
-    if (!sessionId || !promise) return
-    const previous = advisoryCriticControllers.get(sessionId)
-    if (previous && previous.promise) {
-      try { previous.controller.abort() } catch { /* best-effort */ }
-    }
-    const controller = previous?.controller && !previous.signal?.aborted ? previous.controller : new AbortController()
-    advisoryCriticControllers.set(sessionId, { controller, candidatePlanHash: candidatePlanHash ?? null, promise })
-    if (plan) {
-      plan.inFlightCritic = true
-      plan.criticStartedAt = now()
-    }
-    Promise.resolve(promise).finally(() => {
-      const current = advisoryCriticControllers.get(sessionId)
-      if (current && current.controller === controller) {
-        advisoryCriticControllers.delete(sessionId)
-        if (plan) { plan.inFlightCritic = false; plan.criticStartedAt = null }
-      }
-    }).catch(() => {})
-  }
-
-  function hasInFlightCritic(agent) {
-    const sessionId = agent?.session?.id
-    return Boolean(sessionId && advisoryCriticControllers.has(sessionId))
-  }
-
-  function cancelInFlightCritic(agent, reason = 'cancelled') {
-    const sessionId = agent?.session?.id
-    if (!sessionId) return false
-    const entry = advisoryCriticControllers.get(sessionId)
-    const plan = getPlan(agent)
-    if (!entry && !plan?.inFlightCritic) return false
-    if (entry) {
-      try { entry.controller.abort(new Error(`critic-cancelled:${reason}`)) } catch { try { entry.controller.abort() } catch { /* ignore */ } }
-      advisoryCriticControllers.delete(sessionId)
-    }
-    if (plan) {
-      plan.inFlightCritic = false
-      plan.criticStartedAt = null
-      if (plan.phase === 'planning' && typeof reason === 'string' && reason) {
-        plan.planningBlockedReason = plan.planningBlockedReason ?? 'critic_cancelled'
-      }
-      try { persist(agent, plan) } catch { /* best-effort */ }
-    }
-    return true
-  }
-
-  // Stalled-turn detection (ADR-0010 F7/F9): Lead turn ended in planning
-  // without propose/ask/review -> durable `stalled` instead of silent planning.
-  function noteLeadPlanningActivity(agent, toolName) {
-    const plan = agent ? getPlan(agent) : undefined
-    if (!plan || plan.phase !== 'planning' || plan.approved || plan.paused) return
-    if (plan.planningState === 'stalled') {
-      plan.planningState = 'drafting'
-      plan.planningBlockedReason = null
-      try { persist(agent, plan) } catch { /* best-effort */ }
-    }
-  }
-
-  function noteLeadTurnEnded(agent) {
-    const plan = agent ? getPlan(agent) : undefined
-    if (!plan || plan.phase !== 'planning' || plan.approved || plan.paused) return
-    if (plan.inFlightReview || plan.inFlightCritic || plan.pendingAskInFlight) return
-    if (plan.planningState === 'card_open' || plan.planningState === 'resumable') return
-    const stats = ensurePlanningStats(plan)
-    const didPlanningWork = (stats.researchRuns ?? 0) > 0 || (stats.catalogSearches ?? 0) > 0
-      || (stats.clarificationsAsked ?? 0) > 0 || plan.planningState === 'validating' || plan.planningState === 'drafting'
-    if (!didPlanningWork) return
-    if (plan.planningState === 'stalled') return
-    plan.planningState = 'stalled'
-    plan.planningBlockedReason = 'lead_turn_ended_without_propose'
-    plan.planningDiagnostics = {
-      gate: 'turn_end',
-      detail: 'Lead turn ended without mission_propose_plan',
-      updatedAt: new Date(now()).toISOString(),
-      elapsedMs: Math.max(0, now() - (Number.isInteger(stats.planningStartedAtMs) ? stats.planningStartedAtMs : now())),
-      lastCriticVerdict: typeof stats.lastCritic?.verdict === 'string' ? stats.lastCritic.verdict : null,
-    }
-    try { persist(agent, plan) } catch { /* best-effort */ }
-  }
-
   async function grantCapabilities(agent, args = {}, exec = undefined) {
     if (!rootIsLive(agent)) throw new Error('Chỉ phiên Lead gốc mới được gọi mission_grant_capabilities.')
     const sessionId = agent.session.id
@@ -6645,14 +4825,37 @@ export function createController(
     toolsChangeUnsubscribe = null
   }
 
-  const svc = {
+  // -------------------------------------------------------------------------
+  // Narrow per-consumer ports (Phase 3 · ADR-0011).
+  //
+  // The former 91-line shared `svc` god-object is replaced by frozen,
+  // documented port objects: each consumer receives ONLY the exact subset
+  // it genuinely destructures/uses (see PORT_KEYS manifests in
+  // plan-review.js / worker-runner.js / validation.js / commands.js).
+  // Internal controller helpers that are NOT part of any consumer port
+  // (usable, finish glue, goal/team sync internals beyond the declared
+  // keys, lifecycle callbacks) stay private to this factory closure.
+  // `criticSvcPort` is the exact legacy svc subset `plan-critic.js` /
+  // `curator.js` read (`svc.now`, `svc.setChildWrapUpNotice`, plus their
+  // destructure reads) — now frozen and declared in PORT_KEYS below via
+  // `CRITIC_PORT_KEYS` re-exported from this module for tests.
+  // -------------------------------------------------------------------------
+  const controllerDefaults = Object.freeze({
+    maxValidationRounds: defaultMaxValidationRounds,
+    validationBudgetScope: defaultValidationBudgetScope,
+  })
+  const probeHostModuleIdentityFn = (probeCtx = null) => probeHostModuleIdentity({
+    ctx: probeCtx ?? ctx,
+    logger: ctx?.logger,
+  })
+
+  // Full internal host object (NOT passed to consumers). Ports below pick
+  // narrow subsets from it; `build*Port` helpers are the documented seam.
+  const host = {
     ctx,
     config,
     now,
-    probeHostModuleIdentity: (probeCtx = null) => probeHostModuleIdentity({
-      ctx: probeCtx ?? ctx,
-      logger: ctx?.logger,
-    }),
+    probeHostModuleIdentity: probeHostModuleIdentityFn,
     store,
     workspaceConfigStore,
     explicitMaxValidationRounds,
@@ -6662,10 +4865,7 @@ export function createController(
     planCriticTimeoutMs,
     transientRetryOptions,
     getTrackedChildError,
-    controllerDefaults: Object.freeze({
-      maxValidationRounds: defaultMaxValidationRounds,
-      validationBudgetScope: defaultValidationBudgetScope,
-    }),
+    controllerDefaults,
     plans,
     sessionGenerations,
     planningInFlight,
@@ -6733,9 +4933,6 @@ export function createController(
     enqueueLeadWake,
     prepareWorktreeLineage,
     readyTasksOf,
-    // Budgeted dispatch (F-01): every worker/validator/research/critic spawn
-    // goes through the Mission activation budget with bounded backpressure.
-    // Tests that inject a custom `dispatch` keep their fake untouched.
     dispatch: dispatchWithBudget,
     activationBudget,
     canSteerChild,
@@ -6752,11 +4949,24 @@ export function createController(
     adoptPlan,
     isClosed: () => closed,
   }
+  const criticSvcPort = buildCriticPort(host)
+  curatorSvcPort = buildCuratorPort(host)
 
-  const planReview = createPlanReview(svc)
-  const workerRunner = createWorkerRunner(svc)
-  const validatorRunner = createValidatorRunner(svc)
-  const commands = createCommands(svc)
+  const planReviewPort = buildPlanReviewPort(host)
+  const workerRunnerPort = buildWorkerRunnerPort(host)
+  const validatorRunnerPort = buildValidatorRunnerPort(host)
+  const commandsPort = buildCommandsPort(host)
+  const planningOrchestratorPort = buildPlanningOrchestratorPort(host)
+  const watchdogPort = buildWatchdogPort(host)
+  // Legacy alias kept ONLY inside this factory for the few direct
+  // `svc.*` reads that remain in controller-owned code paths (curator /
+  // plan-critic dispatch). Consumers never receive this object.
+  const svc = host
+
+  const planReview = createPlanReview(planReviewPort)
+  const workerRunner = createWorkerRunner(workerRunnerPort)
+  const validatorRunner = createValidatorRunner(validatorRunnerPort)
+  const commands = createCommands(commandsPort)
 
   const proposePlan = planReview.proposePlan
   const dispatchTasks = workerRunner.dispatchTasks
@@ -6804,7 +5014,7 @@ export function createController(
     grantCapabilities,
     getLiveActivity,
     runStallWatchdogTick,
-    isStallWatchdogActive: () => stallWatchdogTimer !== null,
+    isStallWatchdogActive: () => watchdog.isStallWatchdogActive(),
     resolveSessionWorkspaceRoot,
     handleWorkspaceConfig,
     workspaceConfigStore,
@@ -6822,7 +5032,11 @@ export function createController(
     stateDir: store.stateDir,
     flushStore: sessionId => store.flush(sessionId),
     forget,
-    dispose,
+    dispose: (...a) => {
+      closed = true
+      lifecycle._setClosed(true)
+      return lifecycle.dispose(...a)
+    },
     // Host module-identity self-probe (ADR-0009): verifies the imported
     // `@deepseek-ai/dsh-scope` / `@deepseek-ai/dsh-session` copies resolve
     // to the host install tree (dual-copy guard, F-09/F-16). Surfaced via
