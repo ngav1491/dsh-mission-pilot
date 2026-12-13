@@ -85,7 +85,7 @@ export const DEFAULT_FS_INSPECT_FALLBACK = 'auto'
 export const FS_INSPECT_FALLBACK_MODES = Object.freeze(['auto', 'always', 'off'])
 export const DEFAULT_PLANNING_DEPTH = 'auto'
 export const PLANNING_DEPTH_MODES = Object.freeze(['auto', 'deep'])
-export const DEFAULT_MAX_PLAN_CRITIC_ROUNDS = 2
+export const DEFAULT_MAX_PLAN_CRITIC_ROUNDS = 1
 export const MIN_PLAN_CRITIC_ROUNDS = 0
 export const MAX_PLAN_CRITIC_ROUNDS = 5
 export const MAX_PLANNING_MCP_GROUPS = 16
@@ -257,7 +257,7 @@ export const Config = z.object({
     .volatile(),
   maxPlanCriticRounds: z.natural().min(MIN_PLAN_CRITIC_ROUNDS).max(MAX_PLAN_CRITIC_ROUNDS)
     .default(DEFAULT_MAX_PLAN_CRITIC_ROUNDS)
-    .description('Số vòng phản biện tối đa khi Plan Critic trả REVISE (0–5, mặc định 2; đặt 0 để tắt Plan Critic).')
+    .description('Số vòng phản biện tối đa khi Plan Critic trả REVISE trong deep mode (0–5, mặc định 1; đặt 0 để tắt Plan Critic).')
     .volatile(),
   planningMcpGroups: z.array(z.string()).default([])
     .description('Tuỳ chọn: danh sách nhóm MCP chỉ đọc bổ sung (vd: mcp:my-docs) cho Leader khi lập kế hoạch và Web Researcher (chặn nhóm nhạy cảm/Hard-Denylist).')

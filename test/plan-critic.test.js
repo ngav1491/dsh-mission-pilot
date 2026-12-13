@@ -541,7 +541,6 @@ test('runPlanCritic: APPROVE, REVISE, route failover, transient retry, timeout &
       assert.equal(events.startActivationSpecs.length, 1)
       assert.equal(events.startActivationSpecs[0].provider, 'spawn')
       assert.equal(events.startActivationSpecs[0].delivery, 'caller')
-      assert.equal(events.startActivationSpecs[0].suppressRuntimeContext, true)
       assert.deepEqual(events.startActivationSpecs[0].outputSchema, PLAN_CRITIC_OUTPUT_SCHEMA)
       assert.equal(events.pendingRegistered.length, 1)
       assert.equal(events.pendingRegistered[0].profile.role, 'planning_critic')
@@ -795,8 +794,8 @@ function createE2EHarness({ repoDir, stateDir, onDispatch, onAsk = null, config 
   return { control, leadAgent, askCalls, dispatchedSpecs }
 }
 
-test('E2E proposePlan + Plan Critic: REVISE rejects once when maxPlanCriticRounds=1, 2nd pass fails open into PlanReviewPanel with warning', async () => {
-  assert.equal(MAX_CRITIC_LOOPS, 2)
+test('E2E proposePlan + Plan Critic: REVISE returns structured revise once when maxPlanCriticRounds=1, 2nd pass fails open into PlanReviewPanel with warning', async () => {
+  assert.equal(MAX_CRITIC_LOOPS, 1)
   const { base, repoDir, stateDir } = makeGitRepo('mission-e2e-critic-revise-')
   try {
     let criticCalls = 0
@@ -844,11 +843,11 @@ test('E2E proposePlan + Plan Critic: REVISE rejects once when maxPlanCriticRound
       plan.planningStats.researchRuns = 1
 
       const payloadV1 = makeCandidatePlanPayload()
-      // 1st proposePlan: Critic returns REVISE -> blocks BEFORE PlanReviewPanel!
-      await assert.rejects(
-        () => h.control.proposePlan(h.leadAgent, payloadV1, { signal: new AbortController().signal }),
-        /Adversarial Plan Critic|src\/routes\.js/i,
-      )
+      // 1st proposePlan: Critic returns REVISE -> returns non-error structured { status: 'revise', approved: false } BEFORE PlanReviewPanel!
+      const revised = await h.control.proposePlan(h.leadAgent, payloadV1, { signal: new AbortController().signal })
+      assert.equal(revised.status, 'revise')
+      assert.equal(revised.approved, false)
+      assert.match(revised.feedback, /Adversarial Plan Critic|src\/routes\.js/i)
       assert.equal(criticCalls, 1)
       assert.equal(h.askCalls.length, 0, 'REVISE on loop 0 must reject BEFORE opening PlanReviewPanel')
       assert.equal(plan.inFlightReview, false, 'inFlightReview must be released in finally after REVISE rejection')
@@ -1001,10 +1000,10 @@ test('E2E proposePlan + Plan Critic: critic error fails open with warning and al
   }
 })
 
-test('0.5.1 Plan Critic: auto mode triggers for >=2 worktree tasks, respects maxPlanCriticRounds=0 and =3, and prefers explicit planCritic route', async () => {
-  const { base, repoDir, stateDir } = makeGitRepo('mission-critic-051-')
+test('0.5.2 Plan Critic: deep-only gating (skips auto mode), respects maxPlanCriticRounds=0 and =3, and prefers explicit planCritic route', async () => {
+  const { base, repoDir, stateDir } = makeGitRepo('mission-critic-052-')
   try {
-    // 1. Auto mode with 1 worktree task does NOT spawn Plan Critic; 2 worktree tasks DOES spawn Critic using explicit planCritic route.
+    // 1. Auto mode skips Plan Critic even for >=2 worktree tasks; deep mode prefers explicit planCritic route.
     const specsAuto = []
     const planCriticRoute = { provider: 'q', model: 'critic-dedicated-1' }
     const hAuto = createE2EHarness({
@@ -1020,7 +1019,7 @@ test('0.5.1 Plan Critic: auto mode triggers for >=2 worktree tasks, respects max
             stopReason: 'completed',
             structured: {
               verdict: 'APPROVE',
-              summary: 'Verified auto-mode multi-worktree plan.',
+              summary: 'Verified plan.',
               verified_paths: ['README.md'],
               critical_findings: [],
               warnings: [],
@@ -1042,7 +1041,7 @@ test('0.5.1 Plan Critic: auto mode triggers for >=2 worktree tasks, respects max
       await hAuto.control.proposePlan(hAuto.leadAgent, oneWorktree, { signal: new AbortController().signal })
       assert.equal(specsAuto.length, 0, 'single worktree task in auto mode skips Plan Critic')
 
-      // Reset session mission to test 2 worktree tasks in auto mode
+      // 2 worktree tasks in auto mode -> ALSO skips Plan Critic in 0.5.2
       const hAuto2 = createE2EHarness({
         repoDir,
         stateDir: join(stateDir, 'auto2'),
@@ -1056,7 +1055,7 @@ test('0.5.1 Plan Critic: auto mode triggers for >=2 worktree tasks, respects max
               stopReason: 'completed',
               structured: {
                 verdict: 'APPROVE',
-                summary: 'Verified 2-worktree auto plan.',
+                summary: 'Should not run in auto.',
                 verified_paths: ['README.md', 'package.json'],
                 critical_findings: [],
                 warnings: [],
@@ -1093,10 +1092,46 @@ test('0.5.1 Plan Critic: auto mode triggers for >=2 worktree tasks, respects max
           ],
         }
         await hAuto2.control.proposePlan(hAuto2.leadAgent, twoWorktrees, { signal: new AbortController().signal })
-        assert.equal(specsAuto.length, 1, 'auto mode with >=2 worktree tasks triggers Plan Critic')
-        assert.deepEqual(specsAuto[0].route, planCriticRoute, 'explicit planCritic route takes top priority')
+        assert.equal(specsAuto.length, 0, 'auto mode with >=2 worktree tasks skips Plan Critic in 0.5.2')
       } finally {
         await hAuto2.control.dispose()
+      }
+
+      // Deep mode triggers Plan Critic and prefers explicit planCritic route
+      const deepSpecs = []
+      const hDeep = createE2EHarness({
+        repoDir,
+        stateDir: join(stateDir, 'deep-route'),
+        config: { planningDepth: 'deep', planCritic: planCriticRoute },
+        onDispatch: async spec => {
+          deepSpecs.push(spec)
+          return {
+            childId: spec.childId,
+            name: spec.name,
+            result: Promise.resolve({
+              stopReason: 'completed',
+              structured: {
+                verdict: 'APPROVE',
+                summary: 'Verified deep plan.',
+                verified_paths: ['README.md'],
+                critical_findings: [],
+                warnings: [],
+                open_questions: [],
+              },
+            }),
+            dispose: async () => {},
+          }
+        },
+      })
+      try {
+        await hDeep.control.handler({ agent: hDeep.leadAgent, rawInput: 'Deep plan route priority', attachments: [], signal: new AbortController().signal })
+        const pDeep = hDeep.control.getPlan(hDeep.leadAgent)
+        pDeep.planningStats.researchRuns = 1
+        await hDeep.control.proposePlan(hDeep.leadAgent, makeCandidatePlanPayload(), { signal: new AbortController().signal })
+        assert.equal(deepSpecs.length, 1, 'deep mode triggers Plan Critic')
+        assert.deepEqual(deepSpecs[0].route, planCriticRoute, 'explicit planCritic route takes top priority')
+      } finally {
+        await hDeep.control.dispose()
       }
     } finally {
       await hAuto.control.dispose()
@@ -1162,7 +1197,9 @@ test('0.5.1 Plan Critic: auto mode triggers for >=2 worktree tasks, respects max
         }
       }
       for (let i = 1; i <= 3; i++) {
-        await assert.rejects(() => hThree.control.proposePlan(hThree.leadAgent, makeDistinctPlan(i), { signal: new AbortController().signal }))
+        const rev = await hThree.control.proposePlan(hThree.leadAgent, makeDistinctPlan(i), { signal: new AbortController().signal })
+        assert.equal(rev.status, 'revise')
+        assert.equal(rev.approved, false)
         assert.equal(pThree.planningStats.criticLoopsUsed, i)
       }
       const finalRes = await hThree.control.proposePlan(
@@ -1400,30 +1437,18 @@ test('Group A & B runtime limits honor configuration across tools, contract, dis
   }
 })
 
-test('curator soft wrap-up steer sends valid UserMessage objects and activation.dispose is bounded', async t => {
-  const { base, repoDir } = makeGitRepo('mission-curator-steer-')
+test('curator avoids steer on research/planning_critic, uses non-inbox wrap-up notice, and bounds activation.dispose', async t => {
+  const { base, repoDir } = makeGitRepo('mission-curator-wrapup-')
   const flushAsync = async () => {
     for (let i = 0; i < 6; i++) {
       await new Promise(resolve => setImmediate(resolve))
     }
   }
-  const assertMissionUserMessage = (msg, expectedSubstring) => {
-    assert.equal(typeof msg, 'object')
-    assert.notEqual(msg, null)
-    assert.equal(msg.role, 'user')
-    assert.equal(typeof msg.id, 'string')
-    assert.ok(msg.id.length > 0)
-    assert.equal(msg.source?.kind, 'mission-pilot')
-    assert.equal(msg.source?.form, 'notice')
-    assert.ok(Array.isArray(msg.content))
-    assert.equal(msg.content[0]?.type, 'text')
-    assert.ok(msg.content[0]?.text.includes(expectedSubstring))
-  }
 
   try {
     t.mock.timers.enable({ apis: ['setTimeout'] })
 
-    // 1. runPlanningResearch softTimer wraps steer in UserMessage and bounded dispose does not hang
+    // 1. runPlanningResearch NEVER sends steer() before timeout and bounded dispose does not hang
     const researchSteers = []
     let resolveResearch
     const researchResultPromise = new Promise(resolve => { resolveResearch = resolve })
@@ -1465,18 +1490,17 @@ test('curator soft wrap-up steer sends valid UserMessage objects and activation.
     const researchPromise = runPlanningResearch(
       researchHarness.svc,
       researchHarness.agent,
-      { agents: [{ role: 'codebase_scout', focus: 'Check steer payload' }] },
+      { agents: [{ role: 'codebase_scout', focus: 'Verify zero steer on research' }] },
       new AbortController().signal,
     )
     await researchDispatched
     await flushAsync()
-    t.mock.timers.tick(46_000) // past 75% of 60_000ms (45_000ms)
-    assert.equal(researchSteers.length, 1)
-    assertMissionUserMessage(researchSteers[0], 'timeout planning_research')
+    t.mock.timers.tick(46_000)
+    assert.equal(researchSteers.length, 0, 'runPlanningResearch must NOT inject steer() into inbox')
 
     resolveResearch({
       stopReason: 'completed',
-      output: [{ type: 'text', text: 'Verified report after soft wrap-up.' }],
+      output: [{ type: 'text', text: 'Verified report cleanly.' }],
     })
     await researchDisposeCalled
     await flushAsync()
@@ -1485,8 +1509,9 @@ test('curator soft wrap-up steer sends valid UserMessage objects and activation.
     assert.equal(researchOut.ok, true)
     assert.ok(researchHarness.events.interruptedChildIds.includes('pr-steer-1'))
 
-    // 2. runPlanCritic softTimer wraps steer in UserMessage and bounded dispose does not hang
+    // 2. runPlanCritic softTimer sets non-inbox wrap-up notice (NEVER steer()) and bounded dispose does not hang
     const criticSteers = []
+    const criticWrapUpNotices = []
     let resolveCritic
     const criticResultPromise = new Promise(resolve => { resolveCritic = resolve })
     let markCriticStarted
@@ -1510,6 +1535,9 @@ test('curator soft wrap-up steer sends valid UserMessage objects and activation.
         }
       },
     })
+    criticHarness.svc.setChildWrapUpNotice = (childId, text) => {
+      criticWrapUpNotices.push({ childId, text })
+    }
     const origCriticGet = criticHarness.svc.ctx.get
     criticHarness.svc.ctx.get = key => {
       if (key === 'agents') {
@@ -1532,8 +1560,10 @@ test('curator soft wrap-up steer sends valid UserMessage objects and activation.
     await criticStarted
     await flushAsync()
     t.mock.timers.tick(44_000) // past 72% of 60_000ms (43_200ms)
-    assert.equal(criticSteers.length, 1)
-    assertMissionUserMessage(criticSteers[0], 'timeout Plan Critic')
+    assert.equal(criticSteers.length, 0, 'runPlanCritic must NEVER inject steer() into inbox')
+    assert.equal(criticWrapUpNotices.length, 1)
+    assert.equal(criticWrapUpNotices[0].childId, 'pc-steer-1')
+    assert.ok(criticWrapUpNotices[0].text.includes('timeout Plan Critic'))
 
     resolveCritic({
       stopReason: 'completed',
@@ -1762,14 +1792,19 @@ test('0.5.1 fixes: Schemastery .volatile() unwrap, research abort/failover child
 
     // 3. Lead abort during runPlanningResearch cancels cleanly and skips recordPlanningResearch
     const abortCtrl = new AbortController()
+    let markDispatched = null
+    const dispatched = new Promise(resolve => { markDispatched = resolve })
     const abortHarness = makeUnitCriticSvc({
       repoDir,
       config: { workerPool: [workerRoute] },
-      dispatch: async spec => ({
-        childId: spec.childId,
-        result: new Promise(() => {}), // never settles unless aborted
-        dispose: async () => {},
-      }),
+      dispatch: async spec => {
+        markDispatched?.()
+        return {
+          childId: spec.childId,
+          result: new Promise(() => {}), // never settles unless aborted
+          dispose: async () => {},
+        }
+      },
     })
     abortHarness.svc.recordPlanningResearch = (_a, _p, entry) => { recordedResearches.push(entry) }
     const researchPromise = runPlanningResearch(
@@ -1778,7 +1813,8 @@ test('0.5.1 fixes: Schemastery .volatile() unwrap, research abort/failover child
       { agents: [{ role: 'codebase_scout', focus: 'Blocked run' }] },
       abortCtrl.signal,
     )
-    await new Promise(r => setTimeout(r, 15))
+    await dispatched
+    await new Promise(r => setTimeout(r, 5))
     abortCtrl.abort()
     const abortedOut = await researchPromise
     assert.equal(abortedOut.ok, false)

@@ -580,11 +580,20 @@ export function registerMissionTools(toolCtx, control) {
       kind: 'other',
       content: [{ type: 'text', text: buildPlanCallMarkdown(args) }],
     }),
-    presentResult: (_args, result) => ({
-      card: 'generic',
-      title: result?.isError ? 'Lỗi duyệt kế hoạch Mission' : 'Duyệt kế hoạch Mission',
-      content: Array.isArray(result?.content) ? result.content : [],
-    }),
+    presentResult: (_args, result) => {
+      const content = Array.isArray(result?.content) ? result.content : []
+      const text = content.map(p => (p && typeof p.text === 'string' ? p.text : '')).join('\n')
+      const title = result?.isError
+        ? 'Lỗi duyệt kế hoạch Mission'
+        : (text.startsWith('Adversarial Plan Critic yêu cầu chỉnh sửa')
+          ? 'Phản biện kế hoạch Mission (cần chỉnh sửa)'
+          : 'Duyệt kế hoạch Mission')
+      return {
+        card: 'generic',
+        title,
+        content,
+      }
+    },
     async execute(args, exec) {
       if (!exec.agent) throw new Error('mission_propose_plan yêu cầu phiên Agent hợp lệ.')
       return control.proposePlan(exec.agent, args, exec)

@@ -763,7 +763,7 @@ export function pwshInstallHintFor() {
   return 'winget install --id Microsoft.PowerShell -e --source winget'
 }
 
-function collectLiveToolNames(ctx) {
+function collectLiveToolNames(ctx, agent = null, resolvePresetScope = null) {
   if (!ctx || typeof ctx !== 'object') return null
   let tools
   try {
@@ -772,23 +772,51 @@ function collectLiveToolNames(ctx) {
     tools = ctx.tools
   }
   if (!tools || typeof tools !== 'object') return null
-  let raw = null
-  try {
-    if (typeof tools.definitions === 'function') raw = tools.definitions()
-    else if (typeof tools.view === 'function') {
-      const view = tools.view()
-      raw = view?.visible instanceof Map ? [...view.visible.values()] : null
-    } else if (typeof tools.list === 'function') raw = tools.list()
-  } catch {
-    return null
-  }
-  if (!Array.isArray(raw)) return null
   const names = new Set()
-  for (const item of raw) {
-    if (typeof item === 'string' && item) names.add(item)
-    else if (item && typeof item === 'object' && typeof item.name === 'string' && item.name) names.add(item.name)
+  const addItems = raw => {
+    for (const item of Array.isArray(raw) ? raw : []) {
+      if (typeof item === 'string' && item) names.add(item)
+      else if (item && typeof item === 'object' && typeof item.name === 'string' && item.name) names.add(item.name)
+    }
   }
-  return names
+  let targetAgent = agent
+  if (!targetAgent) {
+    try {
+      const agentsSvc = typeof ctx.get === 'function' ? ctx.get('agents') : ctx.agents
+      const listed = typeof agentsSvc?.list === 'function' ? agentsSvc.list() : null
+      if (Array.isArray(listed) && listed.length > 0) targetAgent = listed[0]
+    } catch { /* optional agents service */ }
+  }
+  let gotAnyList = false
+  try {
+    if (typeof tools.definitions === 'function') {
+      const globalDefs = tools.definitions()
+      if (Array.isArray(globalDefs)) { gotAnyList = true; addItems(globalDefs) }
+      if (targetAgent) {
+        const presetScope = typeof resolvePresetScope === 'function' ? resolvePresetScope(targetAgent) : undefined
+        if (presetScope && presetScope !== targetAgent) {
+          addItems(tools.definitions(presetScope))
+        }
+        addItems(tools.definitions(targetAgent))
+      }
+    }
+    if (typeof tools.view === 'function') {
+      const globalView = tools.view()
+      if (globalView?.visible instanceof Map) { gotAnyList = true; addItems([...globalView.visible.keys()]) }
+      if (targetAgent) {
+        const agentView = tools.view(targetAgent)
+        if (agentView?.visible instanceof Map) { gotAnyList = true; addItems([...agentView.visible.keys()]) }
+        if (agentView?.restrictableNames instanceof Set) { gotAnyList = true; addItems([...agentView.restrictableNames]) }
+      }
+    }
+    if (!gotAnyList && typeof tools.list === 'function') {
+      const listed = tools.list()
+      if (Array.isArray(listed)) { gotAnyList = true; addItems(listed) }
+    }
+  } catch {
+    if (!gotAnyList && names.size === 0) return null
+  }
+  return gotAnyList || names.size > 0 ? names : null
 }
 
 function candidateDshAnchors(env = process.env, platform = process.platform) {
@@ -970,10 +998,10 @@ export function getCachedEnvironmentDoctor({ cwd = '', platform = process.platfo
  * warmed yet: checks cached doctor first, then live `ctx.tools` for missing
  * core FS tools (`read`, `glob`, `grep`).
  */
-export function quickNeedsFsFallback(ctx, { cwd = '', platform = process.platform, now = Date.now } = {}) {
+export function quickNeedsFsFallback(ctx, { cwd = '', platform = process.platform, now = Date.now, agent = null, resolvePresetScope = null } = {}) {
   const cached = getCachedEnvironmentDoctor({ cwd, platform, now })
   if (cached) return Boolean(cached.needsFsFallback)
-  const liveTools = collectLiveToolNames(ctx)
+  const liveTools = collectLiveToolNames(ctx, agent, resolvePresetScope)
   if (!liveTools) return false
   const hasRead = liveTools.has('read') || liveTools.has('read_file') || liveTools.has('view_file')
   const hasGlob = liveTools.has('glob') || liveTools.has('find_by_name') || liveTools.has('search_files')
@@ -1003,11 +1031,13 @@ export async function runEnvironmentDoctor(
     env = process.env,
     now = Date.now,
     probes = null,
+    agent = null,
+    resolvePresetScope = null,
   } = {},
 ) {
   const liveToolNames = probes?.liveToolNames instanceof Set
     ? probes.liveToolNames
-    : (Array.isArray(probes?.liveToolNames) ? new Set(probes.liveToolNames) : collectLiveToolNames(ctx))
+    : (Array.isArray(probes?.liveToolNames) ? new Set(probes.liveToolNames) : collectLiveToolNames(ctx, agent, resolvePresetScope))
   const hasLiveTools = liveToolNames !== null
   const cacheKey = doctorCacheKey(cwd, platform, hasLiveTools)
 
@@ -1425,6 +1455,12 @@ function capOutputBytes(text, maxBytes = MAX_FS_INSPECT_BYTES) {
   }
 }
 
+function hasSensitiveFsSegment(targetPath) {
+  return String(targetPath ?? '')
+    .split(/[\\/]/)
+    .some(part => part && part !== '.' && part !== '..' && DSH_SPILL_SENSITIVE_NAME_RE.test(part))
+}
+
 async function resolveContainedTarget(
   targetPath,
   rootDir,
@@ -1432,6 +1468,7 @@ async function resolveContainedTarget(
   {
     op = 'read',
     platform = process.platform,
+    readonlyDepRoots = [],
     spillRoot = null,
     spillRoots = [],
     spillSessionIds = null,
@@ -1451,6 +1488,13 @@ async function resolveContainedTarget(
     const real = (await canonicalPathAsync(resolved, { realpathFn, platform })) ?? resolved
     roots.push({ resolved, real })
   }
+  const depRoots = []
+  for (const candidateDep of Array.isArray(readonlyDepRoots) ? readonlyDepRoots : []) {
+    if (typeof candidateDep !== 'string' || !candidateDep.trim()) continue
+    const resolved = resolveCrossPlatform(candidateDep, platform)
+    const real = (await canonicalPathAsync(resolved, { realpathFn, platform })) ?? resolved
+    depRoots.push({ resolved, real })
+  }
   if (roots.length === 0) throw new Error('Không xác định được thư mục gốc được phép cho mission_fs_inspect.')
 
   const rawTarget = typeof targetPath === 'string' && targetPath.trim() ? targetPath.trim() : roots[0].real
@@ -1460,24 +1504,35 @@ async function resolveContainedTarget(
     ? resolveCrossPlatform(cleanRawTarget, platform)
     : resolveCrossPlatform(cleanRawTarget, platform, roots[0].real)
 
-  const lexicalAllowed = roots.some(r =>
-    isPathInsideCrossPlatform(resolvedTarget, r.resolved, { allowEqual: true, platform })
-    || isPathInsideCrossPlatform(resolvedTarget, r.real, { allowEqual: true, platform }))
+  const matchesList = (list, p) => list.some(r =>
+    isPathInsideCrossPlatform(p, r.resolved, { allowEqual: true, platform })
+    || isPathInsideCrossPlatform(p, r.real, { allowEqual: true, platform }))
 
-  let aliasAllowed = false
-  if (!lexicalAllowed && !RAW_TRAVERSAL_SEG_RE.test(cleanRawTarget)) {
+  let lexicalInWorkspace = matchesList(roots, resolvedTarget)
+  let lexicalInDep = !lexicalInWorkspace && matchesList(depRoots, resolvedTarget)
+
+  let aliasInWorkspace = false
+  let aliasInDep = false
+  if (!lexicalInWorkspace && !lexicalInDep && !RAW_TRAVERSAL_SEG_RE.test(cleanRawTarget)) {
     const canonCandidate = await canonicalPathWithMissingTailAsync(resolvedTarget, { realpathFn, platform })
-    if (canonCandidate && roots.some(r => isPathInsideCrossPlatform(canonCandidate, r.real, { allowEqual: true, platform }))) {
-      let isExtSymlink = false
-      try {
-        const stCheck = typeof lstatFn === 'function' ? await lstatFn(resolvedTarget) : await lstat(resolvedTarget)
-        isExtSymlink = Boolean(stCheck?.isSymbolicLink?.())
-      } catch { /* ENOENT handled below */ }
-      if (!isExtSymlink) aliasAllowed = true
+    if (canonCandidate) {
+      const inWs = roots.some(r => isPathInsideCrossPlatform(canonCandidate, r.real, { allowEqual: true, platform }))
+      const inDep = !inWs && depRoots.some(r => isPathInsideCrossPlatform(canonCandidate, r.real, { allowEqual: true, platform }))
+      if (inWs || inDep) {
+        let isExtSymlink = false
+        try {
+          const stCheck = typeof lstatFn === 'function' ? await lstatFn(resolvedTarget) : await lstat(resolvedTarget)
+          isExtSymlink = Boolean(stCheck?.isSymbolicLink?.())
+        } catch { /* ENOENT handled below */ }
+        if (!isExtSymlink) {
+          aliasInWorkspace = inWs
+          aliasInDep = inDep
+        }
+      }
     }
   }
 
-  if (!lexicalAllowed && !aliasAllowed) {
+  if (!lexicalInWorkspace && !aliasInWorkspace && !lexicalInDep && !aliasInDep) {
     const canCheckSpill = (op === 'read' || op === 'grep')
       && (Boolean(spillRoot)
         || (Array.isArray(spillRoots) && spillRoots.length > 0)
@@ -1533,6 +1588,10 @@ async function resolveContainedTarget(
     throw new Error(`Đường dẫn "${rawTarget}" nằm ngoài thư mục workspace được phép.`)
   }
 
+  if ((lexicalInDep || aliasInDep) && hasSensitiveFsSegment(resolvedTarget)) {
+    throw new Error(`Đường dẫn "${rawTarget}" trỏ tới tệp nhạy cảm trong thư mục phụ thuộc.`)
+  }
+
   let st
   try {
     st = typeof lstatFn === 'function' ? await lstatFn(resolvedTarget) : await lstat(resolvedTarget)
@@ -1542,22 +1601,23 @@ async function resolveContainedTarget(
     }
     throw error
   }
-  if (st.isSymbolicLink()) {
-    const realTarget = (await canonicalPathAsync(resolvedTarget, { realpathFn, platform })) ?? await realpathPromise(resolvedTarget)
-    const realAllowed = roots.some(r => isPathInsideCrossPlatform(realTarget, r.real, { allowEqual: true, platform }))
-    if (!realAllowed) {
-      throw new Error(`Đường dẫn "${rawTarget}" là symlink thoát ra ngoài workspace được phép.`)
-    }
-    const targetStat = typeof lstatFn === 'function' ? await lstatFn(realTarget) : await lstat(realTarget)
-    return { realTarget, stat: targetStat, rootReal: roots[0].real, roots, isSpillFile: false }
-  }
-
   const realTarget = (await canonicalPathAsync(resolvedTarget, { realpathFn, platform })) ?? await realpathPromise(resolvedTarget)
-  const realAllowed = roots.some(r => isPathInsideCrossPlatform(realTarget, r.real, { allowEqual: true, platform }))
-  if (!realAllowed) {
-    throw new Error(`Đường dẫn "${rawTarget}" thoát ra ngoài workspace được phép qua symlink.`)
+  const realInWorkspace = roots.some(r => isPathInsideCrossPlatform(realTarget, r.real, { allowEqual: true, platform }))
+  const realInDep = !realInWorkspace && depRoots.some(r => isPathInsideCrossPlatform(realTarget, r.real, { allowEqual: true, platform }))
+  if (!realInWorkspace && !realInDep) {
+    throw new Error(
+      st.isSymbolicLink()
+        ? `Đường dẫn "${rawTarget}" là symlink thoát ra ngoài workspace được phép.`
+        : `Đường dẫn "${rawTarget}" thoát ra ngoài workspace được phép qua symlink.`,
+    )
   }
-  return { realTarget, stat: st, rootReal: roots[0].real, roots, isSpillFile: false }
+  if (realInDep && hasSensitiveFsSegment(realTarget)) {
+    throw new Error(`Đường dẫn "${rawTarget}" trỏ tới tệp nhạy cảm trong thư mục phụ thuộc.`)
+  }
+  const targetStat = st.isSymbolicLink()
+    ? (typeof lstatFn === 'function' ? await lstatFn(realTarget) : await lstat(realTarget))
+    : st
+  return { realTarget, stat: targetStat, rootReal: realInDep ? depRoots[0].real : roots[0].real, roots, isSpillFile: false }
 }
 
 async function walkFilesPureNode(startDir, rootReal, { maxFiles = 20_000, onFile }) {
@@ -1636,6 +1696,7 @@ export async function executeFsInspect({
   targetPath = undefined,
   rootDir,
   allowedRoots = [],
+  readonlyDepRoots = [],
   spillRoot = null,
   spillRoots = [],
   spillSessionIds = null,
@@ -1663,6 +1724,7 @@ export async function executeFsInspect({
   const { realTarget, stat: targetStat, rootReal, isSpillFile } = await resolveContainedTarget(targetPath, rootDir, allowedRoots, {
     op: cleanOp,
     platform,
+    readonlyDepRoots,
     spillRoot,
     spillRoots,
     spillSessionIds,

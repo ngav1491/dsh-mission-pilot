@@ -705,7 +705,7 @@ test('planningDepth validates default "auto", accepts "auto" | "deep", and rejec
 })
 
 test('0.5.1: planCritic route inheritance, maxPlanCriticRounds (0..5), and planningMcpGroups validation', async () => {
-  assert.equal(DEFAULT_MAX_PLAN_CRITIC_ROUNDS, 2)
+  assert.equal(DEFAULT_MAX_PLAN_CRITIC_ROUNDS, 1)
   assert.equal(MIN_PLAN_CRITIC_ROUNDS, 0)
   assert.equal(MAX_PLAN_CRITIC_ROUNDS, 5)
   assert.equal(MAX_PLANNING_MCP_GROUPS, 16)

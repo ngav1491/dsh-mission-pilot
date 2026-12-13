@@ -679,8 +679,8 @@ test('timed-mode ask_user_question { pending: true } does not increment clarific
   }
 })
 
-test('plan-review.js Plan Critic loop: deep-only gating, configurable REVISE cap (default 2, test with 1), planHash cache, fail-open on error, research.md persistence, and inFlightReview cleanup', async () => {
-  assert.equal(MAX_CRITIC_LOOPS, 2)
+test('plan-review.js Plan Critic loop: deep-only gating, configurable REVISE cap (default 1, test with 1), planHash cache, fail-open on error, research.md persistence, and inFlightReview cleanup', async () => {
+  assert.equal(MAX_CRITIC_LOOPS, 1)
   const { base, repoDir, stateDir } = makeGitRepo('mission-critic-loop-')
   try {
     let criticCalls = 0
@@ -732,9 +732,12 @@ test('plan-review.js Plan Critic loop: deep-only gating, configurable REVISE cap
 
       const payload1 = makeDeepPayload({ clarifications: { status: 'clarified', decisions: ['Return 401 on expired tokens'] } })
 
-      // 1. First submit: Critic returns REVISE -> rejects before PlanReviewPanel, increments criticLoopsUsed=1, clears inFlightReview
-      await assert.rejects(
-        () => h.control.proposePlan(h.leadAgent, payload1, { signal: new AbortController().signal }),
+      // 1. First submit: Critic returns REVISE -> returns structured non-error revise before PlanReviewPanel, increments criticLoopsUsed=1, clears inFlightReview
+      const reviseRes1 = await h.control.proposePlan(h.leadAgent, payload1, { signal: new AbortController().signal })
+      assert.equal(reviseRes1.status, 'revise')
+      assert.equal(reviseRes1.approved, false)
+      assert.match(
+        String(reviseRes1.feedback ?? ''),
         /Adversarial Plan Critic[\s\S]*src\/routes\.js still calls legacy parseToken/i,
       )
       assert.equal(criticCalls, 1)
@@ -790,8 +793,10 @@ test('plan-review.js Plan Critic loop: deep-only gating, configurable REVISE cap
         const p2 = h2.control.getPlan(h2.leadAgent)
         p2.planningStats = { researchRuns: 1, catalogSearches: 0, researchArtifact: null, qualityRetries: 0, clarificationsAsked: 1 }
 
-        // First call -> rejected (criticCalls=1)
-        await assert.rejects(() => h2.control.proposePlan(h2.leadAgent, payload1, { signal: new AbortController().signal }))
+        // First call -> returns non-error revise (criticCalls=1)
+        const rev1 = await h2.control.proposePlan(h2.leadAgent, payload1, { signal: new AbortController().signal })
+        assert.equal(rev1.status, 'revise')
+        assert.equal(rev1.approved, false)
         assert.equal(criticCalls, 1)
 
         // Identical re-submit -> cached (still criticCalls=1) + hits MAX_CRITIC_LOOPS=1 -> opens card with prominent warning

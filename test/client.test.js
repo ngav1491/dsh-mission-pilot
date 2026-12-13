@@ -5568,7 +5568,7 @@ test('0.4.6 buildWorkspaceOverrides always emits complete { provider, model, rea
 test('0.5.0 stallAutoAbortMs global-only setting, 100% EN/VI parity, package.json version & Rule R7 inject check', async () => {
   const { validateWorkspaceOverrides, ALLOWED_WORKSPACE_OVERRIDE_KEYS } = await import('../workspace-config.js')
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  assert.equal(pkg.version, '0.5.1')
+  assert.equal(pkg.version, '0.5.2')
   assert.equal(
     pkg.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-primitives'),
     false,
@@ -6392,7 +6392,7 @@ test('0.5.1 client: planCritic effectiveRoute chain, Models tab controls, maxPla
     MissionBoardTab,
   } = mod.__internals
 
-  assert.equal(DEFAULTS.maxPlanCriticRounds, 2)
+  assert.equal(DEFAULTS.maxPlanCriticRounds, 1)
   assert.deepEqual(plain(DEFAULTS.planningMcpGroups), [])
   assert.deepEqual([...PROJECT_OVERRIDE_KEYS].sort(), [...ALLOWED_WORKSPACE_OVERRIDE_KEYS].sort())
   assert.deepEqual(Object.keys(DICT_EN).sort(), Object.keys(DICT_VI).sort())

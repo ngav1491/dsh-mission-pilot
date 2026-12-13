@@ -11,7 +11,7 @@
 // It never installs or downloads anything.
 import { createRequire } from 'node:module'
 import { existsSync, realpathSync } from 'node:fs'
-import { dirname, isAbsolute, join, posix, resolve, sep, win32 } from 'node:path'
+import { basename, dirname, isAbsolute, join, posix, resolve, sep, win32 } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const MODULE = '@deepseek-ai/schemastery'
@@ -313,3 +313,112 @@ export const schemaAnchor = located.anchor
 export const schemastery = located.schemastery
 export const z = schemastery
 export default schemastery
+
+const dshScope = await importHostModule('@deepseek-ai/dsh-scope').catch(() => null)
+
+/**
+ * Resolve the enclosing Preset scope key for a live DSH Agent using
+ * `@deepseek-ai/dsh-scope` (`scopeParentOf(scopeOf(agent.ctx))`), or
+ * `undefined` when unavailable / unattached.
+ * @param {any} agent
+ */
+export function resolveAgentPresetScope(agent) {
+  if (!agent || typeof agent !== 'object') return undefined
+  const scopeOfFn = dshScope?.scopeOf
+  const scopeParentOfFn = dshScope?.scopeParentOf
+  if (typeof scopeParentOfFn !== 'function') return undefined
+  let key
+  try {
+    key = typeof scopeOfFn === 'function' && agent.ctx ? scopeOfFn(agent.ctx) : undefined
+  } catch {
+    key = undefined
+  }
+  if (key === undefined) key = agent
+  try {
+    return scopeParentOfFn(key) ?? undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Resolve all canonical `@deepseek-ai` dependency roots belonging to both the
+ * active profile (`schemaAnchor`) and the running DSH installation
+ * (`@deepseek-ai/dsh`, `DSH_INSTALL_DIR`, `argv1`, fallback prefixes).
+ * @param {{
+ *   anchor?: string,
+ *   schemaAnchor?: string,
+ *   installDir?: string|null,
+ *   locateDshPackage?: (() => string|null)|null,
+ *   existsFn?: (p: string) => boolean,
+ *   realpathFn?: (p: string) => string,
+ *   exists?: (p: string) => boolean,
+ *   realpath?: (p: string) => string,
+ *   env?: Record<string, string|undefined>,
+ *   execPath?: string,
+ *   platform?: string,
+ *   argv1?: string,
+ *   includeDefaults?: boolean,
+ * }} [input]
+ * @returns {string[]}
+ */
+export function resolveDshInstallRoots(input = {}) {
+  const opts = input && typeof input === 'object' ? input : {}
+  const existsFn = opts.existsFn ?? opts.exists ?? existsSync
+  const realpathFn = opts.realpathFn ?? opts.realpath ?? safeRealpath
+  const anchorVal = Object.hasOwn(opts, 'anchor')
+    ? opts.anchor
+    : (Object.hasOwn(opts, 'schemaAnchor') ? opts.schemaAnchor : schemaAnchor)
+  const installDir = Object.hasOwn(opts, 'installDir')
+    ? opts.installDir
+    : (opts.env?.DSH_INSTALL_DIR ?? process.env.DSH_INSTALL_DIR)
+  const locateDshPackage = Object.hasOwn(opts, 'locateDshPackage')
+    ? opts.locateDshPackage
+    : () => {
+      try {
+        return dirname(resolveHostModule('@deepseek-ai/dsh/package.json').entry)
+      } catch {
+        return null
+      }
+    }
+
+  const roots = new Set()
+  const addRoot = raw => {
+    if (typeof raw !== 'string' || !raw.trim()) return
+    const target = raw.trim()
+    let real
+    try {
+      real = realpathFn(target)
+    } catch {
+      real = resolve(target)
+    }
+    const nestedDeepseek = join(real, 'node_modules', '@deepseek-ai')
+    if (existsFn(nestedDeepseek)) roots.add(nestedDeepseek)
+    if (basename(real) === 'dsh' && basename(dirname(real)) === '@deepseek-ai') {
+      roots.add(dirname(real))
+    } else if (basename(dirname(real)) === '@deepseek-ai' && existsFn(join(real, 'package.json'))) {
+      roots.add(dirname(real))
+    }
+  }
+
+  addRoot(anchorVal)
+  addRoot(installDir)
+  if (typeof locateDshPackage === 'function') addRoot(locateDshPackage())
+  if (opts.includeDefaults === true) {
+    const argv1 = Object.hasOwn(opts, 'argv1') ? opts.argv1 : process.argv[1]
+    if (typeof argv1 === 'string' && argv1.trim()) {
+      for (const dir of ancestors(safeRealpath(argv1.trim()))) {
+        if (existsFn(dir)) addRoot(dir)
+      }
+    }
+    const fallbacks = buildDefaultFallbackPaths({
+      env: opts.env ?? process.env,
+      execPath: opts.execPath ?? process.execPath,
+      platform: opts.platform ?? process.platform,
+    })
+    for (const candidate of fallbacks) {
+      if (existsFn(candidate)) addRoot(candidate)
+    }
+  }
+  return [...roots]
+}

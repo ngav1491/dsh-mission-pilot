@@ -1,5 +1,6 @@
 // Plan review card: proposal validation, bounded review wait, durable approval,
 // Agent Teams board sync, and Goal re-approval handling.
+import { createHash } from 'node:crypto'
 import {
   DEFAULT_MILESTONE_ID,
   computePlanHash,
@@ -50,6 +51,28 @@ const GIT_BOOTSTRAP_CANCEL_LABEL = 'Hủy — không khởi tạo Git'
 const REVIEW_STALE_GRACE_MS = 60_000
 export const DEFAULT_REVIEW_TIMEOUT_MS = 1_800_000
 export const MAX_CRITIC_LOOPS = DEFAULT_MAX_PLAN_CRITIC_ROUNDS
+
+export function computeCriticInputHash({
+  planHash,
+  title,
+  summary,
+  designOptions,
+  risks,
+  capabilities,
+  clarifications,
+}) {
+  return createHash('sha256')
+    .update(JSON.stringify({
+      planHash: planHash ?? null,
+      title: title ?? '',
+      summary: summary ?? '',
+      designOptions: Array.isArray(designOptions) ? designOptions : [],
+      risks: Array.isArray(risks) ? risks : [],
+      capabilities: capabilities ?? null,
+      clarifications: clarifications ?? null,
+    }))
+    .digest('hex')
+}
 
 export function resolveMaxPlanCriticRounds(cfg) {
   const raw = cfg?.maxPlanCriticRounds
@@ -828,29 +851,35 @@ export function createPlanReview(svc) {
         )
       }
 
-      // Adversarial Plan Critic (ADR-0005 / 0.5.1):
-      // - Deep mode: runs when worktreeTasks >= 1 or tasks >= 3
-      // - Auto mode: runs automatically when worktreeTasks >= 2
+      // Adversarial Plan Critic (ADR-0005 / 0.5.2):
+      // - Deep mode ONLY (`plan.deepPlanning && (worktreeTasks >= 1 || tasks >= 3)`).
       // - Strictly AFTER evaluatePlanQuality and BEFORE Git Bootstrap & PlanReviewPanel.
-      // - Bounded by configurable `maxPlanCriticRounds` (0..5, default 2; 0 disables Critic).
+      // - Bounded by configurable `maxPlanCriticRounds` (0..5, default 1; 0 disables Critic).
       const maxCriticLoops = resolveMaxPlanCriticRounds(cfgForPlan)
       const worktreeTasks = tasks.filter(t => t.mode === 'worktree')
       const shouldRunCritic = Boolean(
         maxCriticLoops > 0
-        && (
-          (plan.deepPlanning && (worktreeTasks.length >= 1 || tasks.length >= 3))
-          || (!plan.deepPlanning && worktreeTasks.length >= 2)
-        )
+        && plan.deepPlanning
+        && (worktreeTasks.length >= 1 || tasks.length >= 3)
         && typeof svc.runPlanCritic === 'function',
       )
       let criticResult = null
       let criticBypassedByLoopCap = false
       if (shouldRunCritic) {
-        const candidatePlanHash = computePlanHash({
+        const basePlanHash = computePlanHash({
           objective: plan.objective,
           tasks,
           milestones,
           validationContract,
+        })
+        const candidatePlanHash = computeCriticInputHash({
+          planHash: basePlanHash,
+          title,
+          summary,
+          designOptions,
+          risks,
+          capabilities: requestedCaps,
+          clarifications,
         })
         const stats = ensurePlanningStatsObj(plan)
         const prevCritic = stats.lastCritic
@@ -876,6 +905,7 @@ export function createPlanReview(svc) {
             researchArtifact: stats.researchArtifact ?? null,
           }
           let rawCritic
+          plan.inFlightCritic = true
           try {
             rawCritic = await svc.runPlanCritic(agent, candidatePlan, exec?.signal)
           } catch (error) {
@@ -892,6 +922,8 @@ export function createPlanReview(svc) {
               error: error?.message || String(error),
               at: new Date(now()).toISOString(),
             }
+          } finally {
+            plan.inFlightCritic = false
           }
           if (!usable(agent, plan, exec?.signal) || plan.generation !== startGen || plan.epoch !== startEpoch) {
             throw new Error('Phiên Mission đã thay đổi hoặc tạm dừng trong lúc chạy Adversarial Plan Critic.')
@@ -923,7 +955,14 @@ export function createPlanReview(svc) {
           if (hasCritical && loopsUsed < maxCriticLoops) {
             stats.criticLoopsUsed = loopsUsed + 1
             persist(agent, plan)
-            throw new Error(formatPlanCriticRejection(criticResult))
+            const feedback = formatPlanCriticRejection(criticResult)
+            return {
+              status: 'revise',
+              approved: false,
+              ready_task_ids: [],
+              feedback,
+              message: feedback,
+            }
           }
           if (hasCritical) {
             criticBypassedByLoopCap = true
@@ -1366,6 +1405,7 @@ export function createPlanReview(svc) {
       }
     } finally {
       if (plan) {
+        plan.inFlightCritic = false
         plan.inFlightReview = false
         plan.reviewStartedAt = null
       }

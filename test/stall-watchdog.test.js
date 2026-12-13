@@ -46,6 +46,7 @@ function makeGitRepo(prefix = 'mission-watchdog-') {
 
 function makeMockChildAgent(childId, name) {
   const listeners = new Map()
+  const promptContexts = new Map()
   const steers = []
   const cancels = []
   const childAgent = {
@@ -62,6 +63,15 @@ function makeMockChildAgent(childId, name) {
         set.add(fn)
         return () => set.delete(fn)
       },
+      systemPrompt: {
+        context(spec) {
+          if (spec && typeof spec.name === 'string') {
+            promptContexts.set(spec.name, spec)
+            return () => promptContexts.delete(spec.name)
+          }
+          return () => {}
+        },
+      },
     },
     steer(msg) {
       steers.push(msg)
@@ -76,7 +86,7 @@ function makeMockChildAgent(childId, name) {
     }
   }
   const listenerCount = event => (listeners.get(event)?.size ?? 0)
-  return { childAgent, steers, cancels, emit, listenerCount }
+  return { childAgent, steers, cancels, promptContexts, emit, listenerCount }
 }
 
 function createWatchdogHarness({ repoDir, stateDir, config = {}, initialNow = 1_700_000_000_000, stallWatchdogIntervalMs = 25 }) {
@@ -851,10 +861,9 @@ test('resolveTransientRetryConfig honors transientMaxRetries; globalConfigSnapsh
 
       h.advanceNow(200_000)
       h.control.runStallWatchdogTick()
-      assert.equal(resMock.steers.length, 1)
+      assert.equal(resMock.steers.length, 0, 'stall watchdog must NEVER call steer() on planning_research')
       assert.equal(resMock.cancels.length, 0, 'stallAutoAbortMs must not cancel curator-owned research child')
-      assert.ok(!resMock.steers[0].content[0].text.includes('biên bản kiểm định'))
-      assert.ok(resMock.steers[0].content[0].text.includes('báo cáo tóm tắt'))
+      assert.equal(h.control.getLiveActivity(h.leadAgent.session.id).activeJobs.find(j => j.childId === resChildId)?.stallState, 'stalled')
       resPending.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'Done research' }] })
       await resPromise
 
@@ -876,14 +885,75 @@ test('resolveTransientRetryConfig honors transientMaxRetries; globalConfigSnapsh
 
       h.advanceNow(200_000)
       h.control.runStallWatchdogTick()
-      assert.equal(critMock.steers.length, 1)
+      assert.equal(critMock.steers.length, 0, 'stall watchdog must NEVER call steer() on outputSchema planning_critic')
       assert.equal(critMock.cancels.length, 0, 'stallAutoAbortMs must not cancel curator-owned planning_critic child')
-      assert.ok(critMock.steers[0].content[0].text.includes('structured_output'))
+      const wrapSpec = critMock.promptContexts.get('mission:wrapup-notice')
+      assert.ok(wrapSpec, 'planning_critic must register mission:wrapup-notice context')
+      assert.equal(wrapSpec.required, true, 'mission:wrapup-notice must set required: true')
+      assert.ok(wrapSpec.text().includes('structured_output'), 'mission:wrapup-notice must instruct emitting structured_output')
       critPending.resolve({
         stopReason: 'completed',
         structured: { verdict: 'APPROVE', summary: 'Ok', verified_paths: [], critical_findings: [], warnings: [], open_questions: [] },
       })
       await critPromise
+    } finally {
+      await h.control.dispose()
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('armJobDeadline skips soft wrap-up timer for validator while keeping soft wrap-up timer for worker', async () => {
+  const { base, repoDir, stateDir, git } = makeGitRepo('mission-arm-deadline-')
+  try {
+    const h = createWatchdogHarness({
+      repoDir,
+      stateDir,
+      config: { workerTimeoutMs: 300_000, validatorTimeoutMs: 300_000 },
+      stallWatchdogIntervalMs: 0,
+    })
+    try {
+      const plan = await approveTwoWorktreePlan(h)
+      await h.control.dispatchTasks(h.leadAgent, { taskIds: ['t1', 't2'] }, new AbortController().signal)
+      const workerJob = [...plan.jobs].find(j => j.role === 'worker')
+      assert.ok(workerJob.softTimer != null, 'worker >= 300s must arm softTimer steer')
+
+      for (const j of [...plan.jobs]) {
+        const fileRel = j.taskId === 't1' ? 'src/a.js' : 'src/b.js'
+        writeFileSync(join(j.worktreeTop, fileRel), `export const ${j.taskId} = 99\n`, 'utf8')
+        git(j.worktreeTop, 'add', fileRel)
+        git(j.worktreeTop, 'commit', '-qm', `feat: ${j.taskId}`)
+        h.pendingActivations.get(j.childId).resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'done' }] })
+        await j.settled
+      }
+      await h.control.integrateTasks(h.leadAgent, {})
+
+      await h.control.runValidator(
+        h.leadAgent,
+        { candidateReport: 'Ready for validation' },
+        new AbortController().signal,
+      )
+      const valJob = [...plan.jobs].find(j => j.role === 'validator')
+      assert.ok(valJob, 'validator job must be active')
+      assert.equal(valJob.softTimer ?? null, null, 'validator must NOT arm softTimer (clean 0.4.6 zero-steer behavior)')
+
+      // Even if watchdog detects stall on validator, it never calls steer()
+      h.advanceNow(100_000)
+      h.control.runStallWatchdogTick()
+      const valMock = h.childMocks.get(valJob.childId)
+      assert.equal(valMock.steers.length, 0, 'validator must never receive Watchdog steer()')
+
+      h.pendingActivations.get(valJob.childId).resolve({
+        stopReason: 'completed',
+        structured: {
+          verdict: 'PASS',
+          summary: 'Verified clean',
+          assertion_results: [{ id: 'A1', status: 'PASS', evidence: 'ok' }],
+          issues: [],
+        },
+      })
+      await valJob.settled
     } finally {
       await h.control.dispose()
     }

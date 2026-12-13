@@ -11,6 +11,7 @@ import {
 import { cleanupMissionWorktrees, inspectGitRepo } from './worktree.js'
 import { INTEGRATION_TASK_STATUS } from './integration.js'
 import { formatEnvironmentDoctorText, runEnvironmentDoctor } from './platform.js'
+import { resolveAgentPresetScope } from './schema.js'
 import { hydratePlan } from './state.js'
 import {
   listMissionHistory,
@@ -452,7 +453,11 @@ export function createCommands(svc) {
       const rootCwd = cwdOf(inv.agent)
       const [repoInfo, doctorInfo] = await Promise.all([
         rootCwd ? inspectGitRepo(rootCwd).catch(() => null) : Promise.resolve(null),
-        runEnvironmentDoctor(ctx, { cwd: rootCwd || process.cwd() }).catch(() => null),
+        runEnvironmentDoctor(ctx, {
+          cwd: rootCwd || process.cwd(),
+          agent: inv.agent,
+          resolvePresetScope: resolveAgentPresetScope,
+        }).catch(() => null),
       ])
       const gitState = repoInfo?.gitState ?? doctorInfo?.gitState ?? 'no_git'
       const fsFallbackActive = cfg.fsInspectFallback === 'always'
@@ -775,7 +780,12 @@ export function createCommands(svc) {
 
     if (line === 'doctor' || line === 'doctor --refresh') {
       const rootCwd = cwdOf(agent) || process.cwd()
-      const report = await runEnvironmentDoctor(ctx, { cwd: rootCwd, force: true })
+      const report = await runEnvironmentDoctor(ctx, {
+        cwd: rootCwd,
+        force: true,
+        agent,
+        resolvePresetScope: resolveAgentPresetScope,
+      })
       if (isClosed() || signal.aborted) return err('Lệnh đã hủy.')
       const cfg = safeConfigSnapshot(agent)
       const wsProfile = svc.getWorkspaceProfileFor?.(agent) ?? null

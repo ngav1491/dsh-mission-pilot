@@ -17,7 +17,13 @@ import {
   summarizeWorktreeState,
   validateWorktree,
 } from './worktree.js'
-import { importHostModule, schemaAnchor } from './schema.js'
+import {
+  importHostModule,
+  resolveAgentPresetScope,
+  resolveDshInstallRoots,
+  resolveHostModule,
+  schemaAnchor,
+} from './schema.js'
 import {
   INTEGRATION_TASK_STATUS,
   checkTaskScopeDiff,
@@ -71,8 +77,10 @@ import {
 } from './state.js'
 import * as guardMod from './guard.js'
 import {
+  PLAN_CRITIC_READ_BUDGET_TOOLS,
   checkGoalTool,
   checkMissionLeadTool,
+  checkPlanCriticReadBudget,
   checkPlanningTool,
   checkReadonlyTool,
   checkRuntimeProtectedTool,
@@ -268,21 +276,28 @@ function summarizeToolTarget(toolName, args) {
   return singleLine ? clipText(singleLine, 160) : null
 }
 
-function resolveDshPackageDepRoots() {
-  const roots = []
-  if (typeof schemaAnchor !== 'string' || !schemaAnchor) return roots
-  const realAnchor = (() => {
-    try { return realpathSync(schemaAnchor) } catch { return resolve(schemaAnchor) }
-  })()
-  const nestedDeepseek = join(realAnchor, 'node_modules', '@deepseek-ai')
-  if (existsSync(nestedDeepseek)) roots.push(nestedDeepseek)
-  if (basename(realAnchor) === 'dsh' && basename(dirname(realAnchor)) === '@deepseek-ai') {
-    roots.push(dirname(realAnchor))
-  }
-  return roots
+/**
+ * Resolve the `@deepseek-ai` dependency roots read-only Mission children may
+ * inspect. `schemaAnchor` only proves where this plugin's own dependencies
+ * live; when DSH runs from a profile (`<DSH_HOME>/profiles/<profile>`) that is
+ * NOT the DSH installation, so locate the real `@deepseek-ai/dsh` package too.
+ * Otherwise read-only Workers/Validators cannot read their own host install.
+ */
+export function resolveDshPackageDepRoots(opts) {
+  const input = opts && typeof opts === 'object' ? opts : {}
+  const includeDefaults = Object.hasOwn(input, 'includeDefaults')
+    ? Boolean(input.includeDefaults)
+    : (opts === undefined)
+  return resolveDshInstallRoots({
+    schemaAnchor,
+    ...input,
+    includeDefaults,
+  })
 }
 
 const DSH_PACKAGE_DEP_ROOTS = Object.freeze(resolveDshPackageDepRoots())
+const CRITIC_SOFT_READ_LIMIT = 12
+const CRITIC_HARD_READ_LIMIT = 18
 
 const sessionHost = await importHostModule('@deepseek-ai/dsh-session').catch(() => null)
 
@@ -427,11 +442,24 @@ export function createController(
   const pendingWakes = new Map() // agent -> { events: [], timer }
   const latestViews = new Map() // sessionId -> MissionWireView | null
   const leadIsolationDisposers = new Map() // agent -> () => void
+  const rehydratingIsolation = new WeakSet() // agent -> async recovery in flight
   const pendingChildIsolations = new Map() // childId -> isolation profile
   const childIsolationDisposers = new Map() // childId -> () => void
+  const childWrapUpNotices = new Map() // childId -> required non-inbox wrap-up notice
   const liveChildAgentsById = new Map() // childId -> live childAgent ref (RAM-only, cleared on finish/dispose)
   const pendingChildEscalations = new Map() // childId -> structured Worker escalation payload (RAM-only)
   let stallWatchdogTimer = null
+
+  function setChildWrapUpNotice(childId, text) {
+    if (typeof childId !== 'string' || !childId) return false
+    const clean = typeof text === 'string' ? text.trim() : ''
+    if (!clean) {
+      childWrapUpNotices.delete(childId)
+      return false
+    }
+    childWrapUpNotices.set(childId, clean)
+    return true
+  }
 
   const rootIsLive = agent => !closed && !!agent?.session?.id &&
     ctx.get('agents')?.get(agent.session.id) === agent && ctx.get('subagents')?.rootOf(agent) === agent
@@ -604,7 +632,14 @@ export function createController(
     if (cfg.fsInspectFallback === 'off') return false
     if (cfg.fsInspectFallback === 'always') return true
     const cwd = resolveCwdForTarget(agentOrCwd) || ''
-    return quickNeedsFsFallback(ctx, { cwd })
+    const targetAgent = agentOrCwd && typeof agentOrCwd === 'object' && agentOrCwd.session
+      ? agentOrCwd
+      : null
+    return quickNeedsFsFallback(ctx, {
+      cwd,
+      agent: targetAgent,
+      resolvePresetScope: resolveAgentPresetScope,
+    })
   }
 
   function shouldAdmitFsInspect(agent) {
@@ -689,6 +724,10 @@ export function createController(
       skills: [],
       personaSlug: null,
     }, { ctx, cwd: rootCwd, logger: ctx?.logger })
+    if (closed || !rootIsLive(agent)) {
+      try { dispose?.() } catch { /* ignore late disposal */ }
+      return
+    }
     leadIsolationDisposers.set(agent, dispose)
   }
 
@@ -707,6 +746,7 @@ export function createController(
     pendingChildIsolations.delete(childId)
     pendingChildEscalations.delete(childId)
     recentChildErrorsByChildId.delete(childId)
+    childWrapUpNotices.delete(childId)
     liveChildAgentsById.delete(childId)
     const dispose = childIsolationDisposers.get(childId)
     if (dispose) {
@@ -806,7 +846,7 @@ export function createController(
     }
     if (ownerPlan && (
       ownerPlan.paused === true
-      || ownerPlan.inFlightReview === true
+      || (entry.role !== 'planning_critic' && ownerPlan.inFlightReview === true)
       || ownerPlan.grantPromptInFlight === true
       || ownerPlan.phase === 'completed'
     )) {
@@ -1072,7 +1112,10 @@ export function createController(
       entry.stallReason = nextReason
       if (!entry.stalledAt) entry.stalledAt = ts
 
-      // Stage 1: at most 1 cooperative steer per stall episode; NEVER steer while a shell tool is running.
+      // Stage 1: cooperative wrap-up warning at most once per stall episode.
+      // - Workers (no outputSchema): steer() when not mid-shell.
+      // - planning_critic (outputSchema): required systemPrompt.context notice ONLY (never steer()).
+      // - Validator (outputSchema) & Research: RAM telemetry only (never pollute inbox.nextStep).
       const isRunningShell = entry.currentTool !== null
         && entry.currentTool !== undefined
         && SHELL_TOOL_NAMES.has(String(entry.currentTool.name ?? '').trim())
@@ -1080,25 +1123,31 @@ export function createController(
         && !isRunningShell
         && (entry.currentTool === null || entry.currentTool === undefined || nextReason === 'repeat_tool_errors')
       if (canSteer) {
-        const childAgent = resolveChildAgent(liveJob?.childId ?? entry.childId)
-        if (typeof childAgent?.steer === 'function') {
+        const targetChildId = liveJob?.childId ?? entry.childId
+        const targetLabel = entry.taskId ? `task "${entry.taskId}"` : (entry.name || entry.runId)
+        if (entry.role === 'planning_critic') {
           entry.stallSteered = true
-          const targetLabel = entry.taskId ? `task "${entry.taskId}"` : (entry.name || entry.runId)
-          const guidance = entry.role === 'worker'
-            ? 'Hãy tóm tắt ngắn gọn tiến độ hoặc gọi ngay `mission_worker_escalate` nếu đang gặp vật cản/lặp lỗi để nhường Lead xử lý.'
-            : entry.role === 'planning_critic'
-              ? 'Hãy dừng đọc thêm file và xuất ngay kết quả `structured_output` (`verdict`, `summary`, `verified_paths`, `critical_findings`, `warnings`, `open_questions`) từ các bằng chứng đã kiểm chứng.'
-              : entry.role === 'research'
-                ? 'Hãy dừng gọi thêm tool mới và xuất ngay báo cáo tóm tắt có trích dẫn bằng chứng đã kiểm chứng.'
-                : 'Hãy sớm chốt biên bản kiểm định có bằng chứng cụ thể và kết thúc lượt.'
-          try {
-            childAgent.steer(requireMissionMessage(
-              `[DSH Mission Watchdog] Phát hiện chậm tiến độ (${nextReason}) trên ${targetLabel}. ${guidance}`,
-              `Stall watchdog nudge (${nextReason})`,
-            ))
-          } catch (error) {
-            ctx.logger?.warn?.(`Mission: không thể gửi watchdog steer tới @${entry.name || entry.childId}: ${error?.message || String(error)}`)
+          setChildWrapUpNotice(
+            targetChildId,
+            `[DSH Mission Watchdog] Phát hiện chậm tiến độ (${nextReason}) trên ${targetLabel}. `
+            + 'Hãy dừng đọc thêm file và xuất ngay kết quả `structured_output` (`verdict`, `summary`, `verified_paths`, `critical_findings`, `warnings`, `open_questions`) từ các bằng chứng đã kiểm chứng.',
+          )
+        } else if (entry.role === 'worker') {
+          const childAgent = resolveChildAgent(targetChildId)
+          if (typeof childAgent?.steer === 'function') {
+            entry.stallSteered = true
+            try {
+              childAgent.steer(requireMissionMessage(
+                `[DSH Mission Watchdog] Phát hiện chậm tiến độ (${nextReason}) trên ${targetLabel}. `
+                + 'Hãy tóm tắt ngắn gọn tiến độ hoặc gọi ngay `mission_worker_escalate` nếu đang gặp vật cản/lặp lỗi để nhường Lead xử lý.',
+                `Stall watchdog nudge (${nextReason})`,
+              ))
+            } catch (error) {
+              ctx.logger?.warn?.(`Mission: không thể gửi watchdog steer tới @${entry.name || entry.childId}: ${error?.message || String(error)}`)
+            }
           }
+        } else {
+          entry.stallSteered = true
         }
       }
 
@@ -1380,12 +1429,28 @@ export function createController(
         cwd: effectiveProfile.cwd,
         logger: ctx?.logger,
       })
+      let disposeWrapUpCtx = null
+      const childSystemPrompt = childAgent?.ctx?.systemPrompt ?? childAgent?.ctx?.get?.('systemPrompt')
+      if (effectiveProfile.role === 'planning_critic' && typeof childSystemPrompt?.context === 'function') {
+        try {
+          disposeWrapUpCtx = childSystemPrompt.context({
+            name: 'mission:wrapup-notice',
+            order: 660,
+            required: true,
+            text: () => childWrapUpNotices.get(childId) || '',
+          })
+        } catch {
+          disposeWrapUpCtx = null
+        }
+      }
       if (closed || !childIsolationDisposers.has(childId)) {
+        try { disposeWrapUpCtx?.() } catch { /* ignore */ }
         try { disposeIso?.() } catch { /* ignore */ }
         try { disposeResilience() } catch { /* ignore */ }
         return
       }
       childIsolationDisposers.set(childId, () => {
+        try { disposeWrapUpCtx?.() } catch { /* ignore */ }
         try { disposeIso?.() } catch { /* ignore */ }
         try { disposeResilience() } catch { /* ignore */ }
       })
@@ -2047,7 +2112,7 @@ export function createController(
         phase: plan?.phase ?? 'planning',
         isGitReady: isGitReadyForAgent(exec.agent),
         fsInspectActive: isFsInspectActiveFor(exec.agent),
-        inFlightReview: Boolean(plan?.inFlightReview),
+        inFlightReview: Boolean(plan?.inFlightReview || plan?.inFlightCritic),
         args: toolArgs,
       })
       if (planningDenial) return finishLeadDenial(planningDenial)
@@ -2088,16 +2153,21 @@ export function createController(
         fsInspectActive: childFsInspectActive,
       })
     } else if (tracked.isReadonly) {
-      // Fail closed for a tracked read-only child: even if tools.guard was
-      // installed after spawn, the child may only use the allowlist.
-      denialObj = checkReadonlyTool(exec.name, toolArgs, {
-        allowedRoots: tracked.allowedRoots,
-        readonlyDepRoots: tracked.readonlyDepRoots,
-        extraAllowedTools: tracked.extraAllowedTools,
-        ...spillContext,
-        isGitReady: tracked.isGitReady,
-        fsInspectActive: childFsInspectActive,
-      })
+      // Fail closed for a tracked read-only child: enforce Plan Critic hard
+      // read-call budget first, then strict readonly allowlist + containment.
+      if (tracked.role === 'planning_critic') {
+        denialObj = checkPlanCriticReadBudget(exec.name, tracked.criticReadCalls ?? 0, CRITIC_HARD_READ_LIMIT)
+      }
+      if (!denialObj) {
+        denialObj = checkReadonlyTool(exec.name, toolArgs, {
+          allowedRoots: tracked.allowedRoots,
+          readonlyDepRoots: tracked.readonlyDepRoots,
+          extraAllowedTools: tracked.extraAllowedTools,
+          ...spillContext,
+          isGitReady: tracked.isGitReady,
+          fsInspectActive: childFsInspectActive,
+        })
+      }
     } else {
       // Writable worktree worker: allow normal coding tools inside its own
       // worktree, while still protecting Mission Pilot runtime storage,
@@ -2356,6 +2426,16 @@ export function createController(
     tracked.currentTool = null
     tracked.toolCallsCount = (tracked.toolCallsCount ?? 0) + 1
     tracked.lastActivityAt = at
+    if (tracked.role === 'planning_critic' && PLAN_CRITIC_READ_BUDGET_TOOLS.has(exec.name)) {
+      tracked.criticReadCalls = (tracked.criticReadCalls ?? 0) + 1
+      if (tracked.criticReadCalls >= CRITIC_SOFT_READ_LIMIT && tracked.childId && !childWrapUpNotices.has(tracked.childId)) {
+        setChildWrapUpNotice(
+          tracked.childId,
+          `[DSH Mission] Bạn đã dùng ${tracked.criticReadCalls}/${CRITIC_HARD_READ_LIMIT} lượt đọc kiểm tra. `
+          + 'Hãy DỪNG mở rộng khảo sát và gọi ngay `structured_output` dựa trên các bằng chứng đã xác minh.',
+        )
+      }
+    }
     if (result?.isError) {
       tracked.toolErrorsCount = (tracked.toolErrorsCount ?? 0) + 1
       const errSig = `${exec.name}::${target || ''}`
@@ -2940,6 +3020,13 @@ export function createController(
       ensureRuntimeFields(loaded, sessionId)
       plans.set(agent, loaded)
       publishProjection(agent, loaded)
+      if (!closed && loaded.phase !== 'completed' && !leadIsolationDisposers.has(agent) && !rehydratingIsolation.has(agent)) {
+        rehydratingIsolation.add(agent)
+        const targetRole = loaded.phase === 'planning' ? 'lead_planning' : 'lead_executing'
+        void applyLeadIsolation(agent, loaded, targetRole)
+          .catch(ignore)
+          .finally(() => rehydratingIsolation.delete(agent))
+      }
       if (loaded.activeJobs.length > 0) {
         void reconcileSurvivingChildren(agent, loaded)
       }
@@ -3366,28 +3453,6 @@ export function createController(
         }, softAtMs)
         job.softTimer.unref?.()
       }
-    } else if (job.role === 'validator' && timeoutMs >= 180_000) {
-      const softAtMs = Math.max(Math.floor(timeoutMs * 0.8), timeoutMs - 90_000)
-      if (softAtMs > 0 && softAtMs < timeoutMs) {
-        job.softTimer = setTimeout(() => {
-          job.softTimer = null
-          if (job.finished || job.state !== 'running' || !job.childId) return
-          const remainingSec = Math.max(1, Math.round((timeoutMs - softAtMs) / 1000))
-          try {
-            const childAgent = ctx.get('agents')?.get?.(job.childId)
-            if (typeof childAgent?.steer === 'function') {
-              childAgent.steer(requireMissionMessage(
-                `[DSH Mission] Cảnh báo thời gian: Validator chỉ còn khoảng ${remainingSec}s trước timeout. `
-                + 'Hãy DỪNG chạy thêm probe/lệnh kiểm chứng mới và xuất ngay kết quả kiểm định có cấu trúc với đầy đủ bằng chứng đã thu thập.',
-                `Validator wrap-up warning (${remainingSec}s left)`,
-              ))
-            }
-          } catch (error) {
-            ctx.logger?.warn?.(`Mission: không thể gửi soft wrap-up steer tới Validator @${job.name}: ${error?.message || String(error)}`)
-          }
-        }, softAtMs)
-        job.softTimer.unref?.()
-      }
     }
     job.timer = setTimeout(() => {
       job.timer = null
@@ -3663,6 +3728,7 @@ export function createController(
     for (const agent of [...leadIsolationDisposers.keys()]) disposeLeadIsolation(agent)
     for (const childId of [...childIsolationDisposers.keys()]) disposeChildIsolation(childId)
     pendingChildIsolations.clear()
+    childWrapUpNotices.clear()
     liveChildAgentsById.clear()
     pendingChildEscalations.clear()
     missionChildren.clear()
@@ -3890,7 +3956,7 @@ export function createController(
         ? 'Giai đoạn: Khảo sát chuyên sâu (chưa chạy mission_planning_research — hãy đọc mã nguồn thực tế, chạy khảo sát song song & kiểm chứng bằng chứng trước khi phỏng vấn và đề xuất kế hoạch)'
         : (planningStats.researchRuns === 0
           ? 'Giai đoạn: Khảo sát & Phân tích kiến trúc (đọc tệp/symbol/caller/test thực tế trước khi hỏi làm rõ, đánh giá 6 chiều & hỏi làm rõ nếu có đánh đổi trước khi đề xuất kế hoạch)'
-          : `Giai đoạn: Tổng hợp & Hoàn thiện kế hoạch (đã có bằng chứng khảo sát tại ${planningStats.researchArtifact || 'research.md'}; hãy khóa Cross-Task Interface Contracts, design_options, risks & assertions có verify_hint trước khi đề xuất kế hoạch)`))
+          : `Giai đoạn: Tổng hợp & Hoàn thiện kế hoạch (đã có bằng chứng khảo sát tại ${planningStats.researchArtifact || 'research.md'}; hãy đọc lại bằng \`mission_inspect_artifact({ kind: "research" })\` thay vì chạy lại \`mission_planning_research\` trừ khi phát hiện khoảng trống lớn, khóa Cross-Task Interface Contracts, design_options, risks & assertions có verify_hint trước khi đề xuất kế hoạch)`))
       : null
     const runningLine = (!isPlanningPhase || running.length > 0)
       ? `Đang chạy (${runningWorkers} worker / trần ${maxWorkers}, ${runningValidators} validator${stoppingUnconfirmed ? `, ${stoppingUnconfirmed} stopping-unconfirmed` : ''}): ${running.length ? running.join(', ') : 'không có'}`
@@ -5175,6 +5241,11 @@ export function createController(
       ].filter(p => typeof p === 'string' && p.trim())
       : [...tracked.allowedRoots]
     const spillContext = collectSpillContext(agent, tracked, plan)
+    const readonlyDepRoots = isLead
+      ? buildReadonlyDepRoots([rootDir])
+      : (Array.isArray(tracked?.readonlyDepRoots) && tracked.readonlyDepRoots.length > 0
+        ? tracked.readonlyDepRoots
+        : DSH_PACKAGE_DEP_ROOTS)
     const doctorCwd = resolveCwdForTarget(agent) || rootDir
     const cachedDoctor = getCachedEnvironmentDoctor({ cwd: doctorCwd }) || getCachedEnvironmentDoctor({ cwd: rootDir })
     const res = await executeFsInspect({
@@ -5182,6 +5253,7 @@ export function createController(
       targetPath: args?.path,
       rootDir,
       allowedRoots,
+      readonlyDepRoots,
       ...spillContext,
       pattern: args?.pattern,
       include: args?.include,
@@ -5563,7 +5635,13 @@ export function createController(
       ? mergeWorkspaceConfig(globalConfig, workspaceOverrides)
       : globalConfig
     const forceDoctor = action === 'doctor' ? body.force !== false : Boolean(body.force)
-    const doctor = await runEnvironmentDoctor(ctx, { cwd: workspaceRoot, force: forceDoctor })
+    const targetAgent = sessionId ? (ctx.get('agents')?.get?.(sessionId) ?? null) : null
+    const doctor = await runEnvironmentDoctor(ctx, {
+      cwd: workspaceRoot,
+      force: forceDoctor,
+      agent: targetAgent,
+      resolvePresetScope: resolveAgentPresetScope,
+    })
     const fsFallbackActive = effectiveConfig.fsInspectFallback === 'always'
       ? true
       : (effectiveConfig.fsInspectFallback === 'off' ? false : Boolean(doctor.needsFsFallback))
@@ -6099,6 +6177,7 @@ export function createController(
     registerPendingChildIsolation,
     clearPendingChildIsolation,
     disposeChildIsolation,
+    setChildWrapUpNotice,
     purgeQueuedMissionWakes,
     recordRecentJob,
     claimTerminalSettlement,

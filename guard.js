@@ -97,8 +97,12 @@ export const READONLY_DENIED_TOOLS = Object.freeze(new Set([
   'terminal_signal',
   'terminal_close',
   'subagent',
+  'subagent_fork',
   'spawn_subagent',
   'create_agent',
+  'workflow',
+  'plugin_manager',
+  'exit_plan_mode',
   'summon_expert',
   'summon_experts',
   'summon_expert_team',
@@ -365,6 +369,39 @@ function buildReadonlyHint({ isShell = false, isGitReady = true, fsInspectActive
     return `Hãy dùng ${fsLead}\`read\`, \`glob\`, \`grep\` (chỉ nhận \`{ pattern, path?, include? }\`)${gitPart} hoặc \`working_directory\` (không đối số) thay vì shell.`
   }
   return `Các công cụ được phép: ${fsLead}\`read\`, \`read_image\`, \`glob\`, \`grep\`${gitListPart}, \`working_directory\` (đọc cwd), \`structured_output\`, \`web_search\`, \`web_fetch\`.`
+}
+
+/** Tools counted against the Plan Critic hard read-call cap (`18`). */
+export const PLAN_CRITIC_READ_BUDGET_TOOLS = Object.freeze(new Set([
+  'read',
+  'read_image',
+  'glob',
+  'grep',
+  'mission_git_inspect',
+  'mission_fs_inspect',
+  'mnemon_recall',
+  'mnemon_document_search',
+  'mnemon_related',
+]))
+
+/**
+ * Enforce the runtime read-call ceiling on `planning_critic` while always
+ * permitting `structured_output` and `working_directory`.
+ * @returns {{reason: string, info: {name: string, code: string}}|undefined}
+ */
+export function checkPlanCriticReadBudget(toolName, readCallsCount = 0, maxReadCalls = 18) {
+  if (!PLAN_CRITIC_READ_BUDGET_TOOLS.has(toolName)) return undefined
+  const limit = Number.isSafeInteger(maxReadCalls) && maxReadCalls > 0 ? maxReadCalls : 18
+  const used = Number.isFinite(readCallsCount) && readCallsCount >= 0 ? readCallsCount : 0
+  if (used >= limit) {
+    return denial(
+      `Plan Critic đã đạt hạn mức đọc kiểm tra (${limit} lượt). `
+      + 'Hãy DỪNG đọc thêm tệp và gọi ngay `structured_output` dựa trên các bằng chứng đã xác minh.',
+      'MissionCriticReadBudgetError',
+      'MISSION_CRITIC_READ_BUDGET_EXCEEDED',
+    )
+  }
+  return undefined
 }
 
 /**
@@ -1221,8 +1258,12 @@ export const MISSION_TEAM_TASK_TOOLS = Object.freeze(new Set([
 /** Raw subagent delegation tools blocked on active Mission Lead (use mission_dispatch / mission_validate). */
 export const MISSION_RAW_DELEGATION_TOOLS = Object.freeze(new Set([
   'subagent',
+  'subagent_fork',
   'spawn_subagent',
   'create_agent',
+  'workflow',
+  'plugin_manager',
+  'exit_plan_mode',
   'summon_expert',
   'summon_experts',
   'summon_expert_team',

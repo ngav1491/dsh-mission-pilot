@@ -8,6 +8,7 @@
 import { readdirSync } from 'node:fs'
 import { extname } from 'node:path'
 import { READONLY_DENIED_TOOLS } from './guard.js'
+import { resolveAgentPresetScope } from './schema.js'
 import { clipText, isPlainObject } from './util.js'
 
 export const DEFAULT_MAX_PERSONA_CHARS = 6_000
@@ -17,8 +18,12 @@ export const DEFAULT_MAX_TOTAL_SKILL_CHARS = 16_000
 /** Tools that Mission Pilot MUST NEVER grant to Lead or any Worker/Validator. */
 export const HARD_DENYLIST = Object.freeze(new Set([
   'subagent',
+  'subagent_fork',
   'spawn_subagent',
   'create_agent',
+  'workflow',
+  'interrupt_agent',
+  'plugin_manager',
   'summon_expert',
   'summon_experts',
   'summon_expert_team',
@@ -381,38 +386,50 @@ function safeGetService(ctxObj, name) {
   }
 }
 
-function collectGlobalToolDefinitions(ctx) {
+function collectGlobalToolDefinitions(ctx, scope = undefined) {
   const tools = safeGetService(ctx, 'tools')
   if (!tools || typeof tools !== 'object') return { hasTools: false, defs: [] }
-  let raw = []
+  const defByName = new Map()
+  const addItems = raw => {
+    for (const item of Array.isArray(raw) ? raw : []) {
+      const normalized = typeof item === 'string'
+        ? (item ? { name: item, description: '', parameters: {} } : null)
+        : (item && typeof item === 'object' && typeof item.name === 'string' && item.name ? item : null)
+      if (!normalized) continue
+      const prev = defByName.get(normalized.name)
+      if (!prev || (!prev.description && normalized.description)) {
+        defByName.set(normalized.name, normalized)
+      }
+    }
+  }
   try {
     if (typeof tools.definitions === 'function') {
-      raw = tools.definitions()
+      addItems(tools.definitions())
+      if (scope) {
+        const presetScope = resolveAgentPresetScope(scope)
+        if (presetScope && presetScope !== scope) {
+          addItems(tools.definitions(presetScope))
+        }
+        addItems(tools.definitions(scope))
+      }
     } else if (typeof tools.view === 'function') {
       const view = tools.view()
-      raw = view?.visible instanceof Map ? [...view.visible.values()] : []
+      addItems(view?.visible instanceof Map ? [...view.visible.values()] : [])
+      if (scope) {
+        const scopedView = tools.view(scope)
+        addItems(scopedView?.visible instanceof Map ? [...scopedView.visible.values()] : [])
+        if (scopedView?.restrictableNames instanceof Set) addItems([...scopedView.restrictableNames])
+      }
     } else if (typeof tools.schemas === 'function') {
-      raw = tools.schemas()
+      addItems(tools.schemas())
+      if (scope) addItems(tools.schemas(scope))
     } else if (typeof tools.list === 'function') {
-      raw = tools.list()
+      addItems(tools.list())
     }
   } catch {
-    return { hasTools: true, defs: [] }
+    if (defByName.size === 0) return { hasTools: true, defs: [] }
   }
-  const defs = []
-  const seen = new Set()
-  for (const item of Array.isArray(raw) ? raw : []) {
-    if (typeof item === 'string') {
-      if (!item || seen.has(item)) continue
-      seen.add(item)
-      defs.push({ name: item, description: '', parameters: {} })
-    } else if (item && typeof item === 'object' && typeof item.name === 'string' && item.name) {
-      if (seen.has(item.name)) continue
-      seen.add(item.name)
-      defs.push(item)
-    }
-  }
-  return { hasTools: true, defs }
+  return { hasTools: true, defs: [...defByName.values()] }
 }
 
 function normalizeAgencyExperts(rawCatalog) {
@@ -453,7 +470,7 @@ function normalizeAgencyExperts(rawCatalog) {
  * discover hidden capabilities accurately.
  */
 export async function discoverCapabilitiesCatalog(ctx, cwd = undefined, signal = undefined, { scope = undefined } = {}) {
-  const { hasTools, defs } = collectGlobalToolDefinitions(ctx)
+  const { hasTools, defs } = collectGlobalToolDefinitions(ctx, scope)
   const toolsByName = new Map()
   const primaryGroupMap = new Map()
   let totalEstimatedTokens = 0
@@ -606,11 +623,16 @@ export function expandToolAllowlist({ groups = [], extraTools = [], catalog = nu
       continue
     }
     const discovered = groupById.get(groupId)
+    let matched = false
     if (discovered && Array.isArray(discovered.tools)) {
       for (const toolName of discovered.tools) addTool(toolName)
-    } else if (Object.hasOwn(staticGroupMap, groupId)) {
+      matched = true
+    }
+    if (Object.hasOwn(staticGroupMap, groupId)) {
       for (const toolName of staticGroupMap[groupId]) addTool(toolName)
-    } else if (catalog?.toolsByName instanceof Map) {
+      matched = true
+    }
+    if (!matched && catalog?.toolsByName instanceof Map) {
       for (const [toolName, info] of catalog.toolsByName.entries()) {
         if (info.groupId === groupId) addTool(toolName)
       }

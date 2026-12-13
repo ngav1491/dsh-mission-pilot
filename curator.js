@@ -379,25 +379,6 @@ function normalizeResearchAgents(rawAgents, maxAgents = MAX_RESEARCH_AGENTS) {
 }
 
 /**
- * Best-effort cooperative wrap-up steer for a running planning subagent,
- * always wrapping the prompt in a canonical `createMissionMessage(...)` UserMessage.
- */
-function sendCooperativeWrapUpSteer(ctx, job, childSignal, text, summary) {
-  if (childSignal?.aborted || job?.state !== 'running' || !job?.childId) return false
-  try {
-    const childAgent = ctx?.get?.('agents')?.get?.(job.childId)
-    if (typeof childAgent?.steer !== 'function') return false
-    childAgent.steer(createMissionMessage(text, summary))
-    return true
-  } catch (error) {
-    ctx?.logger?.warn?.(
-      `Mission: không thể gửi soft wrap-up steer tới @${job?.name ?? job?.childId}: ${error?.message || String(error)}`,
-    )
-    return false
-  }
-}
-
-/**
  * Dispose a subagent activation with a bounded grace timeout so a wedged
  * `activation.dispose()` can never hang planning research or plan critic indefinitely.
  */
@@ -642,7 +623,6 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
 
       let activation = null
       let usedRoute = orderedRoutes[0]
-      let softTimer = null
       let shouldRetryTransient = false
       let retryLogMsg = ''
 
@@ -699,30 +679,7 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
         }
 
         const budgetBeforeAwait = Math.max(1, remainingMs())
-        if (budgetBeforeAwait >= 45_000) {
-          const softAtMs = Math.max(Math.floor(budgetBeforeAwait * 0.75), budgetBeforeAwait - 45_000)
-          if (softAtMs > 0 && softAtMs < budgetBeforeAwait) {
-            softTimer = setTimeout(() => {
-              softTimer = null
-              const remSec = Math.max(1, Math.round((budgetBeforeAwait - softAtMs) / 1000))
-              sendCooperativeWrapUpSteer(
-                ctx,
-                job,
-                childSignal,
-                `[DSH Mission] Còn khoảng ${remSec}s trước timeout planning_research. `
-                + 'Hãy dừng gọi thêm tool đọc/tìm mới và xuất ngay báo cáo tóm tắt có trích dẫn bằng chứng đã kiểm chứng.',
-                `Planning research wrap-up (${remSec}s left)`,
-              )
-            }, softAtMs)
-            softTimer.unref?.()
-          }
-        }
-
         const awaited = await awaitCriticWithBudget(activation.result, budgetBeforeAwait, childSignal, signal)
-        if (softTimer) {
-          clearTimeout(softTimer)
-          softTimer = null
-        }
         if (awaited.aborted) {
           job.state = 'aborted'
           ctrl.abort()
@@ -800,10 +757,6 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
           return doneEntry
         }
       } catch (error) {
-        if (softTimer) {
-          clearTimeout(softTimer)
-          softTimer = null
-        }
         job.state = 'error'
         ctrl.abort()
         if (activation) await disposeActivationBounded(activation, live.disposeGraceMs, ctx, job.childId)
@@ -826,7 +779,6 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
           return errEntry
         }
       } finally {
-        if (softTimer) clearTimeout(softTimer)
         if (job.childId) allocatedChildIds.add(job.childId)
         for (const cid of allocatedChildIds) {
           clearPendingChildIsolation?.(cid)
@@ -1239,8 +1191,8 @@ export function buildPlanCriticPrompt(candidatePlan = {}, opts = {}) {
       '- NEVER attempt file writes, edits, shell commands, or spawning subagents.',
       '- NEVER call `ask_user_question` (subagents cannot prompt the user directly). Put any unresolved user-facing ambiguity in `open_questions[]` so Lead can clarify with the user.',
       '',
-      'Inspection Budget (CRITICAL — avoid timeout):',
-      '- Batch parallel read-only calls into **2–3 focused waves (<= 10–12 tool calls total)** rather than reading the entire repo sequentially.',
+      'Inspection Budget (CRITICAL — runtime enforced):',
+      '- Batch parallel read-only calls into **2–3 focused waves (soft nudge at 12 calls, hard guard stop at 18 read calls)** rather than reading the entire repo sequentially.',
       '- Spot-check cited paths/symbols/callers/`write_scopes`/test entrypoints directly; stop exploring and call `structured_output` immediately once your 6 checks are grounded.',
       '',
       'Verify this candidate plan directly against the real repository (zero guessing) across 6 checks:',
@@ -1675,7 +1627,6 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
           signal: childSignal,
           delivery: 'caller',
           outputSchema: PLAN_CRITIC_OUTPUT_SCHEMA,
-          suppressRuntimeContext: true,
           childId: childIdForAttempt,
         })
       }
@@ -1732,14 +1683,12 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
           if (softAtMs > 0 && softAtMs < budgetBeforeAwait) {
             softTimer = setTimeout(() => {
               softTimer = null
+              if (childSignal?.aborted || job?.state !== 'running' || !job?.childId) return
               const remSec = Math.max(1, Math.round((budgetBeforeAwait - softAtMs) / 1000))
-              sendCooperativeWrapUpSteer(
-                ctx,
-                job,
-                childSignal,
+              svc.setChildWrapUpNotice?.(
+                job.childId,
                 `[DSH Mission] Còn khoảng ${remSec}s trước timeout Plan Critic. `
                 + 'Hãy DỪNG gọi thêm tool đọc file ngay và xuất kết quả `structured_output` dựa trên các phát hiện đã kiểm chứng.',
-                `Plan critic wrap-up (${remSec}s left)`,
               )
             }, softAtMs)
             softTimer.unref?.()
@@ -1832,10 +1781,6 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
           })
         }
       } catch (error) {
-        if (softTimer) {
-          clearTimeout(softTimer)
-          softTimer = null
-        }
         job.state = 'error'
         const abortedByTimeout = ctrl.signal.aborted && !signal?.aborted
         ctrl.abort()
