@@ -134,9 +134,9 @@ export function buildMissionPolicy({
       : MISSION_POLICY)
   const extras = []
   if (phase === 'planning' && planningDepth === 'deep') {
-    extras.push('- Chế độ **DEEP PLANNING** đang BẬT (`--deep` hoặc `planningDepth="deep"`): BẮT BUỘC chạy `mission_planning_research` cho kế hoạch có `worktree`, thực hiện phỏng vấn bám mã nguồn (hoặc khai báo `clarifications: { status: "locked_spec" }` nếu đặc tả đã khóa), khai báo ≥2 `design_options` (có `chosen: true`), ≥1 `risks`, `assertions` có `verify_hint` cụ thể, và mô tả chi tiết ≥120 ký tự theo chuẩn 5 phần cho mỗi task `worktree`. Kế hoạch đạt Quality Gate sẽ qua **Adversarial Plan Critic** đối chiếu độc lập với mã nguồn trước khi mở Thẻ Duyệt (số vòng REVISE theo cấu hình `maxPlanCriticRounds`, đặt 0 để tắt).')
+    extras.push('- Chế độ **DEEP PLANNING** đang BẬT (`--deep` hoặc `planningDepth="deep"`): BẮT BUỘC chạy `mission_planning_research` cho kế hoạch có `worktree`, thực hiện phỏng vấn bám mã nguồn (hoặc khai báo `clarifications: { status: "locked_spec" }` nếu đặc tả đã khóa), khai báo ≥2 `design_options` (có `chosen: true`), ≥1 `risks`, `assertions` có `verify_hint` cụ thể, và mô tả chi tiết ≥120 ký tự theo chuẩn 5 phần cho mỗi task `worktree`. Sau khi đạt Quality Gate, Thẻ Duyệt mở NGAY; Adversarial Plan Critic (mặc định `advisory`) chạy nền và gắn verdict vào `pendingReview` — không chặn thẻ. Dùng `dry_run: true` để kiểm tra contract trước với mọi lỗi trong một lượt.')
   } else if (phase === 'planning') {
-    extras.push('- Chế độ **AUTO PLANNING**: không chạy Adversarial Plan Critic tự động (Critic mặc định tắt từ v0.6.0 Phase 0; chỉ chạy khi `maxPlanCriticRounds ≥ 1` được đặt tường minh và kế hoạch ở chế độ `deep`). Hãy tự đối chiếu đường dẫn, symbol và interface contract với mã nguồn trước khi gọi `mission_propose_plan`.')
+    extras.push('- Chế độ **AUTO PLANNING** (nhẹ): tự đọc mã nguồn trực tiếp, chỉ gọi `mission_planning_research` cho điểm chưa rõ; kế hoạch 0 research không bị chặn. Plan Critic mặc định `advisory` chỉ chạy nền cho kế hoạch deep đạt ngưỡng — auto không chạy Critic tự động. Hãy tự đối chiếu đường dẫn/symbol/interface contract, hoặc gọi `mission_propose_plan({ ..., dry_run: true })` để nhận mọi lỗi contract trong một lượt trước khi nộp thật.')
   }
   if (phase === 'planning' && hasUserQuestions === false) {
     extras.push('- Dịch vụ hỏi tương tác `userQuestions` không khả dụng trên môi trường này: không bắt buộc gọi `ask_user_question`; hãy chốt giả định an toàn rõ ràng trong `clarifications` (`status: "locked_spec"`).')
@@ -556,6 +556,10 @@ export function registerMissionTools(toolCtx, control) {
           },
         },
       },
+      dry_run: {
+        type: 'boolean',
+        description: 'Tùy chọn (mặc định false): true để chỉ validate contract + Plan Quality Gate trong một lượt và trả { status: "valid"|"invalid", errors, warnings, candidatePlanHash } mà KHÔNG mở Thẻ Duyệt và KHÔNG chạy Plan Critic (không tốn LLM).',
+      },
     },
     output: {
       schema: {
@@ -565,12 +569,22 @@ export function registerMissionTools(toolCtx, control) {
           status: {
             type: 'string',
             required: true,
-            enum: ['approved', 'revise', 'revise_requested', 'dismissed', 'timed_out'],
+            enum: ['approved', 'revise', 'revise_requested', 'dismissed', 'timed_out', 'valid', 'invalid'],
           },
           approved: { type: 'boolean', required: true },
           ready_task_ids: { type: 'array', required: true, items: { type: 'string' } },
           feedback: { type: 'string', required: true },
           message: { type: 'string', required: true },
+          valid: { type: 'boolean' },
+          errors: {
+            type: 'array',
+            items: {
+              type: 'object', additionalProperties: false,
+              properties: { field: { type: 'string' }, message: { type: 'string' } },
+            },
+          },
+          warnings: { type: 'array', items: { type: 'string' } },
+          candidatePlanHash: { type: 'string' },
         },
       },
       render: (_args, value) => [{ type: 'text', text: value.message }],

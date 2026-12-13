@@ -116,7 +116,7 @@ test('workspace-config.js: validates allowed keys, enforces models.js rules, mer
       workspaceProfileKey('C:\\Users\\Dev\\MyRepo\\', 'win32'),
       workspaceProfileKey('c:/users/dev/myrepo', 'win32'),
     )
-    assert.equal(ALLOWED_WORKSPACE_OVERRIDE_KEYS.length, 22)
+    assert.equal(ALLOWED_WORKSPACE_OVERRIDE_KEYS.length, 23)
     assert.ok(ALLOWED_WORKSPACE_OVERRIDE_KEYS.includes('planningDepth'))
     assert.ok(ALLOWED_WORKSPACE_OVERRIDE_KEYS.includes('planCritic'))
     assert.ok(ALLOWED_WORKSPACE_OVERRIDE_KEYS.includes('maxPlanCriticRounds'))

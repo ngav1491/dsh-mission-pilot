@@ -30,6 +30,9 @@ export const MAX_SNAPSHOT_BYTES = 512 * 1024
 export const VALID_PHASES = Object.freeze(['planning', 'executing', 'validating', 'completed'])
 export const VALID_TASK_STATUSES = Object.freeze(['pending', 'in_progress', 'blocked', 'completed', 'failed'])
 export const VALID_TASK_MODES = Object.freeze(['readonly', 'worktree'])
+export const VALID_PLANNING_STATES = Object.freeze(['drafting', 'validating', 'card_open', 'resumable', 'stalled'])
+const VALID_PLANNING_STATE_SET = new Set(VALID_PLANNING_STATES)
+export const VALID_PENDING_REVIEW_STATUSES = Object.freeze(['card_open', 'resumable', 'approved', 'dismissed', 'timed_out'])
 
 const VALID_PHASE_SET = new Set(VALID_PHASES)
 const VALID_TASK_STATUS_SET = new Set(VALID_TASK_STATUSES)
@@ -723,6 +726,11 @@ function normalizePlanningStatsState(raw) {
   const criticRuns = Number.isInteger(raw.criticRuns) && raw.criticRuns >= 0 ? raw.criticRuns : 0
   const criticLoopsUsed = Number.isInteger(raw.criticLoopsUsed) && raw.criticLoopsUsed >= 0 ? raw.criticLoopsUsed : 0
   const lastCritic = normalizeLastCriticState(raw.lastCritic)
+  const posInt = v => (Number.isInteger(v) && v >= 0 ? v : 0)
+  const planningStartedAt = typeof raw.planningStartedAt === 'string' && raw.planningStartedAt.trim()
+    ? raw.planningStartedAt.trim().slice(0, 64) : null
+  const planningStartedAtMs = Number.isInteger(raw.planningStartedAtMs) && raw.planningStartedAtMs >= 0
+    ? raw.planningStartedAtMs : null
   return {
     researchRuns,
     catalogSearches,
@@ -736,6 +744,64 @@ function normalizePlanningStatsState(raw) {
     criticRuns,
     criticLoopsUsed,
     ...(lastCritic !== null ? { lastCritic } : {}),
+    ...(planningStartedAt ? { planningStartedAt } : {}),
+    ...(planningStartedAtMs !== null ? { planningStartedAtMs } : {}),
+    planningBudgetMs: posInt(raw.planningBudgetMs),
+    researchElapsedMs: posInt(raw.researchElapsedMs),
+    criticElapsedMs: posInt(raw.criticElapsedMs),
+  }
+}
+
+function normalizePlanningStateValue(raw, phase) {
+  if (phase !== 'planning') return null
+  return typeof raw === 'string' && VALID_PLANNING_STATE_SET.has(raw) ? raw : 'drafting'
+}
+
+function normalizePlanningBlockedReason(raw) {
+  if (typeof raw !== 'string') return null
+  const clean = raw.trim().slice(0, 120)
+  return clean || null
+}
+
+function normalizePlanningDiagnostics(raw) {
+  if (!isPlainObject(raw)) return null
+  const gate = typeof raw.gate === 'string' && raw.gate.trim() ? raw.gate.trim().slice(0, 80) : null
+  const detail = typeof raw.detail === 'string' ? raw.detail.trim().slice(0, 800) : ''
+  const updatedAt = typeof raw.updatedAt === 'string' && raw.updatedAt.trim() ? raw.updatedAt.trim().slice(0, 64) : null
+  const elapsedMs = Number.isInteger(raw.elapsedMs) && raw.elapsedMs >= 0 ? raw.elapsedMs : 0
+  const lastVerdict = typeof raw.lastCriticVerdict === 'string' && raw.lastCriticVerdict.trim()
+    ? raw.lastCriticVerdict.trim().slice(0, 40) : null
+  if (!gate && !detail) return null
+  return {
+    gate: gate ?? 'planning',
+    detail,
+    updatedAt,
+    elapsedMs,
+    lastCriticVerdict: lastVerdict,
+  }
+}
+
+function normalizePendingReviewState(raw) {
+  if (!isPlainObject(raw)) return null
+  const candidatePlanHash = typeof raw.candidatePlanHash === 'string' && /^[a-f0-9]{64}$/u.test(raw.candidatePlanHash)
+    ? raw.candidatePlanHash : null
+  if (!candidatePlanHash) return null
+  const proposal = isPlainObject(raw.proposal) ? raw.proposal : {}
+  // Bounded proposal snapshot: keep only compact durable fields.
+  const compactProposal = {
+    title: typeof proposal.title === 'string' ? proposal.title.slice(0, 200) : '',
+    summary: typeof proposal.summary === 'string' ? proposal.summary.slice(0, 8_000) : '',
+    basePlanHash: typeof proposal.basePlanHash === 'string' ? proposal.basePlanHash.slice(0, 64) : null,
+  }
+  const status = VALID_PENDING_REVIEW_STATUSES.includes(raw.status) ? raw.status : 'resumable'
+  const advisoryCritic = normalizeLastCriticState(raw.advisoryCritic)
+  return {
+    candidatePlanHash,
+    proposal: compactProposal,
+    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt.slice(0, 64) : null,
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt.slice(0, 64) : null,
+    status,
+    ...(advisoryCritic !== null ? { advisoryCritic } : {}),
   }
 }
 
@@ -1314,6 +1380,12 @@ export function migrateSnapshot(raw, { now = Date.now } = {}) {
     ...(normalizePlanningStatsState(current.planningStats)
       ? { planningStats: normalizePlanningStatsState(current.planningStats) }
       : {}),
+    planningState: normalizePlanningStateValue(current.planningState, current.phase),
+    planningBlockedReason: current.phase === 'planning' ? normalizePlanningBlockedReason(current.planningBlockedReason) : null,
+    ...(normalizePlanningDiagnostics(current.planningDiagnostics)
+      ? { planningDiagnostics: normalizePlanningDiagnostics(current.planningDiagnostics) } : {}),
+    ...(normalizePendingReviewState(current.pendingReview)
+      ? { pendingReview: normalizePendingReviewState(current.pendingReview) } : {}),
     validatedHeadSha: typeof current.validatedHeadSha === 'string' ? current.validatedHeadSha : null,
     validatedPlanHash: typeof current.validatedPlanHash === 'string' ? current.validatedPlanHash : null,
     validationCycle: Number.isInteger(current.validationCycle) ? current.validationCycle : 0,
@@ -1447,6 +1519,12 @@ export function serializePlan(plan, { now = Date.now } = {}) {
     ...(normalizePlanningStatsState(plan.planningStats)
       ? { planningStats: normalizePlanningStatsState(plan.planningStats) }
       : {}),
+    planningState: normalizePlanningStateValue(plan.planningState, plan.phase),
+    planningBlockedReason: plan.phase === 'planning' ? normalizePlanningBlockedReason(plan.planningBlockedReason) : null,
+    ...(normalizePlanningDiagnostics(plan.planningDiagnostics)
+      ? { planningDiagnostics: normalizePlanningDiagnostics(plan.planningDiagnostics) } : {}),
+    ...(normalizePendingReviewState(plan.pendingReview)
+      ? { pendingReview: normalizePendingReviewState(plan.pendingReview) } : {}),
     validatedHeadSha: typeof plan.validatedHeadSha === 'string' ? plan.validatedHeadSha : null,
     validatedPlanHash: typeof plan.validatedPlanHash === 'string' ? plan.validatedPlanHash : null,
     validationCycle: Number.isInteger(plan.validationCycle) ? plan.validationCycle : 0,
@@ -1628,6 +1706,12 @@ export function hydratePlan(snapshot, { now = Date.now } = {}) {
     ...(normalizePlanningStatsState(migrated.planningStats)
       ? { planningStats: normalizePlanningStatsState(migrated.planningStats) }
       : {}),
+    planningState: normalizePlanningStateValue(migrated.planningState, migrated.phase),
+    planningBlockedReason: migrated.phase === 'planning' ? normalizePlanningBlockedReason(migrated.planningBlockedReason) : null,
+    ...(normalizePlanningDiagnostics(migrated.planningDiagnostics)
+      ? { planningDiagnostics: normalizePlanningDiagnostics(migrated.planningDiagnostics) } : {}),
+    ...(normalizePendingReviewState(migrated.pendingReview)
+      ? { pendingReview: normalizePendingReviewState(migrated.pendingReview) } : {}),
     validatedHeadSha: migrated.validatedHeadSha ?? null,
     validatedPlanHash: migrated.validatedPlanHash ?? null,
     epoch: 0,

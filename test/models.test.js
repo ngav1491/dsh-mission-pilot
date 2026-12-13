@@ -56,6 +56,7 @@ const DEFAULT_EXTRAS = {
   fsInspectFallback: 'auto',
   planningDepth: 'auto',
   maxPlanCriticRounds: DEFAULT_MAX_PLAN_CRITIC_ROUNDS,
+  planCriticMode: 'advisory',
   planningMcpGroups: [],
   planCriticTimeoutMs: models.DEFAULT_PLAN_CRITIC_TIMEOUT_MS,
   planningResearchTimeoutMs: models.DEFAULT_PLANNING_RESEARCH_TIMEOUT_MS,
@@ -127,10 +128,10 @@ test('actual DSH schema exposes editable volatile fields with safe defaults and 
   assert.equal(DEFAULT_ENFORCE_SESSION_MODEL_POLICY, false)
   assert.match(Config.dict.maxWorkers.meta.description, /1.*maxWorkers/)
 
-  assert.deepEqual(inspectConfig(value), { lead: {}, worker: {}, validator: {}, planCritic: {}, scrutinyValidator: {}, userTestingValidator: {}, maxWorkers: 2, ...DEFAULT_EXTRAS })
-  assert.deepEqual(normalizeConfig(value), { lead: undefined, worker: undefined, validator: undefined, planCritic: undefined, scrutinyValidator: undefined, userTestingValidator: undefined, maxWorkers: 2, ...DEFAULT_EXTRAS })
+  assert.deepEqual(inspectConfig(value), { lead: {}, worker: {}, validator: {}, planCritic: {}, scrutinyValidator: {}, userTestingValidator: {}, maxWorkers: 2, planCriticMode: 'advisory', ...DEFAULT_EXTRAS })
+  assert.deepEqual(normalizeConfig(value), { lead: undefined, worker: undefined, validator: undefined, planCritic: undefined, scrutinyValidator: undefined, userTestingValidator: undefined, maxWorkers: 2, planCriticMode: 'advisory', ...DEFAULT_EXTRAS })
   assert.deepEqual(normalizeConfig(Config(config)), { lead: undefined, worker, validator, planCritic: undefined, scrutinyValidator: undefined, userTestingValidator: undefined, maxWorkers: 2, ...DEFAULT_EXTRAS })
-  assert.deepEqual(normalizeConfig({}), { lead: undefined, worker: undefined, validator: undefined, planCritic: undefined, scrutinyValidator: undefined, userTestingValidator: undefined, maxWorkers: 2, ...DEFAULT_EXTRAS })
+  assert.deepEqual(normalizeConfig({}), { lead: undefined, worker: undefined, validator: undefined, planCritic: undefined, scrutinyValidator: undefined, userTestingValidator: undefined, maxWorkers: 2, planCriticMode: 'advisory', ...DEFAULT_EXTRAS })
 })
 
 test('worker bound is a true integer range in both schema and execution', () => {
@@ -748,7 +749,7 @@ test('0.5.1: planCritic route inheritance, maxPlanCriticRounds (0..5), and plann
 
 test('0.5.1 Group A & B: all 19 global-only Advanced settings validate bounds and stay outside workspace overrides', async () => {
   const { ALLOWED_WORKSPACE_OVERRIDE_KEYS } = await import('../workspace-config.js')
-  assert.equal(ALLOWED_WORKSPACE_OVERRIDE_KEYS.length, 22)
+  assert.equal(ALLOWED_WORKSPACE_OVERRIDE_KEYS.length, 23)
 
   const cases = [
     ['planCriticTimeoutMs', 300_000, [59_999, 7_200_001, 0, '300000']],
@@ -799,20 +800,20 @@ test('validateLiveConfig skips offline planCritic when disabled and falls back w
     return route
   }
 
-  // 1. maxPlanCriticRounds = 0 skips resolving broken planCritic route completely
+  // 1. planCriticMode = 'off' skips resolving broken planCritic route completely
   const disabledLive = await validateLiveConfig(
     context([worker, validator, scrutinyRoute], resolveWithOfflineCritic),
-    { worker, validator, scrutinyValidator: scrutinyRoute, planCritic: brokenCritic, maxPlanCriticRounds: 0 },
+    { worker, validator, scrutinyValidator: scrutinyRoute, planCritic: brokenCritic, maxPlanCriticRounds: 0, planCriticMode: 'off' },
     agent,
   )
   assert.deepEqual(disabledLive.planCritic, scrutinyRoute)
   assert.equal(disabledLive.inherited.planCritic, true)
   assert.equal(disabledLive.policyWarnings.some(w => w.role === 'planCritic'), false)
 
-  // 2. maxPlanCriticRounds > 0 warns and falls back cleanly when planCritic route is offline
+  // 2. Advisory (enabled) warns and falls back cleanly when planCritic route is offline
   const fallbackLive = await validateLiveConfig(
     context([worker, validator, scrutinyRoute], resolveWithOfflineCritic),
-    { worker, validator, scrutinyValidator: scrutinyRoute, planCritic: brokenCritic, maxPlanCriticRounds: 2 },
+    { worker, validator, scrutinyValidator: scrutinyRoute, planCritic: brokenCritic, maxPlanCriticRounds: 2, planCriticMode: 'advisory' },
     agent,
   )
   assert.deepEqual(fallbackLive.planCritic, scrutinyRoute)

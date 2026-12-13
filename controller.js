@@ -139,6 +139,7 @@ import {
   DEFAULT_MAX_MISSION_TASKS,
   DEFAULT_MAX_PERSONA_CHARS,
   DEFAULT_MAX_PLAN_CRITIC_ROUNDS,
+  DEFAULT_PLAN_CRITIC_MODE,
   DEFAULT_MAX_RESEARCH_AGENTS,
   DEFAULT_MAX_RESEARCH_SUMMARY_CHARS,
   DEFAULT_MAX_SKILL_CHARS,
@@ -168,7 +169,7 @@ import {
   isWriteOrMutatingTool,
   lookupAgencyExpert,
 } from './capabilities.js'
-import * as curatorModule from './curator.js'
+import * as planCriticModule from './plan-critic.js'
 import {
   runPlanningResearch as runCuratorPlanningResearch,
   searchCapabilitiesCatalog,
@@ -563,6 +564,7 @@ export function createController(
         repoMirrorMaxKeep: 10,
         fsInspectFallback: 'auto',
         planningDepth: 'auto',
+        planCriticMode: DEFAULT_PLAN_CRITIC_MODE,
         maxPlanCriticRounds: DEFAULT_MAX_PLAN_CRITIC_ROUNDS,
         planningMcpGroups: [],
         planCriticTimeoutMs: DEFAULT_PLAN_CRITIC_TIMEOUT_MS,
@@ -1757,6 +1759,12 @@ export function createController(
     if (!Number.isInteger(plan.validationAttempts)) plan.validationAttempts = plan.roundsUsed
     if (plan.generation === undefined) plan.generation = getSessionGeneration(sessionId)
     if (plan.inFlightReview === undefined) plan.inFlightReview = false
+    if (plan.inFlightCritic === undefined) plan.inFlightCritic = false
+    if (plan.criticStartedAt === undefined) plan.criticStartedAt = null
+    if (plan.planningState === undefined) plan.planningState = plan.phase === 'planning' ? 'drafting' : null
+    if (plan.planningBlockedReason === undefined) plan.planningBlockedReason = null
+    if (plan.planningDiagnostics === undefined) plan.planningDiagnostics = null
+    if (plan.pendingReview === undefined) plan.pendingReview = null
     if (plan.pendingAskInFlight === undefined) plan.pendingAskInFlight = false
     if (plan.clarifications === undefined) plan.clarifications = null
     if (plan.completing === undefined) plan.completing = false
@@ -2405,6 +2413,9 @@ export function createController(
       if (planningDenial) return finishLeadDenial(planningDenial)
       // Synchronous RAM-only tracking for Lead `ask_user_question` during planning
       // (zero async `tools/pre-execute` waterfall, zero `session.v4.jsonl` bloat — Rule R6).
+      if (plan && plan.phase === 'planning' && !plan.approved) {
+        noteLeadPlanningActivity(exec.agent, exec.name)
+      }
       if (exec.name === 'ask_user_question' && plan && plan.phase === 'planning' && !plan.approved) {
         plan.pendingAskInFlight = true
       }
@@ -4047,6 +4058,10 @@ export function createController(
 
   function dispose() {
     closed = true
+    for (const entry of [...advisoryCriticControllers.values()]) {
+      try { entry.controller.abort() } catch { /* best-effort */ }
+    }
+    advisoryCriticControllers.clear()
     try { toolsChangeUnsubscribe?.() } catch { /* ignore late disposal */ }
     toolsChangeUnsubscribe = null
     stopStallWatchdog()
@@ -4304,7 +4319,7 @@ export function createController(
       lastCritic: isPlainObject(plan.planningStats?.lastCritic) ? plan.planningStats.lastCritic : null,
     }
     const planningProgressLine = isPlanningPhase
-      ? `Tiến độ lập kế hoạch: planningDepth=${planningDepth} · researchRuns=${planningStats.researchRuns} · catalogSearches=${planningStats.catalogSearches}`
+      ? `Tiến độ lập kế hoạch: planningState=${plan.planningState ?? 'drafting'}${plan.planningBlockedReason ? ` · blockedReason=${plan.planningBlockedReason}` : ''} · planningDepth=${planningDepth} · researchRuns=${planningStats.researchRuns} · catalogSearches=${planningStats.catalogSearches}`
         + ` · clarificationsAsked=${planningStats.clarificationsAsked}`
         + `${planningStats.interviewDismissed ? ' · interviewDismissed=true' : ''}`
         + `${planningStats.pendingAskInFlight ? ' · pendingAskInFlight=true (awaiting_clarification)' : ''}`
@@ -6121,6 +6136,9 @@ export function createController(
         clarificationsAsked: 0,
         criticRuns: 0,
         criticLoopsUsed: 0,
+        planningBudgetMs: 0,
+        researchElapsedMs: 0,
+        criticElapsedMs: 0,
       }
     }
     return plan.planningStats
@@ -6130,6 +6148,16 @@ export function createController(
     if (!plan || !agent?.session?.id) return null
     const stats = ensurePlanningStats(plan)
     stats.researchRuns = (Number.isInteger(stats.researchRuns) ? stats.researchRuns : 0) + 1
+    if (!Number.isInteger(stats.planningStartedAtMs)) stats.planningStartedAtMs = at
+    if (!Number.isInteger(stats.planningBudgetMs) || stats.planningBudgetMs <= 0) {
+      stats.planningBudgetMs = Number.isInteger(safeConfigSnapshot(agent)?.planningResearchTimeoutMs)
+        ? safeConfigSnapshot(agent).planningResearchTimeoutMs : 300_000
+    }
+    stats.researchElapsedMs = Math.max(0, at - stats.planningStartedAtMs)
+    if (plan.phase === 'planning' && plan.planningState === 'stalled') {
+      plan.planningState = 'drafting'
+      plan.planningBlockedReason = null
+    }
     let artifactName = null
     const artifacts = artifactsFor(agent.session.id)
     if (artifacts && typeof artifacts.appendResearch === 'function') {
@@ -6175,11 +6203,27 @@ export function createController(
   }
 
   async function runPlanCritic(agent, candidatePlan, signal = undefined, opts = undefined) {
-    if (typeof planCritic === 'function') {
-      return planCritic(svc, agent, candidatePlan, signal, opts)
+    // Link an advisory cancel (trackAdvisoryCritic) into this run's signal:
+    // trackAdvisoryCritic registers AFTER runPlanCritic starts (plan-review
+    // fires the promise), so combine lazily via the live registry entry.
+    const sessionId = agent?.session?.id
+    let effectiveSignal = signal
+    const entry = sessionId ? advisoryCriticControllers.get(sessionId) : null
+    if (entry?.controller?.signal) {
+      effectiveSignal = signal ? AbortSignal.any([signal, entry.controller.signal]) : entry.controller.signal
+    } else if (sessionId) {
+      // Advisory path registers its controller synchronously right after the
+      // promise is created; poll-free approach: create a linked controller
+      // now and adopt it in trackAdvisoryCritic via this map entry.
+      const controller = new AbortController()
+      advisoryCriticControllers.set(sessionId, { controller, candidatePlanHash: candidatePlan?.planHash ?? null, promise: null })
+      effectiveSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
     }
-    if (typeof curatorModule.runPlanCritic === 'function') {
-      return curatorModule.runPlanCritic(svc, agent, candidatePlan, signal, opts)
+    if (typeof planCritic === 'function') {
+      return planCritic(svc, agent, candidatePlan, effectiveSignal, opts)
+    }
+    if (typeof planCriticModule.runPlanCritic === 'function') {
+      return planCriticModule.runPlanCritic(svc, agent, candidatePlan, effectiveSignal, opts)
     }
     return {
       ok: false,
@@ -6194,6 +6238,92 @@ export function createController(
       error: null,
       at: new Date(now()).toISOString(),
     }
+  }
+
+  // Post-card advisory Critic tracking (ADR-0010): one AbortController per
+  // session; cancel via /mission critic cancel or supersede/approve.
+  const advisoryCriticControllers = new Map() // sessionId -> { controller, candidatePlanHash, promise }
+
+  function trackAdvisoryCritic(agent, plan, promise, candidatePlanHash) {
+    const sessionId = agent?.session?.id
+    if (!sessionId || !promise) return
+    const previous = advisoryCriticControllers.get(sessionId)
+    if (previous && previous.promise) {
+      try { previous.controller.abort() } catch { /* best-effort */ }
+    }
+    const controller = previous?.controller && !previous.signal?.aborted ? previous.controller : new AbortController()
+    advisoryCriticControllers.set(sessionId, { controller, candidatePlanHash: candidatePlanHash ?? null, promise })
+    if (plan) {
+      plan.inFlightCritic = true
+      plan.criticStartedAt = now()
+    }
+    Promise.resolve(promise).finally(() => {
+      const current = advisoryCriticControllers.get(sessionId)
+      if (current && current.controller === controller) {
+        advisoryCriticControllers.delete(sessionId)
+        if (plan) { plan.inFlightCritic = false; plan.criticStartedAt = null }
+      }
+    }).catch(() => {})
+  }
+
+  function hasInFlightCritic(agent) {
+    const sessionId = agent?.session?.id
+    return Boolean(sessionId && advisoryCriticControllers.has(sessionId))
+  }
+
+  function cancelInFlightCritic(agent, reason = 'cancelled') {
+    const sessionId = agent?.session?.id
+    if (!sessionId) return false
+    const entry = advisoryCriticControllers.get(sessionId)
+    const plan = getPlan(agent)
+    if (!entry && !plan?.inFlightCritic) return false
+    if (entry) {
+      try { entry.controller.abort(new Error(`critic-cancelled:${reason}`)) } catch { try { entry.controller.abort() } catch { /* ignore */ } }
+      advisoryCriticControllers.delete(sessionId)
+    }
+    if (plan) {
+      plan.inFlightCritic = false
+      plan.criticStartedAt = null
+      if (plan.phase === 'planning' && typeof reason === 'string' && reason) {
+        plan.planningBlockedReason = plan.planningBlockedReason ?? 'critic_cancelled'
+      }
+      try { persist(agent, plan) } catch { /* best-effort */ }
+    }
+    return true
+  }
+
+  // Stalled-turn detection (ADR-0010 F7/F9): Lead turn ended in planning
+  // without propose/ask/review -> durable `stalled` instead of silent planning.
+  function noteLeadPlanningActivity(agent, toolName) {
+    const plan = agent ? getPlan(agent) : undefined
+    if (!plan || plan.phase !== 'planning' || plan.approved || plan.paused) return
+    if (plan.planningState === 'stalled') {
+      plan.planningState = 'drafting'
+      plan.planningBlockedReason = null
+      try { persist(agent, plan) } catch { /* best-effort */ }
+    }
+  }
+
+  function noteLeadTurnEnded(agent) {
+    const plan = agent ? getPlan(agent) : undefined
+    if (!plan || plan.phase !== 'planning' || plan.approved || plan.paused) return
+    if (plan.inFlightReview || plan.inFlightCritic || plan.pendingAskInFlight) return
+    if (plan.planningState === 'card_open' || plan.planningState === 'resumable') return
+    const stats = ensurePlanningStats(plan)
+    const didPlanningWork = (stats.researchRuns ?? 0) > 0 || (stats.catalogSearches ?? 0) > 0
+      || (stats.clarificationsAsked ?? 0) > 0 || plan.planningState === 'validating' || plan.planningState === 'drafting'
+    if (!didPlanningWork) return
+    if (plan.planningState === 'stalled') return
+    plan.planningState = 'stalled'
+    plan.planningBlockedReason = 'lead_turn_ended_without_propose'
+    plan.planningDiagnostics = {
+      gate: 'turn_end',
+      detail: 'Lead turn ended without mission_propose_plan',
+      updatedAt: new Date(now()).toISOString(),
+      elapsedMs: Math.max(0, now() - (Number.isInteger(stats.planningStartedAtMs) ? stats.planningStartedAtMs : now())),
+      lastCriticVerdict: typeof stats.lastCritic?.verdict === 'string' ? stats.lastCritic.verdict : null,
+    }
+    try { persist(agent, plan) } catch { /* best-effort */ }
   }
 
   async function grantCapabilities(agent, args = {}, exec = undefined) {
@@ -6561,6 +6691,11 @@ export function createController(
     artifactsFor,
     recordPlanningResearch,
     runPlanCritic,
+    trackAdvisoryCritic,
+    cancelInFlightCritic,
+    hasInFlightCritic,
+    noteLeadTurnEnded,
+    noteLeadPlanningActivity,
     syncMissionArtifacts,
     syncRepoMirrorForPlan,
     publishProjection,
@@ -6662,6 +6797,10 @@ export function createController(
     searchCatalog,
     runPlanningResearch,
     runPlanCritic,
+    cancelInFlightCritic,
+    hasInFlightCritic,
+    noteLeadTurnEnded,
+    noteLeadPlanningActivity,
     grantCapabilities,
     getLiveActivity,
     runStallWatchdogTick,

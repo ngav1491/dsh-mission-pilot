@@ -704,7 +704,7 @@ test('real-host: parseMissionProjectionView coerces drifted fields instead of po
 // ---------------------------------------------------------------------------
 
 test('real-host: every Config field unwraps cleanly through the single volatile path', () => {
-  assert.equal(CONFIG_FIELDS.length, 48, '48 settings registered')
+  assert.equal(CONFIG_FIELDS.length, 49, '49 settings registered')
   const ref = value => ({ get: () => value })
 
   // A ref-shaped value for EVERY field (routes, pool, scalars, MCP groups).
@@ -732,6 +732,8 @@ test('real-host: every Config field unwraps cleanly through the single volatile 
       refShaped[field] = ref('auto')
     } else if (field === 'planningDepth') {
       refShaped[field] = ref('auto')
+    } else if (field === 'planCriticMode') {
+      refShaped[field] = ref('advisory')
     } else if (field === 'autoEnableTeams' || field === 'enforceSessionModelPolicy' || field === 'leadAutoApproveSensitive') {
       refShaped[field] = ref(true)
     } else {

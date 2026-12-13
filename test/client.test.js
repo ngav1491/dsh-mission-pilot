@@ -4631,7 +4631,7 @@ test('0.4.3 Phase 1 verifier fixes: 18-key project allowlist, cross-session race
   } = mod.__internals
 
   // 1. PROJECT_OVERRIDE_KEYS matches the exact 22 backend-allowed workspace override keys, and buildWorkspaceOverrides never emits the 7 global-only keys.
-  assert.equal(PROJECT_OVERRIDE_KEYS.length, 22)
+  assert.equal(PROJECT_OVERRIDE_KEYS.length, 23)
   assert.ok(PROJECT_OVERRIDE_KEYS.includes('planningDepth'))
   assert.ok(PROJECT_OVERRIDE_KEYS.includes('planCritic'))
   assert.ok(PROJECT_OVERRIDE_KEYS.includes('maxPlanCriticRounds'))
@@ -5015,7 +5015,7 @@ test('0.4.5 planningDepth: DEFAULTS, 19-key PROJECT_OVERRIDE_KEYS, MissionForm (
   // 1. DEFAULTS, PLANNING_DEPTH_MODES, PROJECT_OVERRIDE_KEYS (22 keys), and 100% EN/VI parity.
   assert.equal(DEFAULTS.planningDepth, 'auto')
   assert.deepEqual(plain(PLANNING_DEPTH_MODES), ['auto', 'deep'])
-  assert.equal(PROJECT_OVERRIDE_KEYS.length, 22)
+  assert.equal(PROJECT_OVERRIDE_KEYS.length, 23)
   assert.ok(PROJECT_OVERRIDE_KEYS.includes('planningDepth'))
   assert.deepEqual(Object.keys(DICT_EN).sort(), Object.keys(DICT_VI).sort())
   assert.equal(DICT_EN['advanced.planningDepth.auto'], 'Adaptive (standard)')
@@ -5623,7 +5623,7 @@ test('0.5.0 stallAutoAbortMs global-only setting, 100% EN/VI parity, package.jso
     assert.ok(String(DICT_VI[key]).trim().length > 0, `DICT_VI[${key}] must be non-empty`)
   }
   assert.equal(DEFAULTS.stallAutoAbortMs, 0)
-  assert.equal(PROJECT_OVERRIDE_KEYS.length, 22)
+  assert.equal(PROJECT_OVERRIDE_KEYS.length, 23)
   assert.deepEqual([...PROJECT_OVERRIDE_KEYS].sort(), [...ALLOWED_WORKSPACE_OVERRIDE_KEYS].sort())
   assert.equal(PROJECT_OVERRIDE_KEYS.includes('stallAutoAbortMs'), false)
 
@@ -6392,7 +6392,8 @@ test('0.5.1 client: planCritic effectiveRoute chain, Models tab controls, maxPla
     MissionBoardTab,
   } = mod.__internals
 
-  assert.equal(DEFAULTS.maxPlanCriticRounds, 0) // v0.6.0 Phase 0: blocking Critic disabled by default
+  assert.equal(DEFAULTS.maxPlanCriticRounds, 0) // blocking rounds default; advisory is the default mode
+  assert.equal(DEFAULTS.planCriticMode, 'advisory')
   assert.deepEqual(plain(DEFAULTS.planningMcpGroups), [])
   assert.deepEqual([...PROJECT_OVERRIDE_KEYS].sort(), [...ALLOWED_WORKSPACE_OVERRIDE_KEYS].sort())
   assert.deepEqual(Object.keys(DICT_EN).sort(), Object.keys(DICT_VI).sort())
@@ -6515,7 +6516,7 @@ test('0.5.1 Group A & B client UI: all 19 global-only Advanced fields validate b
   } = mod.__internals
 
   assert.equal(GLOBAL_ADVANCED_INT_FIELDS.length, 19)
-  assert.equal(PROJECT_OVERRIDE_KEYS.length, 22)
+  assert.equal(PROJECT_OVERRIDE_KEYS.length, 23)
   assert.deepEqual([...PROJECT_OVERRIDE_KEYS].sort(), [...ALLOWED_WORKSPACE_OVERRIDE_KEYS].sort())
   assert.deepEqual(Object.keys(DICT_EN).sort(), Object.keys(DICT_VI).sort())
 

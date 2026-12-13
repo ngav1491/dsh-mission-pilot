@@ -37,6 +37,7 @@ export const ALLOWED_WORKSPACE_OVERRIDE_KEYS = Object.freeze([
   'repoMirrorMaxKeep',
   'fsInspectFallback',
   'planningDepth',
+  'planCriticMode',
   'maxPlanCriticRounds',
   'planningMcpGroups',
 ])

@@ -37,6 +37,7 @@ export const CONFIG_FIELDS = [
   'repoMirrorMaxKeep',
   'fsInspectFallback',
   'planningDepth',
+  'planCriticMode',
   'maxPlanCriticRounds',
   'planningMcpGroups',
   'planCriticTimeoutMs',
@@ -90,6 +91,9 @@ export const DEFAULT_FS_INSPECT_FALLBACK = 'auto'
 export const FS_INSPECT_FALLBACK_MODES = Object.freeze(['auto', 'always', 'off'])
 export const DEFAULT_PLANNING_DEPTH = 'auto'
 export const PLANNING_DEPTH_MODES = Object.freeze(['auto', 'deep'])
+export const DEFAULT_PLAN_CRITIC_MODE = 'advisory'
+export const PLAN_CRITIC_MODES = Object.freeze(['advisory', 'on_demand', 'off', 'blocking'])
+const PLAN_CRITIC_MODE_SET = new Set(PLAN_CRITIC_MODES)
 // Phase 0 (v0.6.0): blocking Plan Critic is disabled by default. Users who
 // explicitly set `maxPlanCriticRounds >= 1` keep the hardened Critic path
 // until Phase 2 replaces it with Post-Card Advisory.
@@ -262,6 +266,10 @@ export const Config = z.object({
   planningDepth: z.union([z.const('auto'), z.const('deep')])
     .default(DEFAULT_PLANNING_DEPTH)
     .description('Độ sâu lập kế hoạch của Lead: "auto" (mặc định, thích ứng theo quy mô) hoặc "deep" (luôn bật lập kế hoạch chuyên sâu như --deep: khảo sát song song, phương án thiết kế, rủi ro và kiểm định chất lượng kế hoạch nghiêm ngặt).')
+    .volatile(),
+  planCriticMode: z.union([z.const('advisory'), z.const('on_demand'), z.const('off'), z.const('blocking')])
+    .default(DEFAULT_PLAN_CRITIC_MODE)
+    .description('Chế độ Plan Critic: "advisory" (mặc định — mở Thẻ Duyệt ngay, Critic chạy nền và gắn verdict vào pendingReview), "on_demand" (chỉ chạy khi gọi /mission critic), "off" (tắt hoàn toàn), "blocking" (legacy — chặn trước thẻ với ngân sách tổng duy nhất và maxPlanCriticRounds).')
     .volatile(),
   maxPlanCriticRounds: z.natural().min(MIN_PLAN_CRITIC_ROUNDS).max(MAX_PLAN_CRITIC_ROUNDS)
     .default(DEFAULT_MAX_PLAN_CRITIC_ROUNDS)
@@ -546,6 +554,23 @@ function readPlanningDepth(raw) {
   return value
 }
 
+export function readPlanCriticMode(raw) {
+  const value = unwrap(raw)
+  if (value === undefined || value === null || value === '') return DEFAULT_PLAN_CRITIC_MODE
+  if (typeof value !== 'string' || !PLAN_CRITIC_MODE_SET.has(value)) {
+    throw new Error(`planCriticMode must be one of: ${PLAN_CRITIC_MODES.join(', ')}`)
+  }
+  return value
+}
+
+/** Effective blocking rounds: only `blocking` mode uses maxPlanCriticRounds
+ * (default 1 when unset/0 in blocking mode); advisory/on_demand ignore it. */
+export function effectiveBlockingCriticRounds({ planCriticMode, maxPlanCriticRounds } = {}) {
+  if (planCriticMode !== 'blocking') return 0
+  const raw = Number.isInteger(maxPlanCriticRounds) ? maxPlanCriticRounds : DEFAULT_MAX_PLAN_CRITIC_ROUNDS
+  return raw >= 1 ? raw : 1
+}
+
 export function readPlanningMcpGroups(raw) {
   const value = unwrap(raw)
   if (value === undefined || value === null) return []
@@ -635,6 +660,7 @@ export function inspectConfig(config = {}) {
   )
   const fsInspectFallback = readFsInspectFallback(config.fsInspectFallback)
   const planningDepth = readPlanningDepth(config.planningDepth)
+  const planCriticMode = readPlanCriticMode(config.planCriticMode)
   const maxPlanCriticRounds = readIntegerRange(
     unwrap(config.maxPlanCriticRounds),
     DEFAULT_MAX_PLAN_CRITIC_ROUNDS,
@@ -670,6 +696,7 @@ export function inspectConfig(config = {}) {
     repoMirrorMaxKeep,
     fsInspectFallback,
     planningDepth,
+    planCriticMode,
     maxPlanCriticRounds,
     planningMcpGroups,
     stallAutoAbortMs,
@@ -707,6 +734,7 @@ export function normalizeConfig(config = {}) {
     repoMirrorMaxKeep,
     fsInspectFallback,
     planningDepth,
+    planCriticMode,
     maxPlanCriticRounds,
     planningMcpGroups,
     stallAutoAbortMs,
@@ -740,6 +768,7 @@ export function normalizeConfig(config = {}) {
     repoMirrorMaxKeep,
     fsInspectFallback,
     planningDepth,
+    planCriticMode,
     maxPlanCriticRounds,
     planningMcpGroups,
     stallAutoAbortMs,
@@ -972,6 +1001,7 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     repoMirrorMaxKeep,
     fsInspectFallback,
     planningDepth,
+    planCriticMode,
     maxPlanCriticRounds,
     planningMcpGroups,
     stallAutoAbortMs,
@@ -1041,7 +1071,7 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     : { ...validator }
   let planCriticInherited = !configuredPlanCritic
   let planCritic = { ...scrutinyValidator }
-  if (maxPlanCriticRounds > 0 && configuredPlanCritic) {
+  if (planCriticMode !== 'off' && configuredPlanCritic) {
     try {
       planCritic = await resolveRole('Plan Critic', configuredPlanCritic)
     } catch (error) {
@@ -1262,6 +1292,7 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     repoMirrorMaxKeep,
     fsInspectFallback,
     planningDepth,
+    planCriticMode: planCriticMode ?? DEFAULT_PLAN_CRITIC_MODE,
     maxPlanCriticRounds,
     planningMcpGroups,
     stallAutoAbortMs,

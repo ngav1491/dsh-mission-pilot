@@ -72,6 +72,9 @@
       draft.planningDepth = value && PLANNING_DEPTH_MODES.includes(value.planningDepth)
         ? value.planningDepth
         : DEFAULTS.planningDepth
+      draft.planCriticMode = value && PLAN_CRITIC_MODES.includes(value.planCriticMode)
+        ? value.planCriticMode
+        : DEFAULTS.planCriticMode
       draft.maxPlanCriticRounds = String(readInt(value, 'maxPlanCriticRounds', DEFAULTS.maxPlanCriticRounds))
       draft.planningMcpGroups = Array.isArray(value?.planningMcpGroups)
         ? value.planningMcpGroups.map(item => String(item ?? '').trim()).filter(Boolean).join(', ')
@@ -532,6 +535,17 @@
         ops.push({ op: 'set', path: ['planningDepth'], value: planningDepth })
       }
 
+      const planCriticMode = PLAN_CRITIC_MODES.includes(draft.planCriticMode)
+        ? draft.planCriticMode
+        : DEFAULTS.planCriticMode
+      if (!PLAN_CRITIC_MODES.includes(draft.planCriticMode ?? DEFAULTS.planCriticMode)) {
+        throw new Error(t('error.planCriticMode'))
+      }
+      const basePlanCriticMode = baseDraft?.planCriticMode ?? DEFAULTS.planCriticMode
+      if (baseDraft ? planCriticMode !== basePlanCriticMode : planCriticMode !== DEFAULTS.planCriticMode) {
+        ops.push({ op: 'set', path: ['planCriticMode'], value: planCriticMode })
+      }
+
       const maxPlanCriticRounds = draft.maxPlanCriticRounds === undefined
         ? DEFAULTS.maxPlanCriticRounds
         : parseStrictInt(draft.maxPlanCriticRounds)
@@ -594,7 +608,7 @@
     /**
      * Build minimal per-project overrides object relative to Global Default draft.
      * Reuses `operations()` so route, pool, range, and boolean validation stay single-sourced,
-     * while restricting output strictly to `PROJECT_OVERRIDE_KEYS` (22 allowed project fields).
+     * while restricting output strictly to `PROJECT_OVERRIDE_KEYS` (23 allowed project fields).
      */
     function buildWorkspaceOverrides(draft, globalDraft = null, t = createLocalTranslator('en')) {
       const reference = globalDraft ?? toDraft({})

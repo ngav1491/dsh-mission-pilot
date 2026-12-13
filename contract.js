@@ -445,6 +445,159 @@ export function normalizePlanContract({
   return { tasks, milestones, validationContract }
 }
 
+
+/**
+ * Single-pass multi-error contract validation (ADR-0010, Phase 2).
+ *
+ * Collects ALL field-level / cross-milestone / `tool_groups` /
+ * `capabilities.reason` / `write_scopes` / scale-cap errors in one pass
+ * instead of throwing on the first error, so Lead receives every
+ * structured diagnostic in a single `mission_propose_plan` response
+ * (no blind one-error-at-a-time retry loops, no LLM spend).
+ *
+ * Returns `{ ok, errors: [{ field, message }], warnings: [], plan? }`.
+ * When `ok`, `plan` is the fully normalized contract (same output as
+ * `normalizePlanContract` + design options/risks/capabilities/clarifications
+ * when those raw fields are supplied). Never throws for plan-shape errors.
+ */
+export function validatePlanContractAll(rawPlan = {}, opts = {}) {
+  const errors = []
+  const warnings = []
+  const push = (field, message) => { errors.push({ field, message: String(message) }) }
+  const plan = isPlainObject(rawPlan) ? rawPlan : {}
+  if (!isPlainObject(rawPlan)) push('plan', 'Kế hoạch phải là một object.')
+  const rawTasks = plan.tasks
+  const tasksIsArray = Array.isArray(rawTasks)
+  if (!tasksIsArray) push('tasks', 'tasks phải là một mảng.')
+  else if (rawTasks.length < 1) push('tasks', 'Kế hoạch Mission cần ít nhất 1 task.')
+  const taskCeiling = Number.isSafeInteger(opts.maxTasks) && opts.maxTasks >= 1 ? opts.maxTasks : MAX_MISSION_TASKS_TOTAL
+  if (tasksIsArray && rawTasks.length > taskCeiling) {
+    push('tasks', `Kế hoạch Mission hỗ trợ tối đa ${taskCeiling} task (bao gồm fix task).`)
+  }
+  // Milestones (best-effort: fall back to synthesized M1 for cross-checks).
+  let milestones = null
+  try { milestones = normalizeMilestones(plan.milestones, { maxMilestones: opts.maxMilestones }) }
+  catch (e) { push('milestones', e.message); milestones = [{ id: DEFAULT_MILESTONE_ID, title: 'Default Milestone', description: '', order: 0, status: 'active' }] }
+  const msCeiling = Number.isSafeInteger(opts.maxMilestones) && opts.maxMilestones >= 1 ? opts.maxMilestones : MAX_MILESTONES
+  if (Array.isArray(plan.milestones) && plan.milestones.length > msCeiling) {
+    push('milestones', `Kế hoạch hỗ trợ tối đa ${msCeiling} milestone.`)
+  }
+  let validationContract = []
+  try { validationContract = normalizeValidationContract(plan.assertions, milestones, { maxAssertions: opts.maxAssertions }) }
+  catch (e) { push('assertions', e.message) }
+  // Per-task field errors (collect every task, every field class).
+  const normalizedTasks = []
+  const seenTaskIds = new Set()
+  if (tasksIsArray) {
+    rawTasks.forEach((item, i) => {
+      const label = `tasks[${i}]`
+      if (!isPlainObject(item)) { push(label, `${label} phải là một object.`); return }
+      const taskIdForMsg = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : label
+      try {
+        const task = normalizePlanTask(item, milestones, validationContract)
+        if (seenTaskIds.has(task.id)) push(`${label}.id`, `Trùng lặp Task ID "${task.id}" trong kế hoạch.`)
+        seenTaskIds.add(task.id)
+        normalizedTasks.push(task)
+      } catch (e) {
+        push(label, e.message)
+        // Still register a parseable id so dependency checks below stay useful.
+        if (typeof item.id === 'string' && item.id.trim() && TASK_ID_RE.test(item.id.trim())) seenTaskIds.add(item.id.trim())
+      }
+      // tool_groups / capabilities-adjacent checks that normalizePlanTask tolerates silently.
+      const tg = item.tool_groups ?? item.toolGroups
+      if (tg !== undefined && !Array.isArray(tg)) push(`${label}.tool_groups`, `Task "${taskIdForMsg}" khai báo tool_groups phải là một mảng.`)
+      if (Array.isArray(tg) && tg.length > 16) push(`${label}.tool_groups`, `Task "${taskIdForMsg}" khai báo tối đa 16 tool_groups.`)
+      if ((item.mode === 'readonly' || (!item.mode && !(item.write_scopes?.length))) && Array.isArray(tg) && tg.includes('core-dev')) {
+        push(`${label}.tool_groups`, `Task "${taskIdForMsg}" ở mode readonly không được khai báo tool_groups "core-dev".`)
+      }
+    })
+  }
+  // Cross-task checks on the successfully normalized subset.
+  const byId = new Map(normalizedTasks.map(t => [t.id, t]))
+  const orderOf = new Map(milestones.map(m => [m.id, m.order]))
+  for (const task of normalizedTasks) {
+    for (const dep of task.blockedBy) {
+      if (dep === task.id) push(`tasks.${task.id}.blocked_by`, `Task "${task.id}" không thể tự phụ thuộc vào chính nó.`)
+      else if (!byId.has(dep)) push(`tasks.${task.id}.blocked_by`, `Task "${task.id}" khai báo blocked_by "${dep}" không tồn tại trong kế hoạch.`)
+      else if ((orderOf.get(byId.get(dep).milestoneId) ?? 0) > (orderOf.get(task.milestoneId) ?? 0)) {
+        push(`tasks.${task.id}.blocked_by`, `Task "${task.id}" thuộc milestone ${task.milestoneId} không thể phụ thuộc vào task "${dep}" của milestone ${byId.get(dep).milestoneId} (milestone sau).`)
+      }
+    }
+  }
+  // Cycle detection (iterative-safe via existing DFS semantics, collected not thrown).
+  try {
+    const color = new Map()
+    const visit = id => {
+      const st = color.get(id) ?? 0
+      if (st === 1) throw new Error(`Phát hiện vòng lặp phụ thuộc (cycle) tại task "${id}".`)
+      if (st === 2) return
+      color.set(id, 1)
+      for (const dep of byId.get(id)?.blockedBy ?? []) if (byId.has(dep)) visit(dep)
+      color.set(id, 2)
+    }
+    for (const task of normalizedTasks) visit(task.id)
+  } catch (e) { push('tasks.blocked_by', e.message) }
+  // write_scopes overlaps per milestone.
+  const conflicts = []
+  for (const m of milestones) {
+    const group = normalizedTasks.filter(t => t.milestoneId === m.id)
+    if (group.length > 1) conflicts.push(...findOverlaps(group))
+  }
+  if (conflicts.length > 0) push('tasks.write_scopes', describeOverlaps(conflicts))
+  // Optional sections.
+  let designOptions = []
+  let risks = []
+  let capabilities = null
+  let clarifications = null
+  try { designOptions = normalizeDesignOptions(opts.designOptionsRaw !== undefined ? opts.designOptionsRaw : plan.design_options ?? plan.designOptions) }
+  catch (e) { push('design_options', e.message) }
+  try { risks = normalizePlanRisks(plan.risks) }
+  catch (e) { push('risks', e.message) }
+  try { capabilities = normalizeRequestedCapabilities(plan.capabilities) }
+  catch (e) { push('capabilities', e.message) }
+  if (capabilities && typeof plan.capabilities?.reason === 'string' && plan.capabilities.reason.trim().length > 600) {
+    push('capabilities.reason', 'capabilities.reason vượt quá 600 ký tự.')
+  }
+  try { clarifications = normalizePlanClarifications(plan.clarifications) }
+  catch (e) { push('clarifications', e.message) }
+  // Title/summary scale checks (mirrors proposePlan guards).
+  if (opts.requireTitleSummary) {
+    const title = String(plan.title ?? '').trim()
+    const summary = String(plan.summary ?? '').trim()
+    if (!title || title.length > 200) push('title', 'Tiêu đề kế hoạch không được rỗng và tối đa 200 ký tự.')
+    if (!summary || summary.length > 8000) push('summary', 'Tóm tắt khảo sát không được rỗng và tối đa 8.000 ký tự.')
+  }
+  if (errors.length > 0) return { ok: false, errors, warnings }
+  // Fully valid: run the canonical normalizer for the synthesized baseline etc.
+  let normalized
+  try {
+    normalized = normalizePlanContract({
+      tasks: rawTasks,
+      milestones: plan.milestones,
+      assertions: plan.assertions,
+      deepPlanning: Boolean(opts.deepPlanning ?? plan.deepPlanning),
+      maxTasks: opts.maxTasks,
+      maxMilestones: opts.maxMilestones,
+      maxAssertions: opts.maxAssertions,
+    })
+  } catch (e) {
+    push('plan', e.message)
+    return { ok: false, errors, warnings }
+  }
+  return {
+    ok: true,
+    errors,
+    warnings,
+    plan: {
+      ...normalized,
+      designOptions,
+      risks,
+      capabilities,
+      clarifications,
+    },
+  }
+}
+
 // Local copies of integration.js scope-overlap logic keep contract.js free of
 // filesystem/Git imports (and therefore trivially unit-testable).
 function normalizeScopePath(raw) {

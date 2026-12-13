@@ -329,6 +329,52 @@ function projectPlanningStats(plan) {
     criticRuns: Number.isInteger(raw?.criticRuns) && raw.criticRuns >= 0 ? raw.criticRuns : 0,
     criticLoopsUsed: Number.isInteger(raw?.criticLoopsUsed) && raw.criticLoopsUsed >= 0 ? raw.criticLoopsUsed : 0,
     lastCritic,
+    planningStartedAt: typeof raw?.planningStartedAt === 'string' ? raw.planningStartedAt : null,
+    planningStartedAtMs: Number.isInteger(raw?.planningStartedAtMs) && raw.planningStartedAtMs >= 0 ? raw.planningStartedAtMs : null,
+    planningBudgetMs: Number.isInteger(raw?.planningBudgetMs) && raw.planningBudgetMs >= 0 ? raw.planningBudgetMs : 0,
+    researchElapsedMs: Number.isInteger(raw?.researchElapsedMs) && raw.researchElapsedMs >= 0 ? raw.researchElapsedMs : 0,
+    criticElapsedMs: Number.isInteger(raw?.criticElapsedMs) && raw.criticElapsedMs >= 0 ? raw.criticElapsedMs : 0,
+  }
+}
+
+const VALID_PLANNING_STATES_PROJ = new Set(['drafting', 'validating', 'card_open', 'resumable', 'stalled'])
+
+function projectPlanningState(plan) {
+  if (plan?.phase !== 'planning') return null
+  return VALID_PLANNING_STATES_PROJ.has(plan.planningState) ? plan.planningState : 'drafting'
+}
+
+function projectPendingReview(plan) {
+  const raw = isPlainObject(plan?.pendingReview) ? plan.pendingReview : null
+  if (!raw || typeof raw.candidatePlanHash !== 'string' || !raw.candidatePlanHash) return null
+  const ac = isPlainObject(raw.advisoryCritic) && typeof raw.advisoryCritic.verdict === 'string'
+    ? {
+      verdict: raw.advisoryCritic.verdict,
+      summary: clipText(String(raw.advisoryCritic.summary ?? ''), 1_000),
+      criticalFindingsCount: Array.isArray(raw.advisoryCritic.criticalFindings) ? raw.advisoryCritic.criticalFindings.length : 0,
+      warningsCount: Array.isArray(raw.advisoryCritic.warnings) ? raw.advisoryCritic.warnings.length : 0,
+      at: typeof raw.advisoryCritic.at === 'string' ? raw.advisoryCritic.at : null,
+    }
+    : null
+  return {
+    candidatePlanHash: raw.candidatePlanHash,
+    status: typeof raw.status === 'string' ? raw.status : 'resumable',
+    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : null,
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
+    advisoryCritic: ac,
+    inFlightCritic: Boolean(plan?.inFlightCritic),
+  }
+}
+
+function projectPlanningDiagnostics(plan) {
+  const raw = isPlainObject(plan?.planningDiagnostics) ? plan.planningDiagnostics : null
+  if (!raw) return null
+  return {
+    gate: typeof raw.gate === 'string' ? raw.gate : null,
+    detail: clipText(String(raw.detail ?? ''), 800),
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
+    elapsedMs: Number.isInteger(raw.elapsedMs) && raw.elapsedMs >= 0 ? raw.elapsedMs : 0,
+    lastCriticVerdict: typeof raw.lastCriticVerdict === 'string' ? raw.lastCriticVerdict : null,
   }
 }
 
@@ -572,6 +618,11 @@ export function buildMissionWireView(plan, {
       }
       : null,
     deepPlanning: Boolean(plan.deepPlanning),
+    planningState: projectPlanningState(plan),
+    planningBlockedReason: plan.phase === 'planning' && typeof plan.planningBlockedReason === 'string' ? plan.planningBlockedReason : null,
+    planningDiagnostics: projectPlanningDiagnostics(plan),
+    pendingReview: projectPendingReview(plan),
+    inFlightCritic: Boolean(plan.inFlightCritic && plan.phase === 'planning'),
     planningStats: projectPlanningStats(plan),
     clarifications: isPlainObject(plan.clarifications)
       ? {

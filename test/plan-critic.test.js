@@ -24,11 +24,13 @@ const {
 const {
   PLAN_CRITIC_OUTPUT_SCHEMA,
   PLAN_CRITIC_TIMEOUT_MS,
-  PLANNING_RESEARCH_TIMEOUT_MS,
-  RESEARCH_ROLE_ALLOWLISTS,
   buildPlanCriticPrompt,
   parsePlanCriticOutput,
   runPlanCritic,
+} = await import('../plan-critic.js')
+const {
+  PLANNING_RESEARCH_TIMEOUT_MS,
+  RESEARCH_ROLE_ALLOWLISTS,
   runPlanningResearch,
 } = await import('../curator.js')
 const { Config } = await import('../models.js')
@@ -804,7 +806,7 @@ test('E2E proposePlan + Plan Critic: REVISE returns structured revise once when 
     const h = createE2EHarness({
       repoDir,
       stateDir,
-      config: { maxPlanCriticRounds: 1 },
+      config: { maxPlanCriticRounds: 1, planCriticMode: 'blocking' },
       onDispatch: async spec => {
         criticCalls++
         return {
@@ -895,7 +897,7 @@ test('E2E proposePlan + Plan Critic: APPROVE renders critic summary and planHash
     const h = createE2EHarness({
       repoDir,
       stateDir,
-      config: { maxPlanCriticRounds: 1 },
+      config: { maxPlanCriticRounds: 1, planCriticMode: 'blocking' },
       onAsk: async () => (
         askMode === 'revise'
           ? { answers: [{ id: REVIEW_QUESTION_ID, selected: [REVISE_LABEL], custom: 'Looks almost ready' }] }
@@ -971,7 +973,7 @@ test('E2E proposePlan + Plan Critic: critic error fails open with warning and al
     const h = createE2EHarness({
       repoDir,
       stateDir,
-      config: { maxPlanCriticRounds: 1 },
+      config: { maxPlanCriticRounds: 1, planCriticMode: 'blocking' },
       onDispatch: async () => {
         throw new Error('Upstream critic gateway 400 malformed schema')
       },
@@ -1106,7 +1108,7 @@ test('0.5.2 Plan Critic: deep-only gating (skips auto mode), respects maxPlanCri
       const hDeep = createE2EHarness({
         repoDir,
         stateDir: join(stateDir, 'deep-route'),
-        config: { planningDepth: 'deep', maxPlanCriticRounds: 1, planCritic: planCriticRoute },
+        config: { planningDepth: 'deep', maxPlanCriticRounds: 1, planCriticMode: 'blocking', planCritic: planCriticRoute },
         onDispatch: async spec => {
           deepSpecs.push(spec)
           return {
@@ -1141,12 +1143,12 @@ test('0.5.2 Plan Critic: deep-only gating (skips auto mode), respects maxPlanCri
       await hAuto.control.dispose()
     }
 
-    // 2. maxPlanCriticRounds = 0 disables Plan Critic even in deep mode.
+    // 2. planCriticMode = 'off' disables Plan Critic even in deep mode.
     let disabledCalls = 0
     const hDisabled = createE2EHarness({
       repoDir,
       stateDir: join(stateDir, 'disabled'),
-      config: { planningDepth: 'deep', maxPlanCriticRounds: 0 },
+      config: { planningDepth: 'deep', maxPlanCriticRounds: 0, planCriticMode: 'off' },
       onDispatch: async spec => {
         disabledCalls++
         return { childId: spec.childId, name: spec.name, result: Promise.resolve({ stopReason: 'completed', structured: {} }), dispose: async () => {} }
@@ -1167,7 +1169,7 @@ test('0.5.2 Plan Critic: deep-only gating (skips auto mode), respects maxPlanCri
     const hThree = createE2EHarness({
       repoDir,
       stateDir: join(stateDir, 'three'),
-      config: { planningDepth: 'deep', maxPlanCriticRounds: 3 },
+      config: { planningDepth: 'deep', maxPlanCriticRounds: 3, planCriticMode: 'blocking' },
       onDispatch: async spec => {
         loopCalls++
         return {

@@ -420,7 +420,7 @@ test('Contract 6: computeCriticInputHash sensitivity, Critic 12/18 read budget, 
       on: () => () => {},
     }
 
-    const control = createController(ctx, { lead: leadRoute, maxPlanCriticRounds: 2 }, {
+    const control = createController(ctx, { lead: leadRoute, maxPlanCriticRounds: 2, planCriticMode: 'blocking' }, {
       stateDir,
       dispatch: async (_c, _i, spec) => {
         criticDispatches++

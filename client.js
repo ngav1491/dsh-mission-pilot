@@ -47,6 +47,7 @@ window.__ModuleLoader__.load({
       repoMirrorMaxKeep: 10,
       fsInspectFallback: 'auto',
       planningDepth: 'auto',
+      planCriticMode: 'advisory',
       // Phase 0 (v0.6.0): blocking Plan Critic disabled by default (0);
       // set >= 1 to opt back into the hardened deep-mode Critic path.
       maxPlanCriticRounds: 0,
@@ -112,6 +113,7 @@ window.__ModuleLoader__.load({
     const REPO_MIRROR_MODES = Object.freeze(['on-approve', 'on-seal', 'off'])
     const FS_INSPECT_FALLBACK_MODES = Object.freeze(['auto', 'always', 'off'])
     const PLANNING_DEPTH_MODES = Object.freeze(['auto', 'deep'])
+    const PLAN_CRITIC_MODES = Object.freeze(['advisory', 'on_demand', 'off', 'blocking'])
     const PROJECT_OVERRIDE_KEYS = Object.freeze([
       'lead',
       'worker',
@@ -133,6 +135,7 @@ window.__ModuleLoader__.load({
       'repoMirrorMaxKeep',
       'fsInspectFallback',
       'planningDepth',
+      'planCriticMode',
       'maxPlanCriticRounds',
       'planningMcpGroups',
     ])
@@ -264,8 +267,21 @@ window.__ModuleLoader__.load({
       'advanced.planningDepth.hint': 'Controls how deeply Lead researches the codebase and audits trade-offs before proposing a plan (default auto).',
       'advanced.planningDepth.auto': 'Adaptive (standard)',
       'advanced.planningDepth.deep': 'Deep planning (research + trade-offs + strict gate)',
+      'advanced.planCriticMode.label': 'Plan Critic mode',
+      'advanced.planCriticMode.hint': 'Advisory (default): review card opens immediately and the Critic runs in background; On-demand: only via /mission critic; Off: never; Blocking: legacy pre-card with unified budget.',
+      'advanced.planCriticMode.advisory': 'Advisory — card first, Critic in background (default)',
+      'advanced.planCriticMode.on_demand': 'On-demand — only via /mission critic',
+      'advanced.planCriticMode.off': 'Off — never run',
+      'advanced.planCriticMode.blocking': 'Blocking — legacy pre-card gate',
+      'planning.state.drafting': 'Drafting',
+      'planning.state.validating': 'Validating',
+      'planning.state.card_open': 'Review card open',
+      'planning.state.resumable': 'Resumable',
+      'planning.state.stalled': 'Stalled (Lead turn ended)',
+      'planning.advisoryCritic': 'Advisory Critic: {verdict}',
+      'planning.criticRunning': 'Plan Critic running in background',
       'advanced.maxPlanCriticRounds.label': 'Max Plan Critic rounds',
-      'advanced.maxPlanCriticRounds.hint': 'Maximum deep-mode adversarial Critic->Lead revision cycles before user approval (0–5, default 0 = Plan Critic disabled; set 1+ to enable).',
+      'advanced.maxPlanCriticRounds.hint': 'Blocking-mode Critic->Lead revision cycles before failing open (0–5; in blocking mode 0 means 1). Advisory/on-demand ignore this.',
       'advanced.planningMcpGroups.label': 'Additional planning MCP groups',
       'advanced.planningMcpGroups.hint': 'Comma-separated extra MCP groups (e.g. mcp:my-docs, mcp:search) admitted during planning & web research alongside vetted search MCPs (exa, tavily, context7, brave, perplexity, firecrawl, fetch, deepwiki).',
       'advanced.stallAutoAbortMs.label': 'Stall watchdog auto-abort (ms)',
@@ -368,6 +384,7 @@ window.__ModuleLoader__.load({
       'error.stateTtlDays': 'stateTtlDays must be an integer from 0 to 365.',
       'error.stallAutoAbortMs': 'stallAutoAbortMs must be 0 or an integer from 60,000 to 7,200,000.',
       'error.maxPlanCriticRounds': 'maxPlanCriticRounds must be an integer from 0 to 5.',
+      'error.planCriticMode': 'planCriticMode must be advisory, on_demand, off, or blocking.',
       'error.planningMcpGroups': 'planningMcpGroups supports at most 16 valid mcp:* or comma-separated group names.',
       'error.planCriticTimeoutMs': 'planCriticTimeoutMs must be an integer from 60,000 to 7,200,000.',
       'error.planningResearchTimeoutMs': 'planningResearchTimeoutMs must be an integer from 60,000 to 7,200,000.',
@@ -911,8 +928,21 @@ window.__ModuleLoader__.load({
       'advanced.planningDepth.hint': 'Điều khiển mức độ Lead khảo sát mã nguồn và phân tích đánh đổi trước khi đề xuất kế hoạch (mặc định auto).',
       'advanced.planningDepth.auto': 'Thích ứng (mặc định)',
       'advanced.planningDepth.deep': 'Lập kế hoạch chuyên sâu (khảo sát + đánh đổi + cổng kiểm soát chặt)',
+      'advanced.planCriticMode.label': 'Chế độ Plan Critic',
+      'advanced.planCriticMode.hint': 'Advisory (mặc định): thẻ duyệt mở ngay, Critic chạy nền; On-demand: chỉ qua /mission critic; Off: không bao giờ chạy; Blocking: cổng chặn legacy với ngân sách tổng duy nhất.',
+      'advanced.planCriticMode.advisory': 'Advisory — thẻ trước, Critic chạy nền (mặc định)',
+      'advanced.planCriticMode.on_demand': 'On-demand — chỉ qua /mission critic',
+      'advanced.planCriticMode.off': 'Off — không bao giờ chạy',
+      'advanced.planCriticMode.blocking': 'Blocking — cổng chặn legacy trước thẻ',
+      'planning.state.drafting': 'Đang soạn',
+      'planning.state.validating': 'Đang validate',
+      'planning.state.card_open': 'Thẻ duyệt đang mở',
+      'planning.state.resumable': 'Có thể mở lại',
+      'planning.state.stalled': 'Stalled (lượt Lead kết thúc)',
+      'planning.advisoryCritic': 'Critic tư vấn (advisory): {verdict}',
+      'planning.criticRunning': 'Plan Critic đang chạy nền',
       'advanced.maxPlanCriticRounds.label': 'Số vòng Plan Critic tối đa',
-      'advanced.maxPlanCriticRounds.hint': 'Số vòng phản biện & tự sửa kế hoạch tối đa trong deep mode trước khi gửi người dùng duyệt (0–5, mặc định 0 = tắt Plan Critic; đặt 1+ để bật).',
+      'advanced.maxPlanCriticRounds.hint': 'Số vòng phản biện ở chế độ blocking trước khi fail-open (0–5; ở blocking, 0 nghĩa là 1). Advisory/on-demand bỏ qua giá trị này.',
       'advanced.planningMcpGroups.label': 'Nhóm MCP bổ sung khi lập kế hoạch',
       'advanced.planningMcpGroups.hint': 'Danh sách nhóm MCP cách nhau bởi dấu phẩy (vd: mcp:my-docs, mcp:search) được nạp khi lập kế hoạch & nghiên cứu ngoài các MCP tìm kiếm mặc định (exa, tavily, context7, brave, perplexity, firecrawl, fetch, deepwiki).',
       'advanced.stallAutoAbortMs.label': 'Tự ngắt agent treo (ms)',
@@ -1015,6 +1045,7 @@ window.__ModuleLoader__.load({
       'error.stateTtlDays': 'stateTtlDays phải là số nguyên từ 0 đến 365.',
       'error.stallAutoAbortMs': 'stallAutoAbortMs phải là 0 hoặc số nguyên từ 60.000 đến 7.200.000.',
       'error.maxPlanCriticRounds': 'maxPlanCriticRounds phải là số nguyên từ 0 đến 5.',
+      'error.planCriticMode': 'planCriticMode phải là advisory, on_demand, off hoặc blocking.',
       'error.planningMcpGroups': 'planningMcpGroups tối đa 16 nhóm MCP hợp lệ (dạng mcp:* cách nhau bởi dấu phẩy).',
       'error.planCriticTimeoutMs': 'planCriticTimeoutMs phải là số nguyên từ 60.000 đến 7.200.000.',
       'error.planningResearchTimeoutMs': 'planningResearchTimeoutMs phải là số nguyên từ 60.000 đến 7.200.000.',
@@ -1846,6 +1877,9 @@ window.__ModuleLoader__.load({
       draft.planningDepth = value && PLANNING_DEPTH_MODES.includes(value.planningDepth)
         ? value.planningDepth
         : DEFAULTS.planningDepth
+      draft.planCriticMode = value && PLAN_CRITIC_MODES.includes(value.planCriticMode)
+        ? value.planCriticMode
+        : DEFAULTS.planCriticMode
       draft.maxPlanCriticRounds = String(readInt(value, 'maxPlanCriticRounds', DEFAULTS.maxPlanCriticRounds))
       draft.planningMcpGroups = Array.isArray(value?.planningMcpGroups)
         ? value.planningMcpGroups.map(item => String(item ?? '').trim()).filter(Boolean).join(', ')
@@ -2306,6 +2340,17 @@ window.__ModuleLoader__.load({
         ops.push({ op: 'set', path: ['planningDepth'], value: planningDepth })
       }
 
+      const planCriticMode = PLAN_CRITIC_MODES.includes(draft.planCriticMode)
+        ? draft.planCriticMode
+        : DEFAULTS.planCriticMode
+      if (!PLAN_CRITIC_MODES.includes(draft.planCriticMode ?? DEFAULTS.planCriticMode)) {
+        throw new Error(t('error.planCriticMode'))
+      }
+      const basePlanCriticMode = baseDraft?.planCriticMode ?? DEFAULTS.planCriticMode
+      if (baseDraft ? planCriticMode !== basePlanCriticMode : planCriticMode !== DEFAULTS.planCriticMode) {
+        ops.push({ op: 'set', path: ['planCriticMode'], value: planCriticMode })
+      }
+
       const maxPlanCriticRounds = draft.maxPlanCriticRounds === undefined
         ? DEFAULTS.maxPlanCriticRounds
         : parseStrictInt(draft.maxPlanCriticRounds)
@@ -2368,7 +2413,7 @@ window.__ModuleLoader__.load({
     /**
      * Build minimal per-project overrides object relative to Global Default draft.
      * Reuses `operations()` so route, pool, range, and boolean validation stay single-sourced,
-     * while restricting output strictly to `PROJECT_OVERRIDE_KEYS` (22 allowed project fields).
+     * while restricting output strictly to `PROJECT_OVERRIDE_KEYS` (23 allowed project fields).
      */
     function buildWorkspaceOverrides(draft, globalDraft = null, t = createLocalTranslator('en')) {
       const reference = globalDraft ?? toDraft({})
@@ -3430,6 +3475,19 @@ window.__ModuleLoader__.load({
             },
               h('option', { value: 'auto' }, t('advanced.planningDepth.auto')),
               h('option', { value: 'deep' }, t('advanced.planningDepth.deep'))),
+            h(Choice, {
+              id: `${idPrefix}-plan-critic-mode`,
+              label: t('advanced.planCriticMode.label'),
+              hint: t('advanced.planCriticMode.hint'),
+              value: draft.planCriticMode,
+              disabled: readonly,
+              gridStyle,
+              onChange: value => onStageEdit(current => ({ ...current, planCriticMode: value })),
+            },
+              h('option', { value: 'advisory' }, t('advanced.planCriticMode.advisory')),
+              h('option', { value: 'on_demand' }, t('advanced.planCriticMode.on_demand')),
+              h('option', { value: 'off' }, t('advanced.planCriticMode.off')),
+              h('option', { value: 'blocking' }, t('advanced.planCriticMode.blocking'))),
             h(NumberField, {
               id: `${idPrefix}-max-plan-critic-rounds`,
               label: t('advanced.maxPlanCriticRounds.label'),
@@ -5534,8 +5592,15 @@ window.__ModuleLoader__.load({
       const criticRuns = Number.isInteger(planningStats?.criticRuns) && planningStats.criticRuns > 0 ? planningStats.criticRuns : 0
       const criticFindingsCount = Array.isArray(lastCritic?.criticalFindings) ? lastCritic.criticalFindings.length : 0
       const criticWarningsCount = Array.isArray(lastCritic?.warnings) ? lastCritic.warnings.length : 0
+      const planningState = typeof mission.planningState === 'string' && mission.planningState ? mission.planningState : null
+      const advisoryCritic = mission.pendingReview?.advisoryCritic && typeof mission.pendingReview.advisoryCritic === 'object'
+        ? mission.pendingReview.advisoryCritic : null
+      const criticRunning = Boolean(mission.inFlightCritic || mission.pendingReview?.inFlightCritic)
       const showPlanningGovernance = Boolean(
-        mission.deepPlanning
+        planningState
+        || advisoryCritic?.verdict
+        || criticRunning
+        || mission.deepPlanning
         || clarificationsAsked > 0
         || clarificationStatus
         || planningStats?.interviewDismissed
@@ -5726,6 +5791,21 @@ window.__ModuleLoader__.load({
                 h('div', { style: S.row },
                   mission.deepPlanning
                     ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('planView.deepPlanningBadge'))
+                    : null,
+                  planningState
+                    ? h('span', {
+                      style: planningState === 'stalled' ? { ...S.pill, ...S.pillWarn } : { ...S.pill, ...S.pillActive },
+                      'data-mission-planning-state': String(planningState),
+                    }, t(`planning.state.${planningState}`))
+                    : null,
+                  criticRunning
+                    ? h('span', { style: S.pill, 'data-mission-critic-running': '' }, t('planning.criticRunning'))
+                    : null,
+                  advisoryCritic?.verdict
+                    ? h('span', {
+                      style: criticVerdictStyle(String(advisoryCritic.verdict)),
+                      'data-mission-advisory-critic': String(advisoryCritic.verdict),
+                    }, t('planning.advisoryCritic', { verdict: String(advisoryCritic.verdict) }))
                     : null,
                   clarificationsAsked > 0
                     ? h('span', {
@@ -9337,6 +9417,7 @@ window.__ModuleLoader__.load({
         REPO_MIRROR_MODES,
         FS_INSPECT_FALLBACK_MODES,
         PLANNING_DEPTH_MODES,
+        PLAN_CRITIC_MODES,
         PROJECT_OVERRIDE_KEYS,
         GLOBAL_ADVANCED_INT_FIELDS,
         ROLES,

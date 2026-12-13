@@ -451,8 +451,15 @@
       const criticRuns = Number.isInteger(planningStats?.criticRuns) && planningStats.criticRuns > 0 ? planningStats.criticRuns : 0
       const criticFindingsCount = Array.isArray(lastCritic?.criticalFindings) ? lastCritic.criticalFindings.length : 0
       const criticWarningsCount = Array.isArray(lastCritic?.warnings) ? lastCritic.warnings.length : 0
+      const planningState = typeof mission.planningState === 'string' && mission.planningState ? mission.planningState : null
+      const advisoryCritic = mission.pendingReview?.advisoryCritic && typeof mission.pendingReview.advisoryCritic === 'object'
+        ? mission.pendingReview.advisoryCritic : null
+      const criticRunning = Boolean(mission.inFlightCritic || mission.pendingReview?.inFlightCritic)
       const showPlanningGovernance = Boolean(
-        mission.deepPlanning
+        planningState
+        || advisoryCritic?.verdict
+        || criticRunning
+        || mission.deepPlanning
         || clarificationsAsked > 0
         || clarificationStatus
         || planningStats?.interviewDismissed
@@ -643,6 +650,21 @@
                 h('div', { style: S.row },
                   mission.deepPlanning
                     ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('planView.deepPlanningBadge'))
+                    : null,
+                  planningState
+                    ? h('span', {
+                      style: planningState === 'stalled' ? { ...S.pill, ...S.pillWarn } : { ...S.pill, ...S.pillActive },
+                      'data-mission-planning-state': String(planningState),
+                    }, t(`planning.state.${planningState}`))
+                    : null,
+                  criticRunning
+                    ? h('span', { style: S.pill, 'data-mission-critic-running': '' }, t('planning.criticRunning'))
+                    : null,
+                  advisoryCritic?.verdict
+                    ? h('span', {
+                      style: criticVerdictStyle(String(advisoryCritic.verdict)),
+                      'data-mission-advisory-critic': String(advisoryCritic.verdict),
+                    }, t('planning.advisoryCritic', { verdict: String(advisoryCritic.verdict) }))
                     : null,
                   clarificationsAsked > 0
                     ? h('span', {

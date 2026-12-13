@@ -47,6 +47,8 @@ const HELP = `Mission — điều phối tự động trên DSH WebUI (Lead · W
 /mission pause | resume — tạm dừng hoặc mở lại việc cấp phát Worker/Validator mới
 /mission resume <missionId> — khôi phục Mission đã tạm dừng/đang dở từ lịch sử vào phiên hiện tại (hoặc in bản tổng kết nếu đã hoàn tất)
 /mission rescue [taskId|runId] — ngắt và giải phóng đúng 1 Worker/Validator đang treo theo taskId/runId/childId (hoặc tất cả nếu bỏ trống), giữ nguyên toàn bộ worktree
+/mission critic — chạy Plan Critic theo yêu cầu cho pendingReview hiện tại (chế độ on_demand)
+/mission critic cancel — hủy lượt Plan Critic nền đang chạy (advisory) mà không cần /mission clear
 /mission clear [--force] | cancel [--force] — đóng/xóa Mission hiện tại và khôi phục toàn bộ tool của Lead (dùng --force để cưỡng bức tách phiên khi có tác vụ stopping-unconfirmed, vẫn giữ nguyên worktree)
 /mission worktrees — liệt kê các worktree tạm đang được giữ lại (kept) và cảnh báo bản cũ >7 ngày
 /mission gc [--prune-kept] — dọn trạng thái Mission đã hết hạn TTL (thêm --prune-kept để dọn các worktree kept cũ >7 ngày đã sạch/hợp nhất)`
@@ -236,6 +238,7 @@ export function createCommands(svc) {
       `Mission [${plan.id}]: ${phaseLabel(plan)}`,
       ...(plan.title ? [`Tiêu đề: ${plan.title}`] : []),
       `Mục tiêu: ${plan.objective}`,
+      ...(plan.phase === 'planning' ? [`Planning: ${plan.planningState ?? 'drafting'}${plan.planningBlockedReason ? ` (${plan.planningBlockedReason})` : ''}${plan.pendingReview?.candidatePlanHash ? ` · pendingReview=${String(plan.pendingReview.candidatePlanHash).slice(0, 12)}…/${plan.pendingReview.status ?? 'resumable'}` : ''}${plan.inFlightCritic ? ' · Critic đang chạy nền' : ''}`] : []),
       ...(plan.blockedReason ? [`Lý do chặn Goal: [${plan.blockedReason.code}] ${plan.blockedReason.message}`] : []),
       ...(liveGoal ? [`Goal UI: ${liveGoal.phase} (${liveGoal.activation}) — ${liveGoal.objective}`] : []),
       taskProgress,
@@ -511,11 +514,23 @@ export function createCommands(svc) {
           repoMirror: null,
           repoFingerprint: fingerprint,
           deepPlanning,
+          planningState: 'drafting',
+          planningBlockedReason: null,
+          planningDiagnostics: null,
+          pendingReview: null,
+          inFlightCritic: false,
           planningStats: {
             researchRuns: 0,
             catalogSearches: 0,
             researchArtifact: null,
             qualityRetries: 0,
+            clarificationsAsked: 0,
+            criticRuns: 0,
+            criticLoopsUsed: 0,
+            planningStartedAtMs: now(),
+            planningBudgetMs: Number.isInteger(cfg.planningResearchTimeoutMs) ? cfg.planningResearchTimeoutMs : 300_000,
+            researchElapsedMs: 0,
+            criticElapsedMs: 0,
           },
           epoch: 0,
           validationCycle: 0,
@@ -764,7 +779,7 @@ export function createCommands(svc) {
       ].join('\n'))
     }
 
-    const COMMAND_HEAD_RE = /^(help|models|doctor|status|board|history|pause|resume|clear|rescue|worktrees|gc|start|confirm|plan)(?:\s|$)/u
+    const COMMAND_HEAD_RE = /^(help|models|doctor|status|board|history|pause|resume|clear|rescue|worktrees|gc|start|confirm|plan|critic)(?:\s|$)/u
     const isCancelCmd = line === 'cancel' || line === 'cancel --force'
     const isDeepObjective = /^--deep(?:\s|$)/u.test(line)
     const isCreateInput = isDeepObjective || /^plan\s/u.test(line) || (!COMMAND_HEAD_RE.test(line) && !isCancelCmd)
@@ -953,6 +968,70 @@ export function createCommands(svc) {
     }
 
     if (!plan) return usage('Chưa có Mission đang mở. Dùng `/mission <mục tiêu>` để bắt đầu.')
+
+    if (line === 'critic' || line === 'critic cancel') {
+      if (line === 'critic cancel') {
+        const cancelled = svc.cancelInFlightCritic?.(agent, 'user') ?? false
+        return ok(cancelled
+          ? 'Đã hủy lượt Plan Critic nền đang chạy.'
+          : 'Không có lượt Plan Critic nền nào đang chạy để hủy.')
+      }
+      // On-demand Critic for the resumable candidate (ADR-0010).
+      if (!isPlainObject(plan.pendingReview)) {
+        return err('Chưa có pendingReview để chạy Critic theo yêu cầu. Hãy để Lead gọi mission_propose_plan trước (dry_run=false) để tạo ứng viên, rồi dùng /mission critic.')
+      }
+      if (plan.phase !== 'planning') return err('Chỉ chạy Plan Critic trong giai đoạn planning.')
+      if (typeof svc.runPlanCritic !== 'function') return err('Plan Critic không khả dụng trong phiên này.')
+      const hash = plan.pendingReview.candidatePlanHash
+      const stats = isPlainObject(plan.planningStats) ? plan.planningStats : {}
+      const prior = isPlainObject(plan.pendingReview.advisoryCritic) ? plan.pendingReview.advisoryCritic : stats.lastCritic
+      if (prior && prior.planHash === hash && prior.verdict !== 'ERROR' && prior.verdict !== 'SKIPPED') {
+        return ok(`Plan Critic đã có verdict cho ứng viên hiện tại: ${prior.verdict}${prior.summary ? ` — ${String(prior.summary).slice(0, 400)}` : ''}`)
+      }
+      const title = typeof plan.title === 'string' && plan.title ? plan.title : plan.objective
+      const startedAt = now()
+      plan.inFlightCritic = true
+      plan.criticStartedAt = startedAt
+      try { persist(agent, plan) } catch { /* best-effort */ }
+      let raw
+      try {
+        raw = await svc.runPlanCritic(agent, {
+          title, objective: plan.objective, summary: typeof plan.summary === 'string' ? plan.summary : '',
+          tasks: plan.tasks ?? [], milestones: plan.milestones ?? [], validationContract: plan.validationContract ?? [],
+          designOptions: plan.designOptions ?? [], risks: plan.risks ?? [],
+          capabilities: plan.capabilities ?? null, clarifications: plan.clarifications ?? null,
+          planHash: hash, deepPlanning: Boolean(plan.deepPlanning),
+          artifactsDir: plan.artifactsDir ?? null,
+          researchArtifact: stats.researchArtifact ?? null,
+        }, signal)
+      } catch (error) {
+        raw = { ok: false, verdict: 'ERROR', error: error?.message || String(error) }
+      } finally {
+        plan.inFlightCritic = false
+        plan.criticStartedAt = null
+      }
+      const verdict = typeof raw?.verdict === 'string' ? raw.verdict : 'ERROR'
+      const normalized = {
+        ok: raw?.ok === true && verdict !== 'ERROR',
+        verdict, planHash: hash,
+        summary: typeof raw?.summary === 'string' ? raw.summary.slice(0, 2_000) : '',
+        verifiedPaths: Array.isArray(raw?.verifiedPaths) ? raw.verifiedPaths.slice(0, 64) : [],
+        criticalFindings: Array.isArray(raw?.criticalFindings) ? raw.criticalFindings.slice(0, 24) : [],
+        warnings: Array.isArray(raw?.warnings) ? raw.warnings.slice(0, 24) : [],
+        openQuestions: Array.isArray(raw?.openQuestions) ? raw.openQuestions.slice(0, 16) : [],
+        childId: typeof raw?.childId === 'string' ? raw.childId : null,
+        modelLabel: typeof raw?.modelLabel === 'string' ? raw.modelLabel : null,
+        error: typeof raw?.error === 'string' ? raw.error.slice(0, 600) : null,
+        at: new Date(now()).toISOString(),
+      }
+      if (!isPlainObject(plan.planningStats)) plan.planningStats = {}
+      plan.planningStats.criticRuns = (Number.isInteger(plan.planningStats.criticRuns) ? plan.planningStats.criticRuns : 0) + 1
+      plan.planningStats.lastCritic = normalized
+      plan.planningStats.criticElapsedMs = (Number.isInteger(plan.planningStats.criticElapsedMs) ? plan.planningStats.criticElapsedMs : 0) + Math.max(0, now() - startedAt)
+      if (isPlainObject(plan.pendingReview)) plan.pendingReview = { ...plan.pendingReview, advisoryCritic: normalized, updatedAt: new Date(now()).toISOString() }
+      try { persist(agent, plan) } catch { /* best-effort */ }
+      return ok(`Plan Critic (on-demand): verdict=${verdict}${normalized.summary ? ` — ${normalized.summary.slice(0, 600)}` : ''}${normalized.error ? ` (lỗi: ${normalized.error})` : ''}`)
+    }
 
     if (line === 'rescue' || line.startsWith('rescue ')) {
       const targetId = line === 'rescue' ? null : line.slice('rescue'.length).trim()

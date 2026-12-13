@@ -64,7 +64,8 @@
     "./icon": "./icon.svg",
     "./package.json": "./package.json",
     "./activation-budget": "./activation-budget.js",
-    "./host-adapter": "./host-adapter.js"
+    "./host-adapter": "./host-adapter.js",
+    "./plan-critic": "./plan-critic.js"
   },
   "files": [
     "index.js",
@@ -91,6 +92,7 @@
     "worktree.js",
     "capabilities.js",
     "curator.js",
+    "plan-critic.js",
     "repo-mirror.js",
     "platform.js",
     "workspace-config.js",

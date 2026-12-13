@@ -469,7 +469,7 @@ test('evaluatePlanQuality & proposePlan enforce 1-time non-deadlocking interview
     const h = createHarness({
       repoDir,
       stateDir,
-      config: { planningDepth: 'deep', maxPlanCriticRounds: 1 },
+      config: { planningDepth: 'deep', maxPlanCriticRounds: 1, planCriticMode: 'blocking' },
       planCritic: async () => ({
         ok: true,
         verdict: 'APPROVE',
@@ -689,7 +689,7 @@ test('plan-review.js Plan Critic loop: deep-only gating, configurable REVISE cap
     const h = createHarness({
       repoDir,
       stateDir,
-      config: { planningDepth: 'deep', maxPlanCriticRounds: 1 },
+      config: { planningDepth: 'deep', maxPlanCriticRounds: 1, planCriticMode: 'blocking' },
       planCritic: async (_svc, _agent, candidatePlan) => {
         criticCalls++
         if (criticMode === 'revise') {
@@ -762,7 +762,7 @@ test('plan-review.js Plan Critic loop: deep-only gating, configurable REVISE cap
       const h2 = createHarness({
         repoDir,
         stateDir: join(stateDir, 'loop2'),
-        config: { planningDepth: 'deep', maxPlanCriticRounds: 1 },
+        config: { planningDepth: 'deep', maxPlanCriticRounds: 1, planCriticMode: 'blocking' },
         onAsk: async () => (cardChoice === 'approve'
           ? { answers: [{ id: REVIEW_QUESTION_ID, selected: [APPROVE_LABEL] }] }
           : { answers: [{ id: REVIEW_QUESTION_ID, selected: ['Chỉnh sửa kế hoạch'] }] }),
@@ -901,7 +901,7 @@ test('plan-review.js aborts cleanly on epoch change during async Plan Critic awa
     const h = createHarness({
       repoDir,
       stateDir,
-      config: { planningDepth: 'deep', maxPlanCriticRounds: 1 },
+      config: { planningDepth: 'deep', maxPlanCriticRounds: 1, planCriticMode: 'blocking' },
       planCritic: async () => {
         await criticGate
         return {

@@ -37,6 +37,7 @@ export {
   applyAgentIsolation,
 } from './capabilities.js'
 export { searchCapabilitiesCatalog, runPlanningResearch } from './curator.js'
+export { PLAN_CRITIC_OUTPUT_SCHEMA, PLAN_CRITIC_TIMEOUT_MS, buildPlanCriticPrompt, parsePlanCriticOutput, runPlanCritic } from './plan-critic.js'
 export { syncRepoMirror, ensureGitInfoExclude, pruneRepoMirrorDirs } from './repo-mirror.js'
 export {
   stripWinExtendedPrefix,
@@ -279,6 +280,35 @@ function parseMissionProjectionView(value) {
     }
   }
 
+  // Planning state machine (ADR-0010): coerce/drop drifted additive fields.
+  if (value.planningState !== undefined && value.planningState !== null
+    && !['drafting', 'validating', 'card_open', 'resumable', 'stalled'].includes(value.planningState)) {
+    ensureCopy().planningState = null
+  }
+  if (value.planningBlockedReason !== undefined && value.planningBlockedReason !== null
+    && typeof value.planningBlockedReason !== 'string') {
+    ensureCopy().planningBlockedReason = null
+  }
+  if (value.inFlightCritic !== undefined && typeof value.inFlightCritic !== 'boolean') {
+    ensureCopy().inFlightCritic = false
+  }
+  for (const ok2 of ['planningDiagnostics', 'pendingReview']) {
+    if (value[ok2] !== undefined && value[ok2] !== null && !isPlainObject(value[ok2])) {
+      delete ensureCopy()[ok2]
+    }
+  }
+  if (value.planningStats !== undefined && value.planningStats !== null && isPlainObject(value.planningStats)) {
+    const ps = value.planningStats
+    let cleanPs2 = null
+    for (const key of ['planningBudgetMs', 'researchElapsedMs', 'criticElapsedMs', 'planningStartedAtMs']) {
+      if (ps[key] !== undefined && !(Number.isInteger(ps[key]) && ps[key] >= 0)) {
+        if (!cleanPs2) cleanPs2 = { ...ps }
+        delete cleanPs2[key]
+      }
+    }
+    if (cleanPs2) ensureCopy().planningStats = cleanPs2
+  }
+
   if (value.clarifications !== undefined && value.clarifications !== null) {
     if (!isPlainObject(value.clarifications)) {
       delete ensureCopy().clarifications
@@ -355,6 +385,17 @@ export function apply(ctx, config) {
 
   ctx.on('agent/created', async payload => {
     await control.onAgentCreated?.(payload)
+  })
+
+  // Stalled-turn detection (ADR-0010): Lead turn ends in planning without
+  // propose -> durable `stalled` (visible) instead of silent planning.
+  ctx.on('agent/status', payload => {
+    try {
+      const agent = payload?.agent ?? (typeof payload === 'object' && payload !== null ? payload : null)
+      const status = typeof payload === 'string' ? payload : payload?.status ?? payload?.state
+      if (!agent || (status !== 'idle' && status !== 'completed' && status !== 'stopped')) return
+      control.noteLeadTurnEnded?.(agent)
+    } catch { /* never break host loop */ }
   })
 
   ctx.on('agent/disposed', ({ agent }) => {

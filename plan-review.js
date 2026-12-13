@@ -8,6 +8,7 @@ import {
   normalizeDesignOptions,
   normalizePlanClarifications,
   normalizePlanContract,
+  validatePlanContractAll,
   normalizePlanRisks,
   normalizeRequestedCapabilities,
   syncMilestoneStatuses,
@@ -26,8 +27,10 @@ import { gitInstallHintFor } from './platform.js'
 import { currentValidationBudgetTarget, validationBudgetState } from './contract.js'
 import {
   DEFAULT_MAX_PLAN_CRITIC_ROUNDS,
+  DEFAULT_PLAN_CRITIC_MODE,
   MAX_PLAN_CRITIC_ROUNDS,
   MIN_PLAN_CRITIC_ROUNDS,
+  effectiveBlockingCriticRounds,
   formatRoute,
   resolveDisplayNames,
   validateLiveConfig,
@@ -92,6 +95,34 @@ export function resolveMaxPlanCriticRounds(cfg) {
   return DEFAULT_MAX_PLAN_CRITIC_ROUNDS
 }
 
+export const PLAN_CRITIC_MODES = Object.freeze(['advisory', 'on_demand', 'off', 'blocking'])
+
+export function resolvePlanCriticMode(cfg) {
+  const raw = cfg?.planCriticMode
+  return PLAN_CRITIC_MODES.includes(raw) ? raw : DEFAULT_PLAN_CRITIC_MODE
+}
+
+export function setPlanningState(plan, state, { reason = null, gate = null, detail = '', now = Date.now, lastCriticVerdict = null } = {}) {
+  if (!plan || plan.phase !== 'planning') return
+  const valid = ['drafting', 'validating', 'card_open', 'resumable', 'stalled']
+  plan.planningState = valid.includes(state) ? state : 'drafting'
+  plan.planningBlockedReason = typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 120) : null
+  const stats = isPlainObject(plan.planningStats) ? plan.planningStats : {}
+  if (!Number.isInteger(stats.planningStartedAtMs)) {
+    stats.planningStartedAtMs = now()
+    plan.planningStats = stats
+  }
+  plan.planningDiagnostics = {
+    gate: typeof gate === 'string' && gate.trim() ? gate.trim().slice(0, 80) : plan.planningState,
+    detail: String(detail ?? '').slice(0, 800),
+    updatedAt: new Date(now()).toISOString(),
+    elapsedMs: Math.max(0, now() - (Number.isInteger(stats.planningStartedAtMs) ? stats.planningStartedAtMs : now())),
+    lastCriticVerdict: lastCriticVerdict ?? (typeof stats.lastCritic?.verdict === 'string' ? stats.lastCritic.verdict : null),
+  }
+}
+
+function isPlainObject(v) { return v !== null && typeof v === 'object' && !Array.isArray(v) }
+
 function ensurePlanningStatsObj(plan) {
   if (!plan.planningStats || typeof plan.planningStats !== 'object') {
     plan.planningStats = {
@@ -102,6 +133,9 @@ function ensurePlanningStatsObj(plan) {
       clarificationsAsked: 0,
       criticRuns: 0,
       criticLoopsUsed: 0,
+      planningBudgetMs: 0,
+      researchElapsedMs: 0,
+      criticElapsedMs: 0,
     }
   }
   return plan.planningStats
@@ -788,13 +822,33 @@ export function createPlanReview(svc) {
         plan.reviewStartedAt = null
       }
       if (plan.inFlightCritic) {
-        const startedAt = Number(plan.criticStartedAt)
-        const staleMs = criticStaleThresholdMs(safeConfigSnapshot(agent))
-        const stale = Number.isFinite(startedAt) && now() - startedAt > staleMs
-        if (!stale) throw new Error('Adversarial Plan Critic đang chạy ở giai đoạn trước thẻ; hãy chờ lượt phản biện hoàn tất hoặc hủy bằng /mission clear.')
-        ctx.logger?.warn?.('Mission: tự động giải phóng khóa Critic treo (inFlightCritic quá hạn theo ngân sách Critic).')
-        plan.inFlightCritic = false
-        plan.criticStartedAt = null
+        // Advisory background Critic (ADR-0010): never blocks a re-propose —
+        // cancel it cleanly and supersede. Blocking-mode Critic blocks only
+        // until its unified budget expires (stale recovery below).
+        const modeNow = resolvePlanCriticMode(safeConfigSnapshot(agent))
+        if (modeNow === 'advisory' || modeNow === 'on_demand') {
+          try { svc.cancelInFlightCritic?.(agent, 'repropose') } catch { /* best-effort */ }
+          plan.inFlightCritic = false
+          plan.criticStartedAt = null
+        } else {
+          const startedAt = Number(plan.criticStartedAt)
+          const staleMs = criticStaleThresholdMs(safeConfigSnapshot(agent))
+          const stale = Number.isFinite(startedAt) && now() - startedAt > staleMs
+          if (!stale) throw new Error('Adversarial Plan Critic đang chạy ở giai đoạn trước thẻ; hãy chờ lượt phản biện hoàn tất hoặc hủy bằng /mission critic cancel.')
+          ctx.logger?.warn?.('Mission: tự động giải phóng khóa Critic treo (inFlightCritic quá hạn theo ngân sách Critic).')
+          plan.inFlightCritic = false
+          plan.criticStartedAt = null
+        }
+      }
+      // Entering validation: drafting -> validating (resumable keeps its pendingReview).
+      {
+        const stats0 = ensurePlanningStatsObj(plan)
+        if (!Number.isInteger(stats0.planningStartedAtMs)) stats0.planningStartedAtMs = now()
+        if (!Number.isInteger(stats0.planningBudgetMs) || stats0.planningBudgetMs <= 0) {
+          stats0.planningBudgetMs = Number.isInteger(safeConfigSnapshot(agent)?.planningResearchTimeoutMs)
+            ? safeConfigSnapshot(agent).planningResearchTimeoutMs : 300_000
+        }
+        setPlanningState(plan, 'validating', { gate: 'contract', detail: 'Single-pass validation', now })
       }
       // Pre-card phase: do NOT set `inFlightReview` yet — it is set when the
       // human Review Card actually opens (see below).
@@ -807,23 +861,54 @@ export function createPlanReview(svc) {
     try {
       const title = String(args?.title ?? '').trim()
       const summary = String(args?.summary ?? '').trim()
-      if (!title || title.length > 200) throw new Error('Tiêu đề kế hoạch không được rỗng và tối đa 200 ký tự.')
-      if (!summary || summary.length > 8000) throw new Error('Tóm tắt khảo sát không được rỗng và tối đa 8.000 ký tự.')
-
       const cfgForPlan = safeConfigSnapshot(agent)
-      const { tasks, milestones, validationContract } = normalizePlanContract({
-        tasks: args?.tasks,
-        milestones: args?.milestones,
-        assertions: args?.assertions,
-        deepPlanning: Boolean(plan.deepPlanning),
-        maxTasks: cfgForPlan?.maxMissionTasks,
-        maxMilestones: cfgForPlan?.maxMilestones,
-        maxAssertions: cfgForPlan?.maxAssertions,
-      })
-      const designOptions = normalizeDesignOptions(coerceDesignOptionsInput(args?.design_options, { strict: true }))
-      const risks = normalizePlanRisks(args?.risks)
-      const requestedCaps = normalizeRequestedCapabilities(args?.capabilities)
-      const clarifications = normalizePlanClarifications(args?.clarifications)
+      // Single-pass multi-error validation BEFORE any LLM spend (ADR-0010):
+      // Lead gets ALL contract diagnostics in one response.
+      let coercedDesignOptions
+      let designOptionsCoerceError = null
+      try { coercedDesignOptions = coerceDesignOptionsInput(args?.design_options, { strict: true }) }
+      catch (e) { designOptionsCoerceError = e }
+      const allResult = designOptionsCoerceError
+        ? { ok: false, errors: [{ field: 'design_options', message: designOptionsCoerceError.message }], warnings: [] }
+        : validatePlanContractAll(
+          {
+            title, summary,
+            tasks: args?.tasks, milestones: args?.milestones, assertions: args?.assertions,
+            risks: args?.risks, capabilities: args?.capabilities, clarifications: args?.clarifications,
+          },
+          {
+            deepPlanning: Boolean(plan.deepPlanning),
+            maxTasks: cfgForPlan?.maxMissionTasks,
+            maxMilestones: cfgForPlan?.maxMilestones,
+            maxAssertions: cfgForPlan?.maxAssertions,
+            designOptionsRaw: coercedDesignOptions,
+            requireTitleSummary: true,
+          },
+        )
+      const dryRun = args?.dry_run === true || args?.dryRun === true
+      if (!allResult.ok) {
+        setPlanningState(plan, 'drafting', { reason: 'contract_validation_failed', gate: 'contract', detail: allResult.errors.map(e => e.message).join(' | ').slice(0, 800), now })
+        try { persist(agent, plan) } catch { /* best-effort */ }
+        if (dryRun) {
+          return {
+            status: 'invalid', valid: false, approved: false, ready_task_ids: [],
+            errors: allResult.errors, warnings: allResult.warnings ?? [],
+            candidatePlanHash: null,
+            feedback: '',
+            message: `Kế hoạch chưa hợp lệ contract (${allResult.errors.length} lỗi):\n` + allResult.errors.map((e, i) => `${i + 1}. [${e.field}] ${e.message}`).join('\n'),
+          }
+        }
+        throw new Error(
+          `Kế hoạch chưa hợp lệ contract (${allResult.errors.length} lỗi trong một lượt kiểm tra):\n`
+          + allResult.errors.map((e, i) => `${i + 1}. [${e.field}] ${e.message}`).join('\n')
+          + '\nHãy sửa TẤT CẢ các lỗi trên rồi gọi lại mission_propose_plan (hoặc kiểm tra trước bằng dry_run: true).',
+        )
+      }
+      const { tasks, milestones, validationContract } = allResult.plan
+      const designOptions = allResult.plan.designOptions
+      const risks = allResult.plan.risks
+      const requestedCaps = allResult.plan.capabilities
+      const clarifications = allResult.plan.clarifications
 
       // Enforce Hard-Denylist & readonly write-group restrictions on plan/task capabilities.
       const badGroups = [
@@ -867,7 +952,17 @@ export function createPlanReview(svc) {
         if (quality.interviewNudge) {
           stats.interviewNudged = true
         }
+        setPlanningState(plan, 'drafting', { reason: 'contract_validation_failed', gate: 'quality', detail: quality.issues.join(' | ').slice(0, 800), now })
         persist(agent, plan)
+        if (dryRun) {
+          const dryHash = computeCriticInputHash({ planHash: computePlanHash({ objective: plan.objective, tasks, milestones, validationContract }), title, summary, designOptions, risks, capabilities: requestedCaps, clarifications })
+          return {
+            status: 'invalid', valid: false, approved: false, ready_task_ids: [],
+            errors: quality.issues.map((m, i) => ({ field: 'quality', message: m })),
+            warnings: [], candidatePlanHash: dryHash, feedback: '',
+            message: 'Kế hoạch chưa đạt Plan Quality Gate:\n' + quality.issues.map((line, i) => `${i + 1}. ${line}`).join('\n'),
+          }
+        }
         throw new Error(
           `Kế hoạch chưa đạt chuẩn chất lượng trước khi mở Thẻ Duyệt Kế Hoạch:\n`
           + quality.issues.map((line, i) => `${i + 1}. ${line}`).join('\n')
@@ -875,140 +970,110 @@ export function createPlanReview(svc) {
         )
       }
 
-      // Adversarial Plan Critic (ADR-0005 / 0.5.2; Phase 0 default-0):
-      // - Deep mode ONLY (`plan.deepPlanning && (worktreeTasks >= 1 || tasks >= 3)`).
-      // - Strictly AFTER evaluatePlanQuality and BEFORE Git Bootstrap & PlanReviewPanel.
-      // - Bounded by configurable `maxPlanCriticRounds` (0..5, default 0 —
-      //   blocking Critic disabled by default in Phase 0; `>= 1` opts back in).
-      const maxCriticLoops = resolveMaxPlanCriticRounds(cfgForPlan)
+      // Adversarial Plan Critic (ADR-0010 Phase 2 modes):
+      // - advisory (DEFAULT): card opens immediately; Critic fires in background
+      //   AFTER pendingReview is created (below) and attaches to it.
+      // - on_demand: never automatic; `/mission critic` only.
+      // - off: never runs.
+      // - blocking (legacy opt-in): pre-card with unified total budget +
+      //   effectiveBlockingCriticRounds (maxPlanCriticRounds, default 1).
+      // Deep threshold (all modes): plan.deepPlanning && (worktree>=1 || tasks>=3).
+      const criticMode = resolvePlanCriticMode(cfgForPlan)
+      const blockingLoops = effectiveBlockingCriticRounds({ planCriticMode: criticMode, maxPlanCriticRounds: resolveMaxPlanCriticRounds(cfgForPlan) })
       const worktreeTasks = tasks.filter(t => t.mode === 'worktree')
-      const shouldRunCritic = Boolean(
-        maxCriticLoops > 0
-        && plan.deepPlanning
-        && (worktreeTasks.length >= 1 || tasks.length >= 3)
-        && typeof svc.runPlanCritic === 'function',
-      )
+      const meetsCriticThreshold = Boolean(plan.deepPlanning && (worktreeTasks.length >= 1 || tasks.length >= 3))
+      const basePlanHashForCritic = computePlanHash({ objective: plan.objective, tasks, milestones, validationContract })
+      const candidatePlanHash = computeCriticInputHash({
+        planHash: basePlanHashForCritic, title, summary, designOptions, risks,
+        capabilities: requestedCaps, clarifications,
+      })
+      // Dry-run valid path: zero LLM/card side effects (after quality gate).
+      if (dryRun) {
+        return {
+          status: 'valid', valid: true, approved: false, ready_task_ids: [],
+          errors: [], warnings: [], candidatePlanHash,
+          feedback: '', message: 'Kế hoạch hợp lệ contract & đạt Plan Quality Gate (dry-run: chưa mở Thẻ Duyệt, chưa chạy Plan Critic).',
+        }
+      }
+      // Resumable pendingReview reuse: identical hash re-opens instantly and
+      // reuses any non-ERROR advisory verdict already computed for it.
+      const priorPending = isPlainObject(plan.pendingReview) ? plan.pendingReview : null
+      const resumeSameHash = Boolean(priorPending && priorPending.candidatePlanHash === candidatePlanHash)
       let criticResult = null
       let criticBypassedByLoopCap = false
-      if (shouldRunCritic) {
-        const basePlanHash = computePlanHash({
-          objective: plan.objective,
-          tasks,
-          milestones,
-          validationContract,
-        })
-        const candidatePlanHash = computeCriticInputHash({
-          planHash: basePlanHash,
-          title,
-          summary,
-          designOptions,
-          risks,
-          capabilities: requestedCaps,
-          clarifications,
-        })
+      let advisoryCriticPromise = null
+      const buildCandidatePlan = () => ({
+        title, objective: plan.objective, summary, tasks, milestones, validationContract,
+        designOptions, risks, capabilities: requestedCaps, clarifications,
+        planHash: candidatePlanHash, deepPlanning: Boolean(plan.deepPlanning),
+        artifactsDir: artifactsFor(sessionId)?.dir ?? plan.artifactsDir ?? null,
+        researchArtifact: ensurePlanningStatsObj(plan).researchArtifact ?? null,
+      })
+      const settleCritic = (rawCritic, stats) => {
+        const normalizedCritic = normalizeCriticOutcome(rawCritic, candidatePlanHash, now)
+        if (!normalizedCritic || normalizedCritic.verdict === 'SKIPPED') return null
+        stats.criticRuns = (Number.isInteger(stats.criticRuns) ? stats.criticRuns : 0) + 1
+        stats.lastCritic = normalizedCritic
+        if (isPlainObject(plan.pendingReview) && plan.pendingReview.candidatePlanHash === candidatePlanHash) {
+          plan.pendingReview = { ...plan.pendingReview, advisoryCritic: normalizedCritic, updatedAt: new Date(now()).toISOString() }
+        }
+        const artifacts = artifactsFor(sessionId)
+        if (artifacts && typeof artifacts.appendPlanCritic === 'function') {
+          const artName = artifacts.appendPlanCritic({ objective: plan.objective, ...normalizedCritic, at: now() })
+          if (artName) {
+            if (!plan.artifactsDir && artifacts.dir) plan.artifactsDir = artifacts.dir
+            stats.researchArtifact = artName
+          }
+        }
+        try { persist(agent, plan) } catch { /* best-effort */ }
+        return normalizedCritic
+      }
+      if (criticMode === 'blocking' && meetsCriticThreshold && typeof svc.runPlanCritic === 'function') {
         const stats = ensurePlanningStatsObj(plan)
         const prevCritic = stats.lastCritic
-
         if (prevCritic && prevCritic.planHash === candidatePlanHash
           && typeof prevCritic.verdict === 'string' && prevCritic.verdict !== 'ERROR' && prevCritic.verdict !== 'SKIPPED') {
           criticResult = prevCritic
         } else {
-          const candidatePlan = {
-            title,
-            objective: plan.objective,
-            summary,
-            tasks,
-            milestones,
-            validationContract,
-            designOptions,
-            risks,
-            capabilities: requestedCaps,
-            clarifications,
-            planHash: candidatePlanHash,
-            deepPlanning: Boolean(plan.deepPlanning),
-            artifactsDir: artifactsFor(sessionId)?.dir ?? plan.artifactsDir ?? null,
-            researchArtifact: stats.researchArtifact ?? null,
-          }
+          const criticStartedAt = now()
           let rawCritic
           plan.inFlightCritic = true
-          plan.criticStartedAt = now()
-          try {
-            rawCritic = await svc.runPlanCritic(agent, candidatePlan, exec?.signal)
-          } catch (error) {
-            rawCritic = {
-              ok: false,
-              verdict: 'ERROR',
-              summary: '',
-              verifiedPaths: [],
-              criticalFindings: [],
-              warnings: [],
-              openQuestions: [],
-              childId: null,
-              modelLabel: null,
-              error: error?.message || String(error),
-              at: new Date(now()).toISOString(),
-            }
+          plan.criticStartedAt = criticStartedAt
+          try { rawCritic = await svc.runPlanCritic(agent, buildCandidatePlan(), exec?.signal) }
+          catch (error) {
+            rawCritic = { ok: false, verdict: 'ERROR', summary: '', verifiedPaths: [], criticalFindings: [], warnings: [], openQuestions: [], childId: null, modelLabel: null, error: error?.message || String(error), at: new Date(now()).toISOString() }
           } finally {
             plan.inFlightCritic = false
             plan.criticStartedAt = null
+            stats.criticElapsedMs = (Number.isInteger(stats.criticElapsedMs) ? stats.criticElapsedMs : 0) + Math.max(0, now() - criticStartedAt)
           }
           if (!usable(agent, plan, exec?.signal) || plan.generation !== startGen || plan.epoch !== startEpoch) {
             throw new Error('Phiên Mission đã thay đổi hoặc tạm dừng trong lúc chạy Adversarial Plan Critic.')
           }
-          const normalizedCritic = normalizeCriticOutcome(rawCritic, candidatePlanHash, now)
-          if (normalizedCritic && normalizedCritic.verdict !== 'SKIPPED') {
-            criticResult = normalizedCritic
-            stats.criticRuns = (Number.isInteger(stats.criticRuns) ? stats.criticRuns : 0) + 1
-            stats.lastCritic = normalizedCritic
-            const artifacts = artifactsFor(sessionId)
-            if (artifacts && typeof artifacts.appendPlanCritic === 'function') {
-              const artName = artifacts.appendPlanCritic({
-                objective: plan.objective,
-                ...normalizedCritic,
-                at: now(),
-              })
-              if (artName) {
-                if (!plan.artifactsDir && artifacts.dir) plan.artifactsDir = artifacts.dir
-                stats.researchArtifact = artName
-              }
-            }
-            persist(agent, plan)
+          criticResult = settleCritic(rawCritic, stats)
+          if (criticResult && criticResult.verdict === 'ERROR') {
+            setPlanningState(plan, 'drafting', { reason: 'critic_timeout', gate: 'critic', detail: criticResult.error || 'critic error', now, lastCriticVerdict: 'ERROR' })
           }
         }
-
         if (criticResult && criticResult.verdict === 'REVISE') {
           const hasCritical = Array.isArray(criticResult.criticalFindings) && criticResult.criticalFindings.length > 0
           const loopsUsed = Number.isInteger(stats.criticLoopsUsed) ? stats.criticLoopsUsed : 0
-          // REVISE cache + loop-cap guard (Phase 0): resubmitting the
-          // identical unchanged plan (same input hash) after a REVISE with
-          // unresolved critical findings must NOT silently jump past the
-          // Critic into the approval card. It returns the same structured
-          // revise feedback — unless the loop cap is already exhausted, in
-          // which case it fails open with a prominent warning (below).
-          const isCachedRevise = Boolean(
-            prevCritic
-            && prevCritic.planHash === candidatePlanHash
-            && prevCritic.verdict === 'REVISE'
-            && stats.lastCritic === criticResult,
-          )
-          if (hasCritical && loopsUsed < maxCriticLoops) {
-            if (!isCachedRevise) {
-              stats.criticLoopsUsed = loopsUsed + 1
-            }
+          const isCachedRevise = Boolean(prevCritic && prevCritic.planHash === candidatePlanHash && prevCritic.verdict === 'REVISE' && stats.lastCritic === criticResult)
+          if (hasCritical && loopsUsed < blockingLoops) {
+            if (!isCachedRevise) stats.criticLoopsUsed = loopsUsed + 1
             persist(agent, plan)
             const feedback = formatPlanCriticRejection(criticResult)
-            return {
-              status: 'revise',
-              approved: false,
-              ready_task_ids: [],
-              feedback,
-              message: feedback,
-            }
+            return { status: 'revise', approved: false, ready_task_ids: [], feedback, message: feedback }
           }
-          if (hasCritical) {
-            criticBypassedByLoopCap = true
-          }
+          if (hasCritical) criticBypassedByLoopCap = true
         }
+      } else if (criticMode === 'advisory') {
+        // Reuse a completed non-ERROR verdict for this hash (incl. pendingReview).
+        const stats = ensurePlanningStatsObj(plan)
+        const priorVerdict = resumeSameHash && isPlainObject(priorPending.advisoryCritic) && priorPending.advisoryCritic.verdict !== 'ERROR'
+          ? priorPending.advisoryCritic
+          : (stats.lastCritic && stats.lastCritic.planHash === candidatePlanHash && stats.lastCritic.verdict !== 'ERROR' && stats.lastCritic.verdict !== 'SKIPPED' ? stats.lastCritic : null)
+        if (priorVerdict) criticResult = priorVerdict
       }
 
       // Enrich tasks with Agency persona display name/emoji when available (best-effort).
@@ -1208,6 +1273,59 @@ export function createPlanReview(svc) {
         throw new Error('Không tìm thấy dịch vụ thẻ tương tác WebUI (userQuestions) trên phiên này.')
       }
 
+      // Resumable pendingReview (ADR-0010): durable candidate record created
+      // BEFORE the card opens so timeout/dismiss/HMR can resume instantly.
+      {
+        const existingPending = isPlainObject(plan.pendingReview) ? plan.pendingReview : null
+        const keepAdvisory = existingPending && existingPending.candidatePlanHash === candidatePlanHash
+          && isPlainObject(existingPending.advisoryCritic) ? existingPending.advisoryCritic : criticResult
+        plan.pendingReview = {
+          candidatePlanHash,
+          proposal: { title, summary, basePlanHash: basePlanHashForCritic },
+          createdAt: existingPending?.candidatePlanHash === candidatePlanHash && typeof existingPending.createdAt === 'string'
+            ? existingPending.createdAt : new Date(now()).toISOString(),
+          updatedAt: new Date(now()).toISOString(),
+          status: 'card_open',
+          ...(keepAdvisory ? { advisoryCritic: keepAdvisory } : {}),
+        }
+        setPlanningState(plan, 'card_open', {
+          gate: 'card', detail: resumeSameHash ? 'Re-opened resumable pendingReview' : 'Review Card opening',
+          now, lastCriticVerdict: keepAdvisory?.verdict ?? null,
+        })
+        try { persist(agent, plan) } catch { /* best-effort */ }
+      }
+      // Post-Card Advisory Critic: fire AFTER pendingReview exists, never awaited.
+      // Superseding/re-proposing/approving cancels it via svc.cancelInFlightCritic.
+      if (criticMode === 'advisory'
+        && meetsCriticThreshold
+        && typeof svc.runPlanCritic === 'function'
+        && !criticResult) {
+        const stats = ensurePlanningStatsObj(plan)
+        const criticStartedAt = now()
+        try {
+          advisoryCriticPromise = (async () => svc.runPlanCritic(agent, buildCandidatePlan(), exec?.signal))()
+            .catch(error => ({ ok: false, verdict: 'ERROR', summary: '', verifiedPaths: [], criticalFindings: [], warnings: [], openQuestions: [], childId: null, modelLabel: null, error: error?.message || String(error), at: new Date(now()).toISOString() }))
+            .then(rawCritic => {
+              stats.criticElapsedMs = (Number.isInteger(stats.criticElapsedMs) ? stats.criticElapsedMs : 0) + Math.max(0, now() - criticStartedAt)
+              const settled = settleCritic(rawCritic, stats)
+              if (settled) criticResult = settled
+              return settled
+            })
+            .finally(() => {
+              if (plan) { plan.inFlightCritic = false; plan.criticStartedAt = null }
+              try { persist(agent, plan) } catch { /* best-effort */ }
+            })
+          if (typeof svc.trackAdvisoryCritic === 'function') {
+            svc.trackAdvisoryCritic(agent, plan, advisoryCriticPromise, candidatePlanHash)
+          } else {
+            plan.inFlightCritic = true
+            plan.criticStartedAt = criticStartedAt
+          }
+          // Never let a background rejection surface as unhandled.
+          advisoryCriticPromise.catch(() => {})
+        } catch { /* advisory critic is best-effort; card proceeds */ }
+      }
+
       // The human Review Card is about to open: ONLY now does
       // `inFlightReview` become true (Phase 0 lock separation — Critic and
       // Git-bootstrap machine phases above never set it).
@@ -1258,6 +1376,9 @@ export function createPlanReview(svc) {
         const code = cause && typeof cause === 'object' ? cause.code : undefined
         const abortedByReviewTimeout = reviewAbort.signal.aborted && !exec?.signal?.aborted
         if (abortedByReviewTimeout) {
+          if (isPlainObject(plan.pendingReview)) plan.pendingReview = { ...plan.pendingReview, status: 'resumable', updatedAt: new Date(now()).toISOString() }
+          setPlanningState(plan, 'resumable', { reason: 'card_timeout', gate: 'card', detail: 'Review Card timed out; pendingReview resumable', now })
+          try { persist(agent, plan) } catch { /* best-effort */ }
           exec?.concludeTurn?.()
           if (isCurrentPlan(agent, plan)) syncGoalDisarm(agent, plan)
           return {
@@ -1269,6 +1390,9 @@ export function createPlanReview(svc) {
           }
         }
         if (code === 'ASK_CANCELLED') {
+          if (isPlainObject(plan.pendingReview)) plan.pendingReview = { ...plan.pendingReview, status: 'resumable', updatedAt: new Date(now()).toISOString() }
+          setPlanningState(plan, 'resumable', { reason: 'card_dismissed', gate: 'card', detail: 'Review Card dismissed; pendingReview resumable', now })
+          try { persist(agent, plan) } catch { /* best-effort */ }
           exec?.concludeTurn?.()
           if (isCurrentPlan(agent, plan)) syncGoalDisarm(agent, plan)
           return {
@@ -1280,6 +1404,9 @@ export function createPlanReview(svc) {
           }
         }
         if (code === 'ASK_TIMED_OUT') {
+          if (isPlainObject(plan.pendingReview)) plan.pendingReview = { ...plan.pendingReview, status: 'resumable', updatedAt: new Date(now()).toISOString() }
+          setPlanningState(plan, 'resumable', { reason: 'card_timeout', gate: 'card', detail: 'Review Card ASK_TIMED_OUT; pendingReview resumable', now })
+          try { persist(agent, plan) } catch { /* best-effort */ }
           exec?.concludeTurn?.()
           if (isCurrentPlan(agent, plan)) syncGoalDisarm(agent, plan)
           return {
@@ -1308,6 +1435,9 @@ export function createPlanReview(svc) {
       const item = answer?.answers?.find(entry => entry.id === REVIEW_QUESTION_ID)
       const approved = item?.selected?.length === 1 && item.selected[0] === APPROVE_LABEL && item.custom === undefined
       if (!approved) {
+        if (isPlainObject(plan.pendingReview)) plan.pendingReview = { ...plan.pendingReview, status: 'resumable', updatedAt: new Date(now()).toISOString() }
+        setPlanningState(plan, 'resumable', { reason: 'card_dismissed', gate: 'card', detail: 'User requested revision; pendingReview resumable for identical hash', now })
+        try { persist(agent, plan) } catch { /* best-effort */ }
         const feedback = String(item?.custom ?? '').trim()
         const msg = feedback
           ? `Người dùng yêu cầu chỉnh sửa kế hoạch với góp ý: "${feedback}". `
@@ -1352,6 +1482,10 @@ export function createPlanReview(svc) {
         plan.pendingAskInFlight = false
         plan.approved = true
         plan.phase = 'executing'
+        plan.planningState = null
+        plan.planningBlockedReason = null
+        if (isPlainObject(plan.pendingReview)) plan.pendingReview = { ...plan.pendingReview, status: 'approved', updatedAt: new Date(now()).toISOString() }
+        try { svc.cancelInFlightCritic?.(agent, 'approved') } catch { /* best-effort */ }
         plan.validationCycle++
         const pickRoute = r => (r?.provider && r?.model
           ? {
@@ -1452,8 +1586,14 @@ export function createPlanReview(svc) {
       }
     } finally {
       if (plan) {
-        plan.inFlightCritic = false
-        plan.criticStartedAt = null
+        // Advisory Critic tracked via svc (controller) owns inFlightCritic
+        // until it settles; blocking-mode Critic already cleared its flag.
+        // Only clear it here when no advisory run is tracked.
+        const advisoryTracked = typeof svc.hasInFlightCritic === 'function' ? svc.hasInFlightCritic(agent) : false
+        if (!advisoryTracked) {
+          plan.inFlightCritic = false
+          plan.criticStartedAt = null
+        }
         plan.inFlightReview = false
         plan.reviewStartedAt = null
         plan.proposeStartedAt = null
