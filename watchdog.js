@@ -113,6 +113,7 @@ export function createWatchdog(deps) {
   const artifactsFor = ports.artifactsFor
   const syncMissionArtifacts = ports.syncMissionArtifacts
   const findPlanForTrackedChild = ports.findPlanForTrackedChild
+  const isCurrentPlan = typeof ports.isCurrentPlan === 'function' ? ports.isCurrentPlan : ((agent, plan) => findOwnerForPlan(plan) === agent)
   const findLiveJobByChildId = ports.findLiveJobByChildId
   const defaultMaxValidationRounds = ports.defaultMaxValidationRounds
   const globalConfigSnapshot = ports.globalConfigSnapshot ?? (() => null)

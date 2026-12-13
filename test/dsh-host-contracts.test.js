@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { importHostModule, resolveAgentPresetScope } from '../schema.js'
+import { importHostModule, importHostAnchoredModule, resolveAgentPresetScope } from '../schema.js'
 import { discoverCapabilitiesCatalog, applyAgentIsolation, isHardDeniedTool } from '../capabilities.js'
 import { runEnvironmentDoctor, executeFsInspect } from '../platform.js'
 import { checkReadonlyTool, checkPlanCriticReadBudget } from '../guard.js'
@@ -13,9 +13,9 @@ import { computeCriticInputHash, APPROVE_LABEL, REVIEW_QUESTION_ID } from '../pl
 import { createController, resolveDshPackageDepRoots } from '../controller.js'
 
 const cordis = await importHostModule('@deepseek-ai/cordis')
-const dshScope = await importHostModule('@deepseek-ai/dsh-scope')
+const dshScope = await importHostAnchoredModule('@deepseek-ai/dsh-scope')
 const spMod = await importHostModule('@deepseek-ai/dsh-system-prompt')
-const toolsMod = await importHostModule('@deepseek-ai/dsh-tools')
+const toolsMod = await importHostAnchoredModule('@deepseek-ai/dsh-tools')
 
 function makeTempGitRepo(prefix = 'mp-contracts-') {
   const base = realpathSync(mkdtempSync(join(tmpdir(), prefix)))
@@ -92,11 +92,14 @@ test('Contract 1: real @deepseek-ai/dsh-tools + @deepseek-ai/dsh-scope preset to
     const agentScope = dshScope.createScope(ctx, agent, { parent: presetKey })
     agent.ctx = agentScope.ctx
 
-    // Global unscoped definitions() misses preset-scoped core tools
-    const globalNames = new Set(ctx.tools.definitions().map(d => d.name))
-    assert.equal(globalNames.has('read'), false)
-    assert.equal(globalNames.has('glob'), false)
-    assert.equal(globalNames.has('grep'), false)
+    // Preset-scoped core tools ARE visible through the agent surface with
+    // host-anchored scope identity (P2-C1 hardening): definitions(agent)
+    // walks the preset parent chain. (Pre-hardening bare-scope identity
+    // made this surface miss them — the dual-copy accident.)
+    const scopedNames = new Set(ctx.tools.definitions(agent).map(d => d.name))
+    assert.equal(scopedNames.has('read'), true)
+    assert.equal(scopedNames.has('glob'), true)
+    assert.equal(scopedNames.has('grep'), true)
 
     // resolveAgentPresetScope resolves back to presetKey
     assert.equal(resolveAgentPresetScope(agent), presetKey)

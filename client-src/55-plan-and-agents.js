@@ -406,6 +406,18 @@
         }
       }, [effectiveMode, sessionId, fetchKey, isHistorical, selectedEntry?.artifactName])
 
+      const flashCopy = (kind, ok) => {
+        if (!mountedRef.current || !ok) return
+        setCopyFeedback(kind)
+        if (copyTimerRef.current !== null && clearTimer) clearTimer(copyTimerRef.current)
+        if (setTimer) {
+          copyTimerRef.current = setTimer(() => {
+            copyTimerRef.current = null
+            if (mountedRef.current) setCopyFeedback(null)
+          }, 2000)
+        }
+      }
+
       const renderPlanningDiagnostics = () => {
         const pState = typeof mission?.planningState === 'string' && mission.planningState ? mission.planningState : null
         const blockedReason = typeof mission?.planningBlockedReason === 'string' && mission.planningBlockedReason
@@ -573,18 +585,6 @@
         : capabilities?.mode === 'workers-only'
           ? { ...S.pill, ...S.pillWarn }
           : S.pill
-
-      const flashCopy = (kind, ok) => {
-        if (!mountedRef.current || !ok) return
-        setCopyFeedback(kind)
-        if (copyTimerRef.current !== null && clearTimer) clearTimer(copyTimerRef.current)
-        if (setTimer) {
-          copyTimerRef.current = setTimer(() => {
-            copyTimerRef.current = null
-            if (mountedRef.current) setCopyFeedback(null)
-          }, 2000)
-        }
-      }
 
       const handleCopyMarkdown = async () => {
         const textToCopy = markdownState.key === fetchKey && markdownState.text

@@ -51,7 +51,7 @@ export function resolveDshInstallRoots(input = {}) {
   return resolveDshInstallRootsImpl(input, schemaAnchor)
 }
 
-const dshScope = await importHostModule('@deepseek-ai/dsh-scope').catch(() => null)
+const dshScope = await importHostAnchoredModule('@deepseek-ai/dsh-scope').catch(() => null)
 
 /**
  * Resolve the enclosing Preset scope key for a live DSH Agent using

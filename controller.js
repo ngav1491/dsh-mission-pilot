@@ -562,9 +562,37 @@ export function createController(
   const store = lifecycleStore
 
   async function dispatchWithBudget(ctxArg, invocation, spec) {
-    const budget = (spec && typeof spec === 'object' && spec.activationBudget)
-      ? spec
-      : { ...(spec ?? {}), activationBudget, activationWaitTimeoutMs: ACTIVATION_WAIT_TIMEOUT_MS }
+    // P1-2 (ADR-0011 hardening): dispatchRole may rotate childId on retry
+    // (DUPLICATE_CHILD / ACTIVATION_LIMIT_REACHED). Rebind the pending
+    // isolation profile + child tracking + spill ids under the rotated id
+    // BEFORE startActivation runs, so agent/created always finds them.
+    const callerOnAttempt = spec?.onAttemptChildId
+    const rotationAwareSpec = (spec && typeof spec === 'object')
+      ? {
+          ...spec,
+          onAttemptChildId: (newChildId, prevChildId) => {
+            try {
+              if (prevChildId && newChildId && prevChildId !== newChildId) {
+                const profile = pendingChildIsolations.get(prevChildId)
+                if (profile) {
+                  pendingChildIsolations.delete(prevChildId)
+                  pendingChildIsolations.set(newChildId, profile)
+                }
+                for (const entry of missionChildren.values()) {
+                  if (entry.childId === prevChildId) entry.childId = newChildId
+                }
+                const spillSet = spec?.sessionId ? missionSessionSpillIds.get(spec.sessionId) : null
+                if (spillSet instanceof Set && prevChildId) spillSet.delete(prevChildId)
+                if (spillSet instanceof Set && newChildId) spillSet.add(newChildId)
+              }
+            } catch { /* rebind must never break spawn */ }
+            if (typeof callerOnAttempt === 'function') callerOnAttempt(newChildId, prevChildId)
+          },
+        }
+      : spec
+    const budget = (rotationAwareSpec && typeof rotationAwareSpec === 'object' && rotationAwareSpec.activationBudget)
+      ? rotationAwareSpec
+      : { ...(rotationAwareSpec ?? {}), activationBudget, activationWaitTimeoutMs: ACTIVATION_WAIT_TIMEOUT_MS }
     try {
       return await dispatch(ctxArg, invocation, budget)
     } catch (error) {
@@ -1899,6 +1927,7 @@ export function createController(
       syncMissionArtifacts: (...a) => syncMissionArtifacts(...a),
       findPlanForTrackedChild: (...a) => findPlanForTrackedChild(...a),
       findLiveJobByChildId: (...a) => findLiveJobByChildId(...a),
+      isCurrentPlan: (...a) => isCurrentPlan(...a),
       defaultMaxValidationRounds,
       globalConfigSnapshot: (...a) => globalConfigSnapshot(...a),
     },
@@ -1982,7 +2011,7 @@ export function createController(
   // variables assigned before first use).
   let curatorSvcPort = null
   async function runPlanningResearch(agent, args = {}, signal = undefined) {
-    return runCuratorPlanningResearch(curatorSvcPort ?? svc, agent, args, signal)
+    return runCuratorPlanningResearch(curatorSvcPort, agent, args, signal)
   }
 
 
@@ -2178,9 +2207,14 @@ export function createController(
         return { outcome: 'stopped', reason }
       }
       try {
-        const disposed = await withTimeout(Promise.resolve(activation.dispose()), graceMs)
-        releaseActivationBudgetTokenNow(job.runId)
-        if (disposed.timedOut) {
+        const disposed = await disposeChildBounded(activation, {
+          graceMs,
+          subagents: ctx.get('subagents'),
+          childId: job.childId ?? null,
+          logger: ctx?.logger,
+          now,
+        })
+        if (disposed.outcome === 'stopping-unconfirmed' || disposed.timedOut) {
           job.state = 'stopping-unconfirmed'
           releaseActivationBudgetToken(job.runId, { stopping: true })
           if (job.childId) {
@@ -2189,6 +2223,7 @@ export function createController(
           ctx.logger?.warn?.(`Mission: activation.dispose() của @${job.name} vượt quá ${graceMs}ms (${reason}); đánh dấu stopping-unconfirmed.`)
           return { outcome: 'stopping-unconfirmed', reason }
         }
+        releaseActivationBudgetTokenNow(job.runId)
         job.state = 'stopped'
         return { outcome: 'stopped', reason }
       } catch (error) {
@@ -4956,8 +4991,6 @@ export function createController(
   const workerRunnerPort = buildWorkerRunnerPort(host)
   const validatorRunnerPort = buildValidatorRunnerPort(host)
   const commandsPort = buildCommandsPort(host)
-  const planningOrchestratorPort = buildPlanningOrchestratorPort(host)
-  const watchdogPort = buildWatchdogPort(host)
   // Legacy alias kept ONLY inside this factory for the few direct
   // `svc.*` reads that remain in controller-owned code paths (curator /
   // plan-critic dispatch). Consumers never receive this object.

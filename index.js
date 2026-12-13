@@ -298,7 +298,9 @@ function parseMissionProjectionView(value) {
     }
   }
   if (value.planningStats !== undefined && value.planningStats !== null && isPlainObject(value.planningStats)) {
-    const ps = value.planningStats
+    // P2-C2: start from the PASS-1 cleaned copy (if any) so fields already
+    // coerced/dropped there are never resurrected from the raw input.
+    const ps = (view !== value && isPlainObject(view.planningStats)) ? view.planningStats : value.planningStats
     let cleanPs2 = null
     for (const key of ['planningBudgetMs', 'researchElapsedMs', 'criticElapsedMs', 'planningStartedAtMs']) {
       if (ps[key] !== undefined && !(Number.isInteger(ps[key]) && ps[key] >= 0)) {
@@ -384,7 +386,11 @@ export function apply(ctx, config) {
   })
 
   ctx.on('agent/created', async payload => {
-    await control.onAgentCreated?.(payload)
+    try {
+      await control.onAgentCreated?.(payload)
+    } catch (error) {
+      try { ctx.logger?.warn?.(`Mission: lỗi xử lý agent/created: ${error?.message || String(error)}`) } catch { /* ignore */ }
+    }
   })
 
   // Stalled-turn detection (ADR-0010): Lead turn ends in planning without

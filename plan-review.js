@@ -858,7 +858,7 @@ export function createPlanReview(svc) {
         // cancel it cleanly and supersede. Blocking-mode Critic blocks only
         // until its unified budget expires (stale recovery below).
         const modeNow = resolvePlanCriticMode(safeConfigSnapshot(agent))
-        if (modeNow === 'advisory' || modeNow === 'on_demand') {
+        if (modeNow === 'advisory' || modeNow === 'on_demand' || modeNow === 'off') {
           try { svc.cancelInFlightCritic?.(agent, 'repropose') } catch { /* best-effort */ }
           plan.inFlightCritic = false
           plan.criticStartedAt = null
@@ -977,12 +977,16 @@ export function createPlanReview(svc) {
       })
       if (!quality.ok) {
         const stats = ensurePlanningStatsObj(plan)
-        stats.qualityRetries = (Number.isInteger(stats.qualityRetries) ? stats.qualityRetries : 0) + 1
-        if (quality.researchNudge) {
-          stats.qualityNudged = true
-        }
-        if (quality.interviewNudge) {
-          stats.interviewNudged = true
+        // P2-C7: a dry-run must not mutate gate-relevant one-time flags
+        // (qualityNudged/interviewNudged) or burn a quality retry.
+        if (!dryRun) {
+          stats.qualityRetries = (Number.isInteger(stats.qualityRetries) ? stats.qualityRetries : 0) + 1
+          if (quality.researchNudge) {
+            stats.qualityNudged = true
+          }
+          if (quality.interviewNudge) {
+            stats.interviewNudged = true
+          }
         }
         setPlanningState(plan, 'drafting', { reason: 'contract_validation_failed', gate: 'quality', detail: quality.issues.join(' | ').slice(0, 800), now })
         persist(agent, plan)
@@ -1020,7 +1024,11 @@ export function createPlanReview(svc) {
         capabilities: requestedCaps, clarifications,
       })
       // Dry-run valid path: zero LLM/card side effects (after quality gate).
+      // Reset validating -> drafting so a turn ending right after a valid
+      // dry-run is not misclassified as stalled (P2-C7).
       if (dryRun) {
+        setPlanningState(plan, 'drafting', { gate: 'dry_run', detail: 'Valid dry-run; no card opened', now })
+        try { persist(agent, plan) } catch { /* best-effort */ }
         return {
           status: 'valid', valid: true, approved: false, ready_task_ids: [],
           errors: [], warnings: [], candidatePlanHash,
@@ -1102,7 +1110,7 @@ export function createPlanReview(svc) {
       } else if (criticMode === 'advisory') {
         // Reuse a completed non-ERROR verdict for this hash (incl. pendingReview).
         const stats = ensurePlanningStatsObj(plan)
-        const priorVerdict = resumeSameHash && isPlainObject(priorPending.advisoryCritic) && priorPending.advisoryCritic.verdict !== 'ERROR'
+        const priorVerdict = resumeSameHash && isPlainObject(priorPending.advisoryCritic) && priorPending.advisoryCritic.planHash === candidatePlanHash && priorPending.advisoryCritic.verdict !== 'ERROR'
           ? priorPending.advisoryCritic
           : (stats.lastCritic && stats.lastCritic.planHash === candidatePlanHash && stats.lastCritic.verdict !== 'ERROR' && stats.lastCritic.verdict !== 'SKIPPED' ? stats.lastCritic : null)
         if (priorVerdict) criticResult = priorVerdict
@@ -1310,7 +1318,9 @@ export function createPlanReview(svc) {
       {
         const existingPending = isPlainObject(plan.pendingReview) ? plan.pendingReview : null
         const keepAdvisory = existingPending && existingPending.candidatePlanHash === candidatePlanHash
-          && isPlainObject(existingPending.advisoryCritic) ? existingPending.advisoryCritic : criticResult
+          && isPlainObject(existingPending.advisoryCritic)
+          && existingPending.advisoryCritic.planHash === candidatePlanHash
+          ? existingPending.advisoryCritic : criticResult
         plan.pendingReview = {
           candidatePlanHash,
           proposal: { title, summary, basePlanHash: basePlanHashForCritic },

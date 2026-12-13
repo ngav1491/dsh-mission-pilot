@@ -1079,7 +1079,12 @@ export function createCommands(svc) {
       plan.planningStats.criticRuns = (Number.isInteger(plan.planningStats.criticRuns) ? plan.planningStats.criticRuns : 0) + 1
       plan.planningStats.lastCritic = normalized
       plan.planningStats.criticElapsedMs = (Number.isInteger(plan.planningStats.criticElapsedMs) ? plan.planningStats.criticElapsedMs : 0) + Math.max(0, now() - startedAt)
-      if (isPlainObject(plan.pendingReview)) plan.pendingReview = { ...plan.pendingReview, advisoryCritic: normalized, updatedAt: new Date(now()).toISOString() }
+      // P1-4: attach ONLY when the pendingReview still names the candidate
+      // this run was started for — a re-propose may have superseded it
+      // while the critic was in flight (cross-hash contamination guard).
+      if (isPlainObject(plan.pendingReview) && plan.pendingReview.candidatePlanHash === hash) {
+        plan.pendingReview = { ...plan.pendingReview, advisoryCritic: normalized, updatedAt: new Date(now()).toISOString() }
+      }
       try { persist(agent, plan) } catch { /* best-effort */ }
       return ok(`Plan Critic (on-demand): verdict=${verdict}${normalized.summary ? ` — ${normalized.summary.slice(0, 600)}` : ''}${normalized.error ? ` (lỗi: ${normalized.error})` : ''}`)
     }

@@ -40,7 +40,7 @@ The host pool (`maxActiveSubagents`, default **8**) is shared by research ×3, c
 
 ### 4. Module-identity self-probe (F-09, F-16)
 
-`@deepseek-ai/dsh-scope` tags contexts with a module-local `Symbol("dsh.scope")` (not `Symbol.for`); `@deepseek-ai/dsh-session` dispatches on a module-private `#appendRecord`. A second local copy silently breaks preset discovery and projection publishing. `probeHostModuleIdentity()` verifies, from the host-anchored imports: a `createScope`/`scopeOf`/`scopeParentOf` round-trip on a synthetic probe scope under the live Cordis ctx, `Session` + `appendPluginRecord` presence, and that both resolved entries live **outside** the plugin directory. Mismatches produce loud warnings surfaced in `/mission doctor` (and startup logs) instead of silent blindness. The probe never throws.
+`@deepseek-ai/dsh-scope` tags contexts with a module-local `Symbol("dsh.scope")` (not `Symbol.for`); `@deepseek-ai/dsh-session` dispatches on a module-private `#appendRecord`. A second local copy silently breaks preset discovery and projection publishing. `probeHostModuleIdentity()` verifies, from the host-anchored imports: a `createScope`/`scopeOf`/`scopeParentOf` round-trip on a synthetic probe scope under the live Cordis ctx, `Session` + `appendPluginRecord` presence, and that both resolved entries live **outside** the plugin directory. Mismatches produce loud warnings surfaced in `/mission doctor` (in-host only — the CLI `npm run doctor` path has no live Cordis ctx, so it cannot run the identity round-trip and reports shape/location checks only; there is no startup-log probe). *Corrected in v0.6.0 hardening (P2-C4): ADR previously overclaimed startup-log surfacing.* The probe never throws.
 
 ### 5. One unwrapped config path (F-02)
 
@@ -56,7 +56,7 @@ Every config field is read through `unwrapVolatileValue` / `readHostConfigSnapsh
 
 ### 8. Tolerant projection parsing & hardened route gate (F-16, F-17)
 
-`parseMissionProjectionView` (`index.js`) no longer throws on drifted fields: fundamentals (`id`, `phase`) stay strict, everything else is coerced (`false`/`0`/`[]`) or dropped on a shallow copy — a version-skewed record can no longer poison a session's projection cell permanently. Well-formed views round-trip unchanged. HTTP route gates prefer `sessions.get(id)` existence, falling back to `sessions.list.getSnapshot().byId`, then skip-with-fallback-validation (presence + server-side workspace derivation still apply).
+`parseMissionProjectionView` (`index.js`) no longer throws on drifted fields: fundamentals (`id`, `phase`) stay strict, everything else is coerced (`false`/`0`/`[]`) or dropped on a shallow copy — a version-skewed record can no longer poison a session's projection cell permanently. Well-formed views round-trip unchanged. HTTP route gates deliberately use ONLY `sessions.list.getSnapshot().byId` existence (`sessions.get(id)` lists only sessions already entered, which false-403s fresh sessions), then skip-with-fallback-validation (presence + server-side workspace derivation still apply). *Corrected in v0.6.0 hardening (P2-D5): ADR text previously described a sessions.get preference that the code intentionally never implemented.*
 
 ### 9. Defensive `childId` rotation (F-07)
 

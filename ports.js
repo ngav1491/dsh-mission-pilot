@@ -34,6 +34,9 @@ export const CRITIC_PORT_KEYS = Object.freeze([
   'isGitReadyForAgent', 'artifactsFor', 'getTrackedChildError',
   'planCriticTimeoutMs', 'transientRetryOptions', 'now',
   'setChildWrapUpNotice', 'ctx',
+  // Guarded optional reads in plan-critic.js (fallbacks are production
+  // paths; the host never supplies them — declared for manifest honesty).
+  'getEffectiveConfig', 'getGitStatus', 'getArtifactsDir',
 ])
 
 export const PLANNING_ORCHESTRATOR_PORT_KEYS = Object.freeze([
@@ -51,5 +54,5 @@ export const WATCHDOG_PORT_KEYS = Object.freeze([
   'syncGoalBlock', 'syncTeamTaskOnFinish', 'artifactsFor',
   'syncMissionArtifacts', 'findPlanForTrackedChild',
   'findLiveJobByChildId', 'defaultMaxValidationRounds',
-  'globalConfigSnapshot',
+  'globalConfigSnapshot', 'isCurrentPlan',
 ])

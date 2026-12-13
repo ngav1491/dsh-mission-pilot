@@ -1162,20 +1162,26 @@ export function createSessionLifecycle(deps) {
         timer.unref?.()
       }),
     ])
-    for (const agent of [...leadIsolationDisposers.keys()]) disposeLeadIsolation(agent)
-    for (const childId of [...childIsolationDisposers.keys()]) disposeChildIsolation(childId)
-    pendingChildIsolations.clear()
-    childWrapUpNotices.clear()
-    liveChildAgentsById.clear()
-    pendingChildEscalations.clear()
-    missionChildren.clear()
-    activationBudgetTokensByRunId.clear()
-    stoppingBudgetReleases.clear()
-    missionSessionSpillIds.clear()
-    recentChildErrorsByChildId.clear()
-    for (const agent of [...pendingWakes.keys()]) clearPendingWake(agent)
-    for (const agent of [...plans.keys()]) void forget(agent, { deletePersisted: false })
+    // P2-C5: bounded child stops must SETTLE before isolation/guard lift —
+    // a slow-disposing child finishing its step with cleared containment
+    // maps ran unrestricted. Await the bounded race, then lift.
+    const liftIsolationAndClear = () => {
+      for (const agent of [...leadIsolationDisposers.keys()]) disposeLeadIsolation(agent)
+      for (const childId of [...childIsolationDisposers.keys()]) disposeChildIsolation(childId)
+      pendingChildIsolations.clear()
+      childWrapUpNotices.clear()
+      liveChildAgentsById.clear()
+      pendingChildEscalations.clear()
+      missionChildren.clear()
+      activationBudgetTokensByRunId.clear()
+      stoppingBudgetReleases.clear()
+      missionSessionSpillIds.clear()
+      recentChildErrorsByChildId.clear()
+      for (const agent of [...pendingWakes.keys()]) clearPendingWake(agent)
+      for (const agent of [...plans.keys()]) void forget(agent, { deletePersisted: false })
+    }
     return cleanupDone
+      .then(() => { liftIsolationAndClear() })
       .then(() => Promise.all([...draining]))
       .then(() => store.flush())
       .then(() => Promise.all([...historyWrites]))

@@ -162,7 +162,7 @@ flowchart TD
 
   subgraph WsCfgFlow["2-Tier Workspace → Global Config (workspace-config.js + index.js)"]
     Sidebar["Right Sidebar [ Board | Plan | Models ]\n(available pre-mission & active)\nuiSession fallback + sanitized workspaceId\nScope: This Project vs Global Default"] --> Route["POST /api/mission-pilot/workspace-config\n(credentials: same-origin · resolveMissionApiUrl)\nknownSessions OR Host-verified workspaceId\nasync resolveSessionWorkspaceRoot (never client path)"]
-    Route --> Store["$DSH_HOME/storages/mission-pilot/\nworkspace-profiles.json\n(atomicWriteSyncSafe · 22 override keys · zero repo files)"]
+    Route --> Store["$DSH_HOME/storages/mission-pilot/\nworkspace-profiles.json\n(atomicWriteSyncSafe · 23 override keys · zero repo files)"]
     Store --> Merge["controller.js safeConfigSnapshot(agentOrCwd)\nmergeWorkspaceConfig(globalConfig, workspaceOverrides)"]
     Merge --> Runtime["Applies immediately to plan-review,\nworker-runner, validation, commands & capabilities\n(Global Plugin Settings untouched)"]
   end

@@ -11,7 +11,6 @@
 // (ADR-0010); this module coordinates the controller-side observers that
 // feed it and the advisory registry that plan-review.js consumes via its
 // narrow port.
-import * as planCriticModule from './plan-critic.js'
 import {
   PLAN_CRITIC_READ_BUDGET_TOOLS,
 } from './guard.js'
@@ -235,6 +234,7 @@ export function createPlanningOrchestrator(deps) {
     if (plan.phase === 'planning' && plan.planningState === 'stalled') {
       plan.planningState = 'drafting'
       plan.planningBlockedReason = null
+      plan.planningDiagnostics = null
     }
     let artifactName = null
     const artifacts = artifactsFor(agent.session.id)
@@ -283,8 +283,9 @@ export function createPlanningOrchestrator(deps) {
     if (previous && previous.promise) {
       try { previous.controller.abort() } catch { /* best-effort */ }
     }
-    const controller = previous?.controller && !previous.signal?.aborted ? previous.controller : new AbortController()
-    advisoryCriticControllers.set(sessionId, { controller, candidatePlanHash: candidatePlanHash ?? null, promise })
+    const reusable = previous?.controller && !previous.controller.signal?.aborted && !previous.promise
+    const controller = reusable ? previous.controller : new AbortController()
+    advisoryCriticControllers.set(sessionId, { controller, signal: controller.signal, candidatePlanHash: candidatePlanHash ?? null, promise })
     if (plan) {
       plan.inFlightCritic = true
       plan.criticStartedAt = now()
@@ -300,7 +301,11 @@ export function createPlanningOrchestrator(deps) {
 
   function hasInFlightCritic(agent) {
     const sessionId = agent?.session?.id
-    return Boolean(sessionId && advisoryCriticControllers.has(sessionId))
+    if (!sessionId) return false
+    const entry = advisoryCriticControllers.get(sessionId)
+    // Phantom entries (lazy controller created by runPlanCritic before an
+    // on-demand run registers a promise) are not an in-flight critic.
+    return Boolean(entry && entry.promise && !entry.controller?.signal?.aborted)
   }
 
   function cancelInFlightCritic(agent, reason = 'cancelled') {
@@ -333,6 +338,7 @@ export function createPlanningOrchestrator(deps) {
     if (plan.planningState === 'stalled') {
       plan.planningState = 'drafting'
       plan.planningBlockedReason = null
+      plan.planningDiagnostics = null
       try { persist(agent, plan) } catch { /* best-effort */ }
     }
   }

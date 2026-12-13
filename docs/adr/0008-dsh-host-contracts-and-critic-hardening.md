@@ -58,7 +58,7 @@ A forensic audit of `0.5.1` sessions against real DSH `0.2.2-rc.5` runtime packa
 ## Consequences
 
 - Lead, Workers, and Validators recover native `read`/`glob`/`grep`/`core-dev` under Preset-scoped DSH `0.2.2-rc.5` without false FS fallback or blinding.
-- `planning_critic` and Validators never fail `structured_output` with `Process pending messages before submitting structured output.`, `auto` mode plans skip Plan Critic cleanly, and `deep` mode defaults to 1 fast bounded Critic round (`12/18` reads, non-throwing `REVISE`).
+- `planning_critic` and Validators never fail `structured_output` with `Process pending messages before submitting structured output.`, `auto` mode plans skip Plan Critic cleanly, and `deep` mode defaults to 1 fast bounded Critic round (`12/18` reads, non-throwing `REVISE`). *(Superseded by ADR-0010: rounds default 0; critic is post-card advisory by default.)*
 - Active Missions recover strict `tools.restrict` isolation seamlessly after WebUI config updates (`dsh-hmr`).
 
 ---

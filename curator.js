@@ -344,6 +344,64 @@ function normalizeResearchAgents(rawAgents, maxAgents = MAX_RESEARCH_AGENTS) {
   })
 }
 
+// Self-contained research transient classification (ADR-0010 deliberate
+// duplication: curator.js may not import plan-critic.js — Option-B seam).
+const CRITIC_TRANSIENT_HTTP_STATUSES = new Set([
+  408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 529, 530,
+])
+const CRITIC_TRANSIENT_CODES = new Set([
+  'SERVER',
+  'TIMEOUT',
+  'TRANSPORT',
+  'RATE_LIMIT',
+  'EMPTY_RESPONSE',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'ECONNREFUSED',
+  'EPIPE',
+  'EAI_AGAIN',
+  'ENOTFOUND',
+  'UND_ERR_SOCKET',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'HTTP_408',
+  'HTTP_429',
+  'HTTP_500',
+  'HTTP_502',
+  'HTTP_503',
+  'HTTP_504',
+  'HTTP_520',
+  'HTTP_521',
+  'HTTP_522',
+  'HTTP_523',
+  'HTTP_524',
+  'HTTP_525',
+  'HTTP_526',
+  'HTTP_529',
+  'HTTP_530',
+])
+const CRITIC_NON_TRANSIENT_CODES = new Set([
+  'ABORT_ERR',
+  'ABORTED',
+  'AUTH',
+  'QUOTA',
+  'INVALID_REQUEST',
+  'CONTEXT_WINDOW_EXCEEDED',
+  'NO_ADAPTER',
+  'UNSUPPORTED_REASONING_EFFORT',
+  'INVALID_MODEL',
+  'MODEL_NOT_FOUND',
+  'MODEL_UNAVAILABLE',
+  'MODEL_NOT_ALLOWED',
+  'MODEL_SELECTION_POLICY_DENIED',
+  'MODEL_POLICY_DENIED',
+  'DUPLICATE_AGENT_NAME',
+  'MISSION_SESSION_CHANGED',
+])
+const CRITIC_NON_TRANSIENT_RE = /\b(?:ABORT_ERR|AbortError|MISSION_[A-Z_]+|DUPLICATE_AGENT_NAME)\b|invalid api key|unauthorized|forbidden|quota exceeded|context.?window.?exceeded|payload too large/iu
+const CRITIC_TRANSIENT_TEXT_RE = /\b(?:408|429|500|502|503|504|52[0-6]|529|530)\b|origin_response_timeout|cloudflare_error|bad gateway|gateway timeout|service unavailable|too many requests|rate.?limit|overloaded|temporarily unavailable|upstream (?:request )?timeout|\b(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|EAI_AGAIN|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT)\b|socket hang up|premature close/iu
+
 function isTransientCriticError(input) {
   if (!input) return false
   const items = Array.isArray(input) ? input : [input]

@@ -83,6 +83,7 @@ export async function dispatchRole(
     signal,
     activationBudget = undefined,
     activationWaitTimeoutMs = undefined,
+    onAttemptChildId = undefined,
   },
 ) {
   signal?.throwIfAborted()
@@ -174,9 +175,22 @@ export async function dispatchRole(
   let currentChildId = childId ?? null
   let childIdRotated = false
   const rotateChildId = () => {
+    const prevChildId = currentChildId
     currentChildId = randomUUID()
     childIdRotated = true
+    notifyAttemptChildId(prevChildId)
   }
+
+  // P1-2 (ADR-0011 hardening): notify the caller BEFORE each attempt with
+  // the exact childId about to be used, so pre-registered isolation /
+  // tracking / spill hooks follow rotations (DUPLICATE_CHILD /
+  // ACTIVATION_LIMIT_REACHED retries). A throwing callback must never
+  // break the spawn path.
+  const notifyAttemptChildId = prevChildId => {
+    if (typeof onAttemptChildId !== 'function' || !currentChildId) return
+    try { onAttemptChildId(currentChildId, prevChildId ?? null) } catch { /* best-effort */ }
+  }
+  notifyAttemptChildId(null)
 
   const tryStartOnce = () => subagents.startActivation({
     provider: 'spawn',
