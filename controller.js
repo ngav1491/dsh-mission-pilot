@@ -5,13 +5,22 @@ import { existsSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import { dispatchRole, safeRootOf } from './dispatch.js'
+import { dispatchRole } from './dispatch.js'
 import {
   ACTIVATION_WAIT_TIMEOUT_MS,
   canSteerChild,
   createActivationBudget,
+  disposeChildBounded,
   isActivationLimitError,
-} from './activation-budget.js'
+  isLiveRoot,
+  loadHostSessionModule,
+  probeHostModuleIdentity,
+  publishHostProjectionRecord,
+  safeRootOf,
+  safeSteerChild,
+  subscribeToolsChange,
+  wrapForeignSafeGuard,
+} from './host-adapter.js'
 import {
   acquireWorktreeLock,
   buildGitEnv,
@@ -24,7 +33,6 @@ import {
   validateWorktree,
 } from './worktree.js'
 import {
-  importHostAnchoredModule,
   importHostModule,
   resolveAgentPresetScope,
   resolveDshInstallRoots,
@@ -306,12 +314,12 @@ const DSH_PACKAGE_DEP_ROOTS = Object.freeze(resolveDshPackageDepRoots())
 const CRITIC_SOFT_READ_LIMIT = 12
 const CRITIC_HARD_READ_LIMIT = 18
 
-// Load the running Host's own `@deepseek-ai/dsh-session` copy (anchor-first).
-// `appendPluginRecord` dispatches on a module-private `#appendRecord`, so a
-// second copy resolved from this plugin's local `node_modules` rejects every
-// real Session with "Receiver must be an instance of class Session" and the
-// durable projection silently never folds (T-10 root cause).
-const sessionHost = await importHostAnchoredModule('@deepseek-ai/dsh-session').catch(() => null)
+// The running Host's own `@deepseek-ai/dsh-session` copy is loaded lazily
+// through `host-adapter.js` (`loadHostSessionModule`, anchor-first) at first
+// projection publish — see `publishProjection` below (ADR-0009). Loading it
+// eagerly at module scope blocked controller import whenever the host tree
+// was unavailable (offline tests); the lazy path degrades to the
+// session-method fallback instead.
 
 /**
  * Each mount owns its gates, per-root Mission state (backed by session storage across HMR),
@@ -495,18 +503,11 @@ export function createController(
     return true
   }
 
-  // Throw-proof `rootOf` (F-05/F-12): the real host throws UNAUTHORIZED for
-  // foreign/unattached agents; a throw means "not the live root", never a
-  // crash for every session sharing this global guard.
-  const safeRootOfAgent = agent => {
-    try {
-      return safeRootOf(ctx.get('subagents'), agent)
-    } catch {
-      return undefined
-    }
-  }
-  const rootIsLive = agent => !closed && !!agent?.session?.id &&
-    ctx.get('agents')?.get(agent.session.id) === agent && safeRootOfAgent(agent) === agent
+  // Throw-proof `rootOf` (F-05/F-12, ADR-0009): the real host throws
+  // UNAUTHORIZED for foreign/unattached agents; `isLiveRoot` in
+  // `host-adapter.js` treats a throw as "not the live root", never a crash
+  // for every session sharing this global guard.
+  const rootIsLive = agent => !closed && isLiveRoot(ctx.get('subagents'), ctx.get('agents'), agent)
   const cwdOf = agent => ctx.get('workingDirectory')?.get(agent.session)
 
   const getSessionGeneration = sessionId => sessionGenerations.get(sessionId) ?? 0
@@ -1178,14 +1179,15 @@ export function createController(
           const childAgent = resolveChildAgent(targetChildId)
           if (typeof childAgent?.steer === 'function') {
             entry.stallSteered = true
-            try {
-              childAgent.steer(requireMissionMessage(
-                `[DSH Mission Watchdog] Phát hiện chậm tiến độ (${nextReason}) trên ${targetLabel}. `
-                + 'Hãy tóm tắt ngắn gọn tiến độ hoặc gọi ngay `mission_worker_escalate` nếu đang gặp vật cản/lặp lỗi để nhường Lead xử lý.',
-                `Stall watchdog nudge (${nextReason})`,
-              ))
-            } catch (error) {
-              ctx.logger?.warn?.(`Mission: không thể gửi watchdog steer tới @${entry.name || entry.childId}: ${error?.message || String(error)}`)
+            // Centralized zero-steer enforcement point (ADR-0009):
+            // `safeSteerChild` re-checks `canSteerChild` and never throws.
+            const steered = safeSteerChild(childAgent, entry, requireMissionMessage(
+              `[DSH Mission Watchdog] Phát hiện chậm tiến độ (${nextReason}) trên ${targetLabel}. `
+              + 'Hãy tóm tắt ngắn gọn tiến độ hoặc gọi ngay `mission_worker_escalate` nếu đang gặp vật cản/lặp lỗi để nhường Lead xử lý.',
+              `Stall watchdog nudge (${nextReason})`,
+            ))
+            if (!steered) {
+              ctx.logger?.warn?.(`Mission: không thể gửi watchdog steer tới @${entry.name || entry.childId}`)
             }
           }
         } else {
@@ -1513,13 +1515,54 @@ export function createController(
     const childId = childAgent?.id ?? childAgent?.session?.id ?? null
     if (!childId) return
     let profile = pendingChildIsolations.get(childId)
+    let recoveredResumed = false
     if (!profile) {
       // Resumed-child isolation recovery (F-05): never leave a reopened
       // Mission child unrestricted.
       profile = recoverResumedChildProfile(childAgent, childId, payload)
       if (!profile) return
+      recoveredResumed = true
     } else {
       pendingChildIsolations.delete(childId)
+    }
+    if (recoveredResumed) {
+      // Fail-closed tracking (F-05.3): the recovered profile alone is not
+      // enough — `checkToolGuard` only contains TRACKED children
+      // (`findMissionChild` scans the RAM map), so a resumed child with
+      // no live job would run guard-uncovered. Register a resumed-child
+      // tracking entry (deterministic runId) BEFORE applying isolation so
+      // tools.restrict AND the monotonic guard both cover it. Foreign
+      // agents never reach here (`recoverResumedChildProfile` returns
+      // null for them).
+      const alreadyTracked = [...missionChildren.values()].some(e => e.childId === childId)
+      if (!alreadyTracked) {
+        const resumedTask = profile.task ?? null
+        const resumedRole = profile.role === 'validator_scrutiny' || profile.role === 'validator_user_testing'
+          ? 'validator'
+          : profile.role === 'planning_critic'
+            ? 'planning_critic'
+            : profile.role === 'research'
+              ? 'research'
+              : 'worker'
+        trackMissionChild({
+          runId: `resume:${childId}`,
+          childId,
+          sessionId: profile.plan
+            ? ([...plans.entries()].find(([, c]) => c === profile.plan)?.[0]?.session?.id ?? null)
+            : null,
+          name: childAgent?.name ?? null,
+          role: resumedRole,
+          mode: resumedTask?.mode ?? (profile.role === 'worker_readonly' ? 'readonly' : null),
+          validatorKind: profile.role === 'validator_user_testing' ? 'user_testing' : profile.role === 'validator_scrutiny' ? 'scrutiny' : null,
+          taskId: resumedTask?.id ?? null,
+          milestoneId: resumedTask?.milestoneId ?? null,
+          cwd: typeof profile.cwd === 'string' ? profile.cwd : null,
+          personaSlug: profile.personaSlug ?? resumedTask?.personaSlug ?? null,
+          hasOutputSchema: resumedRole === 'validator' || resumedRole === 'planning_critic',
+          state: 'running',
+        }, profile.plan ?? null)
+        liveChildAgentsById.set(childId, childAgent)
+      }
     }
     // Defensively record the child's canonical session IDs (including
     // `session.header.id` hashed by `@deepseek-ai/dsh-spill-policy`) into the
@@ -1778,34 +1821,35 @@ export function createController(
     })
   }
 
+  let sessionHostModule = null
+  let sessionHostLoadStarted = false
   function publishProjection(agent, plan) {
     const sessionId = agent?.session?.id
     if (!sessionId) return
     const view = plan ? viewFor(plan, agent) : null
     latestViews.set(sessionId, view)
-    // The Host `appendPluginRecord` is the only production caller allowed to
-    // commit plugin records; it throws for foreign/mismatched Session
-    // instances (mocks, unentered, or reentering publication), which we
-    // swallow. Try it directly instead of gating on `instanceof`: when the
-    // plugin resolved a second `dsh-session` copy, `instanceof` is false for
-    // every real Session and the durable projection would silently never
-    // fold (T-10). A mismatched copy throws "Receiver must be an instance of
-    // class Session", caught below, and the anchored copy above prevents it.
-    try {
-      if (typeof sessionHost?.appendPluginRecord === 'function') {
-        sessionHost.appendPluginRecord(agent.session, MISSION_RECORD_TYPE, view)
-        return
-      }
-    } catch {
-      /* fall through to the session-method fallback below */
+    // Host-anchored publishing (ADR-0009, T-10 root cause): the Host
+    // `appendPluginRecord` dispatches on a module-private `#appendRecord`,
+    // so a second plugin-local `dsh-session` copy rejects every real
+    // Session. `publishHostProjectionRecord` tries the anchored copy
+    // directly (never gated on `instanceof`) and falls back to the
+    // session-method path for mocks. The anchored module loads lazily on
+    // first publish so controller import never blocks on the host tree.
+    if (!sessionHostLoadStarted) {
+      sessionHostLoadStarted = true
+      void loadHostSessionModule().then(mod => {
+        sessionHostModule = mod
+        // Republish the latest view once the anchored copy is ready so the
+        // very first projection of a fresh mount is not lost.
+        try {
+          if (!closed && sessionId) {
+            const current = plans.get(agent)
+            if (current) publishProjection(agent, current)
+          }
+        } catch { /* ignore late republish */ }
+      }).catch(() => { sessionHostModule = null })
     }
-    try {
-      if (typeof agent?.session?.appendPluginRecord === 'function') {
-        agent.session.appendPluginRecord(MISSION_RECORD_TYPE, view)
-      }
-    } catch {
-      /* Ignore projection append when session is mock, unentered, or reentering publication. */
-    }
+    publishHostProjectionRecord({ sessionHost: sessionHostModule }, agent.session, MISSION_RECORD_TYPE, view)
   }
 
   function isCurrentPlan(agent, plan) {
@@ -2300,20 +2344,12 @@ export function createController(
    * (`undefined`); Mission Lead & tracked children keep strict fail-closed
    * containment, with unexpected internal errors contained per-branch below.
    */
-  function checkToolGuard(exec) {
-    if (!exec?.agent || !exec?.name) return undefined
-    try {
-      return checkToolGuardInner(exec)
-    } catch (error) {
-      let isOurs = false
-      try {
-        isOurs = Boolean(isMissionLead(exec.agent) || findMissionChild(exec.agent))
-      } catch { /* foreign classification must never throw */ }
-      if (!isOurs) return undefined
-      ctx.logger?.warn?.(`Mission: lỗi nội bộ tools.guard cho agent Mission (đã chứa, fail-closed mặc định): ${error?.message || String(error)}`)
-      return undefined
-    }
-  }
+  // Throw-proof wrapper lives in `host-adapter.js` (ADR-0009): foreign
+  // agents fail open, Mission Lead/tracked children stay fail-closed.
+  const checkToolGuard = wrapForeignSafeGuard(exec => checkToolGuardInner(exec), {
+    isOurs: agent => Boolean(isMissionLead(agent) || findMissionChild(agent)),
+    logger: ctx?.logger,
+  })
 
   function checkToolGuardInner(exec) {
     const at = now()
@@ -3719,17 +3755,20 @@ export function createController(
           job.softTimer = null
           if (job.finished || job.state !== 'running' || !job.childId) return
           const remainingSec = Math.max(1, Math.round((timeoutMs - softAtMs) / 1000))
-          // Centralized zero-steer invariant (F-03): never steer a structured
-          // child, whatever role string it carries.
-          if (!canSteerChild({ ...job, hasOutputSchema: job.hasOutputSchema === true })) return
+          // Centralized zero-steer invariant (F-03, ADR-0009): never steer
+          // a structured child, whatever role string it carries. The
+          // single enforcement point is `safeSteerChild`.
+          const structuredChild = { ...job, hasOutputSchema: job.hasOutputSchema === true }
+          if (!canSteerChild(structuredChild)) return
           try {
             const childAgent = ctx.get('agents')?.get?.(job.childId)
-            if (typeof childAgent?.steer === 'function') {
-              childAgent.steer(requireMissionMessage(
-                `[DSH Mission] Cảnh báo thời gian: bạn còn khoảng ${remainingSec}s trước khi hết hạn cho task "${job.taskId ?? job.name}". `
-                + 'Hãy dừng mở rộng phạm vi, commit ngay các thay đổi sạch trong write_scopes (nếu là worktree), và xuất báo cáo ngắn gọn nêu rõ phần đã hoàn tất và phần còn lại.',
-                `Wrap-up warning (${remainingSec}s left)`,
-              ))
+            const steered = safeSteerChild(childAgent, structuredChild, requireMissionMessage(
+              `[DSH Mission] Cảnh báo thời gian: bạn còn khoảng ${remainingSec}s trước khi hết hạn cho task "${job.taskId ?? job.name}". `
+              + 'Hãy dừng mở rộng phạm vi, commit ngay các thay đổi sạch trong write_scopes (nếu là worktree), và xuất báo cáo ngắn gọn nêu rõ phần đã hoàn tất và phần còn lại.',
+              `Wrap-up warning (${remainingSec}s left)`,
+            ))
+            if (!steered) {
+              ctx.logger?.warn?.(`Mission: không thể gửi soft wrap-up steer tới @${job.name}`)
             }
           } catch (error) {
             ctx.logger?.warn?.(`Mission: không thể gửi soft wrap-up steer tới @${job.name}: ${error?.message || String(error)}`)
@@ -4008,6 +4047,8 @@ export function createController(
 
   function dispose() {
     closed = true
+    try { toolsChangeUnsubscribe?.() } catch { /* ignore late disposal */ }
+    toolsChangeUnsubscribe = null
     stopStallWatchdog()
     try { disposeCtrl.abort() } catch { /* ignore */ }
     for (const sid of [...activeInStepRetriesBySession.keys()]) abortInStepRetries(sid)
@@ -6441,10 +6482,47 @@ export function createController(
   // Module wiring
   // -------------------------------------------------------------------------
 
+  // Dynamic `tools/change` refresh (F-18, ADR-0009): when an MCP server
+  // connects/disconnects or any tool layer mutates mid-mission, refresh the
+  // capability catalog and re-apply Lead restriction so late-connecting MCP
+  // groups become visible and disconnected names never throw
+  // unknown-tool on the next `tools.restrict`. Debounced + error-contained
+  // by `subscribeToolsChange` (`host-adapter.js`); torn down on dispose().
+  let toolsChangeUnsubscribe = null
+  let toolsChangeRefreshInFlight = false
+  async function refreshCatalogOnToolsChange() {
+    if (closed || toolsChangeRefreshInFlight) return
+    toolsChangeRefreshInFlight = true
+    try {
+      for (const [agent, plan] of [...plans.entries()]) {
+        if (closed || !rootIsLive(agent)) continue
+        if (!plan || plan.phase === 'completed') continue
+        const role = plan.phase === 'planning' ? 'lead_planning' : 'lead_executing'
+        await applyLeadIsolation(agent, plan, role).catch(() => {})
+        if (closed) break
+      }
+    } catch (error) {
+      ctx.logger?.warn?.(`Mission: tools/change catalog refresh lỗi: ${error?.message || String(error)}`)
+    } finally {
+      toolsChangeRefreshInFlight = false
+    }
+  }
+  try {
+    toolsChangeUnsubscribe = subscribeToolsChange(ctx, () => refreshCatalogOnToolsChange(), {
+      logger: ctx?.logger,
+    })
+  } catch {
+    toolsChangeUnsubscribe = null
+  }
+
   const svc = {
     ctx,
     config,
     now,
+    probeHostModuleIdentity: (probeCtx = null) => probeHostModuleIdentity({
+      ctx: probeCtx ?? ctx,
+      logger: ctx?.logger,
+    }),
     store,
     workspaceConfigStore,
     explicitMaxValidationRounds,
@@ -6606,6 +6684,16 @@ export function createController(
     flushStore: sessionId => store.flush(sessionId),
     forget,
     dispose,
+    // Host module-identity self-probe (ADR-0009): verifies the imported
+    // `@deepseek-ai/dsh-scope` / `@deepseek-ai/dsh-session` copies resolve
+    // to the host install tree (dual-copy guard, F-09/F-16). Surfaced via
+    // `/mission doctor` so a mismatch is loud instead of silent blindness.
+    probeHostModuleIdentity: (probeCtx = null) => probeHostModuleIdentity({
+      ctx: probeCtx ?? ctx,
+      logger: ctx?.logger,
+    }),
+    refreshCatalogOnToolsChange,
+    disposeChildBounded,
   }
 }
 

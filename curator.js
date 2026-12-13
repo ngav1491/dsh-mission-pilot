@@ -382,6 +382,12 @@ function normalizeResearchAgents(rawAgents, maxAgents = MAX_RESEARCH_AGENTS) {
  * Dispose a subagent activation with a bounded grace timeout so a wedged
  * `activation.dispose()` can never hang planning research or plan critic indefinitely.
  */
+// Bounded child disposal (F-06): intentionally self-contained here —
+// this module sits inside the Option-B seam and must NOT import the
+// host-adapter module (ADR-0009). The mission controller owns the
+// canonical bounded-dispose helper and exposes it via svc for
+// Mission-side callers; this local copy preserves the identical grace +
+// interrupt-on-timeout semantics for the research/critic cleanup paths.
 async function disposeActivationBounded(activation, graceMs, ctx, childId) {
   if (typeof activation?.dispose !== 'function') return
   const safeGrace = Number.isSafeInteger(graceMs) && graceMs > 0 ? graceMs : DEFAULT_DISPOSE_GRACE_MS

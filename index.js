@@ -13,6 +13,7 @@ import { MISSION_RECORD_TYPE, MISSION_PROJECTION_KEY } from './projection.js'
 import { createController } from './controller.js'
 import { registerMissionTools } from './tools.js'
 import { isPlainObject } from './util.js'
+import { registerCommandSafe } from './host-adapter.js'
 import {
   MAX_ARTIFACT_BYTES,
   readArtifact,
@@ -69,161 +70,230 @@ export const LIVE_ACTIVITY_ROUTE = '/api/mission-pilot/live-activity'
 export const ROUTE_POLICY_ROUTE = '/api/mission-pilot/route-policy'
 export const WORKSPACE_CONFIG_ROUTE = '/api/mission-pilot/workspace-config'
 
+/**
+ * Tolerant projection view parser (F-16, ADR-0009).
+ *
+ * The durable projection fold must NEVER throw on drifted fields: a single
+ * bad field (version skew after downgrade, a bug emitting `null` where an
+ * integer is expected, a future additive field with a new type) previously
+ * poisoned the session's projection cell permanently — every subsequent
+ * fold threw and the WebUI board/dock froze on stale state.
+ *
+ * Policy (copy-on-write, identity-preserving):
+ *  - FUNDAMENTALS stay strict: non-object / missing-or-empty `id` /
+ *    missing-or-non-string `phase` still throw (a view without identity
+ *    or phase is not a Mission view at all).
+ *  - Everything else is COERCED or DROPPED only when actually drifted:
+ *    wrong-typed booleans → `false`, wrong-typed integers → `0`,
+ *    wrong-typed arrays → `[]`, wrong-typed nested objects → dropped.
+ *  - A well-formed view is returned BY REFERENCE (`parse(view) === view`),
+ *    preserving the host fold's identity semantics and every additive
+ *    field verbatim (`validationBudget.activeKey`, `used`, ...). The
+ *    input record is never mutated; copies are made lazily per section.
+ */
 function parseMissionProjectionView(value) {
   if (value === null) return null
   if (!isPlainObject(value)) throw new Error('mission projection must be null or an object')
   if (typeof value.id !== 'string' || !value.id) throw new Error('mission projection id must be a non-empty string')
-  if (typeof value.phase !== 'string') throw new Error('mission projection phase must be a string')
-  if (typeof value.paused !== 'boolean') throw new Error('mission projection paused must be a boolean')
-  if (typeof value.approved !== 'boolean') throw new Error('mission projection approved must be a boolean')
-  if (!Number.isInteger(value.maxWorkers)) throw new Error('mission projection maxWorkers must be an integer')
-  if (!Number.isInteger(value.runningWorkers)) throw new Error('mission projection runningWorkers must be an integer')
-  if (!Number.isInteger(value.runningValidators)) throw new Error('mission projection runningValidators must be an integer')
-  if (!Number.isInteger(value.stoppingUnconfirmed)) throw new Error('mission projection stoppingUnconfirmed must be an integer')
-  if (!Number.isInteger(value.roundsUsed)) throw new Error('mission projection roundsUsed must be an integer')
-  if (!Number.isInteger(value.attemptsRun)) throw new Error('mission projection attemptsRun must be an integer')
-  if (!Number.isInteger(value.maxValidationRounds)) throw new Error('mission projection maxValidationRounds must be an integer')
-  if (!Array.isArray(value.tasks)) throw new Error('mission projection tasks must be an array')
-  for (let i = 0; i < value.tasks.length; i++) {
-    const t = value.tasks[i]
-    if (!isPlainObject(t)) continue
-    if (t.blockInfo !== undefined && t.blockInfo !== null) {
-      if (!isPlainObject(t.blockInfo)) {
-        throw new Error(`mission projection tasks[${i}].blockInfo must be an object or null`)
+  if (typeof value.phase !== 'string' || !value.phase) throw new Error('mission projection phase must be a string')
+
+  let view = value
+  const ensureCopy = () => {
+    if (view === value) view = { ...value }
+    return view
+  }
+  const coerceBool = (key, fallback = false) => {
+    if (value[key] !== undefined && typeof value[key] !== 'boolean') ensureCopy()[key] = fallback
+  }
+  const coerceInt = (key, fallback = 0) => {
+    if (value[key] !== undefined && !Number.isInteger(value[key])) ensureCopy()[key] = fallback
+    else if (value[key] === undefined) { /* absent stays absent (identity) */ }
+  }
+  const coerceArray = key => {
+    if (value[key] !== undefined && !Array.isArray(value[key])) ensureCopy()[key] = []
+  }
+  const dropWrongObject = key => {
+    const v = value[key]
+    if (v !== undefined && v !== null && !isPlainObject(v)) delete ensureCopy()[key]
+  }
+
+  coerceBool('paused')
+  coerceBool('approved')
+  coerceBool('deepPlanning') // handled below as drop; corrected here
+  for (const key of ['maxWorkers', 'runningWorkers', 'runningValidators', 'stoppingUnconfirmed', 'roundsUsed', 'attemptsRun', 'maxValidationRounds', 'keptWorktreesCount']) {
+    coerceInt(key)
+  }
+  if (value.updatedAt !== undefined && (typeof value.updatedAt !== 'number' || !Number.isFinite(value.updatedAt))) {
+    ensureCopy().updatedAt = 0
+  }
+  if (value.blockedTasksCount !== undefined
+    && (!Number.isInteger(value.blockedTasksCount) || value.blockedTasksCount < 0)) {
+    ensureCopy().blockedTasksCount = 0
+  }
+  if (value.deepPlanning !== undefined && typeof value.deepPlanning !== 'boolean') {
+    delete ensureCopy().deepPlanning
+  }
+
+  // tasks[] — copy-on-write per task/entry.
+  if (value.tasks !== undefined && !Array.isArray(value.tasks)) {
+    ensureCopy().tasks = []
+  } else if (Array.isArray(value.tasks)) {
+    let tasksCopy = null
+    const tasks = value.tasks.map((t, i) => {
+      if (!isPlainObject(t)) return t
+      let task = t
+      const taskCopy = () => {
+        if (task === t) task = { ...t }
+        return task
       }
-      for (const k of ['requestedWriteScopes', 'requestedToolGroups', 'requestedSkills']) {
-        if (t.blockInfo[k] !== undefined && !Array.isArray(t.blockInfo[k])) {
-          throw new Error(`mission projection tasks[${i}].blockInfo.${k} must be an array`)
+      if (t.blockInfo !== undefined && t.blockInfo !== null) {
+        if (!isPlainObject(t.blockInfo)) {
+          taskCopy().blockInfo = null
+        } else {
+          let biCopy = null
+          for (const k of ['requestedWriteScopes', 'requestedToolGroups', 'requestedSkills']) {
+            if (t.blockInfo[k] !== undefined && !Array.isArray(t.blockInfo[k])) {
+              if (!biCopy) biCopy = { ...t.blockInfo }
+              delete biCopy[k]
+            }
+          }
+          if (biCopy) taskCopy().blockInfo = biCopy
         }
       }
-    }
-    if (t.scopeExpansions !== undefined && !Array.isArray(t.scopeExpansions)) {
-      throw new Error(`mission projection tasks[${i}].scopeExpansions must be an array`)
-    }
-    if (Array.isArray(t.runHistory)) {
-      for (let j = 0; j < t.runHistory.length; j++) {
-        const rh = t.runHistory[j]
-        if (rh && rh.reusedWorktree !== undefined && typeof rh.reusedWorktree !== 'boolean') {
-          throw new Error(`mission projection tasks[${i}].runHistory[${j}].reusedWorktree must be a boolean`)
-        }
+      if (t.scopeExpansions !== undefined && !Array.isArray(t.scopeExpansions)) {
+        delete taskCopy().scopeExpansions
       }
+      if (Array.isArray(t.runHistory)) {
+        let rhCopy = null
+        const cleaned = t.runHistory.map(rh => {
+          if (!rh || typeof rh !== 'object') return rh
+          if (rh.reusedWorktree !== undefined && typeof rh.reusedWorktree !== 'boolean') {
+            if (!rhCopy) rhCopy = [...t.runHistory]
+            const { reusedWorktree, ...rest } = rh
+            return rest
+          }
+          return rh
+        })
+        if (rhCopy) taskCopy().runHistory = cleaned
+      }
+      return task
+    })
+    if (tasks.some((t, i) => t !== value.tasks[i])) {
+      ensureCopy().tasks = tasks
     }
   }
-  if (value.blockedTasksCount !== undefined && (!Number.isInteger(value.blockedTasksCount) || value.blockedTasksCount < 0)) {
-    throw new Error('mission projection blockedTasksCount must be a non-negative integer')
-  }
-  if (!Number.isInteger(value.keptWorktreesCount)) throw new Error('mission projection keptWorktreesCount must be an integer')
-  if (typeof value.updatedAt !== 'number' || !Number.isFinite(value.updatedAt)) {
-    throw new Error('mission projection updatedAt must be a finite number')
-  }
+
+  // validationBudget — preserve unknown additive keys (activeKey, used, …).
   if (value.validationBudget !== undefined) {
     const budget = value.validationBudget
     if (budget === null || typeof budget !== 'object' || Array.isArray(budget)) {
-      throw new Error('mission projection validationBudget must be an object')
-    }
-    if (budget.scope !== 'milestone' && budget.scope !== 'mission') {
-      throw new Error('mission projection validationBudget.scope must be "milestone" or "mission"')
-    }
-    if (!Number.isInteger(budget.maxRounds)) {
-      throw new Error('mission projection validationBudget.maxRounds must be an integer')
-    }
-    for (const key of ['activeUsed', 'activeRounds', 'activeAttempts', 'activeMax']) {
-      if (budget[key] !== undefined && !Number.isInteger(budget[key])) {
-        throw new Error(`mission projection validationBudget.${key} must be an integer`)
+      delete ensureCopy().validationBudget
+    } else {
+      let clean = null
+      const cleanCopy = () => { if (!clean) clean = { ...budget }; return clean }
+      if (budget.scope !== 'milestone' && budget.scope !== 'mission') cleanCopy().scope = 'milestone'
+      if (budget.maxRounds !== undefined && !Number.isInteger(budget.maxRounds)) cleanCopy().maxRounds = 0
+      for (const key of ['activeUsed', 'activeRounds', 'activeAttempts', 'activeMax']) {
+        if (budget[key] !== undefined && !Number.isInteger(budget[key])) cleanCopy()[key] = 0
       }
-    }
-    for (const key of ['activeExhausted', 'activeCumulative']) {
-      if (budget[key] !== undefined && typeof budget[key] !== 'boolean') {
-        throw new Error(`mission projection validationBudget.${key} must be a boolean`)
+      for (const key of ['activeExhausted', 'activeCumulative']) {
+        if (budget[key] !== undefined && typeof budget[key] !== 'boolean') cleanCopy()[key] = false
       }
+      if (clean) ensureCopy().validationBudget = clean
     }
   }
+
   if (value.lastValidation !== undefined && value.lastValidation !== null) {
     const last = value.lastValidation
     if (typeof last !== 'object' || Array.isArray(last)) {
-      throw new Error('mission projection lastValidation must be an object or null')
-    }
-    for (const key of ['blockers', 'notes', 'assertionResults', 'adversarialChecks']) {
-      if (last[key] !== undefined && !Array.isArray(last[key])) {
-        throw new Error(`mission projection lastValidation.${key} must be an array`)
+      ensureCopy().lastValidation = null
+    } else {
+      let clean = null
+      const cleanCopy = () => { if (!clean) clean = { ...last }; return clean }
+      for (const key of ['blockers', 'notes', 'assertionResults', 'adversarialChecks']) {
+        if (last[key] !== undefined && !Array.isArray(last[key])) delete cleanCopy()[key]
       }
-    }
-    if (last.sameModelAsWorker !== undefined && typeof last.sameModelAsWorker !== 'boolean') {
-      throw new Error('mission projection lastValidation.sameModelAsWorker must be a boolean')
+      if (last.sameModelAsWorker !== undefined && typeof last.sameModelAsWorker !== 'boolean') {
+        delete cleanCopy().sameModelAsWorker
+      }
+      if (clean) ensureCopy().lastValidation = clean
     }
   }
+
   if (value.validationContract !== undefined) {
     if (!Array.isArray(value.validationContract)) {
-      throw new Error('mission projection validationContract must be an array')
-    }
-    for (let i = 0; i < value.validationContract.length; i++) {
-      const item = value.validationContract[i]
-      if (isPlainObject(item) && item.synthesized !== undefined && typeof item.synthesized !== 'boolean') {
-        throw new Error(`mission projection validationContract[${i}].synthesized must be a boolean`)
-      }
+      ensureCopy().validationContract = []
+    } else {
+      let vcCopy = null
+      const cleaned = value.validationContract.map(item => {
+        if (!isPlainObject(item)) return item
+        if (item.synthesized !== undefined && typeof item.synthesized !== 'boolean') {
+          if (!vcCopy) vcCopy = [...value.validationContract]
+          const { synthesized, ...rest } = item
+          return rest
+        }
+        return item
+      })
+      if (vcCopy) ensureCopy().validationContract = cleaned
     }
   }
+
   for (const arrayKey of ['activeJobs', 'recentJobs', 'planVersions', 'designOptions', 'risks', 'capabilityGrants']) {
-    if (value[arrayKey] !== undefined && !Array.isArray(value[arrayKey])) {
-      throw new Error(`mission projection ${arrayKey} must be an array`)
-    }
+    coerceArray(arrayKey)
   }
-  if (value.capabilities !== undefined && value.capabilities !== null && !isPlainObject(value.capabilities)) {
-    throw new Error('mission projection capabilities must be an object or null')
+  for (const objectKey of ['capabilities', 'repoMirror', 'blockedReason', 'approvedRoutingSnapshot']) {
+    dropWrongObject(objectKey)
   }
-  if (value.repoMirror !== undefined && value.repoMirror !== null && !isPlainObject(value.repoMirror)) {
-    throw new Error('mission projection repoMirror must be an object or null')
-  }
-  if (value.blockedReason !== undefined && value.blockedReason !== null && !isPlainObject(value.blockedReason)) {
-    throw new Error('mission projection blockedReason must be an object or null')
-  }
-  if (value.approvedRoutingSnapshot !== undefined && value.approvedRoutingSnapshot !== null
-    && !isPlainObject(value.approvedRoutingSnapshot)) {
-    throw new Error('mission projection approvedRoutingSnapshot must be an object or null')
-  }
-  if (value.deepPlanning !== undefined && typeof value.deepPlanning !== 'boolean') {
-    throw new Error('mission projection deepPlanning must be a boolean')
-  }
+
   if (value.planningStats !== undefined && value.planningStats !== null) {
     if (!isPlainObject(value.planningStats)) {
-      throw new Error('mission projection planningStats must be an object or null')
-    }
-    const ps = value.planningStats
-    for (const key of ['researchRuns', 'catalogSearches', 'qualityRetries', 'clarificationsAsked', 'criticRuns', 'criticLoopsUsed']) {
-      if (ps[key] !== undefined && !Number.isInteger(ps[key])) {
-        throw new Error(`mission projection planningStats.${key} must be an integer`)
+      delete ensureCopy().planningStats
+    } else {
+      const ps = value.planningStats
+      let cleanPs = null
+      const psCopy = () => { if (!cleanPs) cleanPs = { ...ps }; return cleanPs }
+      for (const key of ['researchRuns', 'catalogSearches', 'qualityRetries', 'clarificationsAsked', 'criticRuns', 'criticLoopsUsed']) {
+        if (ps[key] !== undefined && !Number.isInteger(ps[key])) delete psCopy()[key]
       }
-    }
-    for (const key of ['interviewDismissed', 'interviewNudged', 'pendingAskInFlight']) {
-      if (ps[key] !== undefined && typeof ps[key] !== 'boolean') {
-        throw new Error(`mission projection planningStats.${key} must be a boolean`)
+      for (const key of ['interviewDismissed', 'interviewNudged', 'pendingAskInFlight']) {
+        if (ps[key] !== undefined && typeof ps[key] !== 'boolean') delete psCopy()[key]
       }
-    }
-    if (ps.lastClarifications !== undefined && ps.lastClarifications !== null && !isPlainObject(ps.lastClarifications)) {
-      throw new Error('mission projection planningStats.lastClarifications must be an object or null')
-    }
-    if (ps.lastCritic !== undefined && ps.lastCritic !== null) {
-      if (!isPlainObject(ps.lastCritic)) {
-        throw new Error('mission projection planningStats.lastCritic must be an object or null')
+      if (ps.lastClarifications !== undefined && ps.lastClarifications !== null && !isPlainObject(ps.lastClarifications)) {
+        delete psCopy().lastClarifications
       }
-      for (const key of ['verifiedPaths', 'criticalFindings', 'warnings', 'openQuestions']) {
-        if (ps.lastCritic[key] !== undefined && !Array.isArray(ps.lastCritic[key])) {
-          throw new Error(`mission projection planningStats.lastCritic.${key} must be an array`)
+      if (ps.lastCritic !== undefined && ps.lastCritic !== null) {
+        if (!isPlainObject(ps.lastCritic)) {
+          delete psCopy().lastCritic
+        } else {
+          let cleanCritic = null
+          for (const key of ['verifiedPaths', 'criticalFindings', 'warnings', 'openQuestions']) {
+            if (ps.lastCritic[key] !== undefined && !Array.isArray(ps.lastCritic[key])) {
+              if (!cleanCritic) cleanCritic = { ...ps.lastCritic }
+              delete cleanCritic[key]
+            }
+          }
+          if (cleanCritic) psCopy().lastCritic = cleanCritic
         }
       }
+      if (cleanPs) ensureCopy().planningStats = cleanPs
     }
   }
+
   if (value.clarifications !== undefined && value.clarifications !== null) {
     if (!isPlainObject(value.clarifications)) {
-      throw new Error('mission projection clarifications must be an object or null')
-    }
-    for (const key of ['decisions', 'assumptions']) {
-      if (value.clarifications[key] !== undefined && !Array.isArray(value.clarifications[key])) {
-        throw new Error(`mission projection clarifications.${key} must be an array`)
+      delete ensureCopy().clarifications
+    } else {
+      let clean = null
+      for (const key of ['decisions', 'assumptions']) {
+        if (value.clarifications[key] !== undefined && !Array.isArray(value.clarifications[key])) {
+          if (!clean) clean = { ...value.clarifications }
+          delete clean[key]
+        }
       }
+      if (clean) ensureCopy().clarifications = clean
     }
   }
-  return value
+  return view
 }
 
 const missionProjectionSchema = Object.freeze({ parse: parseMissionProjectionView })
@@ -265,25 +335,15 @@ function safeService(scopeCtx, fallbackCtx, name) {
 
 export function apply(ctx, config) {
   const control = createController(ctx, config)
-  // HMR overlap hardening (F-06): a duplicate `/mission` registration from
-  // the still-mounted old fiber must not abort the new fiber's activation.
-  ctx.effect(() => {
-    try {
-      return ctx.commands.register({
-        name: 'mission',
-        description: 'Khởi chạy và điều phối Mission tự động trên WebUI (Lead · Worker · Validator)',
-        input: { hint: '[--deep <mục tiêu> | <mục tiêu> | plan | doctor | models | board | pause | resume | history | rescue | clear | cancel | worktrees | gc]', attachments: true },
-        handler: control.handler,
-      })
-    } catch (error) {
-      const message = String(error?.message ?? error ?? '')
-      if (/already|duplicate|exists/i.test(message) || error?.code === 'DUPLICATE_COMMAND' || error?.code === 'ALREADY_REGISTERED') {
-        ctx.logger?.warn?.(`Mission: bỏ qua đăng ký lệnh /mission trùng trong lúc HMR overlap: ${message}`)
-        return () => {}
-      }
-      throw error
-    }
-  }, 'mission command')
+  // HMR overlap hardening (F-06, ADR-0009): a duplicate `/mission`
+  // registration from the still-mounted old fiber must not abort the new
+  // fiber's activation. Delegated to `host-adapter.js` `registerCommandSafe`.
+  ctx.effect(() => registerCommandSafe(ctx, {
+    name: 'mission',
+    description: 'Khởi chạy và điều phối Mission tự động trên WebUI (Lead · Worker · Validator)',
+    input: { hint: '[--deep <mục tiêu> | <mục tiêu> | plan | doctor | models | board | pause | resume | history | rescue | clear | cancel | worktrees | gc]', attachments: true },
+    handler: control.handler,
+  }, { logger: ctx.logger }), 'mission command')
 
   ctx.on('goal/changed', payload => {
     control.onGoalChanged(payload)
@@ -333,7 +393,35 @@ export function apply(ctx, config) {
   // a host path from the browser and never writes into the chat transcript.
   ctx.inject(['connection', 'sessions'], connectionCtx => {
     if (typeof connectionCtx.connection?.fetch?.register !== 'function') return
-    const knownSessions = () => connectionCtx.sessions?.list?.getSnapshot?.()?.byId
+    // Session gate (F-17, ADR-0009): the verified snapshot path is
+    // `sessions.list.getSnapshot().byId` (the host's session-list service,
+    // covering entered AND persisted sessions). `sessions.get(id)` /
+    // `sessions.list()` on SessionStore only enumerate ENTERED sessions —
+    // idle/persisted sessions (the common workspace-config case for a
+    // freshly opened tab, resolved via `sessionPersistence.stat`) would
+    // false-403, so neither may activate the gate alone. Policy: gate on
+    // the snapshot byId set when available; otherwise skip (`null`) with
+    // the remaining validations (presence + server-side workspace
+    // derivation + verified workspaceId) still applying. This preserves
+    // the pre-F-17 fail-open-on-unknown-shape behavior for partial hosts.
+    const knownSessions = () => {
+      const sessions = connectionCtx.sessions
+      if (!sessions || typeof sessions !== 'object') return null
+      if (typeof sessions.list?.getSnapshot === 'function') {
+        try {
+          const byId = sessions.list.getSnapshot()?.byId
+          if (byId && typeof byId === 'object') {
+            return { __missionKnownIds: new Set(Object.keys(byId)) }
+          }
+        } catch { /* undeterminable — skip gate */ }
+      }
+      return null
+    }
+    const isKnownSession = (known, sessionId) => {
+      if (!known || typeof sessionId !== 'string' || !sessionId) return false
+      if (known.__missionKnownIds instanceof Set) return known.__missionKnownIds.has(sessionId)
+      return Object.hasOwn(known, sessionId)
+    }
     connectionCtx.effect(() => connectionCtx.connection.fetch.register({
       path: ARTIFACT_ROUTE,
       methods: ['POST'],
@@ -349,7 +437,7 @@ export function apply(ctx, config) {
           }, { status: 400, headers: { 'cache-control': 'no-store' } })
         }
         const known = knownSessions()
-        if (known && typeof body?.sessionId === 'string' && !Object.hasOwn(known, body.sessionId)) {
+        if (known && typeof body?.sessionId === 'string' && !isKnownSession(known, body.sessionId)) {
           return Response.json({
             ok: false,
             error: { code: 'mission-artifact/session', message: 'artifact session is not active' },
@@ -385,7 +473,7 @@ export function apply(ctx, config) {
           }, { status: 400, headers: { 'cache-control': 'no-store' } })
         }
         const known = knownSessions()
-        if (known && !Object.hasOwn(known, sessionId)) {
+        if (known && !isKnownSession(known, sessionId)) {
           return Response.json({
             ok: false,
             error: { code: 'mission-live-activity/session', message: 'live-activity session is not active' },
@@ -438,7 +526,7 @@ export function apply(ctx, config) {
             } catch { /* fail closed before WorkspaceRegistry startup completes */ }
           }
         }
-        if (known && (!sessionId || !Object.hasOwn(known, sessionId)) && !hasValidWorkspaceId) {
+        if (known && (!sessionId || !isKnownSession(known, sessionId)) && !hasValidWorkspaceId) {
           return Response.json({
             ok: false,
             error: { code: 'mission-workspace-config/session', message: 'workspace-config session is not active' },

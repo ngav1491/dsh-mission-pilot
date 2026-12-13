@@ -4,6 +4,7 @@
 import { importHostModule } from './schema.js'
 import { isHardDeniedGroup, isHardDeniedTool } from './capabilities.js'
 import { checkEscalationCapabilities } from './guard.js'
+import { registerToolsSafe } from './host-adapter.js'
 
 const { defineTool } = await importHostModule('@deepseek-ai/dsh-tools')
 
@@ -1656,22 +1657,11 @@ export function registerMissionTools(toolCtx, control) {
   const whenMissionWorker = ({ agent }) =>
     !control.isMissionLead(agent) && Boolean(control.isMissionWorkerChild?.(agent))
 
-  // HMR overlap hardening (F-06): during a plugin reload the old fiber may
-  // still hold registrations when the new fiber mounts; a duplicate-
-  // registration throw must never abort the whole registration effect.
-  // Already-registered duplicates are logged and skipped gracefully.
-  const registerToolSafe = (tool, options) => {
-    try {
-      return toolCtx.tools.register(tool, options)
-    } catch (error) {
-      const message = String(error?.message ?? error ?? '')
-      if (/already|duplicate|exists/i.test(message) || error?.code === 'DUPLICATE_TOOL' || error?.code === 'ALREADY_REGISTERED') {
-        toolCtx.logger?.warn?.(`Mission: bỏ qua đăng ký tool trùng trong lúc HMR overlap: ${tool?.name ?? '(unknown)'} (${message})`)
-        return () => {}
-      }
-      throw error
-    }
-  }
+  // HMR overlap hardening (F-06, ADR-0009): during a plugin reload the old
+  // fiber may still hold registrations when the new fiber mounts; a
+  // duplicate-registration throw must never abort the whole registration
+  // effect. Delegated to `host-adapter.js` `registerToolsSafe`.
+  const registerToolSafe = (tool, options) => registerToolsSafe(toolCtx.tools, tool, options, { logger: toolCtx.logger })
   const disposers = [
     disposePolicy,
     disposeContext,

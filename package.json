@@ -63,7 +63,8 @@
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
     "./package.json": "./package.json",
-    "./activation-budget": "./activation-budget.js"
+    "./activation-budget": "./activation-budget.js",
+    "./host-adapter": "./host-adapter.js"
   },
   "files": [
     "index.js",
@@ -77,6 +78,7 @@
     "tools.js",
     "state.js",
     "activation-budget.js",
+    "host-adapter.js",
     "dispatch.js",
     "models.js",
     "pool.js",

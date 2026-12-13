@@ -191,6 +191,28 @@ Projection key: `mission` · Record type: `plugin:mission-pilot/state` · State 
 - **Job-level (`activeJobs[]` / `recentJobs[]` `0.4.2` additive)**:
   - `personaSlug?: string | null`, `personaName?: string | null`
 
+> **Tolerant parsing (v0.6.0 Phase 1 · [ADR-0009](adr/0009-host-adapter-and-activation-budget.md)):** `parseMissionProjectionView` coerces/drops drifted fields (wrong-typed booleans → `false`, integers → `0`, arrays → `[]`, nested objects → dropped) on a shallow copy; only non-object / missing `id` / missing-or-empty `phase` still throw. A version-skewed record can no longer poison a session's projection cell permanently.
+
+---
+
+## 6.1 Host-Adapter Seam (`host-adapter.js`) — v0.6.0 Phase 1 · [ADR-0009](adr/0009-host-adapter-and-activation-budget.md)
+
+Single owner of every mechanical DSH host contract (imports only `node:*` builtins; `capabilities.js`/`curator.js` never import it — Rule R11):
+
+| Primitive | Single Owner | Purpose & Boundary |
+|---|---|---|
+| Activation budgeter (`createActivationBudget`, `withActivationBudget`, `isActivationLimitError`) | `host-adapter.js` (re-exported via thin `activation-budget.js` shim) | Mission ceiling `<=` host pool `8` (default `6` + headroom); `stopping-unconfirmed` counting; bounded `120s` backpressure + single retry on `ACTIVATION_LIMIT_REACHED` (F-01). |
+| `safeRootOf` / `isLiveRoot` / `wrapForeignSafeGuard` | `host-adapter.js` | Throw-proof `rootOf()` + global-guard wrapper: fail-open for foreign agents, fail-closed for Lead/tracked children (F-05.4, F-12). |
+| Zero-steer invariant (`canSteerChild`, `assertCanSteerChild`, `safeSteerChild`) | `host-adapter.js` | Single enforcement point: NO `steer()`/`followup()` ever reaches an `outputSchema` child, regardless of role string (F-03). |
+| Host anchoring (`resolveHostInstallModule`, `importHostAnchoredModule`, `resolveHostModule`, `importHostModule`, `loadSchemastery`, `resolveDshInstallRoots`, …) | `host-adapter.js` (re-exported via `schema.js` shim) | Host-install-tree-first module resolution; `schema.js` keeps only the `schemastery` singleton + `resolveAgentPresetScope` (F-09, F-16). |
+| `probeHostModuleIdentity()` | `host-adapter.js`, surfaced via `controller.js` + `/mission doctor` | `dsh-scope` create/scope round-trip + `dsh-session` shape/host-tree check; loud dual-copy warnings (F-09, F-16). |
+| `unwrapVolatileValue` / `readHostConfigSnapshot` | `host-adapter.js` (delegated by `models.js`) | ONE unwrapped config path for all 48 fields incl. nested routes/pool/MCP groups (F-02). |
+| `registerCommandSafe` / `registerToolsSafe` / `disposeChildBounded` | `host-adapter.js` | HMR-overlap duplicate-tolerant registration; grace-bounded child disposal with interrupt-on-timeout (F-06). |
+| `subscribeToolsChange(ctx, onToolsChanged)` | `host-adapter.js`, wired in `controller.js` | Debounced `tools/change` → catalog refresh + Lead re-restrict on MCP connect/disconnect (F-18). |
+| `publishHostProjectionRecord` / `loadHostSessionModule` | `host-adapter.js`, used by `controller.js` | Host-anchored `plugin:mission-pilot/state` publishing (T-10 root-cause fix, F-16). |
+| `isDuplicateChildError` + rotation | `host-adapter.js` / `dispatch.js` | Defensive `childId` rotation on ANY `startActivation` retry (limit/duplicate/name) (F-07). |
+| Real-host gate (`test/real-host-contracts.test.js`) | Real `@deepseek-ai/dsh@0.2.2-rc.5` services, fake LLM, offline | 5 seams mocks cannot see: structured gate, pool cap, duplicate-child, resumed-child, HMR overlap (+ probe/tools-change/tolerant/unwrap parity). Release gate with T-10. |
+
 ---
 
 ## 7. Mandatory Pre-Feature Checklist & Do-Not-Duplicate Rules
@@ -217,5 +239,6 @@ Projection key: `mission` · Record type: `plugin:mission-pilot/state` · State 
 | **R8. Scrollport Discipline** | NEVER render a right-sidebar tab or view (including `Board`, `Plan`, `Models`, and empty pre-mission state) without a bounded flex shell (`height: 100%; min-height: 0; overflow: hidden`) and dedicated inner scrollport (`overflow-y: auto; overscroll-behavior: contain`). | Required by DSH `.P3OORG_tabBody` layout contract. |
 | **R9. Validation Budget Single Source** | NEVER check `plan.attemptsRun >= plan.maxValidationRounds` directly to decide exhaustion or escalation, NEVER reserve or consume validation budget on Warm Worker Retry (`mission_dispatch`), and NEVER bypass ADR-0001 `ERROR` settlement on Watchdog auto-abort. | Always go through `isValidationBudgetExhausted(plan)` and bucket helpers in `contract.js` (ADR-0001, ADR-0006, ADR-0007). |
 | **R10. Lead Checkout Immutability** | NEVER merge into, reset, or checkout the user's Lead working tree from Host code or allow User Testing (including adversarial negative/boundary probes) to mutate tracked files. | All merges happen in `$DSH_HOME/storages/mission-pilot/worktrees/` on `mission/<slug>/integration`; Lead receives an explicit `git merge` handoff on seal (ADR-0007). |
-| **R11. Option B Clean Seam** | NEVER introduce imports from `controller.js`, `plan-review.js`, `worker-runner.js`, `validation.js`, `worktree.js`, `integration.js`, `projection.js`, or `repo-mirror.js` into `capabilities.js` or `curator.js` *(importing pure/fs `platform.js` IS clean and allowed)*. | Preserves clean extraction into a standalone `dsh-capability-curator` plugin (ADR-0002, ADR-0004, ADR-0005, ADR-0006). |
+| **R11. Option B Clean Seam** | NEVER introduce imports from `controller.js`, `plan-review.js`, `worker-runner.js`, `validation.js`, `worktree.js`, `integration.js`, `projection.js`, `repo-mirror.js`, or `host-adapter.js` into `capabilities.js` or `curator.js` *(importing pure/fs `platform.js` IS clean and allowed; `host-adapter.js` sits on the Mission side of the seam and is consumed via `controller.js` descriptors only)*. | Preserves clean extraction into a standalone `dsh-capability-curator` plugin (ADR-0002, ADR-0004, ADR-0005, ADR-0006, ADR-0009). |
+| **R13. Host-Adapter Single Owner** | NEVER re-implement DSH host mechanics (pool budgeting, `rootOf` safety, zero-steer gating, host anchoring, volatile unwrap, duplicate-tolerant registration, bounded disposal, `tools/change`, projection publishing) outside `host-adapter.js`; NEVER call `steer()`/`followup()` except through `safeSteerChild`. | `host-adapter.js` is the only sanctioned host seam (ADR-0009); scattered re-implementations caused F-01–F-18. |
 | **R12. Safe Git Bootstrap & Server-Derived Workspace Root** | NEVER run `git add -A` inside `bootstrapGitBaseline` or bootstrap Git without explicit `userQuestions.ask()` confirmation; NEVER accept a client-supplied filesystem path in `POST /api/mission-pilot/workspace-config`. | Prevents committing untracked/sensitive files and blocks path-traversal writes; workspace root is always derived on the Host from `sessionId` and/or a Host-verified opaque DSH `workspaceId` via `workspaceRegistry` (ADR-0004). |

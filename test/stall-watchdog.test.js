@@ -320,19 +320,25 @@ test('state.js, projection.js, and index.js preserve synthesized assertion flag 
     'Probed invalid input edge case',
   ])
 
-  // Schema validator rejects malformed additive fields
-  assert.throws(() => missionProjectionDefinition.wire.viewSchema.parse({
+  // Tolerant parser (ADR-0009/F-16): malformed additive fields are
+  // coerced/dropped instead of throwing and poisoning the projection fold.
+  // Well-formed views still round-trip by reference (identity preserved).
+  assert.equal(missionProjectionDefinition.wire.viewSchema.parse(wire), wire)
+  const driftedSameModel = missionProjectionDefinition.wire.viewSchema.parse({
     ...wire,
     lastValidation: { ...wire.lastValidation, sameModelAsWorker: 'yes' },
-  }), /sameModelAsWorker/)
-  assert.throws(() => missionProjectionDefinition.wire.viewSchema.parse({
+  })
+  assert.equal(Object.hasOwn(driftedSameModel.lastValidation, 'sameModelAsWorker'), false)
+  const driftedChecks = missionProjectionDefinition.wire.viewSchema.parse({
     ...wire,
     lastValidation: { ...wire.lastValidation, adversarialChecks: 'not-an-array' },
-  }), /adversarialChecks/)
-  assert.throws(() => missionProjectionDefinition.wire.viewSchema.parse({
+  })
+  assert.equal(Object.hasOwn(driftedChecks.lastValidation, 'adversarialChecks'), false)
+  const driftedSynth = missionProjectionDefinition.wire.viewSchema.parse({
     ...wire,
     validationContract: [{ ...wire.validationContract[0], synthesized: 'true' }],
-  }), /synthesized/)
+  })
+  assert.equal(Object.hasOwn(driftedSynth.validationContract[0], 'synthesized'), false)
 })
 
 // ---------------------------------------------------------------------------

@@ -789,9 +789,19 @@ export function createCommands(svc) {
       if (isClosed() || signal.aborted) return err('Lệnh đã hủy.')
       const cfg = safeConfigSnapshot(agent)
       const wsProfile = svc.getWorkspaceProfileFor?.(agent) ?? null
+      // Host module-identity self-probe (ADR-0009): loud dual-copy warning
+      // in Doctor instead of silent preset/projection blindness (F-09/F-16).
+      let hostModuleIdentity = null
+      try {
+        if (typeof svc.probeHostModuleIdentity === 'function') {
+          hostModuleIdentity = await svc.probeHostModuleIdentity(ctx)
+        }
+      } catch { /* probe must never break doctor */ }
+      if (isClosed() || signal.aborted) return err('Lệnh đã hủy.')
       return ok(formatEnvironmentDoctorText(report, {
         fsInspectFallback: cfg.fsInspectFallback,
         workspaceProfile: wsProfile,
+        hostModuleIdentity,
       }))
     }
 

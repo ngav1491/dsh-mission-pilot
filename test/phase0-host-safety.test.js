@@ -171,7 +171,11 @@ test('Phase 0: dispatchRole survives throwing rootOf and retries ACTIVATION_LIMI
       activationWaitTimeoutMs: 100,
     })
     assert.equal(startCalls, 2, 'host limit rejection retried once with backpressure')
-    assert.equal(activation.childId, 'child-phase0-1')
+    // Phase 1 (ADR-0009, F-07): the limit retry rotates `childId` defensively
+    // (the failed attempt may have partially reserved the identity), so the
+    // live activation carries the rotated id, exposed via `missionChildId`.
+    assert.notEqual(activation.childId, 'child-phase0-1', 'limit retry rotates childId defensively (F-07)')
+    assert.equal(activation.missionChildId, activation.childId)
     assert.ok(activation.missionActivationToken, 'budget token rides on the activation')
     await activation.dispose()
     assert.equal(budget.activeCount(), 0, 'dispose wrapper releases the budget slot')

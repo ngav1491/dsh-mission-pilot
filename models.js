@@ -7,7 +7,12 @@ import { MAX_POOL_TIERS, MAX_POOL_WEIGHT, POOL_MODES, routeKey } from './pool.js
 export const ROLES = Object.freeze(['lead', 'worker', 'validator'])
 const ROUTE_FIELDS = ['provider', 'model', 'reasoningEffort']
 const POOL_TIER_FIELDS = [...ROUTE_FIELDS, 'weight']
-const CONFIG_FIELDS = [
+/**
+ * Canonical `Config` field list (48 settings). Exported so the host-adapter
+ * volatile-unwrap parity test can assert EVERY field unwraps cleanly
+ * through the single `readHostConfigSnapshot` path (ADR-0009).
+ */
+export const CONFIG_FIELDS = [
   ...ROLES,
   'workerPool',
   'workerPoolMode',
@@ -387,8 +392,11 @@ function identifier(value, label) {
   return value
 }
 
+// Volatile unwrap lives in `host-adapter.js` (ADR-0009 single-owner seam);
+// `models.js` readers delegate to it so there is exactly ONE unwrap path.
+import { unwrapVolatileValue } from './host-adapter.js'
 function unwrap(value) {
-  return typeof value?.get === 'function' ? value.get() : value
+  return unwrapVolatileValue(value)
 }
 
 function readIntegerRange(raw, fallback, min, max, label) {

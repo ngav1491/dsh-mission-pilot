@@ -2042,15 +2042,27 @@ export async function executeFsInspect({
   }
 }
 
-export function formatEnvironmentDoctorText(report, { fsInspectFallback = 'auto', workspaceProfile = null } = {}) {
+export function formatEnvironmentDoctorText(report, { fsInspectFallback = 'auto', workspaceProfile = null, hostModuleIdentity = null } = {}) {
   if (!report || typeof report !== 'object') return 'Environment Doctor không khả dụng.'
   const iconOf = status => (status === 'ok' ? '✅' : (status === 'warn' ? '⚠️' : '❌'))
   const fsActive = fsInspectFallback === 'always'
     ? true
     : (fsInspectFallback === 'off' ? false : Boolean(report.needsFsFallback))
+  const identityLines = []
+  if (hostModuleIdentity && typeof hostModuleIdentity === 'object') {
+    if (hostModuleIdentity.ok) {
+      identityLines.push('• Host module identity: ✅ dsh-scope + dsh-session nạp từ host install tree (không lệch bản sao).')
+    } else {
+      identityLines.push('• Host module identity: ❌ PHÁT HIỆN LỆCH BẢN SAO host module — preset tools / projection có thể tắt âm thầm:')
+      for (const warning of Array.isArray(hostModuleIdentity.warnings) ? hostModuleIdentity.warnings : []) {
+        identityLines.push(`   ↳ ${warning}`)
+      }
+    }
+  }
   const lines = [
     `Mission Pilot Environment Doctor (${report.platform}/${report.arch}) — Trạng thái chung: ${iconOf(report.overall)} ${String(report.overall).toUpperCase()}`,
     `• Git state: ${report.gitState} | Shell: ${report.shellTool ?? 'không rõ'} | mission_fs_inspect fallback: ${fsActive ? 'ACTIVE' : 'off'} (mode=${fsInspectFallback})`,
+    ...identityLines,
     ...(workspaceProfile
       ? [`• Workspace Profile: ${workspaceProfile.hasWorkspaceProfile ? `Custom (${workspaceProfile.workspaceName})` : `Inheriting Global Defaults (${workspaceProfile.workspaceName})`}`]
       : []),

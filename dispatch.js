@@ -1,5 +1,5 @@
-import { randomBytes } from 'node:crypto'
-import { isActivationLimitError } from './activation-budget.js'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { isActivationLimitError, isDuplicateChildError, safeRootOf } from './host-adapter.js'
 import { validateLiveRoute } from './models.js'
 import { canonicalDirectory, isPathInside, validateWorktree } from './worktree.js'
 
@@ -19,20 +19,9 @@ function isDuplicateAgentNameError(error) {
   return /\bDUPLICATE_AGENT_NAME\b/.test(String(error.message ?? ''))
 }
 
-/**
- * Safe `subagents.rootOf()` wrapper (F-05/F-12): the real host throws
- * `UNAUTHORIZED` (or worse) for foreign/unattached agents instead of
- * returning `undefined`, so every call site must treat a throw as "not the
- * root" instead of crashing the guard/dispatch path.
- */
-export function safeRootOf(subagents, agent) {
-  if (!subagents || typeof subagents.rootOf !== 'function' || !agent) return undefined
-  try {
-    return subagents.rootOf(agent)
-  } catch {
-    return undefined
-  }
-}
+// `safeRootOf` now lives in `host-adapter.js` (ADR-0009 single-owner seam);
+// re-exported here for backwards compatibility with existing importers.
+export { safeRootOf } from './host-adapter.js'
 
 function deriveRetryLabel(role, originalName, label) {
   const prefix = role === 'validator' ? 'mv-' : 'mw-'
@@ -175,6 +164,19 @@ export async function dispatchRole(
   const budgetKey = childId ?? currentName
   let budgetToken = null
   let limitRetriesUsed = 0
+  // Defensive `childId` rotation (F-07, ADR-0009): ANY `startActivation`
+  // retry after a partial reservation (activation-limit / duplicate-child /
+  // transient spawn error) rotates to a fresh childId so the host's
+  // `DUPLICATE_CHILD` persisted-identity check can never wedge the retry.
+  // The rotated id is exposed as `activation.missionChildId` (and
+  // `activation.childId` when the host echoes it) so callers that
+  // pre-registered isolation under the original id can adopt the new one.
+  let currentChildId = childId ?? null
+  let childIdRotated = false
+  const rotateChildId = () => {
+    currentChildId = randomUUID()
+    childIdRotated = true
+  }
 
   const tryStartOnce = () => subagents.startActivation({
     provider: 'spawn',
@@ -193,7 +195,7 @@ export async function dispatchRole(
     signal,
     delivery,
     ...(outputSchema !== undefined ? { outputSchema } : {}),
-    ...(childId ? { childId } : {}),
+    ...(currentChildId ? { childId: currentChildId } : {}),
   })
 
   try {
@@ -254,11 +256,25 @@ export async function dispatchRole(
           } catch { /* budget bookkeeping must never break a live spawn */ }
           budgetToken = null
         }
+        // Expose the (possibly rotated) identity so callers that
+        // pre-registered isolation under the original `childId` can adopt
+        // the live one (F-07). Never overwrite a host-provided childId.
+        try {
+          if (childIdRotated) {
+            activation.missionChildId = currentChildId
+            if (activation.childId === undefined && currentChildId) {
+              activation.childId = currentChildId
+            }
+          }
+        } catch { /* identity annotation must never break a live spawn */ }
         return activation
       } catch (error) {
         if (isActivationLimitError(error)) {
           // Host pool is full (possibly foreign activations): release our
           // Mission slot, wait bounded for room, and retry the spawn once.
+          // Rotate `childId` first (F-07): the failed attempt may already
+          // have partially reserved the persisted identity.
+          rotateChildId()
           if (activationBudget && typeof activationBudget.release === 'function' && budgetToken) {
             activationBudget.release(budgetToken)
             budgetToken = null
@@ -276,8 +292,17 @@ export async function dispatchRole(
           }
           throw error
         }
+        if (isDuplicateChildError(error) && attempt < MAX_START_ATTEMPTS - 1) {
+          // Host `DUPLICATE_CHILD`: the id is taken (resident/persisted).
+          // Rotate defensively and retry with a fresh identity.
+          rotateChildId()
+          continue
+        }
         if (isDuplicateAgentNameError(error) && attempt < MAX_START_ATTEMPTS - 1) {
           currentName = makeSubagentName(role, retryLabel, randomBytes(5).toString('hex'))
+          // Name reservation happens before materialize on this host, but
+          // rotate anyway: never let a retry reuse any reserved identity.
+          rotateChildId()
           continue
         }
         throw error
