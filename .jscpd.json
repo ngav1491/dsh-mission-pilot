@@ -1,0 +1,20 @@
+{
+  "format": ["javascript"],
+  "pattern": "**/*.{js,mjs,cjs}",
+  "ignore": [
+    "**/node_modules/**",
+    "client.js",
+    "out/**",
+    "coverage/**",
+    ".mission/**",
+    ".agy-staff/**"
+  ],
+  "minLines": 10,
+  "minTokens": 70,
+  "maxLines": 10000,
+  "maxSize": "2mb",
+  "threshold": 2,
+  "reporters": ["console", "json"],
+  "output": "coverage/jscpd",
+  "mode": "mild"
+}

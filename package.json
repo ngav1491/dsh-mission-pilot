@@ -12,7 +12,11 @@
     "test:coverage": "node --test --experimental-test-coverage test/*.test.js",
     "build:client": "node scripts/build-client.mjs",
     "check:client": "node scripts/build-client.mjs --check",
+    "check:dupes": "jscpd . --config .jscpd.json",
     "doctor": "node scripts/doctor.mjs"
+  },
+  "devDependencies": {
+    "jscpd": "^4.3.0"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.1.0",
