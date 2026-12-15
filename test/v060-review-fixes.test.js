@@ -266,9 +266,10 @@ test('v0.6.0-2: /mission critic passes full tasks, appends research.md, checks o
     await control.proposePlan(leadAgent, makeValidPayload(), { agent: leadAgent, signal: new AbortController().signal })
     assert.ok(plan.pendingReview?.proposal?.tasks?.length === 1)
 
-    // 1. Run /mission critic in on_demand mode -> passes full tasks + appends research.md
+    // 1. Run /mission critic (async) in on_demand mode -> passes full tasks + appends research.md
     const okRes = await control.handler({ agent: leadAgent, rawInput: 'critic', attachments: [], signal: new AbortController().signal })
     assert.equal(okRes.kind, 'success')
+    assert.equal(await waitFor(() => plan.planningStats?.lastCritic?.verdict === 'APPROVE_WITH_NOTES'), true)
     assert.equal(criticSeenTasks.length, 1)
     assert.equal(criticSeenTasks[0].length, 1)
     assert.deepEqual(criticSeenTasks[0][0].writeScopes, ['src.js'])
@@ -296,17 +297,18 @@ test('v0.6.0-2: /mission critic passes full tasks, appends research.md, checks o
 
     // 4. Mid-flight approval discards late /mission critic verdict cleanly
     plan.pendingReview.advisoryCritic = null
+    plan.pendingReview.advisory = null
     plan.planningStats.lastCritic = null
+    plan.planningStats.lastAdvisory = null
     blockCritic = true
-    const cmdPromise = control.handler({ agent: leadAgent, rawInput: 'critic', attachments: [], signal: new AbortController().signal })
+    const midRes = await control.handler({ agent: leadAgent, rawInput: 'critic', attachments: [], signal: new AbortController().signal })
+    assert.equal(midRes.kind, 'success')
     await waitFor(() => Boolean(criticGateResolve))
     assert.ok(criticGateResolve, 'critic suspended in flight')
     plan.approved = true
     plan.phase = 'executing'
     criticGateResolve()
-    const midRes = await cmdPromise
-    assert.equal(midRes.kind, 'success')
-    assert.match(midRes.text, /bị hủy hoặc kế hoạch đã thay đổi/)
+    await waitFor(() => !plan.inFlightCritic && plan.jobs.size === 0)
     assert.equal(plan.pendingReview.advisoryCritic, null, 'approved plan rejects late critic attachment')
   } finally {
     await control.dispose()
@@ -314,16 +316,14 @@ test('v0.6.0-2: /mission critic passes full tasks, appends research.md, checks o
   }
 })
 
-test('v0.6.0-3: advisory Critic abort never attaches ERROR, stale #1 finally ignores #2, forget/dispose cancel Critic', async () => {
+test('v0.6.0-3: pre-card advisory abort never attaches ERROR, stale #1 finally ignores #2, forget/dispose cancel advisor', async () => {
   const { base, repoDir, stateDir } = makeTempRepo()
   const signals = []
   const criticResolvers = []
-  const askResolvers = []
   const h = makeControlHarness({
     repoDir,
     stateDir,
     config: { planningDepth: 'deep', planCriticMode: 'advisory' },
-    onAsk: () => new Promise(resolve => { askResolvers.push(resolve) }),
     planCritic: (_svc, _agent, _candidate, signal) => {
       signals.push(signal)
       return new Promise(resolve => { criticResolvers.push(resolve) })
@@ -335,58 +335,48 @@ test('v0.6.0-3: advisory Critic abort never attaches ERROR, stale #1 finally ign
     const plan = control.getPlan(leadAgent)
     plan.planningStats.researchRuns = 1
 
-    // 1. Approving while advisory critic runs cancels it and never attaches ERROR
-    const propose1 = control.proposePlan(leadAgent, makeValidPayload(), { agent: leadAgent, signal: new AbortController().signal })
-    await waitFor(() => Boolean(signals[0] && askResolvers[0]))
-    assert.ok(signals[0], 'background advisory critic started')
-    assert.ok(askResolvers[0], 'review card opened immediately')
-    askResolvers[0]({ answers: [{ id: REVIEW_QUESTION_ID, selected: [APPROVE_LABEL] }] })
-    await propose1
-    assert.equal(plan.approved, true)
+    // 1. Cancelling pre-card advisory aborts it and never attaches ERROR
+    await control.advisePlan(leadAgent, makeValidPayload(), { agent: leadAgent, signal: new AbortController().signal })
+    await waitFor(() => Boolean(signals[0]))
+    assert.ok(signals[0], 'pre-card advisory started')
+    assert.equal(control.cancelInFlightAdvisor(leadAgent, 'user'), true)
     assert.equal(signals[0].aborted, true)
     criticResolvers[0]({ ok: false, verdict: 'ERROR', error: 'aborted', summary: 'aborted' })
     await wait(20)
-    assert.equal(plan.pendingReview?.advisoryCritic ?? null, null, 'aborted advisory critic never attaches ERROR')
+    assert.equal(plan.pendingReview?.advisoryCritic ?? null, null, 'aborted advisory never attaches ERROR')
 
-    // 2. Critic #1 .finally() never clears Critic #2's inFlightCritic; onAgentDisposed cancels #2
+    // 2. Advisor #1 .finally() never clears Advisor #2's inFlightAdvisor; onAgentDisposed cancels #2
     await control.handler({ agent: leadAgent, rawInput: 'clear --force', attachments: [], signal: new AbortController().signal })
     await control.handler({ agent: leadAgent, rawInput: '--deep Advisory race check', attachments: [], signal: new AbortController().signal })
     const plan2 = control.getPlan(leadAgent)
     plan2.planningStats.researchRuns = 1
 
-    const propA = control.proposePlan(leadAgent, makeValidPayload(), { agent: leadAgent, signal: new AbortController().signal })
-    await waitFor(() => Boolean(signals[1] && askResolvers[1]))
-    assert.ok(signals[1], 'critic #1 started')
-    // Request changes so propA closes card while critic #1 stays active, then propose revised v2 starting critic #2
-    askResolvers[1]({ answers: [{ id: REVIEW_QUESTION_ID, selected: [REVISE_LABEL], custom: 'revise' }] })
-    await propA
+    await control.advisePlan(leadAgent, makeValidPayload(), { agent: leadAgent, signal: new AbortController().signal })
+    await waitFor(() => Boolean(signals[1]))
+    assert.ok(signals[1], 'advisor #1 started')
 
-    const propB = control.proposePlan(leadAgent, makeValidPayload({ title: 'Sample Refactor v2' }), { agent: leadAgent, signal: new AbortController().signal })
-    await waitFor(() => Boolean(signals[2] && askResolvers[2]))
-    assert.ok(signals[2], 'critic #2 started')
-    assert.equal(signals[1].aborted, true, 'critic #2 supersedes and aborts critic #1')
+    await control.advisePlan(leadAgent, makeValidPayload({ title: 'Sample Refactor v2' }), { agent: leadAgent, signal: new AbortController().signal })
+    await waitFor(() => Boolean(signals[2]))
+    assert.ok(signals[2], 'advisor #2 started')
+    assert.equal(signals[1].aborted, true, 'advisor #2 supersedes and aborts advisor #1')
     criticResolvers[1]({ ok: true, verdict: 'APPROVE', summary: 'stale #1' })
     await wait(20)
-    assert.equal(control.hasInFlightCritic(leadAgent), true, 'Critic #1 finally did NOT clear Critic #2')
+    assert.equal(control.hasInFlightAdvisor(leadAgent), true, 'Advisor #1 finally did NOT clear Advisor #2')
     assert.equal(plan2.inFlightCritic, true)
 
     await control.onAgentDisposed(leadAgent)
-    assert.equal(signals[2].aborted, true, 'onAgentDisposed aborts in-flight critic')
-    askResolvers[2]?.({ answers: [{ id: REVIEW_QUESTION_ID, selected: [REVISE_LABEL] }] })
-    await propB.catch(() => {})
+    assert.equal(signals[2].aborted, true, 'onAgentDisposed aborts in-flight advisor')
     criticResolvers[2]?.({ ok: false, verdict: 'ERROR', error: 'disposed' })
 
-    // 3. forget() cancels active critic cleanly
+    // 3. forget() cancels active advisor cleanly
     await control.handler({ agent: leadAgent, rawInput: '--deep Forget check', attachments: [], signal: new AbortController().signal })
     const plan3 = control.getPlan(leadAgent)
     plan3.planningStats.researchRuns = 1
-    const propC = control.proposePlan(leadAgent, makeValidPayload(), { agent: leadAgent, signal: new AbortController().signal })
-    await waitFor(() => Boolean(signals[3] && askResolvers[3]))
-    assert.ok(signals[3], 'critic #3 started')
+    await control.advisePlan(leadAgent, makeValidPayload(), { agent: leadAgent, signal: new AbortController().signal })
+    await waitFor(() => Boolean(signals[3]))
+    assert.ok(signals[3], 'advisor #3 started')
     await control.forget(leadAgent)
-    assert.equal(signals[3].aborted, true, 'forget aborts in-flight critic')
-    askResolvers[3]?.({ answers: [{ id: REVIEW_QUESTION_ID, selected: [REVISE_LABEL] }] })
-    await propC.catch(() => {})
+    assert.equal(signals[3].aborted, true, 'forget aborts in-flight advisor')
     criticResolvers[3]?.({ ok: false, verdict: 'ERROR', error: 'forgotten' })
   } finally {
     await control.dispose()
@@ -617,16 +607,15 @@ test('v0.6.0-10: onGoalChanged cancels in-flight Critic, resets planningState/pe
   })
   const { control, leadAgent, restrictCalls } = h
   try {
-    // Part A: unapproved planning phase with active advisory Critic + card_open -> cancels Critic & resets pendingReview
+    // Part A: unapproved planning phase with active pre-card advisory -> cancels Advisor & resets pendingReview
     await control.handler({ agent: leadAgent, rawInput: '--deep Goal edit in planning', attachments: [], signal: new AbortController().signal })
     const plan = control.getPlan(leadAgent)
     plan.planningStats.researchRuns = 1
     plan.goalId = 'goal-1'
-    customAsk = true
-    const propP = control.proposePlan(leadAgent, makeValidPayload(), { agent: leadAgent, signal: new AbortController().signal })
-    await waitFor(() => Boolean(criticSignal && askResolve))
-    assert.ok(criticSignal, 'advisory critic active')
-    assert.equal(plan.planningState, 'card_open')
+    await control.advisePlan(leadAgent, makeValidPayload(), { agent: leadAgent, signal: new AbortController().signal })
+    await waitFor(() => Boolean(criticSignal))
+    assert.ok(criticSignal, 'pre-card advisory active')
+    assert.equal(plan.planningState, 'critiquing')
 
     control.onGoalChanged({
       agent: leadAgent,
@@ -636,14 +625,18 @@ test('v0.6.0-10: onGoalChanged cancels in-flight Critic, resets planningState/pe
         goal: { objective: 'Edited completely new objective' },
       },
     })
-    assert.equal(criticSignal.aborted, true, 'in-flight critic cancelled on goal edit')
+    assert.equal(criticSignal.aborted, true, 'in-flight advisor cancelled on goal edit')
     assert.equal(plan.planningState, 'drafting')
     assert.equal(plan.pendingReview, null)
-    askResolve?.({ answers: [{ id: REVIEW_QUESTION_ID, selected: [REVISE_LABEL] }] })
-    await propP.catch(() => {})
     criticResolve?.({ ok: false, verdict: 'ERROR', error: 'goal_edited' })
+    await waitFor(() => !control.hasInFlightAdvisor(leadAgent))
 
-    // Part B: approved executing phase -> revokes approval, resets planningState/pendingReview, restores lead_planning
+    // Part B: settle pre-card advisory, approve plan -> goal edit revokes approval, resets planningState/pendingReview, restores lead_planning
+    criticResolve = null
+    await control.advisePlan(leadAgent, makeValidPayload(), { agent: leadAgent, signal: new AbortController().signal })
+    await waitFor(() => Boolean(criticResolve))
+    criticResolve({ ok: true, verdict: 'APPROVE', summary: 'ok', verifiedPaths: [], criticalFindings: [], warnings: [], openQuestions: [] })
+    await waitFor(() => !control.hasInFlightAdvisor(leadAgent))
     customAsk = false
     const propApproved = await control.proposePlan(leadAgent, makeValidPayload(), { agent: leadAgent, signal: new AbortController().signal })
     assert.equal(propApproved.approved, true)

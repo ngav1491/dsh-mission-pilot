@@ -5,13 +5,14 @@
 // built-ins so `guard.js`, `capabilities.js`, `worktree.js`, `integration.js`,
 // `artifacts.js`, `state.js`, `repo-mirror.js`, `workspace-config.js`, and
 // `scripts/doctor.mjs` can all import it without circular dependencies.
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  readFileSync,
   realpath as realpathCb,
   realpathSync,
   renameSync,
@@ -2076,4 +2077,396 @@ export function formatEnvironmentDoctorText(report, { fsInspectFallback = 'auto'
     }
   }
   return lines.join('\n')
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Host Pre-Validation Gate command runner (ADR-0014 Wave 2)
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_GATE_COMMAND_TIMEOUT_MS = 120_000
+export const MIN_GATE_COMMAND_TIMEOUT_MS = 100
+export const MAX_GATE_COMMAND_TIMEOUT_MS = 600_000
+export const DEFAULT_GATE_OUTPUT_MAX_BYTES = 24 * 1024
+export const MAX_GATE_COMMANDS = 16
+
+const INTERACTIVE_OR_WATCH_SCRIPT_RE = /(?:^|\s)(?:--watch(?:All)?|watch|dev|serve|start|nodemon)(?:\s|$)/i
+const NPM_PLACEHOLDER_TEST_RE = /no test specified/i
+
+/**
+ * Tail-truncate UTF-8 command output to at most `maxBytes`, keeping the latest
+ * lines (failure summaries / stack traces) without splitting multi-byte chars.
+ */
+export function truncateOutputTail(text, maxBytes = DEFAULT_GATE_OUTPUT_MAX_BYTES) {
+  const str = typeof text === 'string' ? text : String(text ?? '')
+  const totalBytes = Buffer.byteLength(str, 'utf8')
+  const limit = Number.isFinite(Number(maxBytes)) ? Math.max(0, Math.floor(Number(maxBytes))) : DEFAULT_GATE_OUTPUT_MAX_BYTES
+  if (totalBytes <= limit) {
+    return { text: str, truncated: false, totalBytes, keptBytes: totalBytes }
+  }
+  if (limit === 0) {
+    return { text: '', truncated: true, totalBytes, keptBytes: 0 }
+  }
+  const buf = Buffer.from(str, 'utf8')
+  if (limit < 96) {
+    let start = Math.max(0, buf.byteLength - limit)
+    while (start < buf.byteLength && (buf[start] & 0xc0) === 0x80) start++
+    const out = buf.subarray(start).toString('utf8')
+    return { text: out, truncated: true, totalBytes, keptBytes: Buffer.byteLength(out, 'utf8') }
+  }
+  const placeholderHeader = `...[truncated ${totalBytes} earlier bytes; showing tail]...\n`
+  const reserve = Buffer.byteLength(placeholderHeader, 'utf8') + 16
+  const tailBudget = Math.max(16, limit - reserve)
+  let start = Math.max(0, buf.byteLength - tailBudget)
+  while (start < buf.byteLength && (buf[start] & 0xc0) === 0x80) start++
+  const tailText = buf.subarray(start).toString('utf8')
+  const omitted = start
+  const header = `...[truncated ${omitted} earlier bytes; showing last ${Buffer.byteLength(tailText, 'utf8')} bytes]...\n`
+  let combined = `${header}${tailText}`
+  if (Buffer.byteLength(combined, 'utf8') > limit) {
+    const excess = Buffer.byteLength(combined, 'utf8') - limit
+    let trimStart = Math.min(buf.byteLength, start + excess)
+    while (trimStart < buf.byteLength && (buf[trimStart] & 0xc0) === 0x80) trimStart++
+    const trimmedTail = buf.subarray(trimStart).toString('utf8')
+    combined = `...[truncated ${trimStart} earlier bytes]...\n${trimmedTail}`
+  }
+  return {
+    text: combined,
+    truncated: true,
+    totalBytes,
+    keptBytes: Buffer.byteLength(combined, 'utf8'),
+  }
+}
+
+/**
+ * Build a clean environment for gate commands on an integration worktree:
+ * preserves PATH/runtime vars while stripping inherited `GIT_*` overrides so
+ * nested git commands target `cwd` rather than a parent checkout.
+ */
+export function buildCleanGateEnv(sourceEnv = process.env, platform = process.platform) {
+  return buildCleanGitEnv(sourceEnv, platform)
+}
+
+/**
+ * Auto-detect deterministic verification commands (`typecheck`, `check`, `test`)
+ * inside `cwd` when `gate_commands` is configured as `'auto'`.
+ */
+export function detectProjectGateCommands(
+  cwd,
+  { existsFn = existsSync, readFileFn = readFileSync } = {},
+) {
+  if (typeof cwd !== 'string' || !cwd.trim()) return []
+  const dir = cwd.trim()
+  const detected = []
+  const pkgPath = join(dir, 'package.json')
+  try {
+    if (existsFn(pkgPath)) {
+      const pkg = JSON.parse(readFileFn(pkgPath, 'utf8'))
+      const scripts = pkg && typeof pkg === 'object' && pkg.scripts && typeof pkg.scripts === 'object'
+        ? pkg.scripts
+        : {}
+      const pm = existsFn(join(dir, 'pnpm-lock.yaml'))
+        ? 'pnpm'
+        : (existsFn(join(dir, 'yarn.lock'))
+          ? 'yarn'
+          : (existsFn(join(dir, 'bun.lockb')) || existsFn(join(dir, 'bun.lock')) ? 'bun' : 'npm'))
+      const runScript = name => {
+        if (name === 'test') return pm === 'npm' ? 'npm test' : `${pm} test`
+        return pm === 'yarn' ? `yarn ${name}` : `${pm} run ${name}`
+      }
+      for (const scriptName of ['typecheck', 'check', 'test']) {
+        const rawCmd = typeof scripts[scriptName] === 'string' ? scripts[scriptName].trim() : ''
+        if (!rawCmd) continue
+        if (scriptName === 'test' && NPM_PLACEHOLDER_TEST_RE.test(rawCmd)) continue
+        if (INTERACTIVE_OR_WATCH_SCRIPT_RE.test(rawCmd)) continue
+        detected.push(runScript(scriptName))
+      }
+      return detected.slice(0, MAX_GATE_COMMANDS)
+    }
+  } catch {
+    return []
+  }
+  try {
+    if (existsFn(join(dir, 'Cargo.toml'))) return ['cargo test']
+    if (existsFn(join(dir, 'go.mod'))) return ['go test ./...']
+    if (existsFn(join(dir, 'pyproject.toml')) || existsFn(join(dir, 'pytest.ini'))) return ['pytest']
+  } catch { /* ignore fs errors */ }
+  return []
+}
+
+function appendBoundedChunk(state, chunk, rollingCapBytes) {
+  const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk ?? ''), 'utf8')
+  state.totalBytes += buf.byteLength
+  if (buf.byteLength === 0) return
+  state.chunks.push(buf)
+  state.bufferedBytes += buf.byteLength
+  while (state.bufferedBytes > rollingCapBytes && state.chunks.length > 1) {
+    const dropped = state.chunks.shift()
+    state.bufferedBytes -= dropped.byteLength
+  }
+  if (state.bufferedBytes > rollingCapBytes && state.chunks.length === 1) {
+    const only = state.chunks[0]
+    state.chunks[0] = only.subarray(only.byteLength - rollingCapBytes)
+    state.bufferedBytes = state.chunks[0].byteLength
+  }
+}
+
+function decodeBoundedTail(state, maxOutputBytes) {
+  if (state.totalBytes === 0) {
+    return { text: '', truncated: false, totalBytes: 0, keptBytes: 0 }
+  }
+  const merged = Buffer.concat(state.chunks)
+  let start = 0
+  while (start < merged.byteLength && (merged[start] & 0xc0) === 0x80) start++
+  const rawTail = merged.subarray(start).toString('utf8')
+  if (state.totalBytes <= maxOutputBytes) {
+    return truncateOutputTail(rawTail, maxOutputBytes)
+  }
+  const truncatedTail = truncateOutputTail(rawTail, Math.max(64, maxOutputBytes - 96))
+  const omitted = Math.max(0, state.totalBytes - Buffer.byteLength(truncatedTail.text, 'utf8'))
+  const header = `...[truncated ${omitted} earlier bytes; showing tail]...\n`
+  const combined = `${header}${truncatedTail.text}`
+  const capped = Buffer.byteLength(combined, 'utf8') > maxOutputBytes
+    ? truncateOutputTail(combined, maxOutputBytes).text
+    : combined
+  return {
+    text: capped,
+    truncated: true,
+    totalBytes: state.totalBytes,
+    keptBytes: Buffer.byteLength(capped, 'utf8'),
+  }
+}
+
+function killSpawnedGateProcess(child, platform) {
+  if (!child) return
+  try {
+    if (platform !== 'win32' && Number.isInteger(child.pid) && child.pid > 0) {
+      try { process.kill(-child.pid, 'SIGKILL') } catch { /* ignore group kill */ }
+    }
+    child.kill('SIGKILL')
+  } catch { /* ignore already exited */ }
+}
+
+/**
+ * Execute one deterministic Host Pre-Validation Gate command inside `cwd`
+ * with bounded timeout, process-group cleanup, and UTF-8 tail truncation.
+ */
+export async function executeGateCommand(
+  commandInput,
+  {
+    cwd,
+    timeoutMs = DEFAULT_GATE_COMMAND_TIMEOUT_MS,
+    maxOutputBytes = DEFAULT_GATE_OUTPUT_MAX_BYTES,
+    env = process.env,
+    platform = process.platform,
+    signal = undefined,
+    spawnFn = null,
+    execFn = null,
+    now = Date.now,
+  } = {},
+) {
+  const cmdSpec = typeof commandInput === 'string'
+    ? { command: commandInput }
+    : (commandInput && typeof commandInput === 'object' ? commandInput : {})
+  const command = typeof cmdSpec.command === 'string' ? cmdSpec.command.trim() : ''
+  const label = typeof cmdSpec.label === 'string' && cmdSpec.label.trim() ? cmdSpec.label.trim() : null
+  if (!command || command.includes('\0')) {
+    throw new Error('Gate command phải là chuỗi lệnh hợp lệ không rỗng.')
+  }
+  if (typeof cwd !== 'string' || !cwd.trim()) {
+    throw new Error('executeGateCommand yêu cầu cwd hợp lệ.')
+  }
+  const rawTimeout = Number(cmdSpec.timeoutMs ?? timeoutMs)
+  const effectiveTimeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0
+    ? Math.max(MIN_GATE_COMMAND_TIMEOUT_MS, Math.min(MAX_GATE_COMMAND_TIMEOUT_MS, Math.floor(rawTimeout)))
+    : DEFAULT_GATE_COMMAND_TIMEOUT_MS
+  const outputLimit = Number.isFinite(Number(maxOutputBytes)) && Number(maxOutputBytes) >= 0
+    ? Math.floor(Number(maxOutputBytes))
+    : DEFAULT_GATE_OUTPUT_MAX_BYTES
+  const cleanEnv = buildCleanGateEnv(env, platform)
+  const startedAt = now()
+
+  if (signal?.aborted) {
+    return {
+      command,
+      ...(label ? { label } : {}),
+      ok: false,
+      exitCode: null,
+      signal: null,
+      timedOut: false,
+      aborted: true,
+      durationMs: 0,
+      stdout: '',
+      stderr: '',
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      stdoutBytes: 0,
+      stderrBytes: 0,
+      error: 'Gate command aborted before start',
+    }
+  }
+
+  if (typeof execFn === 'function') {
+    try {
+      const res = await execFn(command, {
+        cwd: cwd.trim(),
+        env: cleanEnv,
+        timeout: effectiveTimeoutMs,
+        signal,
+      })
+      const durationMs = Math.max(0, now() - startedAt)
+      const timedOut = Boolean(res?.timedOut || res?.killed && res?.signal === 'SIGKILL')
+      const aborted = Boolean(res?.aborted || signal?.aborted)
+      const exitCode = Number.isInteger(res?.exitCode)
+        ? res.exitCode
+        : (Number.isInteger(res?.code) ? res.code : (res?.error ? 1 : 0))
+      const outTail = truncateOutputTail(res?.stdout ?? '', outputLimit)
+      const errTail = truncateOutputTail(res?.stderr ?? '', outputLimit)
+      const ok = !timedOut && !aborted && !res?.error && exitCode === 0
+      return {
+        command,
+        ...(label ? { label } : {}),
+        ok,
+        exitCode,
+        signal: res?.signal ?? null,
+        timedOut,
+        aborted,
+        durationMs,
+        stdout: outTail.text,
+        stderr: errTail.text,
+        stdoutTruncated: outTail.truncated,
+        stderrTruncated: errTail.truncated,
+        stdoutBytes: outTail.totalBytes,
+        stderrBytes: errTail.totalBytes,
+        error: ok
+          ? null
+          : (typeof res?.error === 'string' ? res.error : (res?.error?.message ?? (timedOut ? `Command timed out after ${effectiveTimeoutMs}ms` : null))),
+      }
+    } catch (error) {
+      const durationMs = Math.max(0, now() - startedAt)
+      const timedOut = Boolean(error?.killed && !signal?.aborted) || /timed?\s*out/i.test(String(error?.message ?? ''))
+      const aborted = Boolean(signal?.aborted || error?.name === 'AbortError')
+      const exitCode = Number.isInteger(error?.code) ? error.code : null
+      const outTail = truncateOutputTail(error?.stdout ?? '', outputLimit)
+      const errTail = truncateOutputTail(error?.stderr ?? '', outputLimit)
+      return {
+        command,
+        ...(label ? { label } : {}),
+        ok: false,
+        exitCode,
+        signal: error?.signal ?? null,
+        timedOut,
+        aborted,
+        durationMs,
+        stdout: outTail.text,
+        stderr: errTail.text,
+        stdoutTruncated: outTail.truncated,
+        stderrTruncated: errTail.truncated,
+        stdoutBytes: outTail.totalBytes,
+        stderrBytes: errTail.totalBytes,
+        error: timedOut
+          ? `Command timed out after ${effectiveTimeoutMs}ms`
+          : (aborted ? 'Gate command aborted' : (error?.message || String(error))),
+      }
+    }
+  }
+
+  const doSpawn = typeof spawnFn === 'function' ? spawnFn : spawn
+  const rollingCapBytes = Math.max(outputLimit * 2, 64 * 1024)
+  const outState = { chunks: [], bufferedBytes: 0, totalBytes: 0 }
+  const errState = { chunks: [], bufferedBytes: 0, totalBytes: 0 }
+
+  return new Promise(resolvePromise => {
+    let settled = false
+    let timedOut = false
+    let aborted = false
+    let spawnError = null
+    let timeoutTimer = null
+    let forceSettleTimer = null
+    let child = null
+
+    const finish = (exitCode, exitSignal) => {
+      if (settled) return
+      settled = true
+      if (timeoutTimer) clearTimeout(timeoutTimer)
+      if (forceSettleTimer) clearTimeout(forceSettleTimer)
+      signal?.removeEventListener?.('abort', onAbort)
+      const durationMs = Math.max(0, now() - startedAt)
+      const outTail = decodeBoundedTail(outState, outputLimit)
+      const errTail = decodeBoundedTail(errState, outputLimit)
+      const ok = !timedOut && !aborted && !spawnError && exitCode === 0
+      resolvePromise({
+        command,
+        ...(label ? { label } : {}),
+        ok,
+        exitCode: Number.isInteger(exitCode) ? exitCode : null,
+        signal: exitSignal ?? null,
+        timedOut,
+        aborted,
+        durationMs,
+        stdout: outTail.text,
+        stderr: errTail.text,
+        stdoutTruncated: outTail.truncated,
+        stderrTruncated: errTail.truncated,
+        stdoutBytes: outTail.totalBytes,
+        stderrBytes: errTail.totalBytes,
+        error: spawnError
+          ? (spawnError.message || String(spawnError))
+          : (timedOut
+            ? `Command timed out after ${effectiveTimeoutMs}ms`
+            : (aborted ? 'Gate command aborted' : null)),
+      })
+    }
+
+    const onAbort = () => {
+      if (settled) return
+      aborted = true
+      killSpawnedGateProcess(child, platform)
+      forceSettleTimer = setTimeout(() => finish(null, 'SIGKILL'), 300)
+      forceSettleTimer.unref?.()
+    }
+
+    try {
+      if (platform === 'win32') {
+        child = doSpawn(command, [], execFilePlatformOptions({
+          cwd: cwd.trim(),
+          env: cleanEnv,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          shell: true,
+        }, platform))
+      } else {
+        const shellBin = findBinaryOnPath(['bash'], { env: cleanEnv, platform })
+          || (existsSync('/bin/bash') ? '/bin/bash' : '/bin/sh')
+        child = doSpawn(shellBin, ['-c', command], {
+          cwd: cwd.trim(),
+          env: cleanEnv,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          detached: true,
+        })
+      }
+    } catch (error) {
+      spawnError = error
+      finish(null, null)
+      return
+    }
+
+    child.stdout?.on?.('data', chunk => appendBoundedChunk(outState, chunk, rollingCapBytes))
+    child.stderr?.on?.('data', chunk => appendBoundedChunk(errState, chunk, rollingCapBytes))
+    child.on?.('error', err => {
+      spawnError = err
+      finish(null, null)
+    })
+    child.on?.('close', (code, sig) => {
+      finish(code, sig)
+    })
+
+    signal?.addEventListener?.('abort', onAbort, { once: true })
+    timeoutTimer = setTimeout(() => {
+      if (settled) return
+      timedOut = true
+      killSpawnedGateProcess(child, platform)
+      forceSettleTimer = setTimeout(() => finish(null, 'SIGKILL'), 300)
+      forceSettleTimer.unref?.()
+    }, effectiveTimeoutMs)
+    timeoutTimer.unref?.()
+  })
 }

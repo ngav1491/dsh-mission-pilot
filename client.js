@@ -31,6 +31,7 @@ window.__ModuleLoader__.load({
     const DEFAULTS = Object.freeze({
       maxWorkers: 2,
       workerTimeoutMs: 1_200_000,
+      workerSoftWrapUpLeadMs: 240_000,
       validatorTimeoutMs: 600_000,
       reviewTimeoutMs: 1_800_000,
       disposeGraceMs: 15_000,
@@ -47,12 +48,14 @@ window.__ModuleLoader__.load({
       repoMirrorMaxKeep: 10,
       fsInspectFallback: 'auto',
       planningDepth: 'auto',
-      planCriticMode: 'blocking',
-      // ADR-0012: blocking Plan Critic defaults to 2 rounds in deep planning;
+      advisorMode: 'blocking',
+      // ADR-0012 / ADR-0014: blocking Advisory (formerly Plan Critic) defaults to 2 rounds in deep planning;
       // set 0 to explicitly disable blocking runs.
-      maxPlanCriticRounds: 2,
+      maxAdvisorRounds: 2,
+      advisorLenses: 'auto',
       planningMcpGroups: [],
-      planCriticTimeoutMs: 240_000,
+      gateCommands: [],
+      advisorTimeoutMs: 240_000,
       planningResearchTimeoutMs: 300_000,
       activationWaitTimeoutMs: 120_000,
       stallAutoAbortMs: 0,
@@ -77,6 +80,8 @@ window.__ModuleLoader__.load({
 
     const MIN_TIMEOUT_MS = 60_000
     const MAX_TIMEOUT_MS = 7_200_000
+    const MIN_WORKER_SOFT_WRAP_UP_LEAD_MS = 30_000
+    const MAX_WORKER_SOFT_WRAP_UP_LEAD_MS = 600_000
     const MIN_REVIEW_TIMEOUT_MS = 60_000
     const MAX_REVIEW_TIMEOUT_MS = 86_400_000
     const MIN_DISPOSE_GRACE_MS = 5_000
@@ -84,11 +89,24 @@ window.__ModuleLoader__.load({
     const MAX_STATE_TTL_DAYS = 365
     const MIN_VALIDATION_ROUNDS = 1
     const MAX_VALIDATION_ROUNDS = 12
-    const MIN_PLAN_CRITIC_ROUNDS = 0
-    const MAX_PLAN_CRITIC_ROUNDS = 5
+    const MIN_ADVISOR_ROUNDS = 0
+    const MAX_ADVISOR_ROUNDS = 5
+    const MIN_PLAN_CRITIC_ROUNDS = MIN_ADVISOR_ROUNDS
+    const MAX_PLAN_CRITIC_ROUNDS = MAX_ADVISOR_ROUNDS
     const MAX_PLANNING_MCP_GROUPS = 16
+    const MAX_GATE_COMMANDS = 16
+    const MAX_GATE_COMMAND_CHARS = 512
+    const ADVISOR_LENS_OPTIONS = Object.freeze([
+      'architecture',
+      'testability',
+      'feasibility',
+      'scope',
+      'performance',
+      'security',
+    ])
+    const ADVISORY_OUTPUT_LENS_IDS = Object.freeze(['technical', 'security', 'domain', 'delivery'])
     const GLOBAL_ADVANCED_INT_FIELDS = Object.freeze([
-      Object.freeze({ key: 'planCriticTimeoutMs', id: 'plan-critic-timeout-ms', group: 'timeouts', min: 60_000, max: 7_200_000, step: 1_000 }),
+      Object.freeze({ key: 'advisorTimeoutMs', legacyKey: 'planCriticTimeoutMs', id: 'advisor-timeout-ms', group: 'timeouts', min: 60_000, max: 7_200_000, step: 1_000 }),
       Object.freeze({ key: 'planningResearchTimeoutMs', id: 'planning-research-timeout-ms', group: 'timeouts', min: 60_000, max: 7_200_000, step: 1_000 }),
       Object.freeze({ key: 'activationWaitTimeoutMs', id: 'activation-wait-timeout-ms', group: 'timeouts', min: 10_000, max: 600_000, step: 1_000 }),
       Object.freeze({ key: 'transientMaxRetries', id: 'transient-max-retries', group: 'timeouts', min: 0, max: 5, step: 1 }),
@@ -115,7 +133,8 @@ window.__ModuleLoader__.load({
     const REPO_MIRROR_MODES = Object.freeze(['on-approve', 'on-seal', 'off'])
     const FS_INSPECT_FALLBACK_MODES = Object.freeze(['auto', 'always', 'off'])
     const PLANNING_DEPTH_MODES = Object.freeze(['auto', 'deep'])
-    const PLAN_CRITIC_MODES = Object.freeze(['blocking', 'advisory', 'on_demand', 'off'])
+    const ADVISOR_MODES = Object.freeze(['blocking', 'advisory', 'on_demand', 'off'])
+    const PLAN_CRITIC_MODES = ADVISOR_MODES
     const PROJECT_OVERRIDE_KEYS = Object.freeze([
       'lead',
       'worker',
@@ -123,10 +142,12 @@ window.__ModuleLoader__.load({
       'workerPoolMode',
       'validator',
       'validatorMode',
+      'advisor',
+      'planCritic',
       'scrutinyValidator',
       'userTestingValidator',
-      'planCritic',
       'maxWorkers',
+      'workerSoftWrapUpLeadMs',
       'maxValidationRounds',
       'validationBudgetScope',
       'enforceSessionModelPolicy',
@@ -137,9 +158,13 @@ window.__ModuleLoader__.load({
       'repoMirrorMaxKeep',
       'fsInspectFallback',
       'planningDepth',
+      'advisorMode',
       'planCriticMode',
+      'maxAdvisorRounds',
       'maxPlanCriticRounds',
+      'advisorLenses',
       'planningMcpGroups',
+      'gateCommands',
     ])
     const MIN_REPO_MIRROR_MAX_KEEP = 1
     const MAX_REPO_MIRROR_MAX_KEEP = 50
@@ -171,6 +196,8 @@ window.__ModuleLoader__.load({
       'role.scrutinyValidator.hint': 'Read-only code/diff audit model. Leave empty to inherit the primary Validator route.',
       'role.userTestingValidator.title': 'User Testing Validator (optional override)',
       'role.userTestingValidator.hint': 'Black-box behavioral verification model. Leave empty to inherit the primary Validator route.',
+      'role.advisor.title': 'Planning Advisor (optional override)',
+      'role.advisor.hint': 'Independent read-only Advisor combining factual plan verification with strategic review before approval. Leave empty to inherit Scrutiny -> Validator -> Lead.',
       'role.planCritic.title': 'Plan Critic (optional override)',
       'role.planCritic.hint': 'Independent adversarial plan reviewer before approval. Leave empty to inherit Scrutiny -> Validator -> Lead.',
       'role.inherit.session': 'active session model',
@@ -186,6 +213,7 @@ window.__ModuleLoader__.load({
       'field.provider.inheritSession': '— Inherit active session model —',
       'field.provider.inheritLead': '— Inherit Lead model —',
       'field.provider.inheritValidator': '— Inherit primary Validator route —',
+      'field.provider.inheritAdvisor': '— Inherit Scrutiny / Validator / Lead —',
       'field.provider.inheritPlanCritic': '— Inherit Scrutiny / Validator / Lead —',
       'field.provider.missing': '{id} (no longer in catalog)',
       'field.model.label': 'Model',
@@ -227,10 +255,12 @@ window.__ModuleLoader__.load({
       'error.poolTooMany': 'Worker Pool supports at most {max} tiers.',
       'error.unsupportedPoolEffort': 'Worker Pool priority #{priority}: reasoning effort "{effort}" is not supported by {provider}/{model}. Reset Reasoning to default before saving.',
       'advanced.toggle': 'Advanced',
-      'advanced.hint': 'Runtime timeouts, shutdown grace period, Agent Teams automation, capability isolation, repo mirror, and persisted state retention.',
-      'advanced.projectHint': 'Planning depth, Plan Critic rounds, planning MCPs, capability isolation, curator, repo mirror, and FS inspect fallback overrides for this project (timeouts and state retention live in Global Default).',
+      'advanced.hint': 'Worker soft wrap-up lead, Planning Advisor, Host Gate commands, runtime timeouts, shutdown grace period, Agent Teams automation, capability isolation, repo mirror, and persisted state retention.',
+      'advanced.projectHint': 'Worker soft wrap-up lead, planning depth, Planning Advisor (mode, rounds, lenses), Host Gate commands, planning MCPs, capability isolation, curator, repo mirror, and FS inspect fallback overrides for this project (timeouts and state retention live in Global Default).',
       'advanced.workerTimeoutMs.label': 'Worker timeout (ms)',
       'advanced.workerTimeoutMs.hint': 'Per-Worker timeout in milliseconds (60,000–7,200,000; default 1,200,000 = 20m; 0 disables).',
+      'advanced.workerSoftWrapUpLeadMs.label': 'Worker soft wrap-up lead (ms)',
+      'advanced.workerSoftWrapUpLeadMs.hint': 'Lead time before workerTimeoutMs when Workers receive a wrap-up steer to commit and finish cleanly (30,000–600,000; default 240,000 = T - 240s; 0 disables fixed lead).',
       'advanced.validatorTimeoutMs.label': 'Validator timeout (ms)',
       'advanced.validatorTimeoutMs.hint': 'Per-Validator timeout in milliseconds (60,000–7,200,000; default 600,000 = 10m; 0 disables).',
       'advanced.reviewTimeoutMs.label': 'Plan review timeout (ms)',
@@ -269,6 +299,12 @@ window.__ModuleLoader__.load({
       'advanced.planningDepth.hint': 'Controls how deeply Lead researches the codebase and audits trade-offs before proposing a plan (default auto).',
       'advanced.planningDepth.auto': 'Adaptive (standard)',
       'advanced.planningDepth.deep': 'Deep planning (research + trade-offs + strict gate)',
+      'advanced.advisorMode.label': 'Planning Advisor mode',
+      'advanced.advisorMode.hint': 'Blocking (default): pre-card 7-check + advisory gate (fails closed on error/timeout; opens card with warning on loop cap); Advisory: 1-pass pre-card fail-open review; On-demand: via /mission advise; Off: disabled.',
+      'advanced.advisorMode.blocking': 'Blocking — strict pre-card advisory gate (default)',
+      'advanced.advisorMode.advisory': 'Advisory — 1-pass pre-card review (fail-open)',
+      'advanced.advisorMode.on_demand': 'On-demand — only via /mission advise',
+      'advanced.advisorMode.off': 'Off — never run',
       'advanced.planCriticMode.label': 'Plan Critic mode',
       'advanced.planCriticMode.hint': 'Blocking (default): criticises final deep plan pre-card (fails closed on error/timeout; opens card with red warning on loop cap); Advisory: card first, Critic in background; On-demand: only via /mission critic; Off: never.',
       'advanced.planCriticMode.blocking': 'Blocking — strict final-plan gate pre-card (default)',
@@ -278,32 +314,65 @@ window.__ModuleLoader__.load({
       'planning.state.drafting': 'Drafting',
       'planning.state.researching': 'Researching',
       'planning.state.validating': 'Validating',
+      'planning.state.advising': 'Advising on plan',
       'planning.state.critiquing': 'Critiquing plan',
       'planning.state.card_open': 'Review card open',
       'planning.state.resumable': 'Resumable',
       'planning.state.stalled': 'Stalled (Lead turn ended)',
+      'planning.advisoryVerdict': 'Advisor: {verdict}',
       'planning.advisoryCritic': 'Advisory Critic: {verdict}',
+      'planning.advisorRunning': 'Planning Advisor running in background',
       'planning.criticRunning': 'Plan Critic running in background',
       'planning.blockedTitle': 'Planning needs attention',
       'planning.blockedReason.lead_turn_ended_without_propose': 'Lead turn ended without proposing a plan — planning is stalled.',
       'planning.blockedReason.card_timeout': 'Review card timed out; the candidate plan is saved and can be re-proposed.',
       'planning.blockedReason.card_dismissed': 'Review card was dismissed; the candidate plan is saved and can be re-proposed.',
+      'planning.blockedReason.card_aborted': 'Review card was aborted before completion; the candidate plan is saved and can be re-proposed.',
+      'planning.blockedReason.review_card_timeout': 'Review card timed out; the candidate plan is saved and can be re-proposed.',
       'planning.blockedReason.contract_validation_failed': 'Plan contract validation failed — revise and re-propose.',
-      'planning.blockedReason.critic_cancelled': 'Advisory Critic was cancelled.',
-      'planning.blockedReason.critic_timeout': 'Plan Critic timed out in blocking mode — planning stopped without opening the Review Card.',
-      'planning.blockedReason.critic_error': 'Plan Critic failed in blocking mode — planning stopped without opening the Review Card.',
-      'planning.blockedReason.critic_revise': 'Plan Critic requested revisions before opening the Review Card.',
+      'planning.blockedReason.advisor_cancelled': 'Planning Advisor was cancelled.',
+      'planning.blockedReason.advisor_timeout': 'Planning Advisor timed out in blocking mode — planning stopped without opening the Review Card.',
+      'planning.blockedReason.advisor_error': 'Planning Advisor failed in blocking mode — planning stopped without opening the Review Card.',
+      'planning.blockedReason.advisor_revise': 'Planning Advisor requested revisions before opening the Review Card.',
+      'planning.blockedReason.advisor_required': 'Pre-card Planning Advisor review must settle before opening the Review Card.',
+      'planning.blockedReason.critic_cancelled': 'Planning Advisor was cancelled.',
+      'planning.blockedReason.critic_timeout': 'Planning Advisor timed out in blocking mode — planning stopped without opening the Review Card.',
+      'planning.blockedReason.critic_error': 'Planning Advisor failed in blocking mode — planning stopped without opening the Review Card.',
+      'planning.blockedReason.critic_revise': 'Planning Advisor requested revisions before opening the Review Card.',
+      'planning.blockedReason.rescued': 'Planning was rescued manually; resume or re-propose when ready.',
       'planning.blockedReason.unknown': 'Planning is blocked: {reason}',
       'planning.resumeHint': 'Resume planning by asking Lead to continue and re-propose the plan.',
       'planning.resumePrompt': 'Continue planning for mission "{title}" and call mission_propose_plan.',
       'planning.resumeAction': 'Copy resume prompt',
       'planning.resumeCopied': 'Resume prompt copied',
+      'planning.cancelAdvisor': 'Cancel Advisor',
+      'planning.cancelAdvisorDone': 'Advisor cancelled',
       'planning.cancelCritic': 'Cancel Critic',
       'planning.cancelCriticDone': 'Critic cancelled',
+      'planning.runAdvise': 'Run Advisor',
+      'planning.runAdviseDone': 'Advisor started',
+      'planning.adviseLensLabel': 'Lens',
+      'planning.adviseLensAuto': 'Auto',
+      'planning.qualityWarningsHeading': 'Check #7 sizing & quality warnings ({count})',
       'planning.budget': 'Planning budget used: {elapsed} / {budget}',
       'planning.diagnosticsGate': 'Gate: {gate}',
       'dock.planningState.stalled': 'Planning stalled',
       'dock.planningState.resumable': 'Planning resumable',
+      'advanced.maxAdvisorRounds.label': 'Max Advisor rounds',
+      'advanced.maxAdvisorRounds.hint': 'Blocking-mode Advisor->Lead revision cycles before opening card with warning (0–5; default 2; 0 disables blocking Advisor). Advisory/on-demand ignore this.',
+      'advanced.advisorLenses.label': 'Advisor lenses',
+      'advanced.advisorLenses.hint': 'Select "Auto" (recommended: 1–2 adaptive lenses from repo & plan signals) or choose explicit perspective lenses.',
+      'advanced.advisorLenses.auto': 'Auto — adaptive lenses from repo & plan (default)',
+      'advanced.advisorLenses.custom': 'Custom — select specific lenses',
+      'advanced.advisorLenses.architecture': 'architecture',
+      'advanced.advisorLenses.testability': 'testability',
+      'advanced.advisorLenses.feasibility': 'feasibility',
+      'advanced.advisorLenses.scope': 'scope',
+      'advanced.advisorLenses.performance': 'performance',
+      'advanced.advisorLenses.security': 'security',
+      'advanced.gateCommands.label': 'Host Pre-Validation Gate commands',
+      'advanced.gateCommands.hint': 'Optional shell commands run deterministically by Host in integrationWorktree before Scrutiny (newline or comma-separated, max 16; leave empty to auto-detect).',
+      'advanced.gateCommands.placeholder': 'npm run typecheck\nnpm test',
       'advanced.maxPlanCriticRounds.label': 'Max Plan Critic rounds',
       'advanced.maxPlanCriticRounds.hint': 'Blocking-mode Critic->Lead revision cycles before opening card with red warning (0–5; default 2; 0 disables blocking Critic). Advisory/on-demand ignore this.',
       'advanced.planningMcpGroups.label': 'Additional planning MCP groups',
@@ -313,6 +382,8 @@ window.__ModuleLoader__.load({
       'advanced.group.timeouts': 'Timeouts, retries & lifecycle (Global-only)',
       'advanced.group.watchdog': 'Stall Watchdog thresholds (Global-only)',
       'advanced.group.scaleAndLimits': 'Mission scale, quality & prompt caps (Global-only)',
+      'advanced.advisorTimeoutMs.label': 'Planning Advisor timeout (ms)',
+      'advanced.advisorTimeoutMs.hint': 'Max time for Unified Planning Advisor (60,000–7,200,000 ms; default 240,000 = 4m; fails closed in blocking mode).',
       'advanced.planCriticTimeoutMs.label': 'Plan Critic timeout (ms)',
       'advanced.planCriticTimeoutMs.hint': 'Max time for Adversarial Plan Critic (60,000–7,200,000 ms; default 240,000 = 4m; fails closed in blocking mode).',
       'advanced.planningResearchTimeoutMs.label': 'Planning research timeout (ms)',
@@ -348,7 +419,7 @@ window.__ModuleLoader__.load({
       'advanced.maxSkillChars.label': 'Max skill snippet (chars)',
       'advanced.maxSkillChars.hint': 'Character cap per approved skill injected into Worker prompts (1,000–24,000; default 6,000).',
       'advanced.maxDispatchPromptChars.label': 'Max subagent prompt (chars)',
-      'advanced.maxDispatchPromptChars.hint': 'Prompt length ceiling for Worker, Validator, and Critic subagents (16,000–200,000; default 64,000).',
+      'advanced.maxDispatchPromptChars.hint': 'Prompt length ceiling for Worker, Validator, and Advisor subagents (16,000–200,000; default 64,000).',
       'advanced.maxWarmRetryContextChars.label': 'Max Warm Retry context (chars)',
       'advanced.maxWarmRetryContextChars.hint': 'Bounded Warm Retry context injected on reused worktrees (1,000–32,000; default 8,000).',
       'advanced.missionGoalMaxRounds.label': 'Goal UI max rounds',
@@ -403,15 +474,21 @@ window.__ModuleLoader__.load({
       'error.routeIncomplete': 'Role {role}: select both provider and model, or leave the role empty.',
       'error.maxWorkers': 'maxWorkers must be an integer from 1 to 8.',
       'error.workerTimeoutMs': 'workerTimeoutMs must be 0 or an integer from 60,000 to 7,200,000.',
+      'error.workerSoftWrapUpLeadMs': 'workerSoftWrapUpLeadMs must be 0 or an integer from 30,000 to 600,000.',
       'error.validatorTimeoutMs': 'validatorTimeoutMs must be 0 or an integer from 60,000 to 7,200,000.',
       'error.reviewTimeoutMs': 'reviewTimeoutMs must be 0 or an integer from 60,000 to 86,400,000.',
       'error.disposeGraceMs': 'disposeGraceMs must be an integer from 5,000 to 120,000.',
       'error.autoEnableTeams': 'autoEnableTeams must be a boolean.',
       'error.stateTtlDays': 'stateTtlDays must be an integer from 0 to 365.',
       'error.stallAutoAbortMs': 'stallAutoAbortMs must be 0 or an integer from 60,000 to 7,200,000.',
+      'error.maxAdvisorRounds': 'maxAdvisorRounds must be an integer from 0 to 5.',
+      'error.advisorMode': 'advisorMode must be blocking, advisory, on_demand, or off.',
+      'error.advisorLenses': 'advisorLenses must be "auto" or valid lenses from architecture, testability, feasibility, scope, performance, security.',
+      'error.gateCommands': 'gateCommands supports at most 16 single-line commands (<= 512 chars each).',
       'error.maxPlanCriticRounds': 'maxPlanCriticRounds must be an integer from 0 to 5.',
       'error.planCriticMode': 'planCriticMode must be blocking, advisory, on_demand, or off.',
       'error.planningMcpGroups': 'planningMcpGroups supports at most 16 valid mcp:* or comma-separated group names.',
+      'error.advisorTimeoutMs': 'advisorTimeoutMs must be an integer from 60,000 to 7,200,000.',
       'error.planCriticTimeoutMs': 'planCriticTimeoutMs must be an integer from 60,000 to 7,200,000.',
       'error.planningResearchTimeoutMs': 'planningResearchTimeoutMs must be an integer from 60,000 to 7,200,000.',
       'error.activationWaitTimeoutMs': 'activationWaitTimeoutMs must be an integer from 10,000 to 600,000.',
@@ -444,7 +521,7 @@ window.__ModuleLoader__.load({
       'dock.workers': '{running}/{max} workers',
       'dock.validators': '{running} validator',
       'dock.research': '{running} research',
-      'dock.critics': '{running} critic',
+      'dock.critics': '{running} advisor',
       'dock.validation': 'Val {used}/{max}',
       'dock.budgetScopeMilestone': 'per milestone',
       'dock.budgetScopeMission': 'whole mission',
@@ -507,11 +584,32 @@ window.__ModuleLoader__.load({
       'board.taskWaiting': 'waiting: {ids}',
       'board.taskOriginFix': 'origin: fix',
       'board.taskOriginFixFor': 'origin: fix ({assertions})',
+      'board.taskSalvageable': 'Salvageable · {commits} commit(s)',
+      'board.taskPartialCommits': 'Partial · {commits} commit(s)',
       'board.taskReport': 'Report',
       'board.validationHeading': 'Last Validator verdict',
       'board.noValidation': 'No validation run yet.',
       'board.validationBlockers': 'Blockers',
       'board.validationNotes': 'Notes',
+      'board.validationFindings': 'Findings ({count})',
+      'board.findingSeverity.P0_CONTRACT': 'P0_CONTRACT',
+      'board.findingSeverity.P1_REGRESSION': 'P1_REGRESSION',
+      'board.findingSeverity.P2_EDGE_NOTE': 'P2_EDGE_NOTE',
+      'board.hostGateHeading': 'Host Pre-Validation Gate',
+      'board.hostGateStatus.pass': 'PASS',
+      'board.hostGateStatus.fail': 'FAIL',
+      'board.hostGateStatus.skipped': 'SKIPPED',
+      'board.hostGateStatus.error': 'ERROR',
+      'board.hostGateFailedCommands': 'Failed commands',
+      'board.hostGateCommands': 'Commands',
+      'board.hostGateOpenLog': 'Open Host Gate log',
+      'board.validationBlockerLedger': 'Blocker Ledger ({count})',
+      'board.ledgerCounts': '{resolved} resolved · {unresolved} open',
+      'board.ledgerStatus.open': 'open',
+      'board.ledgerStatus.resolved': 'resolved',
+      'board.ledgerStatus.persistent': 'persistent',
+      'board.ledgerStatus.newly_introduced': 'new',
+      'board.validationScopeDrift': 'Scope drift warning — prior blockers closed, new unrelated blockers raised',
       'board.validationAssertionResults': 'Assertion results',
       'board.validationAdversarialChecks': 'Adversarial checks',
       'board.validationSameModelWarn': 'Same model as Worker — independence warning',
@@ -593,6 +691,7 @@ window.__ModuleLoader__.load({
       'planView.routingWorker': 'Worker',
       'planView.routingWorkerPool': 'Worker Pool',
       'planView.routingValidator': 'Validator',
+      'planView.routingAdvisor': 'Advisor',
       'planView.routingPlanCritic': 'Plan Critic',
       'planView.routingBudget': 'Validation budget: {max} rounds',
       'planView.milestonesHeading': 'Milestones ({count})',
@@ -626,7 +725,7 @@ window.__ModuleLoader__.load({
       'planView.riskMitigation': 'Mitigation',
       'planView.taskSkills': 'Skills',
       'planView.taskToolGroups': 'Tool groups',
-      'planView.planningGovernanceHeading': 'Interview & Plan Critic',
+      'planView.planningGovernanceHeading': 'Interview & Planning Advisory',
       'planView.deepPlanningBadge': 'Deep planning',
       'planView.interviewAsked': 'Interview: {count} asked',
       'planView.interviewStatus.clarified': 'Clarified',
@@ -635,17 +734,55 @@ window.__ModuleLoader__.load({
       'planView.interviewDismissed': 'Interview dismissed',
       'planView.interviewDecisions': 'Confirmed decisions',
       'planView.interviewAssumptions': 'Assumptions',
-      'planView.criticBadge': 'Plan Critic: {verdict}',
-      'planView.criticRuns': '{count} critic run(s)',
+      'planView.advisorBadge': 'Advisor: {verdict}',
+      'planView.advisorRuns': '{count} advisor run(s)',
+      'planView.advisorLoops': '{count} loop(s)',
+      'planView.advisorFindings': '{count} finding(s)',
+      'planView.advisorWarnings': '{count} warning(s)',
+      'planView.advisorStandby': 'Advisor: Standby',
+      'planView.advisorDisabled': 'Advisor: Disabled (0)',
+      'planView.criticBadge': 'Advisor: {verdict}',
+      'planView.criticRuns': '{count} advisor run(s)',
       'planView.criticFindings': '{count} finding(s)',
       'planView.criticWarnings': '{count} warning(s)',
       'planView.planningModeAuto': 'Planning: Auto',
       'planView.planningModeDeep': 'Planning: Deep',
       'planView.interviewReady': 'Interview: Ready',
       'planView.interviewAwaiting': 'Interview: Awaiting reply',
-      'planView.criticStandby': 'Plan Critic: Standby',
-      'planView.criticDisabled': 'Plan Critic: Disabled (0)',
+      'planView.criticStandby': 'Advisor: Standby',
+      'planView.criticDisabled': 'Advisor: Disabled (0)',
       'planView.assertionSynthesized': 'synthesized',
+      'advisory.confidence': 'Confidence: {level}',
+      'advisory.confidence.high': 'high',
+      'advisory.confidence.medium': 'medium',
+      'advisory.confidence.low': 'low',
+      'advisory.stance': 'Stance: {stance}',
+      'advisory.stance.ENDORSE': 'ENDORSE',
+      'advisory.stance.SUGGEST_IMPROVEMENTS': 'SUGGEST_IMPROVEMENTS',
+      'advisory.stance.CAUTION': 'CAUTION',
+      'advisory.lensesHeading': 'Lenses',
+      'advisory.lens.technical': 'Architecture & Trade-offs',
+      'advisory.lens.security': 'Risk & Edge-cases',
+      'advisory.lens.domain': 'Domain & UX',
+      'advisory.lens.delivery': 'Execution & Process',
+      'advisory.strengthsHeading': 'Strengths ({count})',
+      'advisory.criticalFindingsHeading': 'Critical findings ({count})',
+      'advisory.gapsHeading': 'Gaps to add ({count})',
+      'advisory.risksHeading': 'Identified risks ({count})',
+      'advisory.challengeQuestionsHeading': 'Challenge questions ({count})',
+      'advisory.openQuestionsHeading': 'Open questions ({count})',
+      'advisory.tradeoffsHeading': 'Trade-offs & alternatives ({count})',
+      'advisory.recommendationsHeading': 'Recommendations ({count})',
+      'advisory.resourcesHeading': 'Recommended resources ({count})',
+      'advisory.openReport': 'Advisor report',
+      'advisory.prosLabel': 'Pros',
+      'advisory.consLabel': 'Cons',
+      'advisory.mitigationLabel': 'Mitigation',
+      'advisory.currentPlanLabel': 'Current',
+      'advisory.alternativeLabel': 'Alternative',
+      'advisory.recommendationLabel': 'Recommendation',
+      'advisory.impactLabel': 'Impact',
+      'advisory.additionLabel': 'Suggested addition',
       'task.status.blocked': 'blocked',
       'task.blockReason.needs_scope': 'Needs write scope',
       'task.blockReason.needs_capability': 'Needs capability',
@@ -663,6 +800,7 @@ window.__ModuleLoader__.load({
       'agents.role.validator': 'Validator',
       'agents.role.scrutiny': 'Scrutiny',
       'agents.role.userTesting': 'User Testing',
+      'agents.role.planningAdvisor': 'Planning Advisor',
       'agents.role.planningCritic': 'Plan Critic',
       'agents.role.research': 'Research',
       'agents.role.codebaseScout': 'Codebase Scout',
@@ -738,6 +876,12 @@ window.__ModuleLoader__.load({
       'drawer.blockBlockingDep': 'Blocking dependency',
       'drawer.blockPartialProgress': 'Partial progress',
       'drawer.scopeExpansionsHeading': 'Scope expansions ({count})',
+      'drawer.salvageableHeading': 'Timed-out partial commits',
+      'drawer.salvageableReady': 'Clean & in-scope (salvageable)',
+      'drawer.salvageablePartial': 'Partial commits (needs review)',
+      'drawer.salvageableDirty': '{count} uncommitted file(s)',
+      'drawer.salvageableOutOfScope': 'Out-of-scope paths in timed-out diff',
+      'drawer.salvageableChangedFiles': 'Changed files',
       'drawer.warmRetry': 'Warm Retry',
       'drawer.cleanReset': 'Clean Reset',
       'drawer.stallAlertHeading': 'Stall watchdog alert',
@@ -789,6 +933,8 @@ window.__ModuleLoader__.load({
       'cmd.history.detail': 'List recent missions from the durable history index and resume one by id (/mission history)',
       'cmd.worktrees.label': 'Mission worktrees',
       'cmd.worktrees.detail': 'Inspect managed Git worktrees and unmerged changes (/mission worktrees)',
+      'cmd.advise.label': 'Advise candidate plan',
+      'cmd.advise.detail': 'Run on-demand Unified Planning Advisory on the candidate plan (/mission advise)',
       'cmd.pause.label': 'Pause Mission',
       'cmd.pause.detail': 'Pause dispatching new Workers or Validators (/mission pause)',
       'cmd.resume.label': 'Resume Mission',
@@ -864,6 +1010,8 @@ window.__ModuleLoader__.load({
       'role.scrutinyValidator.hint': 'Model rà soát mã/diff chỉ đọc. Để trống sẽ kế thừa route Validator chính.',
       'role.userTestingValidator.title': 'User Testing Validator (tuỳ chọn)',
       'role.userTestingValidator.hint': 'Model kiểm chứng hành vi black-box. Để trống sẽ kế thừa route Validator chính.',
+      'role.advisor.title': 'Planning Advisor (tuỳ chọn)',
+      'role.advisor.hint': 'Model Advisor chỉ đọc độc lập kết hợp kiểm chứng kỹ thuật 7 bước và tư vấn chiến lược trước khi duyệt. Để trống sẽ kế thừa Scrutiny -> Validator -> Lead.',
       'role.planCritic.title': 'Plan Critic (tuỳ chọn)',
       'role.planCritic.hint': 'Model phản biện kế hoạch độc lập trước khi duyệt. Để trống sẽ kế thừa Scrutiny -> Validator -> Lead.',
       'role.inherit.session': 'model hiện tại của phiên',
@@ -879,6 +1027,7 @@ window.__ModuleLoader__.load({
       'field.provider.inheritSession': '— Kế thừa model của phiên —',
       'field.provider.inheritLead': '— Kế thừa model của Lead —',
       'field.provider.inheritValidator': '— Kế thừa route Validator chính —',
+      'field.provider.inheritAdvisor': '— Kế thừa Scrutiny / Validator / Lead —',
       'field.provider.inheritPlanCritic': '— Kế thừa Scrutiny / Validator / Lead —',
       'field.provider.missing': '{id} (không còn trong danh sách)',
       'field.model.label': 'Model',
@@ -920,10 +1069,12 @@ window.__ModuleLoader__.load({
       'error.poolTooMany': 'Worker Pool tối đa {max} bậc.',
       'error.unsupportedPoolEffort': 'Worker Pool ưu tiên #{priority}: mức suy luận "{effort}" không được model {provider}/{model} hỗ trợ. Hãy đặt lại Reasoning về mặc định trước khi lưu.',
       'advanced.toggle': 'Nâng cao',
-      'advanced.hint': 'Thời gian chờ tối đa, dừng êm, tự động bật Agent Teams, cô lập năng lực, bản sao .mission/ và thời hạn lưu trạng thái.',
-      'advanced.projectHint': 'Ghi đè độ sâu lập kế hoạch, số vòng Plan Critic, nhóm MCP lập kế hoạch, cô lập công cụ, curator, bản sao .mission/ và dự phòng FS cho dự án này (timeout và thời hạn lưu trạng thái nằm ở Mặc định toàn cục).',
+      'advanced.hint': 'Thời gian báo kết thúc sớm của Worker, Planning Advisor, lệnh Host Gate, timeout, dừng êm, tự động bật Agent Teams, cô lập năng lực, bản sao .mission/ và thời hạn lưu trạng thái.',
+      'advanced.projectHint': 'Ghi đè thời gian báo kết thúc sớm Worker, độ sâu lập kế hoạch, Planning Advisor (chế độ, số vòng, góc nhìn), lệnh Host Gate, nhóm MCP lập kế hoạch, cô lập công cụ, curator, bản sao .mission/ và dự phòng FS cho dự án này (timeout và thời hạn lưu trạng thái nằm ở Mặc định toàn cục).',
       'advanced.workerTimeoutMs.label': 'Timeout Worker (ms)',
       'advanced.workerTimeoutMs.hint': 'Thời gian chờ tối đa mỗi lượt Worker (60.000–7.200.000 ms; mặc định 1.200.000 = 20 phút; 0 để tắt).',
+      'advanced.workerSoftWrapUpLeadMs.label': 'Báo trước kết thúc sớm Worker (ms)',
+      'advanced.workerSoftWrapUpLeadMs.hint': 'Khoảng thời gian báo trước workerTimeoutMs để Worker tự chốt commit và kết thúc gọn (30.000–600.000 ms; mặc định 240.000 = T - 240s; 0 để tắt mốc báo cố định).',
       'advanced.validatorTimeoutMs.label': 'Timeout Validator (ms)',
       'advanced.validatorTimeoutMs.hint': 'Thời gian chờ tối đa mỗi lượt Validator (60.000–7.200.000 ms; mặc định 600.000 = 10 phút; 0 để tắt).',
       'advanced.reviewTimeoutMs.label': 'Timeout duyệt kế hoạch (ms)',
@@ -962,6 +1113,12 @@ window.__ModuleLoader__.load({
       'advanced.planningDepth.hint': 'Điều khiển mức độ Lead khảo sát mã nguồn và phân tích đánh đổi trước khi đề xuất kế hoạch (mặc định auto).',
       'advanced.planningDepth.auto': 'Thích ứng (mặc định)',
       'advanced.planningDepth.deep': 'Lập kế hoạch chuyên sâu (khảo sát + đánh đổi + cổng kiểm soát chặt)',
+      'advanced.advisorMode.label': 'Chế độ Planning Advisor',
+      'advanced.advisorMode.hint': 'Blocking (mặc định): thẩm định 7 bước + tư vấn trước thẻ (lỗi/timeout thì dừng không mở thẻ; chạm trần vòng sẽ mở thẻ kèm cảnh báo); Advisory: chạy 1 lượt trước thẻ (fail-open); On-demand: chỉ qua /mission advise; Off: tắt hoàn toàn.',
+      'advanced.advisorMode.blocking': 'Blocking — cổng thẩm định chặt trước thẻ (mặc định)',
+      'advanced.advisorMode.advisory': 'Advisory — chạy 1 lượt trước thẻ (fail-open)',
+      'advanced.advisorMode.on_demand': 'On-demand — chỉ qua /mission advise',
+      'advanced.advisorMode.off': 'Off — không bao giờ chạy',
       'advanced.planCriticMode.label': 'Chế độ Plan Critic',
       'advanced.planCriticMode.hint': 'Blocking (mặc định): phản biện deep plan trước thẻ (lỗi/timeout thì dừng không mở thẻ; chạm trần vòng sẽ mở thẻ kèm cảnh báo đỏ); Advisory: mở thẻ trước, Critic chạy nền; On-demand: chỉ qua /mission critic; Off: không bao giờ chạy.',
       'advanced.planCriticMode.blocking': 'Blocking — cổng thẩm định chặt trước thẻ (mặc định)',
@@ -971,32 +1128,65 @@ window.__ModuleLoader__.load({
       'planning.state.drafting': 'Đang soạn',
       'planning.state.researching': 'Đang khảo sát',
       'planning.state.validating': 'Đang validate',
+      'planning.state.advising': 'Đang tư vấn kế hoạch',
       'planning.state.critiquing': 'Đang phản biện kế hoạch',
       'planning.state.card_open': 'Thẻ duyệt đang mở',
       'planning.state.resumable': 'Có thể mở lại',
       'planning.state.stalled': 'Stalled (lượt Lead kết thúc)',
+      'planning.advisoryVerdict': 'Advisor: {verdict}',
       'planning.advisoryCritic': 'Critic tư vấn (advisory): {verdict}',
+      'planning.advisorRunning': 'Planning Advisor đang chạy nền',
       'planning.criticRunning': 'Plan Critic đang chạy nền',
       'planning.blockedTitle': 'Lập kế hoạch cần chú ý',
       'planning.blockedReason.lead_turn_ended_without_propose': 'Lượt Lead kết thúc mà chưa đề xuất kế hoạch — lập kế hoạch bị dừng.',
       'planning.blockedReason.card_timeout': 'Thẻ duyệt hết hạn; bản kế hoạch ứng viên đã lưu và có thể đề xuất lại.',
       'planning.blockedReason.card_dismissed': 'Thẻ duyệt đã bị đóng; bản kế hoạch ứng viên đã lưu và có thể đề xuất lại.',
+      'planning.blockedReason.card_aborted': 'Thẻ duyệt bị hủy trước khi hoàn tất; bản kế hoạch ứng viên đã lưu và có thể đề xuất lại.',
+      'planning.blockedReason.review_card_timeout': 'Thẻ duyệt hết hạn; bản kế hoạch ứng viên đã lưu và có thể đề xuất lại.',
       'planning.blockedReason.contract_validation_failed': 'Validate hợp đồng kế hoạch thất bại — sửa và đề xuất lại.',
-      'planning.blockedReason.critic_cancelled': 'Critic tư vấn đã bị hủy.',
-      'planning.blockedReason.critic_timeout': 'Plan Critic bị timeout ở chế độ blocking — tạm dừng và không mở Thẻ Duyệt.',
-      'planning.blockedReason.critic_error': 'Plan Critic gặp lỗi ở chế độ blocking — tạm dừng và không mở Thẻ Duyệt.',
-      'planning.blockedReason.critic_revise': 'Plan Critic yêu cầu chỉnh sửa kế hoạch trước khi mở Thẻ Duyệt.',
+      'planning.blockedReason.advisor_cancelled': 'Planning Advisor đã bị hủy.',
+      'planning.blockedReason.advisor_timeout': 'Planning Advisor bị timeout ở chế độ blocking — tạm dừng và không mở Thẻ Duyệt.',
+      'planning.blockedReason.advisor_error': 'Planning Advisor gặp lỗi ở chế độ blocking — tạm dừng và không mở Thẻ Duyệt.',
+      'planning.blockedReason.advisor_revise': 'Planning Advisor yêu cầu chỉnh sửa kế hoạch trước khi mở Thẻ Duyệt.',
+      'planning.blockedReason.advisor_required': 'Lượt Planning Advisor trước thẻ cần hoàn tất trước khi mở Thẻ Duyệt.',
+      'planning.blockedReason.critic_cancelled': 'Planning Advisor đã bị hủy.',
+      'planning.blockedReason.critic_timeout': 'Planning Advisor bị timeout ở chế độ blocking — tạm dừng và không mở Thẻ Duyệt.',
+      'planning.blockedReason.critic_error': 'Planning Advisor gặp lỗi ở chế độ blocking — tạm dừng và không mở Thẻ Duyệt.',
+      'planning.blockedReason.critic_revise': 'Planning Advisor yêu cầu chỉnh sửa kế hoạch trước khi mở Thẻ Duyệt.',
+      'planning.blockedReason.rescued': 'Giai đoạn lập kế hoạch đã được cứu hộ thủ công; hãy tiếp tục hoặc đề xuất lại khi sẵn sàng.',
       'planning.blockedReason.unknown': 'Lập kế hoạch bị chặn: {reason}',
       'planning.resumeHint': 'Tiếp tục lập kế hoạch bằng cách yêu cầu Lead tiếp tục và đề xuất lại kế hoạch.',
       'planning.resumePrompt': 'Tiếp tục lập kế hoạch cho mission "{title}" và gọi mission_propose_plan.',
       'planning.resumeAction': 'Sao chép lệnh tiếp tục',
       'planning.resumeCopied': 'Đã sao chép lệnh tiếp tục',
+      'planning.cancelAdvisor': 'Hủy Advisor',
+      'planning.cancelAdvisorDone': 'Đã hủy Advisor',
       'planning.cancelCritic': 'Hủy Critic',
       'planning.cancelCriticDone': 'Đã hủy Critic',
+      'planning.runAdvise': 'Chạy Advisor',
+      'planning.runAdviseDone': 'Đã chạy Advisor',
+      'planning.adviseLensLabel': 'Góc nhìn',
+      'planning.adviseLensAuto': 'Tự động',
+      'planning.qualityWarningsHeading': 'Cảnh báo Check #7 về quy mô & chất lượng ({count})',
       'planning.budget': 'Ngân sách lập kế hoạch đã dùng: {elapsed} / {budget}',
       'planning.diagnosticsGate': 'Cổng: {gate}',
       'dock.planningState.stalled': 'Lập kế hoạch bị dừng',
       'dock.planningState.resumable': 'Lập kế hoạch có thể tiếp tục',
+      'advanced.maxAdvisorRounds.label': 'Số vòng Advisor tối đa',
+      'advanced.maxAdvisorRounds.hint': 'Số vòng sửa đổi ở chế độ blocking trước khi mở thẻ kèm cảnh báo (0–5; mặc định 2; đặt 0 để tắt chặn Advisor). Advisory/on-demand bỏ qua.',
+      'advanced.advisorLenses.label': 'Góc nhìn Advisor (lenses)',
+      'advanced.advisorLenses.hint': 'Chọn "Tự động" (khuyến nghị: 1–2 góc nhìn thích ứng theo repo & kế hoạch) hoặc chọn các góc nhìn cụ thể.',
+      'advanced.advisorLenses.auto': 'Tự động — thích ứng theo repo & kế hoạch (mặc định)',
+      'advanced.advisorLenses.custom': 'Tuỳ chỉnh — chọn góc nhìn cụ thể',
+      'advanced.advisorLenses.architecture': 'architecture',
+      'advanced.advisorLenses.testability': 'testability',
+      'advanced.advisorLenses.feasibility': 'feasibility',
+      'advanced.advisorLenses.scope': 'scope',
+      'advanced.advisorLenses.performance': 'performance',
+      'advanced.advisorLenses.security': 'security',
+      'advanced.gateCommands.label': 'Lệnh Host Pre-Validation Gate',
+      'advanced.gateCommands.hint': 'Các lệnh shell tùy chọn để Host chạy xác thực trong integrationWorktree trước Scrutiny (mỗi dòng hoặc cách nhau bởi dấu phẩy, tối đa 16; để trống để tự nhận diện).',
+      'advanced.gateCommands.placeholder': 'npm run typecheck\nnpm test',
       'advanced.maxPlanCriticRounds.label': 'Số vòng Plan Critic tối đa',
       'advanced.maxPlanCriticRounds.hint': 'Số vòng phản biện ở chế độ blocking trước khi mở thẻ kèm cảnh báo đỏ (0–5; mặc định 2; đặt 0 để tắt Plan Critic ở blocking). Advisory/on-demand bỏ qua.',
       'advanced.planningMcpGroups.label': 'Nhóm MCP bổ sung khi lập kế hoạch',
@@ -1006,6 +1196,8 @@ window.__ModuleLoader__.load({
       'advanced.group.timeouts': 'Timeout, thử lại & vòng đời (Chỉ mặc định toàn cục)',
       'advanced.group.watchdog': 'Ngưỡng Stall Watchdog (Chỉ mặc định toàn cục)',
       'advanced.group.scaleAndLimits': 'Quy mô Mission, chất lượng & giới hạn prompt (Chỉ mặc định toàn cục)',
+      'advanced.advisorTimeoutMs.label': 'Timeout Planning Advisor (ms)',
+      'advanced.advisorTimeoutMs.hint': 'Thời gian chờ tối đa cho Planning Advisor hợp nhất (60.000–7.200.000 ms; mặc định 240.000 = 4 phút; fail-closed ở chế độ blocking).',
       'advanced.planCriticTimeoutMs.label': 'Timeout Plan Critic (ms)',
       'advanced.planCriticTimeoutMs.hint': 'Thời gian chờ tối đa cho Adversarial Plan Critic (60.000–7.200.000 ms; mặc định 240.000 = 4 phút; fail-closed ở chế độ blocking).',
       'advanced.planningResearchTimeoutMs.label': 'Timeout khảo sát planning (ms)',
@@ -1041,7 +1233,7 @@ window.__ModuleLoader__.load({
       'advanced.maxSkillChars.label': 'Giới hạn mỗi Skill (ký tự)',
       'advanced.maxSkillChars.hint': 'Giới hạn ký tự cho mỗi Skill nạp vào prompt Worker (1.000–24.000; mặc định 6.000).',
       'advanced.maxDispatchPromptChars.label': 'Giới hạn prompt subagent (ký tự)',
-      'advanced.maxDispatchPromptChars.hint': 'Tổng độ dài tối đa cho prompt Worker, Validator và Critic (16.000–200.000; mặc định 64.000).',
+      'advanced.maxDispatchPromptChars.hint': 'Tổng độ dài tối đa cho prompt Worker, Validator và Advisor (16.000–200.000; mặc định 64.000).',
       'advanced.maxWarmRetryContextChars.label': 'Giới hạn ngữ cảnh Warm Retry (ký tự)',
       'advanced.maxWarmRetryContextChars.hint': 'Dung lượng ngữ cảnh tiếp nối khi chạy lại worktree cũ (1.000–32.000; mặc định 8.000).',
       'advanced.missionGoalMaxRounds.label': 'Số lượt tối đa trên thanh Goal',
@@ -1096,15 +1288,21 @@ window.__ModuleLoader__.load({
       'error.routeIncomplete': 'Vai trò {role}: hãy chọn cả provider và model, hoặc để trống toàn bộ.',
       'error.maxWorkers': 'maxWorkers phải là số nguyên từ 1 đến 8.',
       'error.workerTimeoutMs': 'workerTimeoutMs phải là 0 hoặc số nguyên từ 60.000 đến 7.200.000.',
+      'error.workerSoftWrapUpLeadMs': 'workerSoftWrapUpLeadMs phải là 0 hoặc số nguyên từ 30.000 đến 600.000.',
       'error.validatorTimeoutMs': 'validatorTimeoutMs phải là 0 hoặc số nguyên từ 60.000 đến 7.200.000.',
       'error.reviewTimeoutMs': 'reviewTimeoutMs phải là 0 hoặc số nguyên từ 60.000 đến 86.400.000.',
       'error.disposeGraceMs': 'disposeGraceMs phải là số nguyên từ 5.000 đến 120.000.',
       'error.autoEnableTeams': 'autoEnableTeams phải là kiểu boolean.',
       'error.stateTtlDays': 'stateTtlDays phải là số nguyên từ 0 đến 365.',
       'error.stallAutoAbortMs': 'stallAutoAbortMs phải là 0 hoặc số nguyên từ 60.000 đến 7.200.000.',
+      'error.maxAdvisorRounds': 'maxAdvisorRounds phải là số nguyên từ 0 đến 5.',
+      'error.advisorMode': 'advisorMode phải là blocking, advisory, on_demand hoặc off.',
+      'error.advisorLenses': 'advisorLenses phải là "auto" hoặc các góc nhìn hợp lệ (architecture, testability, feasibility, scope, performance, security).',
+      'error.gateCommands': 'gateCommands hỗ trợ tối đa 16 lệnh đơn dòng (<= 512 ký tự mỗi lệnh).',
       'error.maxPlanCriticRounds': 'maxPlanCriticRounds phải là số nguyên từ 0 đến 5.',
       'error.planCriticMode': 'planCriticMode phải là blocking, advisory, on_demand hoặc off.',
       'error.planningMcpGroups': 'planningMcpGroups tối đa 16 nhóm MCP hợp lệ (dạng mcp:* cách nhau bởi dấu phẩy).',
+      'error.advisorTimeoutMs': 'advisorTimeoutMs phải là số nguyên từ 60.000 đến 7.200.000.',
       'error.planCriticTimeoutMs': 'planCriticTimeoutMs phải là số nguyên từ 60.000 đến 7.200.000.',
       'error.planningResearchTimeoutMs': 'planningResearchTimeoutMs phải là số nguyên từ 60.000 đến 7.200.000.',
       'error.activationWaitTimeoutMs': 'activationWaitTimeoutMs phải là số nguyên từ 10.000 đến 600.000.',
@@ -1137,7 +1335,7 @@ window.__ModuleLoader__.load({
       'dock.workers': '{running}/{max} worker',
       'dock.validators': '{running} validator',
       'dock.research': '{running} khảo sát',
-      'dock.critics': '{running} phản biện',
+      'dock.critics': '{running} tư vấn',
       'dock.validation': 'KĐ {used}/{max}',
       'dock.budgetScopeMilestone': 'theo milestone',
       'dock.budgetScopeMission': 'toàn mission',
@@ -1200,11 +1398,32 @@ window.__ModuleLoader__.load({
       'board.taskWaiting': 'chờ: {ids}',
       'board.taskOriginFix': 'nguồn: fix',
       'board.taskOriginFixFor': 'nguồn: fix ({assertions})',
+      'board.taskSalvageable': 'Giữ lại · {commits} commit',
+      'board.taskPartialCommits': 'Một phần · {commits} commit',
       'board.taskReport': 'Báo cáo',
       'board.validationHeading': 'Kết luận Validator gần nhất',
       'board.noValidation': 'Chưa chạy vòng kiểm định nào.',
       'board.validationBlockers': 'Điểm chặn',
       'board.validationNotes': 'Ghi chú',
+      'board.validationFindings': 'Phát hiện chi tiết ({count})',
+      'board.findingSeverity.P0_CONTRACT': 'P0_CONTRACT',
+      'board.findingSeverity.P1_REGRESSION': 'P1_REGRESSION',
+      'board.findingSeverity.P2_EDGE_NOTE': 'P2_EDGE_NOTE',
+      'board.hostGateHeading': 'Cổng Host Pre-Validation Gate',
+      'board.hostGateStatus.pass': 'ĐẠT',
+      'board.hostGateStatus.fail': 'LỖI',
+      'board.hostGateStatus.skipped': 'BỎ QUA',
+      'board.hostGateStatus.error': 'LỖI',
+      'board.hostGateFailedCommands': 'Lệnh thất bại',
+      'board.hostGateCommands': 'Các lệnh',
+      'board.hostGateOpenLog': 'Mở log Host Gate',
+      'board.validationBlockerLedger': 'Sổ theo dõi Blocker ({count})',
+      'board.ledgerCounts': '{resolved} đã đóng · {unresolved} còn mở',
+      'board.ledgerStatus.open': 'đang mở',
+      'board.ledgerStatus.resolved': 'đã đóng',
+      'board.ledgerStatus.persistent': 'kéo dài',
+      'board.ledgerStatus.newly_introduced': 'mới phát sinh',
+      'board.validationScopeDrift': 'Cảnh báo trôi phạm vi — điểm chặn cũ đã đóng, phát sinh điểm chặn mới không liên quan',
       'board.validationAssertionResults': 'Kết quả assertion',
       'board.validationAdversarialChecks': 'Kiểm chứng phản biện',
       'board.validationSameModelWarn': 'Cùng model với Worker — cảnh báo độc lập',
@@ -1286,6 +1505,7 @@ window.__ModuleLoader__.load({
       'planView.routingWorker': 'Worker',
       'planView.routingWorkerPool': 'Worker Pool',
       'planView.routingValidator': 'Validator',
+      'planView.routingAdvisor': 'Advisor',
       'planView.routingPlanCritic': 'Plan Critic',
       'planView.routingBudget': 'Ngân sách kiểm định: {max} vòng',
       'planView.milestonesHeading': 'Milestones ({count})',
@@ -1319,7 +1539,7 @@ window.__ModuleLoader__.load({
       'planView.riskMitigation': 'Giảm thiểu',
       'planView.taskSkills': 'Kỹ năng',
       'planView.taskToolGroups': 'Nhóm công cụ',
-      'planView.planningGovernanceHeading': 'Phỏng vấn & Thẩm định kế hoạch',
+      'planView.planningGovernanceHeading': 'Phỏng vấn & Tư vấn kế hoạch',
       'planView.deepPlanningBadge': 'Lập kế hoạch chuyên sâu',
       'planView.interviewAsked': 'Phỏng vấn: {count} lượt',
       'planView.interviewStatus.clarified': 'Đã làm rõ',
@@ -1328,17 +1548,55 @@ window.__ModuleLoader__.load({
       'planView.interviewDismissed': 'Đã đóng bảng hỏi',
       'planView.interviewDecisions': 'Quyết định đã chốt',
       'planView.interviewAssumptions': 'Giả định áp dụng',
-      'planView.criticBadge': 'Thẩm định: {verdict}',
-      'planView.criticRuns': '{count} lượt thẩm định',
+      'planView.advisorBadge': 'Advisor: {verdict}',
+      'planView.advisorRuns': '{count} lượt Advisor',
+      'planView.advisorLoops': '{count} vòng sửa',
+      'planView.advisorFindings': '{count} phát hiện',
+      'planView.advisorWarnings': '{count} cảnh báo',
+      'planView.advisorStandby': 'Advisor: Chờ kích hoạt',
+      'planView.advisorDisabled': 'Advisor: Tắt (0)',
+      'planView.criticBadge': 'Advisor: {verdict}',
+      'planView.criticRuns': '{count} lượt Advisor',
       'planView.criticFindings': '{count} phát hiện',
       'planView.criticWarnings': '{count} cảnh báo',
       'planView.planningModeAuto': 'Lập kế hoạch: Tự động',
       'planView.planningModeDeep': 'Lập kế hoạch: Chuyên sâu',
       'planView.interviewReady': 'Phỏng vấn: Sẵn sàng',
       'planView.interviewAwaiting': 'Phỏng vấn: Chờ trả lời',
-      'planView.criticStandby': 'Plan Critic: Chờ kích hoạt',
-      'planView.criticDisabled': 'Plan Critic: Tắt (0)',
+      'planView.criticStandby': 'Advisor: Chờ kích hoạt',
+      'planView.criticDisabled': 'Advisor: Tắt (0)',
       'planView.assertionSynthesized': 'tự tổng hợp',
+      'advisory.confidence': 'Độ tin cậy: {level}',
+      'advisory.confidence.high': 'cao',
+      'advisory.confidence.medium': 'trung bình',
+      'advisory.confidence.low': 'thấp',
+      'advisory.stance': 'Quan điểm: {stance}',
+      'advisory.stance.ENDORSE': 'ENDORSE',
+      'advisory.stance.SUGGEST_IMPROVEMENTS': 'SUGGEST_IMPROVEMENTS',
+      'advisory.stance.CAUTION': 'CAUTION',
+      'advisory.lensesHeading': 'Góc nhìn',
+      'advisory.lens.technical': 'Kiến trúc & Đánh đổi',
+      'advisory.lens.security': 'Rủi ro & Biên',
+      'advisory.lens.domain': 'Nghiệp vụ & UX',
+      'advisory.lens.delivery': 'Thực thi & Quy trình',
+      'advisory.strengthsHeading': 'Điểm mạnh ({count})',
+      'advisory.criticalFindingsHeading': 'Phát hiện nghiêm trọng ({count})',
+      'advisory.gapsHeading': 'Khoảng trống cần bổ sung ({count})',
+      'advisory.risksHeading': 'Rủi ro nhận diện ({count})',
+      'advisory.challengeQuestionsHeading': 'Câu hỏi phản biện ({count})',
+      'advisory.openQuestionsHeading': 'Câu hỏi mở ({count})',
+      'advisory.tradeoffsHeading': 'Đánh đổi & Phương án thay thế ({count})',
+      'advisory.recommendationsHeading': 'Khuyến nghị cụ thể ({count})',
+      'advisory.resourcesHeading': 'Tài nguyên & công cụ gợi ý ({count})',
+      'advisory.openReport': 'Báo cáo Advisor',
+      'advisory.prosLabel': 'Ưu điểm',
+      'advisory.consLabel': 'Nhược điểm',
+      'advisory.mitigationLabel': 'Giảm thiểu',
+      'advisory.currentPlanLabel': 'Hiện tại',
+      'advisory.alternativeLabel': 'Đề xuất thay thế',
+      'advisory.recommendationLabel': 'Khuyến nghị',
+      'advisory.impactLabel': 'Tác động',
+      'advisory.additionLabel': 'Đề xuất bổ sung',
       'task.status.blocked': 'bị chặn',
       'task.blockReason.needs_scope': 'Cần mở rộng phạm vi tệp',
       'task.blockReason.needs_capability': 'Cần cấp thêm năng lực',
@@ -1356,6 +1614,7 @@ window.__ModuleLoader__.load({
       'agents.role.validator': 'Validator',
       'agents.role.scrutiny': 'Scrutiny',
       'agents.role.userTesting': 'User Testing',
+      'agents.role.planningAdvisor': 'Tư vấn kế hoạch',
       'agents.role.planningCritic': 'Phản biện kế hoạch',
       'agents.role.research': 'Khảo sát',
       'agents.role.codebaseScout': 'Khảo sát mã nguồn',
@@ -1431,6 +1690,12 @@ window.__ModuleLoader__.load({
       'drawer.blockBlockingDep': 'Phụ thuộc đang chặn',
       'drawer.blockPartialProgress': 'Tiến độ đã làm',
       'drawer.scopeExpansionsHeading': 'Mở rộng phạm vi tệp ({count})',
+      'drawer.salvageableHeading': 'Commit giữ lại sau timeout',
+      'drawer.salvageableReady': 'Sạch & đúng phạm vi (giữ lại được)',
+      'drawer.salvageablePartial': 'Commit một phần (cần rà soát)',
+      'drawer.salvageableDirty': '{count} tệp chưa commit',
+      'drawer.salvageableOutOfScope': 'Đường dẫn ngoài phạm vi trong diff',
+      'drawer.salvageableChangedFiles': 'Tệp đã sửa',
       'drawer.warmRetry': 'Thử lại ấm',
       'drawer.cleanReset': 'Đặt lại sạch',
       'drawer.stallAlertHeading': 'Cảnh báo treo (Stall Watchdog)',
@@ -1482,6 +1747,8 @@ window.__ModuleLoader__.load({
       'cmd.history.detail': 'Liệt kê các Mission gần đây từ chỉ mục lịch sử và mở lại theo missionId (/mission history)',
       'cmd.worktrees.label': 'Worktree Mission',
       'cmd.worktrees.detail': 'Kiểm tra các Git worktree tạm và thay đổi chưa gộp (/mission worktrees)',
+      'cmd.advise.label': 'Tư vấn kế hoạch ứng viên',
+      'cmd.advise.detail': 'Chạy Planning Advisory hợp nhất theo yêu cầu cho kế hoạch ứng viên (/mission advise)',
       'cmd.pause.label': 'Tạm dừng Mission',
       'cmd.pause.detail': 'Tạm dừng cấp phát Worker hoặc Validator mới (/mission pause)',
       'cmd.resume.label': 'Tiếp tục Mission',
@@ -1919,10 +2186,73 @@ window.__ModuleLoader__.load({
       })
     }
 
+    function readPairRoute(value) {
+      const canonical = readRoute(value, 'advisor')
+      if (canonical.provider || canonical.model || canonical.reasoningEffort) return canonical
+      return readRoute(value, 'planCritic')
+    }
+
+    function readPairInt(value, canonicalKey, legacyKey, fallback) {
+      const rawCanonical = value && typeof value === 'object' ? value[canonicalKey] : undefined
+      const hasCanonical = Number.isSafeInteger(rawCanonical)
+      const rawLegacy = legacyKey && value && typeof value === 'object' ? value[legacyKey] : undefined
+      const hasLegacy = Number.isSafeInteger(rawLegacy)
+      if (hasLegacy && rawLegacy !== fallback && (!hasCanonical || rawCanonical === fallback)) {
+        return rawLegacy
+      }
+      if (hasCanonical) return rawCanonical
+      if (hasLegacy) return rawLegacy
+      return fallback
+    }
+
+    function readPairEnum(value, canonicalKey, legacyKey, allowed, fallback) {
+      const rawCanonical = value && typeof value === 'object' ? value[canonicalKey] : undefined
+      const hasCanonical = typeof rawCanonical === 'string' && allowed.includes(rawCanonical)
+      const rawLegacy = legacyKey && value && typeof value === 'object' ? value[legacyKey] : undefined
+      const hasLegacy = typeof rawLegacy === 'string' && allowed.includes(rawLegacy)
+      if (hasLegacy && rawLegacy !== fallback && (!hasCanonical || rawCanonical === fallback)) {
+        return rawLegacy
+      }
+      if (hasCanonical) return rawCanonical
+      if (hasLegacy) return rawLegacy
+      return fallback
+    }
+
+    function normalizeAdvisorLensesValue(raw) {
+      if (raw === undefined || raw === null) return DEFAULTS.advisorLenses
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim()
+        if (!trimmed || trimmed.toLowerCase() === 'auto') return 'auto'
+        const parts = trimmed.split(/[\s,]+/).map(s => s.trim().toLowerCase()).filter(Boolean)
+        const dedup = [...new Set(parts)].filter(lens => ADVISOR_LENS_OPTIONS.includes(lens))
+        return dedup.length > 0 ? dedup : DEFAULTS.advisorLenses
+      }
+      if (Array.isArray(raw)) {
+        const dedup = []
+        const seen = new Set()
+        for (const item of raw) {
+          const lens = String(item ?? '').trim().toLowerCase()
+          if (!lens || seen.has(lens) || !ADVISOR_LENS_OPTIONS.includes(lens)) continue
+          seen.add(lens)
+          dedup.push(lens)
+        }
+        return dedup.length > 0 ? dedup : DEFAULTS.advisorLenses
+      }
+      return DEFAULTS.advisorLenses
+    }
+
+    function formatGateCommandsValue(value) {
+      const raw = value && typeof value === 'object' ? (value.gateCommands ?? value.gate_commands) : undefined
+      if (Array.isArray(raw)) {
+        return raw.map(item => String(item ?? '').trim()).filter(Boolean).join('\n')
+      }
+      return typeof raw === 'string' ? raw.trim() : ''
+    }
+
     function toDraft(value) {
       const draft = {}
       for (const role of ROLES) draft[role] = readRoute(value, role)
-      draft.planCritic = readRoute(value, 'planCritic')
+      draft.advisor = readPairRoute(value)
       draft.scrutinyValidator = readRoute(value, 'scrutinyValidator')
       draft.userTestingValidator = readRoute(value, 'userTestingValidator')
       draft.validatorMode = value && value.validatorMode === 'single' ? 'single' : 'dual'
@@ -1930,6 +2260,7 @@ window.__ModuleLoader__.load({
       draft.workerPoolMode = value && value.workerPoolMode === 'priority' ? 'priority' : 'weighted'
       draft.maxWorkers = String(readInt(value, 'maxWorkers', DEFAULTS.maxWorkers))
       draft.workerTimeoutMs = String(readInt(value, 'workerTimeoutMs', DEFAULTS.workerTimeoutMs))
+      draft.workerSoftWrapUpLeadMs = String(readInt(value, 'workerSoftWrapUpLeadMs', DEFAULTS.workerSoftWrapUpLeadMs))
       draft.validatorTimeoutMs = String(readInt(value, 'validatorTimeoutMs', DEFAULTS.validatorTimeoutMs))
       draft.reviewTimeoutMs = String(readInt(value, 'reviewTimeoutMs', DEFAULTS.reviewTimeoutMs))
       draft.disposeGraceMs = String(readInt(value, 'disposeGraceMs', DEFAULTS.disposeGraceMs))
@@ -1955,16 +2286,16 @@ window.__ModuleLoader__.load({
       draft.planningDepth = value && PLANNING_DEPTH_MODES.includes(value.planningDepth)
         ? value.planningDepth
         : DEFAULTS.planningDepth
-      draft.planCriticMode = value && PLAN_CRITIC_MODES.includes(value.planCriticMode)
-        ? value.planCriticMode
-        : DEFAULTS.planCriticMode
-      draft.maxPlanCriticRounds = String(readInt(value, 'maxPlanCriticRounds', DEFAULTS.maxPlanCriticRounds))
+      draft.advisorMode = readPairEnum(value, 'advisorMode', 'planCriticMode', ADVISOR_MODES, DEFAULTS.advisorMode)
+      draft.maxAdvisorRounds = String(readPairInt(value, 'maxAdvisorRounds', 'maxPlanCriticRounds', DEFAULTS.maxAdvisorRounds))
+      draft.advisorLenses = normalizeAdvisorLensesValue(value?.advisorLenses)
       draft.planningMcpGroups = Array.isArray(value?.planningMcpGroups)
         ? value.planningMcpGroups.map(item => String(item ?? '').trim()).filter(Boolean).join(', ')
         : (typeof value?.planningMcpGroups === 'string' ? value.planningMcpGroups.trim() : '')
+      draft.gateCommands = formatGateCommandsValue(value)
       draft.stallAutoAbortMs = String(readInt(value, 'stallAutoAbortMs', DEFAULTS.stallAutoAbortMs))
       for (const spec of GLOBAL_ADVANCED_INT_FIELDS) {
-        draft[spec.key] = String(readInt(value, spec.key, DEFAULTS[spec.key]))
+        draft[spec.key] = String(readPairInt(value, spec.key, spec.legacyKey, DEFAULTS[spec.key]))
       }
       return draft
     }
@@ -1996,6 +2327,123 @@ window.__ModuleLoader__.load({
         out.push(normalized)
         if (out.length > MAX_PLANNING_MCP_GROUPS) {
           throw new Error(t('error.planningMcpGroups'))
+        }
+      }
+      return out
+    }
+
+    function parseAdvisorLensesDraft(raw, t = createLocalTranslator('en')) {
+      if (raw === undefined || raw === null) return DEFAULTS.advisorLenses
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim()
+        if (!trimmed || trimmed.toLowerCase() === 'auto') return 'auto'
+        const parts = trimmed.split(/[\s,]+/)
+        const out = []
+        const seen = new Set()
+        for (const part of parts) {
+          const lens = part.trim().toLowerCase()
+          if (!lens) continue
+          if (!ADVISOR_LENS_OPTIONS.includes(lens)) {
+            throw new Error(t('error.advisorLenses'))
+          }
+          if (seen.has(lens)) continue
+          seen.add(lens)
+          out.push(lens)
+        }
+        if (out.length === 0) throw new Error(t('error.advisorLenses'))
+        return out
+      }
+      if (Array.isArray(raw)) {
+        const out = []
+        const seen = new Set()
+        for (const item of raw) {
+          const lens = String(item ?? '').trim().toLowerCase()
+          if (!lens) continue
+          if (!ADVISOR_LENS_OPTIONS.includes(lens)) {
+            throw new Error(t('error.advisorLenses'))
+          }
+          if (seen.has(lens)) continue
+          seen.add(lens)
+          out.push(lens)
+        }
+        if (out.length === 0) throw new Error(t('error.advisorLenses'))
+        return out
+      }
+      throw new Error(t('error.advisorLenses'))
+    }
+
+    function splitUnquotedCommas(line) {
+      const parts = []
+      let current = ''
+      let quote = null
+      let escaped = false
+      for (let index = 0; index < line.length; index++) {
+        const ch = line[index]
+        if (escaped) {
+          current += ch
+          escaped = false
+          continue
+        }
+        if (ch === '\\') {
+          current += ch
+          escaped = true
+          continue
+        }
+        if (quote) {
+          if (ch === quote) quote = null
+          current += ch
+          continue
+        }
+        if (ch === '\'' || ch === '"') {
+          quote = ch
+          current += ch
+          continue
+        }
+        if (ch === ',') {
+          parts.push(current)
+          current = ''
+          continue
+        }
+        current += ch
+      }
+      parts.push(current)
+      return parts
+    }
+
+    function parseGateCommandsDraft(raw, t = createLocalTranslator('en')) {
+      if (raw === undefined || raw === null) return []
+      const candidates = []
+      if (Array.isArray(raw)) {
+        for (const item of raw) {
+          if (typeof item !== 'string' || /[\r\n\0]/.test(item)) {
+            throw new Error(t('error.gateCommands'))
+          }
+          const trimmed = item.trim()
+          if (trimmed) candidates.push(trimmed)
+        }
+      } else if (typeof raw === 'string') {
+        if (raw.includes('\0')) throw new Error(t('error.gateCommands'))
+        for (const line of raw.split(/\r?\n/)) {
+          if (!line.trim()) continue
+          for (const segment of splitUnquotedCommas(line)) {
+            const trimmed = segment.trim()
+            if (trimmed) candidates.push(trimmed)
+          }
+        }
+      } else {
+        throw new Error(t('error.gateCommands'))
+      }
+      const seen = new Set()
+      const out = []
+      for (const cmd of candidates) {
+        if (cmd.length > MAX_GATE_COMMAND_CHARS || /[\r\n\0]/.test(cmd)) {
+          throw new Error(t('error.gateCommands'))
+        }
+        if (seen.has(cmd)) continue
+        seen.add(cmd)
+        out.push(cmd)
+        if (out.length > MAX_GATE_COMMANDS) {
+          throw new Error(t('error.gateCommands'))
         }
       }
       return out
@@ -2052,7 +2500,7 @@ window.__ModuleLoader__.load({
         const bad = check(role, route)
         if (bad) return t('error.unsupportedEffort', { role, effort: bad.effort, provider: bad.provider, model: bad.model })
       }
-      for (const role of ['planCritic', 'scrutinyValidator', 'userTestingValidator']) {
+      for (const role of ['advisor', 'planCritic', 'scrutinyValidator', 'userTestingValidator']) {
         const route = draft?.[role]
         if (!route) continue
         const bad = check(role, route)
@@ -2195,17 +2643,29 @@ window.__ModuleLoader__.load({
           : { op: 'unset', path: [role, 'reasoningEffort'] })
       }
 
-      for (const role of ['planCritic', 'scrutinyValidator', 'userTestingValidator']) {
-        const route = draft[role] ?? { provider: '', model: '', reasoningEffort: '' }
+      for (const role of ['advisor', 'scrutinyValidator', 'userTestingValidator']) {
+        const ownRoute = draft[role]
+        const route = role === 'advisor'
+          && (!ownRoute || (!ownRoute.provider && !ownRoute.model && !ownRoute.reasoningEffort))
+          && draft.planCritic
+          && (draft.planCritic.provider || draft.planCritic.model || draft.planCritic.reasoningEffort)
+          ? draft.planCritic
+          : (ownRoute ?? { provider: '', model: '', reasoningEffort: '' })
         const provider = String(route.provider ?? '').trim()
         const model = String(route.model ?? '').trim()
         const effort = String(route.reasoningEffort ?? '').trim()
         if ((provider || model || effort) && (!provider || !model)) {
           throw new Error(t('error.routeIncomplete', { role }))
         }
-        if (baseDraft && sameRouteDraft(route, baseDraft[role])) continue
+        const baseRoute = role === 'advisor'
+          ? (baseDraft?.advisor ?? baseDraft?.planCritic)
+          : baseDraft?.[role]
+        if (baseDraft && sameRouteDraft(route, baseRoute)) continue
         if (!provider && !model && !effort) {
           ops.push({ op: 'unset', path: [role] })
+          if (role === 'advisor' && baseDraft) {
+            ops.push({ op: 'unset', path: ['planCritic'] })
+          }
           continue
         }
         ops.push({ op: 'set', path: [role, 'provider'], value: provider })
@@ -2249,6 +2709,20 @@ window.__ModuleLoader__.load({
       }
       if (baseDraft ? String(draft.workerTimeoutMs) !== String(baseDraft.workerTimeoutMs) : workerTimeoutMs !== DEFAULTS.workerTimeoutMs) {
         ops.push({ op: 'set', path: ['workerTimeoutMs'], value: workerTimeoutMs })
+      }
+
+      const workerSoftWrapUpLeadMs = draft.workerSoftWrapUpLeadMs === undefined
+        ? DEFAULTS.workerSoftWrapUpLeadMs
+        : parseStrictInt(draft.workerSoftWrapUpLeadMs)
+      if (!Number.isSafeInteger(workerSoftWrapUpLeadMs)
+        || (workerSoftWrapUpLeadMs !== 0
+          && (workerSoftWrapUpLeadMs < MIN_WORKER_SOFT_WRAP_UP_LEAD_MS || workerSoftWrapUpLeadMs > MAX_WORKER_SOFT_WRAP_UP_LEAD_MS))) {
+        throw new Error(t('error.workerSoftWrapUpLeadMs'))
+      }
+      if (baseDraft
+        ? String(draft.workerSoftWrapUpLeadMs ?? DEFAULTS.workerSoftWrapUpLeadMs) !== String(baseDraft.workerSoftWrapUpLeadMs ?? DEFAULTS.workerSoftWrapUpLeadMs)
+        : workerSoftWrapUpLeadMs !== DEFAULTS.workerSoftWrapUpLeadMs) {
+        ops.push({ op: 'set', path: ['workerSoftWrapUpLeadMs'], value: workerSoftWrapUpLeadMs })
       }
 
       const validatorTimeoutMs = draft.validatorTimeoutMs === undefined
@@ -2418,29 +2892,50 @@ window.__ModuleLoader__.load({
         ops.push({ op: 'set', path: ['planningDepth'], value: planningDepth })
       }
 
-      const planCriticMode = PLAN_CRITIC_MODES.includes(draft.planCriticMode)
-        ? draft.planCriticMode
-        : DEFAULTS.planCriticMode
-      if (!PLAN_CRITIC_MODES.includes(draft.planCriticMode ?? DEFAULTS.planCriticMode)) {
-        throw new Error(t('error.planCriticMode'))
+      const rawAdvisorMode = draft.advisorMode !== undefined ? draft.advisorMode : draft.planCriticMode
+      const advisorMode = rawAdvisorMode ?? DEFAULTS.advisorMode
+      if (!ADVISOR_MODES.includes(advisorMode)) {
+        throw new Error(t('error.advisorMode'))
       }
-      const basePlanCriticMode = baseDraft?.planCriticMode ?? DEFAULTS.planCriticMode
-      if (baseDraft ? planCriticMode !== basePlanCriticMode : planCriticMode !== DEFAULTS.planCriticMode) {
-        ops.push({ op: 'set', path: ['planCriticMode'], value: planCriticMode })
+      const baseRawAdvisorMode = baseDraft?.advisorMode !== undefined ? baseDraft.advisorMode : baseDraft?.planCriticMode
+      const baseAdvisorMode = ADVISOR_MODES.includes(baseRawAdvisorMode) ? baseRawAdvisorMode : DEFAULTS.advisorMode
+      if (baseDraft ? advisorMode !== baseAdvisorMode : advisorMode !== DEFAULTS.advisorMode) {
+        ops.push({ op: 'set', path: ['advisorMode'], value: advisorMode })
+        if (baseDraft && advisorMode === DEFAULTS.advisorMode) {
+          ops.push({ op: 'unset', path: ['planCriticMode'] })
+        }
       }
 
-      const maxPlanCriticRounds = draft.maxPlanCriticRounds === undefined
-        ? DEFAULTS.maxPlanCriticRounds
-        : parseStrictInt(draft.maxPlanCriticRounds)
-      if (!Number.isSafeInteger(maxPlanCriticRounds)
-        || maxPlanCriticRounds < MIN_PLAN_CRITIC_ROUNDS
-        || maxPlanCriticRounds > MAX_PLAN_CRITIC_ROUNDS) {
-        throw new Error(t('error.maxPlanCriticRounds'))
+      const rawMaxAdvisorRounds = draft.maxAdvisorRounds !== undefined ? draft.maxAdvisorRounds : draft.maxPlanCriticRounds
+      const maxAdvisorRounds = rawMaxAdvisorRounds === undefined
+        ? DEFAULTS.maxAdvisorRounds
+        : parseStrictInt(rawMaxAdvisorRounds)
+      if (!Number.isSafeInteger(maxAdvisorRounds)
+        || maxAdvisorRounds < MIN_ADVISOR_ROUNDS
+        || maxAdvisorRounds > MAX_ADVISOR_ROUNDS) {
+        throw new Error(t('error.maxAdvisorRounds'))
       }
+      const rawBaseMaxAdvisorRounds = baseDraft?.maxAdvisorRounds !== undefined ? baseDraft.maxAdvisorRounds : baseDraft?.maxPlanCriticRounds
       if (baseDraft
-        ? String(draft.maxPlanCriticRounds) !== String(baseDraft.maxPlanCriticRounds)
-        : maxPlanCriticRounds !== DEFAULTS.maxPlanCriticRounds) {
-        ops.push({ op: 'set', path: ['maxPlanCriticRounds'], value: maxPlanCriticRounds })
+        ? String(rawMaxAdvisorRounds ?? DEFAULTS.maxAdvisorRounds) !== String(rawBaseMaxAdvisorRounds ?? DEFAULTS.maxAdvisorRounds)
+        : maxAdvisorRounds !== DEFAULTS.maxAdvisorRounds) {
+        ops.push({ op: 'set', path: ['maxAdvisorRounds'], value: maxAdvisorRounds })
+        if (baseDraft && maxAdvisorRounds === DEFAULTS.maxAdvisorRounds) {
+          ops.push({ op: 'unset', path: ['maxPlanCriticRounds'] })
+        }
+      }
+
+      const advisorLenses = parseAdvisorLensesDraft(draft.advisorLenses, t)
+      let baseAdvisorLenses = DEFAULTS.advisorLenses
+      if (baseDraft) {
+        try {
+          baseAdvisorLenses = parseAdvisorLensesDraft(baseDraft.advisorLenses, t)
+        } catch {
+          baseAdvisorLenses = null
+        }
+      }
+      if (JSON.stringify(advisorLenses) !== JSON.stringify(baseAdvisorLenses)) {
+        ops.push({ op: 'set', path: ['advisorLenses'], value: advisorLenses })
       }
 
       const planningMcpGroups = parsePlanningMcpGroupsDraft(draft.planningMcpGroups, t)
@@ -2454,6 +2949,19 @@ window.__ModuleLoader__.load({
       }
       if (JSON.stringify(planningMcpGroups) !== JSON.stringify(basePlanningMcpGroups)) {
         ops.push({ op: 'set', path: ['planningMcpGroups'], value: planningMcpGroups })
+      }
+
+      const gateCommands = parseGateCommandsDraft(draft.gateCommands, t)
+      let baseGateCommands = DEFAULTS.gateCommands
+      if (baseDraft) {
+        try {
+          baseGateCommands = parseGateCommandsDraft(baseDraft.gateCommands, t)
+        } catch {
+          baseGateCommands = null
+        }
+      }
+      if (JSON.stringify(gateCommands) !== JSON.stringify(baseGateCommands)) {
+        ops.push({ op: 'set', path: ['gateCommands'], value: gateCommands })
       }
 
       const stallAutoAbortMs = draft.stallAutoAbortMs === undefined
@@ -2470,16 +2978,25 @@ window.__ModuleLoader__.load({
       }
 
       for (const spec of GLOBAL_ADVANCED_INT_FIELDS) {
-        const val = draft[spec.key] === undefined
+        const rawSpecVal = draft[spec.key] !== undefined
+          ? draft[spec.key]
+          : (spec.legacyKey ? draft[spec.legacyKey] : undefined)
+        const val = rawSpecVal === undefined
           ? DEFAULTS[spec.key]
-          : parseStrictInt(draft[spec.key])
+          : parseStrictInt(rawSpecVal)
         if (!Number.isSafeInteger(val) || val < spec.min || val > spec.max) {
           throw new Error(t(`error.${spec.key}`))
         }
+        const rawBaseSpecVal = baseDraft
+          ? (baseDraft[spec.key] !== undefined ? baseDraft[spec.key] : (spec.legacyKey ? baseDraft[spec.legacyKey] : undefined))
+          : undefined
         if (baseDraft
-          ? String(draft[spec.key]) !== String(baseDraft[spec.key])
+          ? String(rawSpecVal ?? DEFAULTS[spec.key]) !== String(rawBaseSpecVal ?? DEFAULTS[spec.key])
           : val !== DEFAULTS[spec.key]) {
           ops.push({ op: 'set', path: [spec.key], value: val })
+          if (baseDraft && spec.legacyKey && val === DEFAULTS[spec.key]) {
+            ops.push({ op: 'unset', path: [spec.legacyKey] })
+          }
         }
       }
 
@@ -2491,7 +3008,7 @@ window.__ModuleLoader__.load({
     /**
      * Build minimal per-project overrides object relative to Global Default draft.
      * Reuses `operations()` so route, pool, range, and boolean validation stay single-sourced,
-     * while restricting output strictly to `PROJECT_OVERRIDE_KEYS` (23 allowed project fields).
+     * while restricting output strictly to `PROJECT_OVERRIDE_KEYS` (29 allowed project fields).
      */
     function buildWorkspaceOverrides(draft, globalDraft = null, t = createLocalTranslator('en')) {
       const reference = globalDraft ?? toDraft({})
@@ -2501,7 +3018,7 @@ window.__ModuleLoader__.load({
       }
       const ops = operations(scopedDraft, reference, t)
       const overrides = {}
-      const roleKeys = new Set([...ROLES, 'planCritic', 'scrutinyValidator', 'userTestingValidator'])
+      const roleKeys = new Set([...ROLES, 'advisor', 'scrutinyValidator', 'userTestingValidator'])
       const touchedRoles = new Set()
       for (const op of ops) {
         if (!Array.isArray(op?.path) || op.path.length === 0) continue
@@ -2684,13 +3201,15 @@ window.__ModuleLoader__.load({
 
     /** Effective route of one role, following the documented inheritance chain. */
     function effectiveRoute(draft, role) {
-      const own = draft?.[role]
+      const own = role === 'advisor' || role === 'planCritic'
+        ? (hasConfiguredRoute(draft?.advisor) ? draft.advisor : draft?.planCritic)
+        : draft?.[role]
       if (hasConfiguredRoute(own)) return own
       if (role === 'lead') return null
       if (role === 'worker' || role === 'validator') {
         return hasConfiguredRoute(draft?.lead) ? draft.lead : null
       }
-      if (role === 'planCritic') {
+      if (role === 'advisor' || role === 'planCritic') {
         if (hasConfiguredRoute(draft?.scrutinyValidator)) return draft.scrutinyValidator
         if (hasConfiguredRoute(draft?.validator)) return draft.validator
         return hasConfiguredRoute(draft?.lead) ? draft.lead : null
@@ -2839,6 +3358,24 @@ window.__ModuleLoader__.load({
         hint ? h('span', { id: hintId, style: { ...S.note, gridColumn: '2' } }, hint) : null)
     }
 
+    function TextareaField({ id, label, hint, value, placeholder, rows = 3, disabled, onChange, gridStyle }) {
+      const hintId = hint ? `${id}-hint` : undefined
+      return h('div', { style: gridStyle || S.grid },
+        h('label', { htmlFor: id, style: S.label }, label),
+        h('textarea', {
+          id,
+          className: 'mp-control',
+          style: { ...S.input, minHeight: `${Math.max(2, rows) * 20}px`, resize: 'vertical', fontFamily: 'inherit' },
+          rows,
+          value,
+          placeholder,
+          disabled,
+          'aria-describedby': hintId,
+          onChange: event => onChange(event.target.value),
+        }),
+        hint ? h('span', { id: hintId, style: { ...S.note, gridColumn: '2' } }, hint) : null)
+    }
+
     function CheckboxField({ id, label, hint, checked, disabled, onChange, gridStyle }) {
       const hintId = hint ? `${id}-hint` : undefined
       return h('div', { style: gridStyle || S.grid },
@@ -2863,12 +3400,14 @@ window.__ModuleLoader__.load({
 
     function effectiveInheritedRouteText(role, draft, t) {
       if (role === 'lead') return null
-      const current = draft?.[role]
+      const current = role === 'advisor' || role === 'planCritic'
+        ? (hasConfiguredRoute(draft?.advisor) ? draft.advisor : draft?.planCritic)
+        : draft?.[role]
       if (current?.provider || current?.model || current?.reasoningEffort) return null
       let resolved = null
       if (role === 'worker' || role === 'validator') {
         resolved = formatRouteSummary(draft?.lead)
-      } else if (role === 'planCritic') {
+      } else if (role === 'advisor' || role === 'planCritic') {
         resolved = formatRouteSummary(draft?.scrutinyValidator)
           ?? formatRouteSummary(draft?.validator)
           ?? formatRouteSummary(draft?.lead)
@@ -2886,7 +3425,7 @@ window.__ModuleLoader__.load({
     }
 
     function RoleSection({ role, draft, catalog, disabled, onProvider, onModel, onEffort, note, idPrefix = 'mp', gridStyle, t }) {
-      const route = draft[role]
+      const route = draft?.[role] ?? { provider: '', model: '', reasoningEffort: '' }
       const group = groupOf(catalog.groups, route.provider)
       const model = modelOf(group, route.model)
       const reasoning = model?.reasoning
@@ -2921,11 +3460,13 @@ window.__ModuleLoader__.load({
         },
           h('option', { value: '' }, role === 'lead'
             ? t('field.provider.inheritSession')
-            : (role === 'planCritic'
-              ? t('field.provider.inheritPlanCritic')
-              : (role === 'scrutinyValidator' || role === 'userTestingValidator'
-                ? t('field.provider.inheritValidator')
-                : t('field.provider.inheritLead')))),
+            : (role === 'advisor'
+              ? t('field.provider.inheritAdvisor')
+              : (role === 'planCritic'
+                ? t('field.provider.inheritPlanCritic')
+                : (role === 'scrutinyValidator' || role === 'userTestingValidator'
+                  ? t('field.provider.inheritValidator')
+                  : t('field.provider.inheritLead'))))),
           ...providers.map(provider => h('option', { key: provider.id, value: provider.id }, provider.name || provider.id)),
           ...storedProviderUnlisted
             ? [h('option', { key: `missing-${route.provider}`, value: route.provider },
@@ -3247,7 +3788,7 @@ window.__ModuleLoader__.load({
               }))
             : null),
         h(RoleSection, {
-          role: 'planCritic',
+          role: 'advisor',
           draft,
           catalog,
           disabled: readonly,
@@ -3256,7 +3797,7 @@ window.__ModuleLoader__.load({
           onEffort,
           idPrefix,
           gridStyle,
-          note: effectiveInheritedRouteText('planCritic', draft, t),
+          note: effectiveInheritedRouteText('advisor', draft, t),
           t,
         }),
         h('section', { style: S.section, key: 'workerPool' },
@@ -3473,6 +4014,18 @@ window.__ModuleLoader__.load({
               ? h('p', { style: { ...S.title, marginTop: '6px' } }, t('advanced.group.scaleAndLimits'))
               : null,
             renderGlobalIntGroup('scale'),
+            h(NumberField, {
+              id: `${idPrefix}-worker-soft-wrap-up-lead-ms`,
+              label: t('advanced.workerSoftWrapUpLeadMs.label'),
+              hint: t('advanced.workerSoftWrapUpLeadMs.hint'),
+              value: draft.workerSoftWrapUpLeadMs,
+              min: 0,
+              max: MAX_WORKER_SOFT_WRAP_UP_LEAD_MS,
+              step: 1000,
+              disabled: readonly,
+              gridStyle,
+              onChange: value => onStageEdit(current => ({ ...current, workerSoftWrapUpLeadMs: value })),
+            }),
             h(Choice, {
               id: `${idPrefix}-tool-isolation`,
               label: t('advanced.toolIsolation.label'),
@@ -3554,30 +4107,87 @@ window.__ModuleLoader__.load({
               h('option', { value: 'auto' }, t('advanced.planningDepth.auto')),
               h('option', { value: 'deep' }, t('advanced.planningDepth.deep'))),
             h(Choice, {
-              id: `${idPrefix}-plan-critic-mode`,
-              label: t('advanced.planCriticMode.label'),
-              hint: t('advanced.planCriticMode.hint'),
-              value: draft.planCriticMode,
+              id: `${idPrefix}-advisor-mode`,
+              label: t('advanced.advisorMode.label'),
+              hint: t('advanced.advisorMode.hint'),
+              value: draft.advisorMode,
               disabled: readonly,
               gridStyle,
-              onChange: value => onStageEdit(current => ({ ...current, planCriticMode: value })),
+              onChange: value => onStageEdit(current => ({ ...current, advisorMode: value })),
             },
-              h('option', { value: 'blocking' }, t('advanced.planCriticMode.blocking')),
-              h('option', { value: 'advisory' }, t('advanced.planCriticMode.advisory')),
-              h('option', { value: 'on_demand' }, t('advanced.planCriticMode.on_demand')),
-              h('option', { value: 'off' }, t('advanced.planCriticMode.off'))),
+              h('option', { value: 'blocking' }, t('advanced.advisorMode.blocking')),
+              h('option', { value: 'advisory' }, t('advanced.advisorMode.advisory')),
+              h('option', { value: 'on_demand' }, t('advanced.advisorMode.on_demand')),
+              h('option', { value: 'off' }, t('advanced.advisorMode.off'))),
             h(NumberField, {
-              id: `${idPrefix}-max-plan-critic-rounds`,
-              label: t('advanced.maxPlanCriticRounds.label'),
-              hint: t('advanced.maxPlanCriticRounds.hint'),
-              value: draft.maxPlanCriticRounds,
-              min: MIN_PLAN_CRITIC_ROUNDS,
-              max: MAX_PLAN_CRITIC_ROUNDS,
+              id: `${idPrefix}-max-advisor-rounds`,
+              label: t('advanced.maxAdvisorRounds.label'),
+              hint: t('advanced.maxAdvisorRounds.hint'),
+              value: draft.maxAdvisorRounds,
+              min: MIN_ADVISOR_ROUNDS,
+              max: MAX_ADVISOR_ROUNDS,
               step: 1,
               disabled: readonly,
               gridStyle,
-              onChange: value => onStageEdit(current => ({ ...current, maxPlanCriticRounds: value })),
+              onChange: value => onStageEdit(current => ({ ...current, maxAdvisorRounds: value })),
             }),
+            h(Choice, {
+              id: `${idPrefix}-advisor-lenses`,
+              label: t('advanced.advisorLenses.label'),
+              hint: t('advanced.advisorLenses.hint'),
+              value: Array.isArray(draft.advisorLenses) ? 'custom' : 'auto',
+              disabled: readonly,
+              gridStyle,
+              onChange: value => onStageEdit(current => ({
+                ...current,
+                advisorLenses: value === 'custom'
+                  ? (Array.isArray(current.advisorLenses) && current.advisorLenses.length > 0
+                    ? current.advisorLenses
+                    : ['architecture', 'security'])
+                  : 'auto',
+              })),
+            },
+              h('option', { value: 'auto' }, t('advanced.advisorLenses.auto')),
+              h('option', { value: 'custom' }, t('advanced.advisorLenses.custom'))),
+            Array.isArray(draft.advisorLenses)
+              ? h('div', { style: gridStyle || S.grid },
+                h('span', { style: S.label }, ''),
+                h('div', {
+                  role: 'group',
+                  'aria-label': t('advanced.advisorLenses.label'),
+                  style: { gridColumn: '2', display: 'flex', flexWrap: 'wrap', gap: '8px 14px' },
+                },
+                  ...ADVISOR_LENS_OPTIONS.map(lens => h('label', {
+                    key: lens,
+                    htmlFor: `${idPrefix}-advisor-lens-${lens}`,
+                    style: {
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '5px',
+                      fontSize: '12px',
+                      color: 'var(--dsw-alias-label-secondary)',
+                      cursor: readonly ? 'default' : 'pointer',
+                    },
+                  },
+                    h('input', {
+                      id: `${idPrefix}-advisor-lens-${lens}`,
+                      type: 'checkbox',
+                      className: 'mp-control',
+                      checked: draft.advisorLenses.includes(lens),
+                      disabled: readonly,
+                      onChange: event => {
+                        const checked = Boolean(event.target.checked)
+                        onStageEdit(current => {
+                          const prev = Array.isArray(current.advisorLenses) ? current.advisorLenses : []
+                          const next = checked
+                            ? [...prev.filter(item => item !== lens), lens]
+                            : prev.filter(item => item !== lens)
+                          return { ...current, advisorLenses: next }
+                        })
+                      },
+                    }),
+                    h('span', null, t(`advanced.advisorLenses.${lens}`))))))
+              : null,
             h(TextField, {
               id: `${idPrefix}-planning-mcp-groups`,
               label: t('advanced.planningMcpGroups.label'),
@@ -3587,6 +4197,17 @@ window.__ModuleLoader__.load({
               disabled: readonly,
               gridStyle,
               onChange: value => onStageEdit(current => ({ ...current, planningMcpGroups: value })),
+            }),
+            h(TextareaField, {
+              id: `${idPrefix}-gate-commands`,
+              label: t('advanced.gateCommands.label'),
+              hint: t('advanced.gateCommands.hint'),
+              value: draft.gateCommands,
+              placeholder: t('advanced.gateCommands.placeholder'),
+              rows: 3,
+              disabled: readonly,
+              gridStyle,
+              onChange: value => onStageEdit(current => ({ ...current, gateCommands: value })),
             })) : null))
     }
 
@@ -4194,11 +4815,139 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function criticVerdictStyle(verdict) {
+    function advisorVerdictStyle(verdict) {
       if (verdict === 'APPROVE' || verdict === 'APPROVE_WITH_NOTES') return { ...S.pill, ...S.pillSuccess }
       if (verdict === 'REVISE') return { ...S.pill, ...S.pillWarn }
       if (verdict === 'ERROR') return { ...S.pill, ...S.pillError }
       return S.pill
+    }
+
+    function criticVerdictStyle(verdict) {
+      return advisorVerdictStyle(verdict)
+    }
+
+    function advisoryStanceStyle(stance) {
+      if (stance === 'ENDORSE') return { ...S.pill, ...S.pillSuccess }
+      if (stance === 'SUGGEST_IMPROVEMENTS') return { ...S.pill, ...S.pillWarn }
+      if (stance === 'CAUTION') return { ...S.pill, ...S.pillError }
+      return S.pill
+    }
+
+    function advisoryLensLabel(lens, t) {
+      const key = typeof lens === 'string' ? lens.trim().toLowerCase() : ''
+      if (ADVISORY_OUTPUT_LENS_IDS.includes(key)) {
+        return typeof t === 'function' ? t(`advisory.lens.${key}`) : key
+      }
+      return String(lens ?? '')
+    }
+
+    function findingSeverityStyle(severity) {
+      if (severity === 'P0_CONTRACT' || severity === 'blocker' || severity === 'error') {
+        return { ...S.pill, ...S.pillError }
+      }
+      if (severity === 'P1_REGRESSION' || severity === 'warning' || severity === 'warn') {
+        return { ...S.pill, ...S.pillWarn }
+      }
+      return S.pill
+    }
+
+    function ledgerStatusStyle(status) {
+      if (status === 'resolved') return { ...S.pill, ...S.pillSuccess }
+      if (status === 'persistent' || status === 'newly_introduced') return { ...S.pill, ...S.pillWarn }
+      if (status === 'open') return { ...S.pill, ...S.pillError }
+      return S.pill
+    }
+
+    function taskSalvageInfo(task, t) {
+      const raw = task?.salvageable
+      if (!raw) return null
+      if (raw === true) {
+        return {
+          salvageable: true,
+          clean: true,
+          inScope: true,
+          dirtyCount: 0,
+          commits: 1,
+          hasCommits: true,
+          violatingPaths: [],
+          changedFiles: [],
+          headSha: null,
+          label: typeof t === 'function' ? t('board.taskSalvageable', { commits: 1 }) : 'Salvageable · 1 commit(s)',
+        }
+      }
+      if (typeof raw !== 'object') return null
+      const commitCount = Array.isArray(raw.commits)
+        ? raw.commits.length
+        : (Number.isSafeInteger(raw.commits) && raw.commits >= 0
+          ? raw.commits
+          : (raw.hasCommits ? 1 : 0))
+      const hasCommits = Boolean(raw.hasCommits || commitCount > 0 || raw.headSha)
+      if (!raw.salvageable && !hasCommits) return null
+      const isCleanSalvage = Boolean(raw.salvageable && (raw.clean !== false) && (raw.inScope !== false))
+      const labelKey = isCleanSalvage ? 'board.taskSalvageable' : 'board.taskPartialCommits'
+      return {
+        salvageable: Boolean(raw.salvageable),
+        isCleanSalvage,
+        clean: raw.clean !== false,
+        inScope: raw.inScope !== false,
+        dirtyCount: Number.isSafeInteger(raw.dirtyCount) ? raw.dirtyCount : 0,
+        commits: commitCount,
+        hasCommits,
+        violatingPaths: Array.isArray(raw.violatingPaths) ? raw.violatingPaths : [],
+        changedFiles: Array.isArray(raw.changedFiles) ? raw.changedFiles : [],
+        headSha: typeof raw.headSha === 'string' && raw.headSha ? raw.headSha : null,
+        label: typeof t === 'function' ? t(labelKey, { commits: commitCount }) : `${isCleanSalvage ? 'Salvageable' : 'Partial'} · ${commitCount} commit(s)`,
+      }
+    }
+
+    function resolveAdvisoryView(mission) {
+      if (!mission || typeof mission !== 'object') return null
+      const prAdv = mission.pendingReview?.advisory && typeof mission.pendingReview.advisory === 'object'
+        ? mission.pendingReview.advisory
+        : null
+      const prCrit = mission.pendingReview?.advisoryCritic && typeof mission.pendingReview.advisoryCritic === 'object'
+        ? mission.pendingReview.advisoryCritic
+        : null
+      const statsAdv = mission.planningStats?.lastAdvisory && typeof mission.planningStats.lastAdvisory === 'object'
+        ? mission.planningStats.lastAdvisory
+        : null
+      const statsCrit = mission.planningStats?.lastCritic && typeof mission.planningStats.lastCritic === 'object'
+        ? mission.planningStats.lastCritic
+        : null
+      const topAdv = mission.advisory && typeof mission.advisory === 'object'
+        ? mission.advisory
+        : null
+      const primary = prAdv ?? statsAdv ?? topAdv ?? prCrit ?? statsCrit
+      if (!primary) return null
+      const detailed = statsAdv ?? topAdv ?? prAdv ?? statsCrit ?? prCrit
+      const pickArr = (...lists) => {
+        for (const list of lists) {
+          if (Array.isArray(list) && list.length > 0) return list
+        }
+        return []
+      }
+      return {
+        verdict: primary.verdict ?? detailed?.verdict ?? null,
+        summary: typeof primary.summary === 'string' && primary.summary ? primary.summary : (detailed?.summary ?? ''),
+        confidence: primary.confidence ?? detailed?.confidence ?? null,
+        stance: primary.stance ?? detailed?.stance ?? null,
+        lensesApplied: pickArr(primary.lensesApplied, detailed?.lensesApplied),
+        strengths: pickArr(primary.strengths, detailed?.strengths),
+        criticalFindings: pickArr(primary.criticalFindings, detailed?.criticalFindings, primary.topFindings, detailed?.topFindings),
+        gaps: pickArr(primary.gaps, detailed?.gaps, primary.gapsToAdd, detailed?.gapsToAdd, primary.topGaps, detailed?.topGaps),
+        risks: pickArr(primary.risks, detailed?.risks, primary.topRisks, detailed?.topRisks),
+        challengeQuestions: pickArr(primary.challengeQuestions, detailed?.challengeQuestions),
+        openQuestions: pickArr(primary.openQuestions, detailed?.openQuestions),
+        warnings: pickArr(primary.warnings, detailed?.warnings),
+        tradeoffs: pickArr(primary.tradeoffs, detailed?.tradeoffs, primary.adjustmentsAndTradeoffs, detailed?.adjustmentsAndTradeoffs, primary.topTradeoffs, detailed?.topTradeoffs),
+        recommendations: pickArr(primary.recommendations, detailed?.recommendations),
+        recommendedResources: pickArr(primary.recommendedResources, detailed?.recommendedResources),
+        verifiedPaths: pickArr(primary.verifiedPaths, detailed?.verifiedPaths),
+        reportName: primary.reportName ?? detailed?.reportName ?? null,
+        mode: primary.mode ?? detailed?.mode ?? null,
+        round: Number.isSafeInteger(primary.round) ? primary.round : (Number.isSafeInteger(detailed?.round) ? detailed.round : null),
+        status: primary.status ?? detailed?.status ?? null,
+      }
     }
 
     function missionBlockedTasksCount(mission) {
@@ -4387,7 +5136,7 @@ window.__ModuleLoader__.load({
         const name = rawName !== undefined ? decodeURIComponent(rawName) : null
         if (!sessionId) return null
         if (kind === 'report') {
-          if (!name || name.includes('..') || !/^(?:candidate|validator|worker)-[A-Za-z0-9._-]{1,160}\.md$/.test(name)) {
+          if (!name || name.includes('..') || !/^(?:(?:candidate|validator|worker|critic|research)-[A-Za-z0-9._-]{1,160}\.md|host-gate-[A-Za-z0-9._-]{1,160}\.(?:log|md))$/.test(name)) {
             return null
           }
         }
@@ -4884,12 +5633,13 @@ window.__ModuleLoader__.load({
                 'data-mission-planning-blocked-reason': mission.planningBlockedReason || '',
               }, t(`dock.planningState.${mission.planningState}`))
               : null,
-            mission.inFlightCritic
+            (mission.inFlightAdvisor || mission.inFlightCritic)
               ? h('span', {
                 style: { ...S.pill, ...S.dockPill },
                 role: 'status',
+                'data-mission-dock-advisor-running': '',
                 'data-mission-dock-critic-running': '',
-              }, t('planning.criticRunning'))
+              }, t('planning.advisorRunning'))
               : null,
             h('span', { style: S.dockTitle, title: mission.objective || mission.title || '' }, titleText),
             mission.lastValidation?.verdict
@@ -5131,7 +5881,7 @@ window.__ModuleLoader__.load({
       }, [info, canRefresh, doRefresh])
 
       const resource = override && override.address === address ? override : baseResource
-      const isMarkdown = Boolean(parsed && parsed.kind !== 'tasks')
+      const isMarkdown = Boolean(parsed && parsed.kind !== 'tasks' && !(parsed.kind === 'report' && typeof parsed.name === 'string' && parsed.name.endsWith('.log')))
       const formattedText = resource?.value?.text ? formatArtifactText(parsed?.kind, resource.value.text) : ''
       const updatedTime = formatArtifactTimestamp(resource?.value?.updatedAt, activeLocaleOf(ctx))
 
@@ -5432,7 +6182,12 @@ window.__ModuleLoader__.load({
         if (job.validatorKind === 'user_testing' || job.validatorKind === 'userTesting') return t('agents.role.userTesting')
         return t('agents.role.validator')
       }
-      if (job?.role === 'planning_critic') return t('agents.role.planningCritic')
+      if (job?.role === 'planning_advisor' || job?.role === 'plan_advisor' || job?.role === 'advise') {
+        return t('agents.role.planningAdvisor')
+      }
+      if (job?.role === 'planning_critic') {
+        return job.kind === 'advisor' ? t('agents.role.planningAdvisor') : t('agents.role.planningCritic')
+      }
       if (job?.role === 'research') {
         if (job.researchRole === 'codebase_scout') return t('agents.role.codebaseScout')
         if (job.researchRole === 'capability_curator') return t('agents.role.capabilityCurator')
@@ -5586,9 +6341,128 @@ window.__ModuleLoader__.load({
       return `${lines.join('\n').trim()}\n`
     }
 
-    function PlanningDiagnosticsPanel({ ctx, sessionId, mission, copyFeedback: propCopyFeedback = null, flashCopy: propFlashCopy = null, t: propT }) {
+    function formatAdvisoryItemText(item, t) {
+      if (typeof item === 'string') return item
+      if (!item || typeof item !== 'object') return ''
+      const primary = item.title || item.area || item.risk || item.name || item.tool || item.action || item.recommendation || item.summary || item.detail || item.description
+      const body = item.description && item.description !== primary
+        ? item.description
+        : (item.detail && item.detail !== primary ? item.detail : (item.summary && item.summary !== primary ? item.summary : ''))
+      const parts = []
+      if (primary && body) parts.push(`${primary}: ${body}`)
+      else if (primary) parts.push(String(primary))
+      else if (body) parts.push(String(body))
+      if (item.suggestedAddition) parts.push(`${t('advisory.additionLabel')}: ${item.suggestedAddition}`)
+      if (item.currentPlan || item.current) parts.push(`${t('advisory.currentPlanLabel')}: ${item.currentPlan || item.current}`)
+      if (item.alternative) parts.push(`${t('advisory.alternativeLabel')}: ${item.alternative}`)
+      if (item.pros) parts.push(`${t('advisory.prosLabel')}: ${Array.isArray(item.pros) ? item.pros.join('; ') : item.pros}`)
+      if (item.cons) parts.push(`${t('advisory.consLabel')}: ${Array.isArray(item.cons) ? item.cons.join('; ') : item.cons}`)
+      if (item.mitigation) parts.push(`${t('advisory.mitigationLabel')}: ${item.mitigation}`)
+      if (item.recommendation && item.recommendation !== primary) parts.push(`${t('advisory.recommendationLabel')}: ${item.recommendation}`)
+      if (item.impact) parts.push(`${t('advisory.impactLabel')}: ${item.impact}`)
+      if (item.rationale) parts.push(String(item.rationale))
+      if (item.purpose) parts.push(String(item.purpose))
+      if (item.note) parts.push(String(item.note))
+      if (item.url) parts.push(String(item.url))
+      return parts.filter(Boolean).join(' · ')
+    }
+
+    function AdvisoryBlocksView({ advisory, sessionId, ctx, onOpenArtifact, t }) {
+      if (!advisory || typeof advisory !== 'object') return null
+      const blocks = [
+        { key: 'strengths', attr: 'data-mission-advisory-strengths', heading: t('advisory.strengthsHeading', { count: advisory.strengths.length }), items: advisory.strengths },
+        { key: 'criticalFindings', attr: 'data-mission-advisory-critical', heading: t('advisory.criticalFindingsHeading', { count: advisory.criticalFindings.length }), items: advisory.criticalFindings },
+        { key: 'gaps', attr: 'data-mission-advisory-gaps', heading: t('advisory.gapsHeading', { count: advisory.gaps.length }), items: advisory.gaps },
+        { key: 'risks', attr: 'data-mission-advisory-risks', heading: t('advisory.risksHeading', { count: advisory.risks.length }), items: advisory.risks },
+        { key: 'challengeQuestions', attr: 'data-mission-advisory-questions', heading: t('advisory.challengeQuestionsHeading', { count: advisory.challengeQuestions.length }), items: advisory.challengeQuestions },
+        { key: 'openQuestions', attr: 'data-mission-advisory-open-questions', heading: t('advisory.openQuestionsHeading', { count: advisory.openQuestions.length }), items: advisory.openQuestions },
+        { key: 'tradeoffs', attr: 'data-mission-advisory-tradeoffs', heading: t('advisory.tradeoffsHeading', { count: advisory.tradeoffs.length }), items: advisory.tradeoffs },
+        { key: 'recommendations', attr: 'data-mission-advisory-recommendations', heading: t('advisory.recommendationsHeading', { count: advisory.recommendations.length }), items: advisory.recommendations },
+        { key: 'recommendedResources', attr: 'data-mission-advisory-resources', heading: t('advisory.resourcesHeading', { count: advisory.recommendedResources.length }), items: advisory.recommendedResources },
+      ].filter(block => Array.isArray(block.items) && block.items.length > 0)
+
+      const hasMeta = Boolean(advisory.verdict || advisory.stance || advisory.confidence || advisory.lensesApplied.length > 0 || advisory.summary || advisory.reportName)
+      if (!hasMeta && blocks.length === 0) return null
+
+      const confidenceKey = advisory.confidence ? `advisory.confidence.${String(advisory.confidence).toLowerCase()}` : null
+      const confidenceText = confidenceKey && Object.prototype.hasOwnProperty.call(DICT_EN, confidenceKey)
+        ? t(confidenceKey)
+        : (advisory.confidence ? String(advisory.confidence) : null)
+
+      const openReport = () => {
+        if (!advisory.reportName) return
+        if (typeof onOpenArtifact === 'function') {
+          onOpenArtifact({ sessionId, kind: 'report', name: advisory.reportName })
+        } else if (ctx && sessionId) {
+          void openMissionArtifact(ctx, { sessionId, kind: 'report', name: advisory.reportName })
+        }
+      }
+
+      return h('div', {
+        style: { display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '4px' },
+        'data-mission-advisory-blocks': '',
+      },
+      hasMeta
+        ? h('div', { style: S.row },
+          advisory.stance
+            ? h('span', {
+              style: advisoryStanceStyle(String(advisory.stance).toUpperCase()),
+              'data-mission-advisory-stance': String(advisory.stance),
+            }, t('advisory.stance', { stance: String(advisory.stance) }))
+            : null,
+          confidenceText
+            ? h('span', {
+              style: S.pill,
+              'data-mission-advisory-confidence': String(advisory.confidence),
+            }, t('advisory.confidence', { level: confidenceText }))
+            : null,
+          ...advisory.lensesApplied.map((lens, idx) => h('span', {
+            key: `adv-lens-${idx}`,
+            style: { ...S.pill, ...S.pillActive },
+            'data-mission-advisory-lens': String(lens),
+          }, advisoryLensLabel(lens, t))),
+          advisory.reportName
+            ? h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.buttonCompact,
+              'data-mission-advisory-report': advisory.reportName,
+              onClick: openReport,
+            }, t('advisory.openReport'))
+            : null)
+        : null,
+      advisory.summary
+        ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' }, 'data-mission-advisory-summary': '' }, String(advisory.summary))
+        : null,
+      ...blocks.map(block => h('div', {
+        key: block.key,
+        style: { display: 'flex', flexDirection: 'column', gap: '2px' },
+        [block.attr]: String(block.items.length),
+      },
+        h('span', { style: { ...S.label, fontWeight: 600 } }, block.heading),
+        ...block.items.map((item, idx) => {
+          const text = formatAdvisoryItemText(item, t)
+          return text
+            ? h('span', { key: `${block.key}-${idx}`, style: { ...S.note, overflowWrap: 'anywhere' } }, `• ${text}`)
+            : null
+        }))))
+    }
+
+    function PlanningDiagnosticsPanel({
+      ctx,
+      sessionId,
+      mission,
+      copyFeedback: propCopyFeedback = null,
+      flashCopy: propFlashCopy = null,
+      onOpenArtifact = null,
+      onRunCommand = null,
+      showAdvisoryDetails = true,
+      t: propT,
+    }) {
       const t = useMissionT(ctx, propT)
       const [localCopyFeedback, setLocalCopyFeedback] = React.useState(null)
+      const [adviseLens, setAdviseLens] = React.useState('auto')
+      const [adviseBusy, setAdviseBusy] = React.useState(false)
       const mountedRef = React.useRef(true)
       const copyTimerRef = React.useRef(null)
 
@@ -5628,28 +6502,54 @@ window.__ModuleLoader__.load({
       const elapsedMs = Number.isInteger(diagnostics?.elapsedMs) && diagnostics.elapsedMs >= 0
         ? diagnostics.elapsedMs
         : (Number.isInteger(stats?.researchElapsedMs) ? stats.researchElapsedMs : null)
-      const running = Boolean(mission?.inFlightCritic || mission?.pendingReview?.inFlightCritic)
-      const advisoryCritic = mission?.pendingReview?.advisoryCritic && typeof mission.pendingReview.advisoryCritic === 'object'
-        ? mission.pendingReview.advisoryCritic : null
+      const running = Boolean(
+        mission?.inFlightAdvisor
+        || mission?.inFlightCritic
+        || mission?.pendingReview?.inFlightAdvisor
+        || mission?.pendingReview?.inFlightCritic,
+      )
+      const advisoryView = resolveAdvisoryView(mission)
+      const qualityWarnings = Array.isArray(diagnostics?.qualityWarnings)
+        ? diagnostics.qualityWarnings.filter(Boolean)
+        : (Array.isArray(stats?.qualityWarnings) ? stats.qualityWarnings.filter(Boolean) : [])
+      const canTriggerAdvise = Boolean(mission?.pendingReview && !running)
       const showBanner = Boolean(pState === 'stalled' || pState === 'resumable' || blockedReason)
       const hasBudgetChip = budgetMs !== null && elapsedMs !== null
-      const hasAdvisoryChip = Boolean(advisoryCritic?.verdict)
-      const hasBottomRow = running || hasBudgetChip || hasAdvisoryChip
+      const hasAdvisoryChip = Boolean(advisoryView?.verdict)
+      const hasBottomRow = running || hasBudgetChip || hasAdvisoryChip || canTriggerAdvise
       const hasStandaloneGate = !showBanner && Boolean(diagnostics?.gate)
-      if (!showBanner && !hasBottomRow && !hasStandaloneGate) return null
+      const hasQualityWarnings = qualityWarnings.length > 0
+      const hasAdvisoryBlocks = showAdvisoryDetails && Boolean(advisoryView)
+      if (!showBanner && !hasBottomRow && !hasStandaloneGate && !hasQualityWarnings && !hasAdvisoryBlocks) return null
 
       const reasonKey = blockedReason ? `planning.blockedReason.${blockedReason}` : null
       const reasonText = reasonKey && Object.prototype.hasOwnProperty.call(DICT_EN, reasonKey)
         ? t(reasonKey)
         : (blockedReason ? t('planning.blockedReason.unknown', { reason: blockedReason }) : null)
+      const dispatchCommand = cmd => {
+        if (typeof onRunCommand === 'function') return Promise.resolve(onRunCommand(cmd))
+        return executeMissionCommand(ctx, sessionId, cmd)
+      }
       const handleResumeCopy = () => {
         const prompt = `${t('planning.resumePrompt', { title: mission?.title || mission?.objective || '' })} ${t('planning.resumeHint')}`.trim()
         void copyToClipboard(prompt).then(ok => { if (ok) notifyCopy('resume', true) })
       }
-      const handleCancelCritic = () => {
-        void executeMissionCommand(ctx, sessionId, '/mission critic cancel')
-          .then(res => { if (res && res.ok !== false) notifyCopy('critic-cancel', true) })
+      const handleCancelAdvisor = () => {
+        const cancelCmd = mission?.inFlightAdvisor === undefined && mission?.inFlightCritic
+          ? '/mission critic cancel'
+          : '/mission advise cancel'
+        void dispatchCommand(cancelCmd)
+          .then(res => { if (!res || res.ok !== false) notifyCopy('advisor-cancel', true) })
           .catch(() => {})
+      }
+      const handleTriggerAdvise = () => {
+        if (adviseBusy) return
+        setAdviseBusy(true)
+        const cmd = adviseLens === 'auto' ? '/mission advise' : `/mission advise ${adviseLens}`
+        void dispatchCommand(cmd)
+          .then(res => { if (!res || res.ok !== false) notifyCopy('advise-run', true) })
+          .catch(() => {})
+          .finally(() => { if (mountedRef.current) setAdviseBusy(false) })
       }
 
       return h('section', {
@@ -5681,30 +6581,73 @@ window.__ModuleLoader__.load({
           t('planning.diagnosticsGate', { gate: String(diagnostics.gate) })
           + (diagnostics.detail ? ` — ${diagnostics.detail}` : ''))
         : null,
+      hasQualityWarnings
+        ? h('div', {
+          style: { display: 'flex', flexDirection: 'column', gap: '2px' },
+          'data-mission-planning-quality-warnings': String(qualityWarnings.length),
+        },
+          h('span', { style: { ...S.pill, ...S.pillWarn, alignSelf: 'flex-start' } },
+            t('planning.qualityWarningsHeading', { count: qualityWarnings.length })),
+          ...qualityWarnings.map((warning, idx) => h('span', {
+            key: `qw-${idx}`,
+            style: { ...S.note, overflowWrap: 'anywhere' },
+          }, `• ${String(warning)}`)))
+        : null,
       hasBottomRow
         ? h('div', { style: S.row },
           running
-            ? h('span', { style: S.pill, 'data-mission-critic-running-banner': '' }, t('planning.criticRunning'))
+            ? h('span', {
+              style: S.pill,
+              'data-mission-advisor-running-banner': '',
+              'data-mission-critic-running-banner': '',
+            }, t('planning.advisorRunning'))
             : null,
           running
             ? h('button', {
               type: 'button',
               className: 'mp-control',
               style: S.buttonCompact,
+              'data-mission-advisor-cancel': '',
               'data-mission-critic-cancel': '',
-              onClick: handleCancelCritic,
-            }, activeCopyFeedback === 'critic-cancel' ? t('planning.cancelCriticDone') : t('planning.cancelCritic'))
+              onClick: handleCancelAdvisor,
+            }, activeCopyFeedback === 'advisor-cancel' ? t('planning.cancelAdvisorDone') : t('planning.cancelAdvisor'))
+            : null,
+          canTriggerAdvise
+            ? h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+              h('select', {
+                className: 'mp-control',
+                style: { ...S.select, width: 'auto', fontSize: '11px', padding: '2px 6px' },
+                value: adviseLens,
+                disabled: adviseBusy,
+                'aria-label': t('planning.adviseLensLabel'),
+                'data-mission-advise-lens': '',
+                onChange: event => setAdviseLens(event.target.value),
+              },
+                h('option', { value: 'auto' }, `${t('planning.adviseLensLabel')}: ${t('planning.adviseLensAuto')}`),
+                ...ADVISORY_OUTPUT_LENS_IDS.map(lens => h('option', { key: lens, value: lens }, advisoryLensLabel(lens, t)))),
+              h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: S.buttonCompact,
+                disabled: adviseBusy,
+                'data-mission-advise-trigger': '',
+                onClick: handleTriggerAdvise,
+              }, activeCopyFeedback === 'advise-run' ? t('planning.runAdviseDone') : t('planning.runAdvise')))
             : null,
           hasAdvisoryChip
             ? h('span', {
-              style: criticVerdictStyle(String(advisoryCritic.verdict)),
-              'data-mission-advisory-critic': String(advisoryCritic.verdict),
-            }, t('planning.advisoryCritic', { verdict: String(advisoryCritic.verdict) }))
+              style: advisorVerdictStyle(String(advisoryView.verdict)),
+              'data-mission-advisory-verdict': String(advisoryView.verdict),
+              'data-mission-advisory-critic': String(advisoryView.verdict),
+            }, t('planning.advisoryVerdict', { verdict: String(advisoryView.verdict) }))
             : null,
           hasBudgetChip
             ? h('span', { style: S.pill, 'data-mission-planning-budget': '' },
               t('planning.budget', { elapsed: formatWireDuration(elapsedMs), budget: formatWireDuration(budgetMs) }))
             : null)
+        : null,
+      showAdvisoryDetails && advisoryView
+        ? h(AdvisoryBlocksView, { advisory: advisoryView, sessionId, ctx, onOpenArtifact, t })
         : null)
     }
 
@@ -5796,18 +6739,20 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const renderPlanningDiagnostics = () => h(PlanningDiagnosticsPanel, {
+      const renderPlanningDiagnostics = (showAdvisoryDetails = true) => h(PlanningDiagnosticsPanel, {
         ctx,
         sessionId,
         mission,
         copyFeedback,
         flashCopy,
+        onOpenArtifact,
+        showAdvisoryDetails,
         t,
       })
 
       if (!mission?.approved && !(Number(mission?.planVersion ?? 0) > 0)) {
         return h('div', { style: S.boardInner, 'data-mission-plan-view': 'empty' },
-          renderPlanningDiagnostics(),
+          renderPlanningDiagnostics(true),
           h('p', { style: S.note }, t('planView.noPlanYet')))
       }
 
@@ -5833,7 +6778,7 @@ window.__ModuleLoader__.load({
         : []
       const planningStats = mission.planningStats && typeof mission.planningStats === 'object' ? mission.planningStats : null
       const clarifications = mission.clarifications && typeof mission.clarifications === 'object' ? mission.clarifications : null
-      const lastCritic = planningStats?.lastCritic && typeof planningStats.lastCritic === 'object' ? planningStats.lastCritic : null
+      const advisoryView = resolveAdvisoryView(mission)
       const clarificationsAsked = Number.isInteger(planningStats?.clarificationsAsked) && planningStats.clarificationsAsked > 0
         ? planningStats.clarificationsAsked
         : 0
@@ -5848,23 +6793,31 @@ window.__ModuleLoader__.load({
       const clarificationAssumptions = Array.isArray(clarifications?.assumptions) && clarifications.assumptions.length > 0
         ? clarifications.assumptions.filter(Boolean)
         : (Array.isArray(planningStats?.lastClarifications?.assumptions) ? planningStats.lastClarifications.assumptions.filter(Boolean) : [])
-      const criticRuns = Number.isInteger(planningStats?.criticRuns) && planningStats.criticRuns > 0 ? planningStats.criticRuns : 0
-      const criticFindingsCount = Array.isArray(lastCritic?.criticalFindings) ? lastCritic.criticalFindings.length : 0
-      const criticWarningsCount = Array.isArray(lastCritic?.warnings) ? lastCritic.warnings.length : 0
+      const advisoryRuns = Number.isInteger(planningStats?.advisoryRuns) && planningStats.advisoryRuns > 0
+        ? planningStats.advisoryRuns
+        : (Number.isInteger(planningStats?.criticRuns) && planningStats.criticRuns > 0 ? planningStats.criticRuns : 0)
+      const advisoryLoopsUsed = Number.isInteger(planningStats?.advisoryLoopsUsed) && planningStats.advisoryLoopsUsed > 0
+        ? planningStats.advisoryLoopsUsed
+        : 0
+      const advisoryFindingsCount = advisoryView ? advisoryView.criticalFindings.length : 0
+      const advisoryWarningsCount = advisoryView ? advisoryView.warnings.length : 0
       const planningState = typeof mission.planningState === 'string' && mission.planningState ? mission.planningState : null
-      const advisoryCritic = mission.pendingReview?.advisoryCritic && typeof mission.pendingReview.advisoryCritic === 'object'
-        ? mission.pendingReview.advisoryCritic : null
-      const criticRunning = Boolean(mission.inFlightCritic || mission.pendingReview?.inFlightCritic)
+      const advisorRunning = Boolean(
+        mission.inFlightAdvisor
+        || mission.inFlightCritic
+        || mission.pendingReview?.inFlightAdvisor
+        || mission.pendingReview?.inFlightCritic,
+      )
       const showPlanningGovernance = Boolean(
         planningState
-        || advisoryCritic?.verdict
-        || criticRunning
+        || advisoryView
+        || advisorRunning
         || mission.deepPlanning
         || clarificationsAsked > 0
         || clarificationStatus
         || planningStats?.interviewDismissed
-        || criticRuns > 0
-        || lastCritic?.verdict
+        || advisoryRuns > 0
+        || advisoryLoopsUsed > 0
         || clarificationDecisions.length > 0
         || clarificationAssumptions.length > 0,
       )
@@ -6032,7 +6985,7 @@ window.__ModuleLoader__.load({
               mission.summary
                 ? renderMarkdownBlock({ text: mission.summary, raw: false, t })
                 : h('p', { style: S.note }, t('planView.noStrategy'))),
-            renderPlanningDiagnostics(),
+            renderPlanningDiagnostics(false),
             showPlanningGovernance
               ? h('section', { style: S.section, 'data-mission-plan-governance': '' },
                 h('p', { style: S.title }, t('planView.planningGovernanceHeading')),
@@ -6044,16 +6997,16 @@ window.__ModuleLoader__.load({
                     ? h('span', {
                       style: planningState === 'stalled' ? { ...S.pill, ...S.pillWarn } : { ...S.pill, ...S.pillActive },
                       'data-mission-planning-state': String(planningState),
-                    }, t(`planning.state.${planningState}`))
+                    }, Object.prototype.hasOwnProperty.call(DICT_EN, `planning.state.${planningState}`)
+                      ? t(`planning.state.${planningState}`)
+                      : String(planningState))
                     : null,
-                  criticRunning
-                    ? h('span', { style: S.pill, 'data-mission-critic-running': '' }, t('planning.criticRunning'))
-                    : null,
-                  advisoryCritic?.verdict
+                  advisorRunning
                     ? h('span', {
-                      style: criticVerdictStyle(String(advisoryCritic.verdict)),
-                      'data-mission-advisory-critic': String(advisoryCritic.verdict),
-                    }, t('planning.advisoryCritic', { verdict: String(advisoryCritic.verdict) }))
+                      style: S.pill,
+                      'data-mission-advisor-running': '',
+                      'data-mission-critic-running': '',
+                    }, t('planning.advisorRunning'))
                     : null,
                   clarificationsAsked > 0
                     ? h('span', {
@@ -6070,32 +7023,42 @@ window.__ModuleLoader__.load({
                   planningStats?.interviewDismissed
                     ? h('span', { style: { ...S.pill, ...S.pillWarn }, 'data-mission-interview-dismissed': '' }, t('planView.interviewDismissed'))
                     : null,
-                  criticRuns > 0
+                  advisoryRuns > 0
                     ? h('span', {
                       style: S.pill,
-                      'data-mission-critic-runs': String(criticRuns),
-                    }, t('planView.criticRuns', { count: criticRuns }))
+                      'data-mission-advisor-runs': String(advisoryRuns),
+                      'data-mission-critic-runs': String(advisoryRuns),
+                    }, t('planView.advisorRuns', { count: advisoryRuns }))
                     : null,
-                  lastCritic?.verdict
+                  advisoryLoopsUsed > 0
                     ? h('span', {
-                      style: criticVerdictStyle(lastCritic.verdict),
-                      'data-mission-critic-verdict': String(lastCritic.verdict),
-                    }, t('planView.criticBadge', { verdict: String(lastCritic.verdict) }))
+                      style: S.pill,
+                      'data-mission-advisor-loops': String(advisoryLoopsUsed),
+                    }, t('planView.advisorLoops', { count: advisoryLoopsUsed }))
                     : null,
-                  criticFindingsCount > 0
+                  advisoryView?.verdict
+                    ? h('span', {
+                      style: advisorVerdictStyle(advisoryView.verdict),
+                      'data-mission-advisory-verdict': String(advisoryView.verdict),
+                      'data-mission-critic-verdict': String(advisoryView.verdict),
+                    }, t('planView.advisorBadge', { verdict: String(advisoryView.verdict) }))
+                    : null,
+                  advisoryFindingsCount > 0
                     ? h('span', {
                       style: { ...S.pill, ...S.pillError },
-                      'data-mission-critic-findings': String(criticFindingsCount),
-                    }, t('planView.criticFindings', { count: criticFindingsCount }))
+                      'data-mission-advisor-findings': String(advisoryFindingsCount),
+                      'data-mission-critic-findings': String(advisoryFindingsCount),
+                    }, t('planView.advisorFindings', { count: advisoryFindingsCount }))
                     : null,
-                  criticWarningsCount > 0
+                  advisoryWarningsCount > 0
                     ? h('span', {
                       style: { ...S.pill, ...S.pillWarn },
-                      'data-mission-critic-warnings': String(criticWarningsCount),
-                    }, t('planView.criticWarnings', { count: criticWarningsCount }))
+                      'data-mission-advisor-warnings': String(advisoryWarningsCount),
+                      'data-mission-critic-warnings': String(advisoryWarningsCount),
+                    }, t('planView.advisorWarnings', { count: advisoryWarningsCount }))
                     : null),
-                lastCritic?.summary
-                  ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, String(lastCritic.summary))
+                advisoryView
+                  ? h(AdvisoryBlocksView, { advisory: advisoryView, sessionId, ctx, onOpenArtifact, t })
                   : null,
                 clarificationDecisions.length > 0
                   ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
@@ -6665,6 +7628,7 @@ window.__ModuleLoader__.load({
       const commitSha = shortCommit(task.integratedHead || task.gitSummary?.head)
       const baseSha = shortCommit(task.gitSummary?.baseHead)
       const integration = taskIntegrationBadge(task, t)
+      const salvageInfo = taskSalvageInfo(task, t)
 
       const milestoneValidationReport = (() => {
         const hist = Array.isArray(mission?.validationHistory) ? mission.validationHistory : []
@@ -6674,6 +7638,7 @@ window.__ModuleLoader__.load({
 
       const hasDiagnostics = Boolean(
         integration
+        || salvageInfo
         || task.branch
         || commitSha
         || conflictFiles.length > 0
@@ -6973,6 +7938,31 @@ window.__ModuleLoader__.load({
                   ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
                     h('span', { style: S.label }, t('drawer.scopeViolations')),
                     h('div', { style: S.row }, ...violatingPaths.map((file, idx) => h('code', { key: `vp-${idx}`, style: { ...S.codeChip, borderColor: 'var(--dsw-alias-state-error-primary)' } }, file))))
+                  : null,
+                salvageInfo
+                  ? h('div', {
+                    style: { display: 'flex', flexDirection: 'column', gap: '4px' },
+                    'data-mission-drawer-salvageable': salvageInfo.isCleanSalvage ? 'clean' : 'partial',
+                  },
+                    h('span', { style: S.label }, t('drawer.salvageableHeading')),
+                    h('div', { style: S.row },
+                      h('span', {
+                        style: salvageInfo.isCleanSalvage ? { ...S.pill, ...S.pillSuccess } : { ...S.pill, ...S.pillWarn },
+                      }, salvageInfo.isCleanSalvage ? t('drawer.salvageableReady') : t('drawer.salvageablePartial')),
+                      salvageInfo.headSha
+                        ? h('code', { style: S.codeChip }, `${t('drawer.gitCommit')}: ${shortCommit(salvageInfo.headSha)}`)
+                        : null,
+                      !salvageInfo.clean && salvageInfo.dirtyCount > 0
+                        ? h('span', { style: { ...S.pill, ...S.pillWarn } }, t('drawer.salvageableDirty', { count: salvageInfo.dirtyCount }))
+                        : null,
+                      !salvageInfo.inScope
+                        ? h('span', { style: { ...S.pill, ...S.pillError } }, t('drawer.salvageableOutOfScope'))
+                        : null),
+                    salvageInfo.changedFiles.length > 0
+                      ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+                        h('span', { style: S.note }, t('drawer.salvageableChangedFiles')),
+                        h('div', { style: S.row }, ...salvageInfo.changedFiles.map((file, idx) => h('code', { key: `sf-${idx}`, style: S.codeChip }, String(file)))))
+                      : null)
                   : null)
               : null,
             h('section', { style: S.section },
@@ -7824,12 +8814,12 @@ window.__ModuleLoader__.load({
           ? poolPreview(currentDraft, previewWorkers, t)
           : (formatRouteSummary(effectiveRoute(currentDraft, 'worker')) || t('role.inherit.session'))
         const validatorText = formatRouteSummary(effectiveRoute(currentDraft, 'validator')) || t('role.inherit.session')
-        const planCriticText = formatRouteSummary(effectiveRoute(currentDraft, 'planCritic')) || t('role.inherit.session')
+        const advisorText = formatRouteSummary(effectiveRoute(currentDraft, 'advisor')) || t('role.inherit.session')
         return h('div', { style: S.row, 'data-mission-models-effective-strip': '' },
           h('span', { style: S.pill }, `${t('planView.routingLead')}: ${leadText}`),
           h('span', { style: S.pill }, `${poolList.length > 0 ? t('planView.routingWorkerPool') : t('planView.routingWorker')}: ${workerText}`),
           h('span', { style: S.pill }, `${t('planView.routingValidator')}: ${validatorText} (${currentDraft.validatorMode})`),
-          h('span', { style: S.pill }, `${t('planView.routingPlanCritic')}: ${planCriticText}`))
+          h('span', { style: S.pill }, `${t('planView.routingAdvisor')}: ${advisorText}`))
       }
 
       const projectErrorText = ws.errorCode === 'mission-workspace-config/no-workspace'
@@ -8244,9 +9234,13 @@ window.__ModuleLoader__.load({
       const blockedTasksCount = missionBlockedTasksCount(mission)
       const awaitingClarification = isAwaitingClarification(mission, liveActivity)
       const boardPlanningStats = mission.planningStats && typeof mission.planningStats === 'object' ? mission.planningStats : null
-      const boardLastCritic = boardPlanningStats?.lastCritic && typeof boardPlanningStats.lastCritic === 'object'
-        ? boardPlanningStats.lastCritic
-        : null
+      const boardAdvisory = resolveAdvisoryView(mission)
+      const boardAdvisoryRuns = Number.isInteger(boardPlanningStats?.advisoryRuns)
+        ? boardPlanningStats.advisoryRuns
+        : Number(boardPlanningStats?.criticRuns ?? 0)
+      const boardAdvisoryLoops = Number.isInteger(boardPlanningStats?.advisoryLoopsUsed)
+        ? boardPlanningStats.advisoryLoopsUsed
+        : 0
       const boardClarificationStatus = typeof mission.clarifications?.status === 'string' && mission.clarifications.status.trim()
         ? mission.clarifications.status.trim()
         : (typeof boardPlanningStats?.lastClarifications?.status === 'string' && boardPlanningStats.lastClarifications.status.trim()
@@ -8297,6 +9291,83 @@ window.__ModuleLoader__.load({
         ? mission.lastValidation.adversarialChecks.map(item => String(item ?? '').trim()).filter(Boolean)
         : []
       const sameModelWarn = sameModelWarningBadge(mission.lastValidation?.sameModelAsWorker, t)
+      const hostGate = mission.lastValidation?.hostGate && typeof mission.lastValidation.hostGate === 'object'
+        ? mission.lastValidation.hostGate
+        : null
+      const validationFindings = Array.isArray(mission.lastValidation?.findings)
+        ? mission.lastValidation.findings.filter(item => item && typeof item === 'object')
+        : []
+      const ledgerInfo = (() => {
+        const raw = mission.lastValidation?.blockerLedger ?? mission.blockerLedger
+        if (!raw) return null
+        if (Array.isArray(raw)) {
+          const entries = raw.filter(item => item && typeof item === 'object')
+          if (entries.length === 0) return null
+          const resolved = entries.filter(item => item.status === 'resolved').length
+          return {
+            round: null,
+            entries,
+            resolved,
+            unresolved: entries.length - resolved,
+            scopeDriftWarning: false,
+            scopeDriftReasons: [],
+          }
+        }
+        if (typeof raw !== 'object') return null
+        const entries = Array.isArray(raw.entries) ? raw.entries.filter(item => item && typeof item === 'object') : []
+        const counts = raw.counts && typeof raw.counts === 'object' ? raw.counts : null
+        const resolved = Number.isSafeInteger(counts?.resolved)
+          ? counts.resolved
+          : entries.filter(item => item.status === 'resolved').length
+        const unresolved = Number.isSafeInteger(raw.unresolvedCount)
+          ? raw.unresolvedCount
+          : (counts
+            ? (Number(counts.open ?? 0) + Number(counts.persistent ?? 0) + Number(counts.newly_introduced ?? 0))
+            : entries.filter(item => item.status !== 'resolved').length)
+        if (entries.length === 0 && resolved === 0 && unresolved === 0 && !raw.scopeDriftWarning) return null
+        return {
+          round: Number.isSafeInteger(raw.round) ? raw.round : null,
+          entries,
+          resolved,
+          unresolved,
+          scopeDriftWarning: Boolean(raw.scopeDriftWarning),
+          scopeDriftReasons: Array.isArray(raw.scopeDriftReasons) ? raw.scopeDriftReasons.map(r => String(r ?? '').trim()).filter(Boolean) : [],
+        }
+      })()
+      const scopeDriftWarning = Boolean(mission.lastValidation?.scopeDriftWarning || ledgerInfo?.scopeDriftWarning)
+      const scopeDriftReasons = (() => {
+        const direct = Array.isArray(mission.lastValidation?.scopeDriftReasons)
+          ? mission.lastValidation.scopeDriftReasons.map(r => String(r ?? '').trim()).filter(Boolean)
+          : []
+        if (direct.length > 0) return direct
+        return ledgerInfo?.scopeDriftReasons ?? []
+      })()
+      const renderBlockerLedger = keyPrefix => (ledgerInfo
+        ? h('div', {
+          style: { display: 'flex', flexDirection: 'column', gap: '4px' },
+          'data-mission-validation-blocker-ledger': String(ledgerInfo.entries.length),
+        },
+          h('div', { style: S.row },
+            h('span', { style: { ...S.label, fontWeight: 600 } },
+              t('board.validationBlockerLedger', { count: ledgerInfo.entries.length })),
+            h('span', { style: S.pill },
+              t('board.ledgerCounts', { resolved: ledgerInfo.resolved, unresolved: ledgerInfo.unresolved }))),
+          ...ledgerInfo.entries.map((entry, idx) => {
+            const st = String(entry.status || 'open')
+            const stText = Object.prototype.hasOwnProperty.call(DICT_EN, `board.ledgerStatus.${st}`)
+              ? t(`board.ledgerStatus.${st}`)
+              : st
+            return h('div', {
+              key: `${keyPrefix}-${entry.id || idx}`,
+              style: { display: 'flex', alignItems: 'flex-start', gap: '6px', flexWrap: 'wrap' },
+            },
+              h('span', { style: ledgerStatusStyle(st), 'data-mission-ledger-status': st }, stText),
+              entry.severity ? h('span', { style: findingSeverityStyle(String(entry.severity)) }, String(entry.severity)) : null,
+              entry.assertionId ? h('span', { style: S.pill }, String(entry.assertionId)) : null,
+              h('span', { style: { ...S.note, overflowWrap: 'anywhere' } },
+                String(entry.message || entry.fingerprint || entry.id || '')))
+          }))
+        : null)
       const integrationBranch = typeof mission.integration?.branch === 'string' && mission.integration.branch.trim()
         ? mission.integration.branch.trim()
         : null
@@ -8323,6 +9394,7 @@ window.__ModuleLoader__.load({
 
       const renderTaskCard = task => {
         const integration = taskIntegrationBadge(task, t)
+        const salvageInfo = taskSalvageInfo(task, t)
         const commit = shortCommit(task.integratedHead || task.gitSummary?.head)
         const secondary = taskSecondaryText(task, t)
         const tokenText = formatCompactTokens(sumTokenUsage(task.usage))
@@ -8388,6 +9460,13 @@ window.__ModuleLoader__.load({
             task.workerName ? h('span', { style: S.pill }, `@${task.workerName}`) : null,
             task.branch ? h('span', { style: S.pill }, task.branch) : null,
             integration ? h('span', { style: integration.style, title: integration.title || '' }, integration.label) : null,
+            salvageInfo
+              ? h('span', {
+                style: salvageInfo.isCleanSalvage ? { ...S.pill, ...S.pillSuccess } : { ...S.pill, ...S.pillWarn },
+                'data-mission-task-salvageable': salvageInfo.isCleanSalvage ? 'clean' : 'partial',
+                title: salvageInfo.changedFiles.length > 0 ? salvageInfo.changedFiles.join(', ') : salvageInfo.label,
+              }, salvageInfo.label)
+              : null,
             commit ? h('span', { style: S.pill, title: task.integratedHead || task.gitSummary?.head || '' }, t('board.commit', { sha: commit })) : null,
             h(ElapsedTime, { task, active: runningActive, style: S.pill }),
             tokenText ? h('span', { style: S.pill }, tokenText) : null,
@@ -8586,23 +9665,42 @@ window.__ModuleLoader__.load({
                     ? t(`planView.interviewStatus.${boardClarificationStatus}`)
                     : boardClarificationStatus)
                 : null,
-              Number(boardPlanningStats?.criticRuns ?? 0) > 0
-                ? h('span', { style: S.pill }, t('planView.criticRuns', { count: boardPlanningStats.criticRuns }))
+              boardAdvisoryRuns > 0
+                ? h('span', {
+                  style: S.pill,
+                  'data-mission-advisor-runs': String(boardAdvisoryRuns),
+                  'data-mission-critic-runs': String(boardAdvisoryRuns),
+                }, t('planView.advisorRuns', { count: boardAdvisoryRuns }))
                 : null,
-              boardLastCritic?.verdict
-                ? h('span', { style: criticVerdictStyle(boardLastCritic.verdict) }, t('planView.criticBadge', { verdict: String(boardLastCritic.verdict) }))
-                : (Number(boardPlanningStats?.criticRuns ?? 0) === 0
-                  ? h('span', { style: S.pill }, t('planView.criticStandby'))
+              boardAdvisoryLoops > 0
+                ? h('span', {
+                  style: S.pill,
+                  'data-mission-advisor-loops': String(boardAdvisoryLoops),
+                }, t('planView.advisorLoops', { count: boardAdvisoryLoops }))
+                : null,
+              boardAdvisory?.verdict
+                ? h('span', {
+                  style: advisorVerdictStyle(boardAdvisory.verdict),
+                  'data-mission-advisory-verdict': String(boardAdvisory.verdict),
+                }, t('planView.advisorBadge', { verdict: String(boardAdvisory.verdict) }))
+                : (boardAdvisoryRuns === 0
+                  ? h('span', { style: S.pill }, t('planView.advisorStandby'))
                   : null),
-              Array.isArray(boardLastCritic?.criticalFindings) && boardLastCritic.criticalFindings.length > 0
-                ? h('span', { style: { ...S.pill, ...S.pillError } }, t('planView.criticFindings', { count: boardLastCritic.criticalFindings.length }))
+              boardAdvisory && boardAdvisory.criticalFindings.length > 0
+                ? h('span', { style: { ...S.pill, ...S.pillError } }, t('planView.advisorFindings', { count: boardAdvisory.criticalFindings.length }))
                 : null,
-              Array.isArray(boardLastCritic?.warnings) && boardLastCritic.warnings.length > 0
-                ? h('span', { style: { ...S.pill, ...S.pillWarn } }, t('planView.criticWarnings', { count: boardLastCritic.warnings.length }))
+              boardAdvisory && boardAdvisory.warnings.length > 0
+                ? h('span', { style: { ...S.pill, ...S.pillWarn } }, t('planView.advisorWarnings', { count: boardAdvisory.warnings.length }))
                 : null)
             : null,
           showBoardPlanningSummary
-            ? h(PlanningDiagnosticsPanel, { ctx, sessionId, mission, t })
+            ? h(PlanningDiagnosticsPanel, {
+              ctx,
+              sessionId,
+              mission,
+              onOpenArtifact: spec => handleOpenArtifact(spec.kind, spec.name, tabInfo),
+              t,
+            })
             : null,
           awaitingClarification
             ? h('p', { style: S.warnNotice, role: 'status', 'data-mission-board-clarification-banner': '' }, t('board.awaitingClarificationBanner'))
@@ -9044,6 +10142,99 @@ window.__ModuleLoader__.load({
                       mission.lastValidation.summary
                         ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, mission.lastValidation.summary)
                         : null,
+                      hostGate
+                        ? h('div', {
+                          style: { display: 'flex', flexDirection: 'column', gap: '4px', padding: '6px 8px', borderRadius: '6px', background: 'var(--dsw-alias-bg-layer-2)' },
+                          'data-mission-validation-host-gate': String(hostGate.status || ''),
+                        },
+                          h('div', { style: S.row },
+                            h('span', { style: { ...S.label, fontWeight: 600 } }, t('board.hostGateHeading')),
+                            hostGate.status
+                              ? h('span', {
+                                style: hostGate.status === 'pass'
+                                  ? { ...S.pill, ...S.pillSuccess }
+                                  : (hostGate.status === 'fail' || hostGate.status === 'error'
+                                    ? { ...S.pill, ...S.pillError }
+                                    : S.pill),
+                              }, Object.prototype.hasOwnProperty.call(DICT_EN, `board.hostGateStatus.${hostGate.status}`)
+                                ? t(`board.hostGateStatus.${hostGate.status}`)
+                                : String(hostGate.status).toUpperCase())
+                              : null,
+                            hostGate.source ? h('span', { style: S.pill }, String(hostGate.source)) : null,
+                            Number.isFinite(hostGate.durationMs)
+                              ? h('span', { style: S.pill }, formatWireDuration(hostGate.durationMs))
+                              : null,
+                            hostGate.reportName
+                              ? h('button', {
+                                type: 'button',
+                                className: 'mp-control',
+                                style: S.buttonCompact,
+                                disabled: typeof onOpenArtifact !== 'function' && !sessionId,
+                                'data-mission-host-gate-log': hostGate.reportName,
+                                onClick: () => { handleOpenArtifact('report', hostGate.reportName, tabInfo) },
+                              }, t('board.hostGateOpenLog'))
+                              : null),
+                          hostGate.summary
+                            ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, String(hostGate.summary))
+                            : null,
+                          Array.isArray(hostGate.failedCommands) && hostGate.failedCommands.length > 0
+                            ? h('div', { style: S.row },
+                              h('span', { style: S.error }, `${t('board.hostGateFailedCommands')}:`),
+                              ...hostGate.failedCommands.map((cmd, idx) => h('code', {
+                                key: `hg-fail-${idx}`,
+                                style: { ...S.codeChip, borderColor: 'var(--dsw-alias-state-error-primary)' },
+                              }, String(cmd))))
+                            : null,
+                          Array.isArray(hostGate.commands) && hostGate.commands.length > 0
+                            ? h('div', { style: S.row },
+                              h('span', { style: S.note }, `${t('board.hostGateCommands')}:`),
+                              ...hostGate.commands.map((cmd, idx) => {
+                                const cmdLabel = typeof cmd === 'string'
+                                  ? cmd
+                                  : `${cmd?.command || ''}${Number.isInteger(cmd?.exitCode) ? ` (exit ${cmd.exitCode})` : ''}`
+                                return cmdLabel
+                                  ? h('code', { key: `hg-cmd-${idx}`, style: S.codeChip }, cmdLabel)
+                                  : null
+                              }))
+                            : null)
+                        : null,
+                      scopeDriftWarning
+                        ? h('div', {
+                          role: 'alert',
+                          style: { ...S.warnNotice, padding: '6px 8px', fontSize: '11px', display: 'flex', flexDirection: 'column', gap: '2px' },
+                          'data-mission-validation-scope-drift': 'true',
+                        },
+                          h('span', null, `⚠ ${t('board.validationScopeDrift')}`),
+                          ...scopeDriftReasons.map((reason, idx) => h('span', {
+                            key: `sdr-${idx}`,
+                            style: { ...S.note, overflowWrap: 'anywhere' },
+                          }, `• ${reason}`)))
+                        : null,
+                      validationFindings.length > 0
+                        ? h('div', {
+                          style: { display: 'flex', flexDirection: 'column', gap: '4px' },
+                          'data-mission-validation-findings': String(validationFindings.length),
+                        },
+                          h('span', { style: { ...S.label, fontWeight: 600 } }, t('board.validationFindings', { count: validationFindings.length })),
+                          ...validationFindings.map((finding, idx) => {
+                            const sev = String(finding.severity || 'P2_EDGE_NOTE')
+                            const sevText = Object.prototype.hasOwnProperty.call(DICT_EN, `board.findingSeverity.${sev}`)
+                              ? t(`board.findingSeverity.${sev}`)
+                              : sev
+                            const fileLoc = finding.fileLine
+                              || (finding.file ? (finding.line ? `${finding.file}:${finding.line}` : String(finding.file)) : '')
+                            const msg = finding.message || finding.summary || finding.detail || ''
+                            return h('div', {
+                              key: `vf-${finding.id || idx}`,
+                              style: { display: 'flex', alignItems: 'flex-start', gap: '6px', flexWrap: 'wrap' },
+                            },
+                              h('span', { style: findingSeverityStyle(sev), 'data-mission-finding-severity': sev }, sevText),
+                              finding.assertionId ? h('span', { style: S.pill }, String(finding.assertionId)) : null,
+                              fileLoc ? h('code', { style: S.codeChip }, String(fileLoc)) : null,
+                              msg ? h('span', { style: { ...S.note, overflowWrap: 'anywhere' } }, String(msg)) : null)
+                          }))
+                        : null,
+                      renderBlockerLedger('bl'),
                       blockers.length > 0
                         ? h('ul', {
                           style: { listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: '3px' },
@@ -9085,7 +10276,7 @@ window.__ModuleLoader__.load({
                               style: { ...S.note, overflowWrap: 'anywhere', wordBreak: 'break-word' },
                             }, `• ${item}`))))
                         : null)
-                    : h('p', { style: S.note }, t('board.noValidation'))),
+                    : (renderBlockerLedger('bl-top') || h('p', { style: S.note }, t('board.noValidation')))),
                 h(BoardSection, {
                   id: 'validationHistory',
                   sessionId,
@@ -9299,6 +10490,7 @@ window.__ModuleLoader__.load({
         { id: 'board', label: t('cmd.board.label'), detail: t('cmd.board.detail'), group: inspectGroup },
         { id: 'history', label: t('cmd.history.label'), detail: t('cmd.history.detail'), group: inspectGroup },
         { id: 'worktrees', label: t('cmd.worktrees.label'), detail: t('cmd.worktrees.detail'), group: inspectGroup },
+        { id: 'advise', label: t('cmd.advise.label'), detail: t('cmd.advise.detail'), group: inspectGroup },
         { id: 'pause', label: t('cmd.pause.label'), detail: t('cmd.pause.detail'), group: controlGroup },
         { id: 'resume', label: t('cmd.resume.label'), detail: t('cmd.resume.detail'), group: controlGroup },
         { id: 'rescue', label: t('cmd.rescue.label'), detail: t('cmd.rescue.detail'), group: controlGroup },
@@ -9661,7 +10853,14 @@ window.__ModuleLoader__.load({
         formatIdleAge,
         warmRetryBadgeInfo,
         sameModelWarningBadge,
+        advisorVerdictStyle,
         criticVerdictStyle,
+        advisoryStanceStyle,
+        advisoryLensLabel,
+        findingSeverityStyle,
+        ledgerStatusStyle,
+        taskSalvageInfo,
+        resolveAdvisoryView,
         missionBlockedTasksCount,
         missionStalledCount,
         isAwaitingClarification,
@@ -9671,15 +10870,24 @@ window.__ModuleLoader__.load({
         resolveTaskDurationMs,
         validationMeta,
         DEFAULTS,
+        MIN_WORKER_SOFT_WRAP_UP_LEAD_MS,
+        MAX_WORKER_SOFT_WRAP_UP_LEAD_MS,
         TOOL_ISOLATION_MODES,
         CAPABILITY_CURATOR_MODES,
         REPO_MIRROR_MODES,
         FS_INSPECT_FALLBACK_MODES,
         PLANNING_DEPTH_MODES,
+        ADVISOR_MODES,
         PLAN_CRITIC_MODES,
+        ADVISOR_LENS_OPTIONS,
+        ADVISORY_OUTPUT_LENS_IDS,
+        MAX_GATE_COMMANDS,
+        MAX_GATE_COMMAND_CHARS,
         PROJECT_OVERRIDE_KEYS,
         GLOBAL_ADVANCED_INT_FIELDS,
         ROLES,
+        MIN_ADVISOR_ROUNDS,
+        MAX_ADVISOR_ROUNDS,
         MIN_PLAN_CRITIC_ROUNDS,
         MAX_PLAN_CRITIC_ROUNDS,
         MAX_PLANNING_MCP_GROUPS,
@@ -9691,6 +10899,8 @@ window.__ModuleLoader__.load({
         sameDraft,
         effectiveRoute,
         parsePlanningMcpGroupsDraft,
+        parseAdvisorLensesDraft,
+        parseGateCommandsDraft,
         operations,
         buildWorkspaceOverrides,
         validateDraftEfforts,
@@ -9700,9 +10910,14 @@ window.__ModuleLoader__.load({
         useCatalog,
         useRoutePolicy,
         PolicyBanner,
+        TextareaField,
         RoleSection,
         MissionConfigFields,
         MissionForm,
+        AdvisoryBlocksView,
+        PlanningDiagnosticsPanel,
+        FinalizedPlanView,
+        TaskDetailDrawer,
         Summary,
         MissionDock,
         MissionBoardTab,

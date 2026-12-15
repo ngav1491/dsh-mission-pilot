@@ -1878,3 +1878,41 @@ test('0.5.1 fixes: Schemastery .volatile() unwrap, research abort/failover child
     rmSync(base, { recursive: true, force: true })
   }
 })
+
+test('ADR-0014 shim: plan-critic.js delegates cleanly to plan-advisor.js while preserving legacy contract', async () => {
+  const advisor = await import('../plan-advisor.js')
+  assert.equal(PLAN_CRITIC_TIMEOUT_MS, advisor.ADVISOR_TIMEOUT_MS)
+  assert.equal(PLAN_CRITIC_TIMEOUT_MS, advisor.PLAN_ADVISOR_TIMEOUT_MS)
+
+  const prompt = buildPlanCriticPrompt(makeCandidatePlanPayload())
+  assert.match(prompt, /7\. \*\*Milestone & Task Sizing \+ Verifier Alignment\*\*/)
+  assert.match(prompt, /1\. \*\*File Paths & Symbols\*\*/)
+
+  const legacyProjected = parsePlanCriticOutput({
+    verdict: 'APPROVE_WITH_NOTES',
+    summary: 'Clean plan with advisory suggestions.',
+    confidence: 'high',
+    stance: 'SUGGEST_IMPROVEMENTS',
+    lenses_applied: ['technical', 'delivery'],
+    strengths: ['Disjoint scopes'],
+    verified_paths: ['src/auth.js'],
+    critical_findings: [],
+    warnings: ['Verify edge token expiry'],
+    open_questions: [],
+    gaps_to_add: [],
+    risks: [],
+    challenge_questions: [],
+    adjustments_and_tradeoffs: [],
+    recommendations: [],
+    recommended_resources: [],
+  })
+  assert.deepEqual(legacyProjected, {
+    verdict: 'APPROVE_WITH_NOTES',
+    summary: 'Clean plan with advisory suggestions.',
+    verifiedPaths: ['src/auth.js'],
+    criticalFindings: [],
+    warnings: ['Verify edge token expiry'],
+    openQuestions: [],
+  })
+})
+

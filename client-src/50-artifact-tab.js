@@ -74,7 +74,7 @@
       }, [info, canRefresh, doRefresh])
 
       const resource = override && override.address === address ? override : baseResource
-      const isMarkdown = Boolean(parsed && parsed.kind !== 'tasks')
+      const isMarkdown = Boolean(parsed && parsed.kind !== 'tasks' && !(parsed.kind === 'report' && typeof parsed.name === 'string' && parsed.name.endsWith('.log')))
       const formattedText = resource?.value?.text ? formatArtifactText(parsed?.kind, resource.value.text) : ''
       const updatedTime = formatArtifactTimestamp(resource?.value?.updatedAt, activeLocaleOf(ctx))
 

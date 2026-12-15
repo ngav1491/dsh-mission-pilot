@@ -136,6 +136,7 @@ export const MNEMON_CORE_TOOLS = Object.freeze([
 ])
 
 export const MISSION_LEAD_PLANNING_TOOLS = Object.freeze([
+  'mission_advise_plan',
   'mission_critic_plan',
   'mission_propose_plan',
   'mission_planning_research',
@@ -147,6 +148,7 @@ export const MISSION_LEAD_PLANNING_TOOLS = Object.freeze([
 ])
 
 export const MISSION_LEAD_TOOLS = Object.freeze([
+  'mission_advise_plan',
   'mission_critic_plan',
   'mission_propose_plan',
   'mission_dispatch',
@@ -171,6 +173,8 @@ export const PLANNING_CRITIC_BASE_TOOLS = Object.freeze([
   'mnemon_recall',
   'mnemon_document_search',
 ])
+
+export const PLANNING_ADVISOR_BASE_TOOLS = PLANNING_CRITIC_BASE_TOOLS
 
 const CORE_READ_SET = new Set(CORE_READ_TOOLS)
 const CORE_DEV_SET = new Set(CORE_DEV_TOOLS)
@@ -207,7 +211,7 @@ export function isSensitiveTool(toolName) {
 export function isWriteOrMutatingTool(toolName) {
   if (typeof toolName !== 'string' || !toolName) return false
   if (CORE_READ_SET.has(toolName) || WEB_SET.has(toolName) || MNEMON_READ_SET.has(toolName)) return false
-  if (toolName === 'mission_catalog_search' || toolName === 'mission_inspect_artifact' || toolName === 'structured_output' || toolName === 'mission_worker_escalate' || toolName === 'mission_critic_plan' || toolName === 'todo_write') {
+  if (toolName === 'mission_catalog_search' || toolName === 'mission_inspect_artifact' || toolName === 'structured_output' || toolName === 'mission_worker_escalate' || toolName === 'mission_advise_plan' || toolName === 'mission_critic_plan' || toolName === 'todo_write') {
     return false
   }
   if (READONLY_DENIED_TOOLS.has(toolName) || CORE_DEV_SET.has(toolName)) return true
@@ -902,6 +906,7 @@ export function buildRoleAllowlist(role, {
         readonly: true,
       }).allow)
 
+    case 'planning_advisor':
     case 'planning_critic':
       // Strictly read-only adversarial plan critic (ADR-0005):
       // - Excludes `mission_inspect_artifact` (Lead-only; reads research.md via `read`).

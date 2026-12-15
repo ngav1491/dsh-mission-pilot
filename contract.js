@@ -1279,30 +1279,72 @@ export function assertionSummary(plan, { milestoneId = null } = {}) {
   }))
 }
 
-function assertionStatusSeverity(status) {
-  if (status === 'fail') return 3
-  if (status === 'blocked') return 2
-  if (status === 'pass') return 1
-  return 0
+const LEGAL_COMBINED_STATUSES = new Set(['pass', 'fail', 'blocked'])
+
+function normalizeCombinedStatus(status) {
+  return LEGAL_COMBINED_STATUSES.has(status) ? status : 'blocked'
 }
 
-function combineKindAssertionResults(record, kinds, headSha, planHash, fallbackEntry) {
+/**
+ * Merge per-assertion results across matching `(headSha, planHash)` validator
+ * sides while preserving `assertion.status ∈ {pass, fail, blocked}`:
+ * - `fail` always takes precedence over `pass`/`blocked`
+ * - `user_testing = pass` resolves `scrutiny = blocked` (convergence fix: REG-001)
+ * - `scrutiny = pass` + `user_testing = blocked` remains `blocked`
+ */
+export function combineKindAssertionResults(record, kinds, headSha, planHash, fallbackEntry) {
   const byId = new Map()
-  const matchingSides = kinds
-    .map(kindName => record[kindName])
-    .filter(side => isPlainObject(side)
+  const entries = []
+  const kindList = Array.isArray(kinds) ? kinds : []
+  for (const kindName of kindList) {
+    const side = record?.[kindName]
+    if (isPlainObject(side)
       && (side.headSha ?? null) === (headSha ?? null)
-      && (side.planHash ?? null) === (planHash ?? null))
-  const sources = matchingSides.length > 0 ? matchingSides : [fallbackEntry]
-  for (const side of sources) {
-    for (const item of Array.isArray(side?.assertionResults) ? side.assertionResults : []) {
-      const prev = byId.get(item.id)
-      if (!prev || assertionStatusSeverity(item.status) >= assertionStatusSeverity(prev.status)) {
-        byId.set(item.id, item)
-      }
+      && (side.planHash ?? null) === (planHash ?? null)) {
+      entries.push({ kind: kindName, side })
     }
   }
-  return [...byId.values()]
+  const sources = entries.length > 0
+    ? entries
+    : (fallbackEntry ? [{ kind: kindList[0] ?? 'scrutiny', side: fallbackEntry }] : [])
+
+  for (const { kind, side } of sources) {
+    for (const rawItem of Array.isArray(side?.assertionResults) ? side.assertionResults : []) {
+      if (!rawItem || !rawItem.id) continue
+      const status = normalizeCombinedStatus(rawItem.status)
+      const item = rawItem.status === status ? rawItem : { ...rawItem, status }
+      let slot = byId.get(item.id)
+      if (!slot) {
+        slot = { items: [] }
+        byId.set(item.id, slot)
+      }
+      slot.items.push({ kind, item })
+    }
+  }
+
+  const combined = []
+  for (const slot of byId.values()) {
+    const failEntry = slot.items.find(entry => entry.item.status === 'fail')
+    if (failEntry) {
+      combined.push(failEntry.item)
+      continue
+    }
+    const userTestingPass = slot.items.find(
+      entry => entry.kind === 'user_testing' && entry.item.status === 'pass',
+    )
+    if (userTestingPass) {
+      combined.push(userTestingPass.item)
+      continue
+    }
+    const blockedEntry = slot.items.find(entry => entry.item.status === 'blocked')
+    if (blockedEntry) {
+      combined.push(blockedEntry.item)
+      continue
+    }
+    const passEntry = slot.items[slot.items.length - 1]
+    if (passEntry) combined.push(passEntry.item)
+  }
+  return combined
 }
 
 function buildValidationRecord(previous, plan, {
@@ -1494,8 +1536,27 @@ export function evaluateFinalAcceptance(plan, { headSha = null, planHash = null 
 }
 
 /**
+ * Whether a plan task has been superseded by a fix task (excluding it from
+ * `maxTotalTasks` capacity checks and active scope overlap checks while leaving
+ * Shared Tasks Board legal enums and `blockedBy` references intact).
+ */
+export function isSupersededTask(task, newlySupersededIds = null) {
+  if (!task || typeof task !== 'object') return false
+  if (typeof task.supersededBy === 'string' && task.supersededBy.trim().length > 0) return true
+  if (task.integrationStatus === 'superseded') return true
+  if (newlySupersededIds && newlySupersededIds.has(task.id)) return true
+  return false
+}
+
+/** Count non-superseded active tasks when checking `maxTotalTasks` capacity. */
+export function countActiveTasks(tasks, newlySupersededIds = null) {
+  if (!Array.isArray(tasks)) return 0
+  return tasks.filter(task => !isSupersededTask(task, newlySupersededIds)).length
+}
+
+/**
  * Append targeted fix tasks linked to failed assertions inside their milestone.
- * Enforces the absolute task cap (32 including fixes), scope overlap inside the
+ * Enforces the active task cap (excluding superseded tasks), scope overlap inside the
  * milestone, and resets that milestone's validation record so fixes cannot be
  * sealed without re-validation.
  */
@@ -1512,9 +1573,19 @@ export function appendFixTasks(plan, rawTasks, {
   }
   const totalCap = Number.isSafeInteger(maxTotalTasks) && maxTotalTasks >= 1 ? maxTotalTasks : MAX_MISSION_TASKS_TOTAL
   const existing = Array.isArray(plan?.tasks) ? plan.tasks : []
-  const projected = existing.length + list.length
+  const byId = new Map(existing.map(task => [task.id, task]))
+  const incomingSupersedes = new Set()
+  for (const item of list) {
+    if (!Array.isArray(item?.supersedes_task_ids)) continue
+    for (const targetId of item.supersedes_task_ids) {
+      const cleanId = String(targetId ?? '').trim()
+      if (cleanId && byId.has(cleanId)) incomingSupersedes.add(cleanId)
+    }
+  }
+  const activeExisting = countActiveTasks(existing, incomingSupersedes)
+  const projected = activeExisting + list.length
   if (projected > totalCap) {
-    throw new Error(`Tổng số task vượt trần ${totalCap} (hiện ${existing.length} + ${list.length} fix).`)
+    throw new Error(`Tổng số task vượt trần ${totalCap} (hiện ${activeExisting} active + ${list.length} fix).`)
   }
   const milestones = Array.isArray(plan?.milestones) ? plan.milestones : []
   const milestoneIds = new Set(milestones.map(m => m.id))
@@ -1532,7 +1603,6 @@ export function appendFixTasks(plan, rawTasks, {
   for (const result of Array.isArray(plan?.lastValidation?.assertionResults) ? plan.lastValidation.assertionResults : []) {
     if (result.status === 'fail' || result.status === 'blocked') failedAssertions.add(result.id)
   }
-  const byId = new Map(existing.map(task => [task.id, task]))
   const defaultMilestone = defaultValidationMilestoneId(plan)
     ?? sortedMilestones(plan).find(m => m.status === 'active' || m.status === 'failed')?.id
     ?? sortedMilestones(plan)[0]?.id
@@ -1601,7 +1671,7 @@ export function appendFixTasks(plan, rawTasks, {
   // Scope overlap among the projected active (non-completed, non-superseded) tasks of the same milestone.
   const milestoneGroups = new Map()
   for (const task of [
-    ...existing.filter(task => task.status !== 'completed' && !task.supersededBy && !supersedesSet.has(task.id)),
+    ...existing.filter(task => task.status !== 'completed' && !isSupersededTask(task, supersedesSet)),
     ...added,
   ]) {
     const key = task.milestoneId ?? DEFAULT_MILESTONE_ID
@@ -1648,28 +1718,45 @@ export function appendFixTasks(plan, rawTasks, {
 
 export const PLAN_QUALITY_MIN_DESC_STANDARD = 80
 export const PLAN_QUALITY_MIN_DESC_DEEP = 120
+export const PLAN_QUALITY_MAX_SINGLE_TASK_FILES = 4
+export const PLAN_QUALITY_MAX_MILESTONE_TASKS = 7
+export const PLAN_QUALITY_MAX_MILESTONE_WORKTREES_LARGE = 6
+export const PLAN_QUALITY_MAX_MILESTONE_ASSERTIONS = 7
+export const PLAN_QUALITY_MAX_MILESTONE_SHARE = 0.65
+const VERIFIER_EXECUTION_HINT_RE = /(?:^|\s|['"`])(?:npm\s+(?:test|run|exec)|pnpm\s+(?:test|run|exec)|yarn\s+(?:test|run)|bun\s+(?:test|run)|npx\s+|node\s+--test\b|node\s+-[ec]\b|pytest\b|vitest\b|jest\b|mocha\b|cargo\s+(?:test|build|check)\b|go\s+test\b|make\b|docker\b|curl\b|playwright\b|cypress\b|(?:npm|pnpm)\s+pack\b|tsc\s+--noEmit\b)/iu
+
+function taskWriteScopesList(task) {
+  const raw = Array.isArray(task?.writeScopes)
+    ? task.writeScopes
+    : (Array.isArray(task?.write_scopes) ? task.write_scopes : [])
+  return [...new Set(raw.map(s => String(s ?? '').trim()).filter(Boolean))]
+}
+
+function taskMilestoneKey(task) {
+  const id = task?.milestoneId ?? task?.milestone_id
+  return typeof id === 'string' && id.trim() ? id.trim() : DEFAULT_MILESTONE_ID
+}
+
+function assertionMilestoneKey(assertion) {
+  const id = assertion?.milestoneId ?? assertion?.milestone_id
+  return typeof id === 'string' && id.trim() ? id.trim() : DEFAULT_MILESTONE_ID
+}
 
 /**
  * Calibrated Plan Quality Gate (pure).
  *
  * - Keeps small `readonly`-only missions (and single-worktree standard missions)
- *   lightweight with zero extra friction.
- * - In `deepPlanning` (`--deep` or `planningDepth === 'deep'`):
- *   * One-time non-deadlocking research nudge when `worktree` tasks exist and
- *     `mission_planning_research` has not been run yet (`!qualityNudged`).
- *   * One-time non-deadlocking interview nudge when `hasUserQuestions` is true,
- *     `clarificationsAsked === 0`, `!clarifications?.status`, `!interviewNudged`,
- *     and `!interviewDismissed` (ADR-0005). Never deadlocks subsequent calls.
- *   * Requires non-empty `assertions` (with >= 1 `verifyHint`) when any
- *     `worktree` task exists, `risks.length >= 1`, `designOptions.length >= 2`
- *     with >= 1 `chosen: true`, and `worktree` task descriptions >= 120 chars.
- * - In standard (`!deepPlanning`) multi-worktree plans (`worktreeTasks >= 2`):
- *   * Requires `assertions.length >= 1`, `risks.length >= 1`, and `worktree`
- *     task descriptions >= 80 chars so parallel edits always carry a concrete
- *     contract, risk mitigation, and verification criteria.
+ *   lightweight with zero extra friction when no sizing/verifier warnings trigger.
+ * - Enforces ADR-0014 Milestone & Task Sizing + Verifier Type checks:
+ *   * Gates mega-milestones carrying >65% worktree share when >=8 worktrees,
+ *     or >7 tasks / >7 assertions in multi-milestone plans (or >6 worktrees when >=8).
+ *   * Warns on oversized single-worker tasks (>4 write_scopes; severe if >25).
+ *   * Warns when `verifier: "scrutiny"` declares runtime test/build/pack commands
+ *     in `verify_hint` (recommending `verifier: "user_testing"`).
  */
 export function evaluatePlanQuality({
   tasks = [],
+  milestones = [],
   validationContract = [],
   designOptions = [],
   risks = [],
@@ -1698,8 +1785,88 @@ export function evaluatePlanQuality({
   const interviewDismissed = Boolean(planningStats?.interviewDismissed)
   const hasClarificationStatus = typeof clarifications?.status === 'string' && clarifications.status.trim().length > 0
 
+  // ADR-0014 Milestone & Task Sizing + Verifier Type checks
+  const sizingIssues = []
+  const warnings = []
+  const milestoneList = Array.isArray(milestones) ? milestones : []
+  const distinctMilestones = new Set(milestoneList.map(m => m?.id).filter(Boolean))
+  for (const task of taskList) distinctMilestones.add(taskMilestoneKey(task))
+  for (const assertion of declaredAssertions) distinctMilestones.add(assertionMilestoneKey(assertion))
+  const isMultiMilestone = distinctMilestones.size >= 2
+
+  const tasksByMilestone = new Map()
+  const worktreesByMilestone = new Map()
+  for (const task of taskList) {
+    const mId = taskMilestoneKey(task)
+    tasksByMilestone.set(mId, (tasksByMilestone.get(mId) ?? 0) + 1)
+    if (task?.mode === 'worktree') {
+      worktreesByMilestone.set(mId, (worktreesByMilestone.get(mId) ?? 0) + 1)
+    }
+  }
+  const assertionsByMilestone = new Map()
+  const requiredAssertionsByMilestone = new Map()
+  for (const assertion of declaredAssertions) {
+    const mId = assertionMilestoneKey(assertion)
+    assertionsByMilestone.set(mId, (assertionsByMilestone.get(mId) ?? 0) + 1)
+    if (assertion?.required !== false) {
+      requiredAssertionsByMilestone.set(mId, (requiredAssertionsByMilestone.get(mId) ?? 0) + 1)
+    }
+  }
+
+  for (const mId of distinctMilestones) {
+    const mTasks = tasksByMilestone.get(mId) ?? 0
+    const mWorktrees = worktreesByMilestone.get(mId) ?? 0
+    const mAssertions = assertionsByMilestone.get(mId) ?? 0
+    const mRequiredAssertions = requiredAssertionsByMilestone.get(mId) ?? 0
+    if (worktreeTasks.length >= 8) {
+      const share = mWorktrees / worktreeTasks.length
+      if (mWorktrees > PLAN_QUALITY_MAX_MILESTONE_WORKTREES_LARGE || share > PLAN_QUALITY_MAX_MILESTONE_SHARE) {
+        const pct = Math.round(share * 100)
+        sizingIssues.push(
+          `Mega-milestone "${mId}" chiếm quá lớn (${mWorktrees}/${worktreeTasks.length} worktree tasks, ${pct}%; giới hạn ≤${PLAN_QUALITY_MAX_MILESTONE_WORKTREES_LARGE} worktree và ≤65% khi ≥8 worktree). Hãy tách bớt sang milestone khác.`,
+        )
+      }
+      if (mRequiredAssertions > PLAN_QUALITY_MAX_MILESTONE_WORKTREES_LARGE) {
+        sizingIssues.push(
+          `Milestone "${mId}" có ${mRequiredAssertions} required assertions (>6 trong kế hoạch ≥8 worktree). Hãy chia nhỏ milestone để tránh phình ngữ cảnh kiểm định.`,
+        )
+      }
+    } else if (isMultiMilestone) {
+      if (mTasks > PLAN_QUALITY_MAX_MILESTONE_TASKS) {
+        sizingIssues.push(
+          `Mega-milestone "${mId}" trong kế hoạch đa milestone chứa ${mTasks} tasks (>${PLAN_QUALITY_MAX_MILESTONE_TASKS}). Hãy cân bằng lại sang milestone khác.`,
+        )
+      }
+      if (mAssertions > PLAN_QUALITY_MAX_MILESTONE_ASSERTIONS) {
+        sizingIssues.push(
+          `Mega-milestone "${mId}" trong kế hoạch đa milestone chứa ${mAssertions} assertions (>${PLAN_QUALITY_MAX_MILESTONE_ASSERTIONS}). Hãy phân bổ lại assertion theo từng milestone.`,
+        )
+      }
+    }
+  }
+
+  for (const task of worktreeTasks) {
+    const scopes = taskWriteScopesList(task)
+    if (scopes.length > PLAN_QUALITY_MAX_SINGLE_TASK_FILES) {
+      const severityNote = scopes.length > 25 ? ' (>25 scopes — rủi ro rất cao)' : ''
+      warnings.push(
+        `Task worktree "${task.id}" gộp quá nhiều phạm vi ghi (${scopes.length} > ${PLAN_QUALITY_MAX_SINGLE_TASK_FILES} write_scopes${severityNote}); nên tách nhỏ task theo module để tránh timeout và phình diff.`,
+      )
+    }
+  }
+
+  for (const assertion of declaredAssertions) {
+    if (assertion?.verifier !== 'scrutiny') continue
+    const hint = String(assertion?.verifyHint ?? assertion?.verify_hint ?? '').trim()
+    if (hint && VERIFIER_EXECUTION_HINT_RE.test(hint)) {
+      warnings.push(
+        `Assertion "${assertion.id}" đặt verifier="scrutiny" nhưng verify_hint yêu cầu chạy lệnh thực thi ("${hint.slice(0, 120)}"); hãy đổi sang verifier="user_testing" để tránh Scrutiny bị chặn bởi Zero-Exec Sandbox.`,
+      )
+    }
+  }
+
   // Small readonly-only or single-worktree standard plans stay lightweight.
-  if (!deepPlanning && worktreeTasks.length < 2) {
+  if (!deepPlanning && worktreeTasks.length < 2 && sizingIssues.length === 0 && warnings.length === 0) {
     return { ok: true, issues: [], researchNudge: false }
   }
 
@@ -1733,10 +1900,11 @@ export function evaluatePlanQuality({
       researchNudge: true,
       interviewNudge: shouldInterviewNudge,
       issues: nudgeIssues,
+      ...(warnings.length > 0 ? { warnings } : {}),
     }
   }
 
-  const issues = []
+  const issues = [...sizingIssues]
   if (deepPlanning) {
     if (worktreeTasks.length >= 1) {
       if (declaredAssertions.length === 0) {
@@ -1763,7 +1931,7 @@ export function evaluatePlanQuality({
     if (shouldInterviewNudge) {
       issues.push(interviewNudgeMessage)
     }
-  } else {
+  } else if (worktreeTasks.length >= 2) {
     // Standard multi-worktree plan (`worktreeTasks.length >= 2`).
     if (declaredAssertions.length === 0) {
       issues.push('Kế hoạch đa worktree (≥2 task `worktree`) bắt buộc khai báo ít nhất 1 assertion trong `assertions` để Validator kiểm chứng thay đổi.')
@@ -1785,6 +1953,7 @@ export function evaluatePlanQuality({
   return {
     ok: issues.length === 0,
     issues,
+    warnings,
     researchNudge: false,
     interviewNudge: shouldInterviewNudge,
   }

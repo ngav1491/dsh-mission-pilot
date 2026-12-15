@@ -5,11 +5,15 @@ import { importHostModule } from './schema.js'
 import { isHardDeniedGroup, isHardDeniedTool } from './capabilities.js'
 import { checkEscalationCapabilities } from './guard.js'
 import { registerPromptEntrySafe, registerToolsSafe } from './host-adapter.js'
+import { ADVISOR_LENSES } from './models.js'
+import { ADVISORY_LENS_IDS } from './plan-advisor.js'
+import { resolveWorkspaceGateCommands } from './workspace-config.js'
 
 const { defineTool } = await importHostModule('@deepseek-ai/dsh-tools')
 
 export const MAX_MISSION_TASKS = 16
 
+export const MISSION_ADVISE_PLAN = 'mission_advise_plan'
 export const MISSION_CRITIC_PLAN = 'mission_critic_plan'
 export const MISSION_PROPOSE_PLAN = 'mission_propose_plan'
 export const MISSION_DISPATCH = 'mission_dispatch'
@@ -39,7 +43,7 @@ export const MISSION_PLANNING_POLICY = `Vai trò: **Principal Architect / Techni
 1. KHẢO SÁT BẰNG CHỨNG & TUYỂN CHỌN NĂNG LỰC (Discovery + Curation):
    - Đọc mã nguồn thực tế, quy ước repo (\`AGENTS.md\`, \`README\`, ADRs, bộ test), entry points và callers TRƯỚC khi đặt \`write_scopes\` (KHÔNG đoán tên tệp hay symbol).
    - Công cụ chỉ đọc sẵn có: \`read\`, \`glob\`, \`grep\` (CHỈ nhận \`{ pattern, path?, include? }\` — \`include\` là một glob dương duy nhất như \`*.{ts,tsx}\`, KHÔNG dùng phủ định \`!\` hay danh sách phẩy; dùng cờ inline \`(?i)\` trong \`pattern\` để không phân biệt hoa/thường), \`mission_git_inspect\` (git status/log/diff/show/branch/worktree_list không cần shell), \`mission_inspect_artifact\` (đọc \`research\`, \`plan\`, \`knowledge\`...), \`mission_catalog_search\` (tìm trong 332 Agency persona, Skills và Tool Groups), và các MCP tìm kiếm/tài liệu chỉ đọc đã duyệt (như Exa, Tavily, Context7, Brave hoặc nhóm khai báo trong \`planningMcpGroups\` nếu khả dụng).
-   - Với nhiệm vụ vừa/lớn, nhiều mảng hoặc chế độ \`--deep\` / \`planningDepth="deep"\`, BẮT BUỘC gọi \`mission_planning_research\` (1–3 subagent chỉ đọc \`capability_curator\`, \`codebase_scout\`, \`web_researcher\` chạy nền bất đồng bộ qua Worker Pool failover) để khảo sát sâu kiến trúc/caller/test/web (tận dụng cả web search & search MCP chỉ đọc) và tuyển chọn bộ \`tool_groups\`, \`skills\`, \`persona_slug\` tối giản. Tool trả về \`status: "started"\` ngay lập tức: hãy KẾT THÚC LƯỢT để hệ thống đánh thức bạn kèm tóm tắt, đường dẫn \`research-*.md\` (\`mission_inspect_artifact({ kind: "research_report", name })\`) và \`research.md\` khi hoàn tất; không gọi \`ask_user_question\`, \`mission_critic_plan\` hay \`mission_propose_plan\` khi subagent Research đang chạy.
+   - Với nhiệm vụ vừa/lớn, nhiều mảng hoặc chế độ \`--deep\` / \`planningDepth="deep"\`, BẮT BUỘC gọi \`mission_planning_research\` (1–3 subagent chỉ đọc \`capability_curator\`, \`codebase_scout\`, \`web_researcher\` chạy nền bất đồng bộ qua Worker Pool failover) để khảo sát sâu kiến trúc/caller/test/web (tận dụng cả web search & search MCP chỉ đọc) và tuyển chọn bộ \`tool_groups\`, \`skills\`, \`persona_slug\` tối giản. Tool trả về \`status: "started"\` ngay lập tức: hãy KẾT THÚC LƯỢT để hệ thống đánh thức bạn kèm tóm tắt, đường dẫn \`research-*.md\` (\`mission_inspect_artifact({ kind: "research_report", name })\`) và \`research.md\` khi hoàn tất; không gọi \`ask_user_question\`, \`mission_advise_plan\`, \`mission_critic_plan\` hay \`mission_propose_plan\` khi subagent Research đang chạy.
    - Khi lập \`capabilities\`, BẮT BUỘC rà soát rõ các nhóm \`mcp:*\` đang cài đặt (tài liệu/tìm kiếm/chuyên ngành), \`skills\` và \`persona_slug\` phù hợp thay vì bỏ sót MCP hữu ích; ghi rõ trong \`capabilities.reason\` nhóm MCP/skill nào cần bật và nhóm nào cần giữ ẩn để tiết kiệm token.
    - Trong pha \`planning\`, mọi công cụ ghi file/chạy shell/delegation đều bị guard chặn tự động — KHÔNG thử lặp lại \`bash\`/\`write\`; \`working_directory()\` không đối số vẫn dùng được để đọc thư mục hiện tại (không truyền \`cd\`).
 
@@ -59,8 +63,13 @@ export const MISSION_PLANNING_POLICY = `Vai trò: **Principal Architect / Techni
    - **Bỏ qua khi đặc tả đã khóa**: chỉ bỏ qua bước hỏi khi đây là bugfix đã khóa chặt phạm vi hoặc đặc tả đã chốt rõ không còn đánh đổi mở — khi đó truyền \`clarifications: { status: "locked_spec", decisions: [...], assumptions: [...] }\` vào \`mission_propose_plan\`.
    - **Xử lý Skip / Hủy (\`ASK_CANCELLED\`) & Cấm hỏi lặp**: nếu người dùng bấm **Skip** (\`selected: []\`), trả lời một phần, hoặc đóng card (\`ASK_CANCELLED\`), hãy áp dụng phương án mặc định an toàn nhất, ghi rõ vào \`clarifications.assumptions\` (\`status: "skipped_by_user"\` hoặc \`"clarified"\`), và **TUYỆT ĐỐI KHÔNG** hỏi lặp lại cùng câu hỏi trong pha \`planning\`.
 
-4. THẨM ĐỊNH PLAN CRITIC & MỞ THẺ DUYỆT (\`mission_critic_plan\` → \`mission_propose_plan\`):
-   - Trình tự chuẩn pha \`planning\`: **\`mission_planning_research\` (nếu cần, chạy nền) → chờ đánh thức → \`ask_user_question\` (hoặc \`locked_spec\`) → Draft Plan → \`mission_critic_plan\` (nếu \`deep\` + \`blocking\`, chạy nền) → chờ đánh thức → \`mission_propose_plan({ use_verified_draft: true })\` → Người dùng Duyệt**.
+4. THẨM ĐỊNH PLANNING ADVISORY (Adversarial Plan Critic) & MỞ THẺ DUYỆT (\`mission_advise_plan\` → \`mission_propose_plan\`):
+   - Trình tự chuẩn pha \`planning\`: **\`mission_planning_research\` (nếu cần, chạy nền) → chờ đánh thức → \`ask_user_question\` (hoặc \`locked_spec\`) → Draft Plan → \`mission_advise_plan\` (nếu \`deep\` + \`blocking\` hoặc \`advisory\`, chạy nền) → chờ đánh thức → \`mission_propose_plan({ use_verified_draft: true })\` → Người dùng Duyệt**. (\`mission_critic_plan\` vẫn là bí danh tương thích.)
+   - **Quy tắc kích thước Milestone & Task (Milestone Sizing Governance — ADR-0014)**:
+     * **Quantitative Milestone Sizing**: 1–4 task → 1 milestone; 5–8 task → 2 milestones; ≥9 task hoặc sửa đa tầng → **3–5 milestones**, nhắm **3–5 task** và **2–4 assertion** nguyên tử mỗi milestone.
+     * **Risk-Layered Slicing**: không dồn core contracts/migrations, quét tệp hàng loạt và docs/tests vào 1 mega-milestone; tách tuần tự: (1) Core Contracts & Backend/Data → (2) Client/UI Wiring → (3) Bulk Sweeps, Docs & Existing Tests → (4) Packaging, Gates & Acceptance.
+     * **Worker Task Granularity**: giữ mỗi task worktree gọn ≤ ~15–20 tệp (\`write_scopes\` gọn, tránh >25 tệp/task); Worker chỉ chạy test hẹp theo phạm vi trong worktree, nhường full-suite gate cho Host Pre-Validation Gate / User Testing.
+     * **Verifier Alignment**: gán kiểm tra tĩnh/diff/tài liệu cho \`verifier="scrutiny"\`, kiểm chứng chạy shell/test/build/pack cho \`verifier="user_testing"\`, và chỉ dùng \`"both"\` khi \`verify_hint\` tách rõ phần đọc mã và phần thực thi lệnh.
    - Chia mục tiêu thành 1–${MAX_MISSION_TASKS} task độc lập (ưu tiên 1–8 task gọn, thực chất; tối đa ${MAX_MISSION_TASKS} task):
      * \`mode = "readonly"\`: mọi task phân tích, đánh giá, rà soát, kiểm tra không sửa tệp dự án (bỏ trống \`write_scopes\` tự mặc định \`"readonly"\`).
      * \`mode = "worktree"\`: task tạo/sửa tệp mã nguồn trong Git repository, kèm \`write_scopes\` tách biệt đã xác minh và \`blocked_by\` khi có phụ thuộc thứ tự.
@@ -73,11 +82,11 @@ export const MISSION_PLANNING_POLICY = `Vai trò: **Principal Architect / Techni
    - Khai báo \`capabilities\` (\`tool_groups\`, \`extra_tools\`, \`skills\`, \`reason\`) và gắn \`persona_slug\` (đúng slug thực từ \`mission_catalog_search\`), \`skills\`, \`tool_groups\` cho từng task khi phù hợp.
    - Quy tắc tự điều tiết số Worker song song (Dynamic Scaling): Lead tự quyết định số worker song song từ 1 đến maxWorkers tùy độ phức tạp: 1–2 cho việc nhỏ, 3–4 cho việc vừa, 5–8 chỉ cho việc lớn đa mảng; không chia vụn chỉ để lấp đầy maxWorkers.
    - Với Mission vừa/lớn, chia \`milestones\` theo thứ tự thực hiện (task ở milestone k+1 chỉ chạy sau khi milestone k đã \`validated\`; không phụ thuộc ngược). Mission nhỏ có thể bỏ trống để tự tạo \`M1\`.
-   - Ở chế độ Deep Planning (\`planCriticMode\` mặc định \`blocking\`), BẮT BUỘC gọi \`mission_critic_plan\` trước và KẾT THÚC LƯỢT chờ subagent Plan Critic chạy nền trả kết quả đánh thức:
-     * Nếu \`verdict = "APPROVE" | "APPROVE_WITH_NOTES"\` (hoặc \`verdict = "REVISE"\` đã chạm trần \`maxPlanCriticRounds\`): gọi \`mission_propose_plan({ use_verified_draft: true })\` để mở Thẻ Duyệt Kế Hoạch (kèm cảnh báo đỏ nếu vượt trần vòng Critic).
-     * Nếu \`verdict = "REVISE"\` còn vòng: sửa kế hoạch theo các phát hiện đã kiểm chứng và gọi lại \`mission_critic_plan\`.
-     * Nếu \`verdict = "ERROR"\` (lỗi/timeout): thông báo rõ nguyên nhân cho người dùng và DỪNG LẠI (không mở thẻ).
-   - Ở chế độ Auto / kế hoạch nhẹ không cần Critic trước thẻ, gọi trực tiếp \`mission_propose_plan\` (hoặc kiểm tra trước qua \`dry_run: true\`). Nếu người dùng chọn chỉnh sửa (\`status = "revise"\` hoặc \`"revise_requested"\`), hãy kiểm tra lại mã nguồn tại các mảng liên quan đến góp ý, cập nhật kế hoạch rồi thẩm định/trình lại.`
+   - Ở chế độ Deep Planning (\`advisorMode\` / \`planCriticMode\` mặc định \`blocking\`), BẮT BUỘC gọi \`mission_advise_plan\` (hoặc \`mission_critic_plan\`) trước và KẾT THÚC LƯỢT chờ subagent Planning Advisory chạy nền trả kết quả đánh thức:
+     * Nếu \`verdict = "APPROVE" | "APPROVE_WITH_NOTES"\` (hoặc \`verdict = "REVISE"\` đã chạm trần \`maxAdvisorRounds\`, hoặc đang ở chế độ \`advisory\` 1 lượt): gọi \`mission_propose_plan({ use_verified_draft: true })\` để mở Thẻ Duyệt Kế Hoạch (kèm đầy đủ khối tư vấn/rủi ro/đánh đổi hoặc cảnh báo đỏ nếu vượt trần).
+     * Nếu \`verdict = "REVISE"\` ở chế độ \`blocking\` và còn vòng: sửa kế hoạch theo các phát hiện đã kiểm chứng và gọi lại \`mission_advise_plan\`.
+     * Nếu \`verdict = "ERROR"\` (lỗi/timeout) ở chế độ \`blocking\`: thông báo rõ nguyên nhân cho người dùng và DỪNG LẠI (không mở thẻ); ở chế độ \`advisory\`: fail-open và vẫn mở được Thẻ Duyệt.
+   - Ở chế độ Auto / kế hoạch nhẹ không cần Advisory trước thẻ, gọi trực tiếp \`mission_propose_plan\` (hoặc kiểm tra trước qua \`dry_run: true\`). Nếu người dùng chọn chỉnh sửa (\`status = "revise"\` hoặc \`"revise_requested"\`), hãy kiểm tra lại mã nguồn tại các mảng liên quan đến góp ý, cập nhật kế hoạch rồi thẩm định/trình lại.`
 
 export const MISSION_EXECUTION_POLICY = `Quy trình thực thi, tích hợp & kiểm định bắt buộc trên WebUI (pha \`executing\` / \`validating\`):
 
@@ -140,9 +149,9 @@ export function buildMissionPolicy({
       : MISSION_POLICY)
   const extras = []
   if (phase === 'planning' && planningDepth === 'deep') {
-    extras.push('- Chế độ **DEEP PLANNING** đang BẬT (`--deep` hoặc `planningDepth="deep"`): BẮT BUỘC gọi `mission_planning_research` (chạy nền, kết thúc lượt để chờ đánh thức) cho kế hoạch có `worktree`, thực hiện phỏng vấn `ask_user_question` bám mã nguồn (hoặc khai báo `clarifications: { status: "locked_spec" }` nếu đặc tả đã khóa), khai báo ≥2 `design_options` (có `chosen: true`), ≥1 `risks`, `assertions` có `verify_hint` cụ thể, và mô tả chi tiết ≥120 ký tự theo chuẩn 5 phần cho mỗi task `worktree`. Sau khi xong Draft Plan, gọi `mission_critic_plan` để chạy Adversarial Plan Critic (mặc định `blocking`, `maxPlanCriticRounds` mặc định 2) ở nền và kết thúc lượt để chờ đánh thức: khi Critic duyệt (hoặc chạm trần vòng), gọi `mission_propose_plan({ use_verified_draft: true })` để mở Thẻ Duyệt Kế Hoạch; nếu Critic `ERROR`/timeout ở chế độ `blocking`, báo rõ người dùng và DỪNG LẠI (mọi timeout tuân theo cấu hình Advanced của plugin). `todo_write` khả dụng để theo dõi các bước lập kế hoạch; dùng `dry_run: true` để kiểm tra contract trước với mọi lỗi trong một lượt.')
+    extras.push('- Chế độ **DEEP PLANNING** đang BẬT (`--deep` hoặc `planningDepth="deep"`): BẮT BUỘC gọi `mission_planning_research` (chạy nền, kết thúc lượt để chờ đánh thức) cho kế hoạch có `worktree`, thực hiện phỏng vấn `ask_user_question` bám mã nguồn (hoặc khai báo `clarifications: { status: "locked_spec" }` nếu đặc tả đã khóa), khai báo ≥2 `design_options` (có `chosen: true`), ≥1 `risks`, `assertions` có `verify_hint` và `verifier` phù hợp (`scrutiny` vs `user_testing`), chia milestone theo quy tắc Milestone Sizing (3–5 tasks/milestone khi đa tầng), và mô tả chi tiết ≥120 ký tự theo chuẩn 5 phần cho mỗi task `worktree`. Sau khi xong Draft Plan, gọi `mission_advise_plan` (hoặc `mission_critic_plan`) để chạy Planning Advisory (Adversarial Plan Critic — mặc định `blocking`, `maxAdvisorRounds` mặc định 2; `advisory` chạy 1 lượt trước thẻ) ở nền và kết thúc lượt để chờ đánh thức: khi Advisory hoàn tất (hoặc chạm trần vòng), gọi `mission_propose_plan({ use_verified_draft: true })` để mở Thẻ Duyệt Kế Hoạch; nếu Advisory `ERROR`/timeout ở chế độ `blocking`, báo rõ người dùng và DỪNG LẠI (mọi timeout tuân theo cấu hình Advanced của plugin). `todo_write` khả dụng để theo dõi các bước lập kế hoạch; dùng `dry_run: true` để kiểm tra contract trước với mọi lỗi trong một lượt.')
   } else if (phase === 'planning') {
-    extras.push('- Chế độ **AUTO PLANNING** (nhẹ): tự đọc mã nguồn trực tiếp, chỉ gọi `mission_planning_research` (chạy nền) cho điểm chưa rõ; kế hoạch 0 research không bị chặn. Plan Critic mặc định `blocking` chỉ chạy tự động cho kế hoạch deep đạt ngưỡng — auto không chạy Critic tự động. Hãy tự đối chiếu đường dẫn/symbol/interface contract (mọi timeout tuân theo cấu hình Advanced của plugin; `todo_write` khả dụng), hoặc gọi `mission_propose_plan({ ..., dry_run: true })` để nhận mọi lỗi contract trong một lượt trước khi nộp thật.')
+    extras.push('- Chế độ **AUTO PLANNING** (nhẹ): tự đọc mã nguồn trực tiếp, chỉ gọi `mission_planning_research` (chạy nền) cho điểm chưa rõ; kế hoạch 0 research không bị chặn. Planning Advisory (`advisorMode` / `planCriticMode`, mặc định `blocking`) chỉ chạy tự động cho kế hoạch deep đạt ngưỡng — auto không chạy Advisory tự động. Hãy tự đối chiếu đường dẫn/symbol/interface contract (mọi timeout tuân theo cấu hình Advanced của plugin; `todo_write` khả dụng), hoặc gọi `mission_propose_plan({ ..., dry_run: true })` để nhận mọi lỗi contract trong một lượt trước khi nộp thật.')
   }
   if (phase === 'planning' && hasUserQuestions === false) {
     extras.push('- Dịch vụ hỏi tương tác `userQuestions` không khả dụng trên môi trường này: không bắt buộc gọi `ask_user_question`; hãy chốt giả định an toàn rõ ràng trong `clarifications` (`status: "locked_spec"`).')
@@ -378,14 +387,23 @@ export function registerMissionTools(toolCtx, control) {
 
   const whenLead = ({ agent }) => control.isMissionLead(agent)
 
-  const buildPlanProposalParameters = ({ includeUseVerifiedDraft = false } = {}) => {
+  const buildPlanProposalParameters = ({ includeUseVerifiedDraft = false, includeLenses = false } = {}) => {
     const requiredCore = !includeUseVerifiedDraft
     return {
       ...(includeUseVerifiedDraft
         ? {
           use_verified_draft: {
             type: 'boolean',
-            description: 'Tùy chọn (khuyến nghị true sau khi `mission_critic_plan` đã hoàn tất): mở Thẻ Duyệt ngay từ đúng bản kế hoạch ứng viên đã được Plan Critic thẩm định (không cần lặp lại `title`/`summary`/`tasks`/`assertions`/`design_options`).',
+            description: 'Tùy chọn (khuyến nghị true sau khi `mission_advise_plan` / `mission_critic_plan` đã hoàn tất): mở Thẻ Duyệt ngay từ đúng bản kế hoạch ứng viên đã được Planning Advisory thẩm định (không cần lặp lại `title`/`summary`/`tasks`/`assertions`/`design_options`).',
+          },
+        }
+        : {}),
+      ...(includeLenses
+        ? {
+          lenses: {
+            type: 'array',
+            items: { type: 'string', enum: [...new Set([...ADVISORY_LENS_IDS, ...ADVISOR_LENSES])] },
+            description: 'Tùy chọn: chọn rõ góc nhìn Planning Advisory (`technical`, `delivery`, `security`, `domain`, hoặc `architecture`/`testability`/`feasibility`/`scope`/`performance`); bỏ trống để tự động chọn theo hồ sơ kế hoạch (`auto`).',
           },
         }
         : {}),
@@ -576,49 +594,82 @@ export function registerMissionTools(toolCtx, control) {
     }
   }
 
-  const criticPlanTool = defineTool({
-    name: MISSION_CRITIC_PLAN,
-    description: 'Kiểm tra contract + Plan Quality Gate và khởi chạy subagent Adversarial Plan Critic chạy nền (bất đồng bộ) trong pha planning (Deep Planning + blocking), đồng thời lưu bản nháp đã kiểm tra để mở Thẻ Duyệt ngay bằng mission_propose_plan({ use_verified_draft: true }).',
-    parameters: buildPlanProposalParameters({ includeUseVerifiedDraft: false }),
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          status: {
-            type: 'string',
-            required: true,
-            enum: ['critic_started', 'cached_approved', 'cached_loop_cap', 'not_required', 'valid', 'invalid'],
+  const advisoryOutputConfig = {
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        status: {
+          type: 'string',
+          required: true,
+          enum: ['critic_started', 'advisor_started', 'cached_approved', 'cached_loop_cap', 'cached_advisory_error', 'not_required', 'valid', 'invalid'],
+        },
+        advisor_status: { type: 'string' },
+        ready_to_propose: { type: 'boolean', required: true },
+        candidatePlanHash: { type: 'string' },
+        started: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            child_id: { type: 'string', required: true },
+            run_id: { type: 'string', required: true },
+            name: { type: 'string', required: true },
+            round: { type: 'integer', required: true },
+            max_rounds: { type: 'integer', required: true },
+            mode: { type: 'string' },
           },
-          ready_to_propose: { type: 'boolean', required: true },
-          candidatePlanHash: { type: 'string' },
-          started: {
+        },
+        verdict: { type: 'string' },
+        valid: { type: 'boolean' },
+        errors: {
+          type: 'array',
+          items: {
             type: 'object',
             additionalProperties: false,
-            properties: {
-              child_id: { type: 'string', required: true },
-              run_id: { type: 'string', required: true },
-              name: { type: 'string', required: true },
-              round: { type: 'integer', required: true },
-              max_rounds: { type: 'integer', required: true },
-            },
+            properties: { field: { type: 'string' }, message: { type: 'string' } },
           },
-          verdict: { type: 'string' },
-          valid: { type: 'boolean' },
-          errors: {
-            type: 'array',
-            items: {
-              type: 'object',
-              additionalProperties: false,
-              properties: { field: { type: 'string' }, message: { type: 'string' } },
-            },
-          },
-          warnings: { type: 'array', items: { type: 'string' } },
-          message: { type: 'string', required: true },
         },
+        warnings: { type: 'array', items: { type: 'string' } },
+        message: { type: 'string', required: true },
       },
-      render: (_args, value) => [{ type: 'text', text: value.message }],
     },
+    render: (_args, value) => [{ type: 'text', text: value.message }],
+  }
+
+  const advisePlanTool = defineTool({
+    name: MISSION_ADVISE_PLAN,
+    description: 'Kiểm tra contract + Plan Quality Gate và khởi chạy subagent Planning Advisory chạy nền (bất đồng bộ) trong pha planning (`blocking` hoặc 1 lượt pre-card `advisory`), đồng thời lưu bản nháp đã kiểm tra để mở Thẻ Duyệt ngay bằng mission_propose_plan({ use_verified_draft: true }).',
+    parameters: buildPlanProposalParameters({ includeUseVerifiedDraft: false, includeLenses: true }),
+    output: advisoryOutputConfig,
+    presentCall: args => ({
+      card: 'generic',
+      title: `Thẩm định & Tư vấn kế hoạch (Advisory): ${typeof args?.title === 'string' && args.title.trim() ? args.title.trim() : 'Mission'}`,
+      kind: 'read',
+      content: [{ type: 'text', text: buildPlanCallMarkdown(args) }],
+    }),
+    presentResult: (_args, result) => {
+      const content = Array.isArray(result?.content) ? result.content : []
+      return {
+        card: 'generic',
+        title: result?.isError ? 'Lỗi Planning Advisory' : 'Planning Advisory (nền)',
+        content,
+      }
+    },
+    async execute(args, exec) {
+      if (!exec.agent) throw new Error('mission_advise_plan yêu cầu phiên Agent hợp lệ.')
+      const handler = control.advisePlan ?? control.criticPlan
+      if (typeof handler !== 'function') {
+        throw new Error('Controller chưa hỗ trợ mission_advise_plan.')
+      }
+      return handler(exec.agent, args, exec)
+    },
+  })
+
+  const criticPlanTool = defineTool({
+    name: MISSION_CRITIC_PLAN,
+    description: 'Bí danh tương thích của mission_advise_plan: kiểm tra contract + Plan Quality Gate và khởi chạy subagent Planning Advisory / Plan Critic chạy nền (bất đồng bộ) trong pha planning, đồng thời lưu bản nháp để gọi mission_propose_plan({ use_verified_draft: true }).',
+    parameters: buildPlanProposalParameters({ includeUseVerifiedDraft: false, includeLenses: true }),
+    output: advisoryOutputConfig,
     presentCall: args => ({
       card: 'generic',
       title: `Thẩm định kế hoạch (Plan Critic): ${typeof args?.title === 'string' && args.title.trim() ? args.title.trim() : 'Mission'}`,
@@ -635,16 +686,17 @@ export function registerMissionTools(toolCtx, control) {
     },
     async execute(args, exec) {
       if (!exec.agent) throw new Error('mission_critic_plan yêu cầu phiên Agent hợp lệ.')
-      if (typeof control.criticPlan !== 'function') {
+      const handler = control.criticPlan ?? control.advisePlan
+      if (typeof handler !== 'function') {
         throw new Error('Controller chưa hỗ trợ mission_critic_plan.')
       }
-      return control.criticPlan(exec.agent, args, exec)
+      return handler(exec.agent, args, exec)
     },
   })
 
   const proposePlanTool = defineTool({
     name: MISSION_PROPOSE_PLAN,
-    description: 'Hiển thị Thẻ Duyệt Kế Hoạch Mission tương tác trên DSH WebUI để người dùng bấm duyệt, và tự động khởi tạo bảng Shared Tasks khi được duyệt. Ở Deep Planning (`blocking` mặc định), hãy gọi `mission_critic_plan` trước rồi truyền `{ use_verified_draft: true }`.',
+    description: 'Hiển thị Thẻ Duyệt Kế Hoạch Mission tương tác trên DSH WebUI để người dùng bấm duyệt, và tự động khởi tạo bảng Shared Tasks khi được duyệt. Ở Deep Planning (`blocking` hoặc `advisory`), hãy gọi `mission_advise_plan` (hoặc `mission_critic_plan`) trước rồi truyền `{ use_verified_draft: true }`.',
     parameters: buildPlanProposalParameters({ includeUseVerifiedDraft: true }),
     output: {
       schema: {
@@ -744,6 +796,10 @@ export function registerMissionTools(toolCtx, control) {
         type: 'boolean',
         description: 'Tùy chọn (mặc định true): tự động nạp bối cảnh Warm Retry (gitSummary, git diff --stat, trích đoạn báo cáo trước, blockers và assertions bị lỗi) khi chạy lại task trên worktree cũ.',
       },
+      sync_integration: {
+        type: 'boolean',
+        description: 'Tùy chọn (mặc định false): khi chạy lại task trên worktree đã có và nhánh tích hợp đã tiến lên (`integration.headSha`), host đồng bộ sạch nhánh worktree theo integration trước khi khởi chạy Worker.',
+      },
     },
     output: {
       schema: {
@@ -810,6 +866,7 @@ export function registerMissionTools(toolCtx, control) {
         resetWorktree: args.reset_worktree,
         expandWriteScopes: args.expand_write_scopes,
         inheritRetryContext: args.inherit_retry_context,
+        syncIntegration: args.sync_integration,
       }, exec.signal)
     },
   })
@@ -955,6 +1012,15 @@ export function registerMissionTools(toolCtx, control) {
         enum: ['scrutiny', 'user_testing', 'both'],
         description: 'Tùy chọn: validator nào chạy (mặc định "both" ở chế độ dual, "scrutiny" ở chế độ single).',
       },
+      gate_commands: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Tùy chọn: danh sách lệnh Host Pre-Validation Gate chạy trực tiếp trên integration worktree trước khi mở Validator (ưu tiên hơn cấu hình workspace). Truyền [] để bỏ qua.',
+      },
+      auto_detect_gate_commands: {
+        type: 'boolean',
+        description: 'Tùy chọn (mặc định false): true để tự nhận diện lệnh build/test gate chuẩn trong workspace nếu chưa cấu hình gateCommands.',
+      },
     },
     output: {
       schema: {
@@ -993,6 +1059,16 @@ export function registerMissionTools(toolCtx, control) {
     }),
     async execute(args, exec) {
       if (!exec.agent) throw new Error('mission_validate yêu cầu phiên Agent hợp lệ.')
+      const cfgSnap = typeof control.safeConfigSnapshot === 'function'
+        ? control.safeConfigSnapshot(exec.agent)
+        : (typeof control.getEffectiveConfig === 'function' ? control.getEffectiveConfig(exec.agent) : {})
+      const wsRoot = typeof control.cwdOf === 'function' ? control.cwdOf(exec.agent) : null
+      const wsGate = args.gate_commands === undefined
+        ? resolveWorkspaceGateCommands(cfgSnap ?? {}, wsRoot, { autoDetect: Boolean(args.auto_detect_gate_commands) })
+        : null
+      const effectiveGateCommands = args.gate_commands !== undefined
+        ? args.gate_commands
+        : (wsGate?.commands?.length > 0 ? wsGate.commands : undefined)
       return control.runValidator(exec.agent, {
         candidateReport: args.candidate_report,
         reportPath: args.report_path,
@@ -1000,18 +1076,21 @@ export function registerMissionTools(toolCtx, control) {
         allowUnmerged: args.allow_unmerged,
         milestoneId: args.milestone_id,
         validatorKind: args.validator_kind,
+        gateCommands: effectiveGateCommands,
+        gate_commands: args.gate_commands,
+        autoDetectGateCommands: args.auto_detect_gate_commands,
       }, exec.signal)
     },
   })
 
   const fixTasksTool = defineTool({
     name: MISSION_ADD_FIX_TASKS,
-    description: 'Thêm các fix task có mục tiêu rõ ràng, gắn với assertion_ids đang fail/blocked trong milestone hiện tại sau một vòng kiểm định RETRY. Không cần restart Mission; milestone đó sẽ phải được validate lại.',
+    description: 'Thêm các fix task có mục tiêu rõ ràng, gắn với assertion_ids đang fail/blocked trong milestone hiện tại sau một vòng kiểm định RETRY. Các task có supersededBy không tính vào trần active task; cho phép thêm fix task có write_scopes không chồng lấn khi Worker khác đang chạy (chặn khi Validator đang chạy hoặc scopes chồng lấn).',
     parameters: {
       tasks: {
         type: 'array',
         required: true,
-        description: 'Danh sách fix task cần thêm (tối đa 16 mỗi lần, tổng toàn Mission tối đa 32 task kể cả fix).',
+        description: 'Danh sách fix task cần thêm (tối đa 16 mỗi lần, trần active task toàn Mission mặc định 32 — task đã bị supersede được miễn trừ).',
         items: {
           type: 'object',
           additionalProperties: false,
@@ -1203,12 +1282,12 @@ export function registerMissionTools(toolCtx, control) {
 
   const inspectArtifactTool = defineTool({
     name: MISSION_INSPECT_ARTIFACT,
-    description: 'Đọc chỉ đọc các tệp artifact và báo cáo của Mission (plan, plan_version, contract, tasks, knowledge, research, research_report, critic_report, worker_report, validator_report) theo tên logic mà không cần dùng bash trên $DSH_HOME.',
+    description: 'Đọc chỉ đọc các tệp artifact và báo cáo của Mission (plan, plan_version, contract, tasks, knowledge, research, research_report, advisor_report, critic_report, worker_report, validator_report) theo tên logic mà không cần dùng bash trên $DSH_HOME.',
     parameters: {
       kind: {
         type: 'string',
         required: true,
-        enum: ['plan', 'plan_version', 'contract', 'tasks', 'knowledge', 'research', 'research_report', 'critic_report', 'worker_report', 'validator_report'],
+        enum: ['plan', 'plan_version', 'contract', 'tasks', 'knowledge', 'research', 'research_report', 'advisor_report', 'critic_report', 'worker_report', 'validator_report'],
         description: 'Loại artifact cần đọc.',
       },
       name: {
@@ -1792,6 +1871,7 @@ export function registerMissionTools(toolCtx, control) {
   const disposers = [
     disposePolicy,
     disposeContext,
+    registerToolSafe(advisePlanTool, { when: whenLead }),
     registerToolSafe(criticPlanTool, { when: whenLead }),
     registerToolSafe(proposePlanTool, { when: whenLead }),
     registerToolSafe(dispatchTool, { when: whenLead }),

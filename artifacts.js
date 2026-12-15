@@ -21,7 +21,7 @@ import { createHash } from 'node:crypto'
 import { isAbsolute, join, resolve } from 'node:path'
 import { sanitizeFileKey } from './state.js'
 import { sortedMilestones, milestoneProgress, assertionSummary } from './contract.js'
-import { atomicWriteSyncSafe, isPathInsideCrossPlatform } from './platform.js'
+import { atomicWriteSyncSafe, isPathInsideCrossPlatform, truncateOutputTail } from './platform.js'
 
 export const MISSION_DIR_NAME = 'mission'
 export const MAX_KNOWLEDGE_BYTES = 64 * 1024
@@ -45,7 +45,7 @@ const FIXED_ARTIFACT_KINDS = Object.freeze({
 })
 
 const PLAN_VERSION_NAME_RE = /^plan-v\d{1,4}\.md$/
-const REPORT_NAME_RE = /^(?:candidate|validator|worker|critic|research)-[A-Za-z0-9._-]{1,160}\.md$/
+const REPORT_NAME_RE = /^(?:(?:candidate|validator|worker|critic|research)-[A-Za-z0-9._-]{1,160}\.md|host-gate-[A-Za-z0-9._-]{1,160}\.(?:log|md))$/
 
 /**
  * Resolve an allowlisted artifact address inside one session's mission directory.
@@ -433,6 +433,190 @@ export function writeResearchReport(artifactsDir, {
   }
 }
 
+const HOST_GATE_STATUSES = new Set(['pass', 'fail', 'skipped'])
+const MAX_HOST_GATE_TRANSCRIPT_BYTES = 192 * 1024
+const MAX_HOST_GATE_STREAM_EXCERPT_BYTES = 12 * 1024
+
+function normalizeHostGateCommandSummary(entry, fallbackStatus = 'pass', failedSet = new Set()) {
+  if (typeof entry === 'string') {
+    const cmd = entry.trim()
+    if (!cmd) return null
+    const failed = failedSet.has(cmd) || fallbackStatus === 'fail'
+    return {
+      command: cmd.slice(0, 1_000),
+      ok: !failed && fallbackStatus === 'pass',
+      exitCode: !failed && fallbackStatus === 'pass' ? 0 : null,
+      timedOut: false,
+      aborted: false,
+      durationMs: 0,
+    }
+  }
+  if (!isPlainObject(entry)) return null
+  const cmd = typeof entry.command === 'string' ? entry.command.trim() : ''
+  if (!cmd) return null
+  const ok = typeof entry.ok === 'boolean'
+    ? entry.ok
+    : (!failedSet.has(cmd) && (entry.exitCode === 0 || fallbackStatus === 'pass'))
+  return {
+    command: cmd.slice(0, 1_000),
+    ...(typeof entry.label === 'string' && entry.label.trim() ? { label: entry.label.trim().slice(0, 120) } : {}),
+    ...(entry.required === false ? { required: false } : {}),
+    ...(typeof entry.cwd === 'string' && entry.cwd.trim() ? { cwd: entry.cwd.trim().slice(0, 200) } : {}),
+    ok,
+    exitCode: Number.isInteger(entry.exitCode) ? entry.exitCode : null,
+    timedOut: Boolean(entry.timedOut),
+    aborted: Boolean(entry.aborted),
+    durationMs: Number.isFinite(Number(entry.durationMs)) && Number(entry.durationMs) >= 0
+      ? Math.round(Number(entry.durationMs))
+      : 0,
+    ...(entry.stdoutTruncated ? { stdoutTruncated: true } : {}),
+    ...(entry.stderrTruncated ? { stderrTruncated: true } : {}),
+    ...(typeof entry.error === 'string' && entry.error.trim() ? { error: entry.error.trim().slice(0, 600) } : {}),
+  }
+}
+
+/**
+ * Persist an immutable SHA-pinned Host Pre-Validation Gate transcript to
+ * `reports/host-gate-<headSha>-<runId>.log` (0o600, path-contained) and return
+ * the concise `hostGate` summary (`{ status, ranAt, durationMs, commands, failedCommands, ... }`).
+ */
+export function writeHostGateReport(artifactsDir, {
+  runId = null,
+  headSha = null,
+  milestoneId = null,
+  worktreePath = null,
+  status = undefined,
+  ranAt = Date.now(),
+  durationMs = 0,
+  commands = [],
+  results = [],
+  failedCommands = undefined,
+  reason = null,
+  writeWhenSkipped = false,
+  logger = null,
+} = {}) {
+  const safeRanAt = Number.isFinite(Number(ranAt)) && Number(ranAt) >= 0
+    ? Math.round(Number(ranAt))
+    : Date.now()
+  const safeDurationMs = Number.isFinite(Number(durationMs)) && Number(durationMs) >= 0
+    ? Math.round(Number(durationMs))
+    : 0
+  const cleanHeadSha = typeof headSha === 'string' && headSha.trim() ? headSha.trim().slice(0, 64) : null
+  const explicitFailed = Array.isArray(failedCommands)
+    ? failedCommands.filter(c => typeof c === 'string' && c.trim()).map(c => c.trim().slice(0, 1_000))
+    : []
+  const failedSet = new Set(explicitFailed)
+
+  const rawResults = Array.isArray(results) && results.length > 0 ? results : (Array.isArray(commands) ? commands : [])
+  const rawStatus = typeof status === 'string' && HOST_GATE_STATUSES.has(status) ? status : null
+  const fallbackStatus = rawStatus ?? (failedSet.size > 0 ? 'fail' : (rawResults.length === 0 ? 'skipped' : 'pass'))
+  const summaryCommands = rawResults
+    .map(item => normalizeHostGateCommandSummary(item, fallbackStatus, failedSet))
+    .filter(Boolean)
+    .slice(0, 32)
+  const derivedFailed = summaryCommands.filter(c => !c.ok && c.required !== false).map(c => c.command)
+  const finalFailed = explicitFailed.length > 0
+    ? [...new Set(explicitFailed)]
+    : [...new Set(derivedFailed)]
+  const finalStatus = rawStatus ?? (finalFailed.length > 0 ? 'fail' : (summaryCommands.length === 0 ? 'skipped' : 'pass'))
+
+  const headToken = cleanHeadSha
+    ? (cleanHeadSha.replace(/[^A-Za-z0-9_-]/gu, '').slice(0, 12) || 'nohead')
+    : 'nohead'
+  const rawRunId = typeof runId === 'string' && runId.trim()
+    ? runId.trim().replace(/[^A-Za-z0-9._-]/gu, '_').replace(/^[._-]+|[._-]+$/gu, '').slice(0, 48)
+    : createHash('sha256').update(`${headToken}:${safeRanAt}:${summaryCommands.map(c => c.command).join('|')}`).digest('hex').slice(0, 10)
+  const safeRunId = rawRunId || 'gate'
+
+  let reportName = null
+  let reportPath = null
+  const shouldWrite = typeof artifactsDir === 'string' && artifactsDir.trim()
+    && (summaryCommands.length > 0 || finalStatus !== 'skipped' || writeWhenSkipped)
+
+  if (shouldWrite) {
+    try {
+      const baseDir = resolve(artifactsDir)
+      const baseReportsDir = resolve(baseDir, ARTIFACT_FILES.reports)
+      const name = `host-gate-${headToken}-${safeRunId}.log`
+      const target = resolve(baseReportsDir, name)
+      if (isPathInsideCrossPlatform(target, baseReportsDir, { allowEqual: false })) {
+        mkdirSync(baseDir, { recursive: true, mode: DIR_MODE })
+        mkdirSync(baseReportsDir, { recursive: true, mode: DIR_MODE })
+        const lines = [
+          '# DSH Mission Host Pre-Validation Gate Transcript',
+          `head_sha: ${cleanHeadSha ?? 'none'}`,
+          `run_id: ${safeRunId}`,
+          `milestone_id: ${milestoneId ?? 'cumulative'}`,
+          `worktree: ${typeof worktreePath === 'string' && worktreePath.trim() ? worktreePath.trim() : 'none'}`,
+          `status: ${finalStatus}`,
+          `ran_at: ${formatTime(safeRanAt)}`,
+          `duration_ms: ${safeDurationMs}`,
+          `commands_total: ${summaryCommands.length}`,
+          `failed_commands: ${finalFailed.length > 0 ? finalFailed.join(' | ') : 'none'}`,
+        ]
+        if (reason) lines.push(`reason: ${String(reason).replace(/\r?\n/gu, ' ')}`)
+
+        const perStreamLimit = summaryCommands.length > 0
+          ? Math.max(2048, Math.min(MAX_HOST_GATE_STREAM_EXCERPT_BYTES, Math.floor(MAX_HOST_GATE_TRANSCRIPT_BYTES / (summaryCommands.length * 2))))
+          : MAX_HOST_GATE_STREAM_EXCERPT_BYTES
+        const detailSources = Array.isArray(results) && results.length > 0 ? results : summaryCommands
+        for (let i = 0; i < summaryCommands.length; i++) {
+          const item = summaryCommands[i]
+          const src = isPlainObject(detailSources[i]) ? detailSources[i] : item
+          const cmdState = item.ok ? 'PASS' : (item.timedOut ? 'TIMEOUT' : (item.aborted ? 'ABORTED' : 'FAIL'))
+          lines.push(
+            '',
+            '========================================================================',
+            `[${i + 1}/${summaryCommands.length}] $ ${item.command}`,
+            `status: ${cmdState} | exit_code: ${item.exitCode ?? 'null'} | timed_out: ${item.timedOut} | aborted: ${item.aborted} | duration_ms: ${item.durationMs}`,
+          )
+          if (item.error) lines.push(`error: ${item.error}`)
+          const stdoutTail = truncateOutputTail(src?.stdout ?? '', perStreamLimit)
+          const stderrTail = truncateOutputTail(src?.stderr ?? '', perStreamLimit)
+          lines.push('--- stdout ---')
+          lines.push(stdoutTail.text ? stdoutTail.text : '(empty)')
+          lines.push('--- stderr ---')
+          lines.push(stderrTail.text ? stderrTail.text : '(empty)')
+        }
+
+        const boundedBody = truncateOutputTail(`${lines.join('\n').trim()}\n`, MAX_HOST_GATE_TRANSCRIPT_BYTES).text
+        try {
+          writeFileSync(target, boundedBody, { encoding: 'utf8', mode: FILE_MODE, flag: 'wx' })
+          try {
+            chmodSync(target, FILE_MODE)
+          } catch (chmodErr) {
+            if (!(process.platform === 'win32' && ['EPERM', 'ENOSYS', 'EINVAL'].includes(chmodErr?.code))) {
+              throw chmodErr
+            }
+          }
+        } catch (writeErr) {
+          if (writeErr?.code !== 'EEXIST') throw writeErr
+          // Immutable SHA-pinned transcript already exists; keep untouched.
+        }
+        reportName = name
+        reportPath = target
+      }
+    } catch (err) {
+      try {
+        logger?.warn?.(`Mission artifacts: không ghi được host gate report: ${err?.message || String(err)}`)
+      } catch { /* ignore */ }
+    }
+  }
+
+  return {
+    status: finalStatus,
+    ranAt: safeRanAt,
+    durationMs: safeDurationMs,
+    headSha: cleanHeadSha,
+    runId: safeRunId,
+    commands: summaryCommands,
+    failedCommands: finalFailed,
+    reportName,
+    reportPath,
+    ...(typeof reason === 'string' && reason.trim() ? { reason: reason.trim().slice(0, 300) } : {}),
+  }
+}
+
 function atomicWriteSync(filePath, content) {
   atomicWriteSyncSafe(filePath, content, { mode: FILE_MODE, dirMode: DIR_MODE })
 }
@@ -796,6 +980,10 @@ export function renderTasksJson(plan) {
       budget: isPlainObject(plan?.validationBudget?.buckets) ? plan.validationBudget.buckets : {},
       lastVerdict: plan?.lastValidation?.verdict ?? null,
       milestoneValidations: isPlainObject(plan?.milestoneValidations) ? plan.milestoneValidations : {},
+      ...(isPlainObject(plan?.lastValidation?.hostGate ?? plan?.hostGate)
+        ? { hostGate: plan?.lastValidation?.hostGate ?? plan?.hostGate }
+        : {}),
+      ...(isPlainObject(plan?.blockerLedger) ? { blockerLedger: plan.blockerLedger } : {}),
     },
     knowledgeFile: ARTIFACT_FILES.knowledge,
     ...(Array.isArray(plan?.designOptions) && plan.designOptions.length > 0 ? { designOptions: plan.designOptions } : {}),
@@ -1218,6 +1406,10 @@ export function createMissionArtifacts({ stateDir, sessionId, now = Date.now, lo
     writeResearchReport(opts = {}) {
       return writeResearchReport(dir, { ...opts, logger })
     },
+    /** Persist Host Pre-Validation Gate transcript to `reports/host-gate-<headSha>-<runId>.log`. */
+    writeHostGateReport(opts = {}) {
+      return writeHostGateReport(dir, { ...opts, logger })
+    },
     /** Read a bounded, containment-checked excerpt of a prior worker report. */
     readWorkerReportExcerpt(reportPathOrName, maxChars = DEFAULT_WORKER_REPORT_EXCERPT_CHARS) {
       return readWorkerReportExcerpt(dir, reportPathOrName, maxChars)
@@ -1235,6 +1427,12 @@ export function createMissionArtifacts({ stateDir, sessionId, now = Date.now, lo
       summary = '',
       blockers = [],
       notes = [],
+      findings = [],
+      hostGate = null,
+      blockerLedger = null,
+      scopeDriftWarning = false,
+      scopeDriftReasons = [],
+      transitions = [],
       assertionResults = [],
       adversarialChecks = [],
       sameModelAsWorker = false,
@@ -1263,7 +1461,16 @@ export function createMissionArtifacts({ stateDir, sessionId, now = Date.now, lo
           `- **At:** ${formatTime(at)}`,
         ]
         if (candidateReportName) lines.push(`- **Candidate report:** \`reports/${candidateReportName}\``)
+        if (scopeDriftWarning) lines.push('- **Scope drift warning:** yes (`scope_drift_warning`)')
         lines.push('', '## Summary', '', String(summary ?? '').trim() || '_(empty)_')
+        if (isPlainObject(hostGate) && hostGate.status && hostGate.status !== 'skipped') {
+          lines.push('', '## Host Pre-Validation Gate', '')
+          lines.push(`- **Status:** \`${cell(hostGate.status)}\` · **Duration:** ${hostGate.durationMs ?? 0}ms`)
+          if (hostGate.reportName) lines.push(`- **Transcript:** \`reports/${cell(hostGate.reportName)}\``)
+          if (Array.isArray(hostGate.failedCommands) && hostGate.failedCommands.length > 0) {
+            lines.push(`- **Failed commands:** ${hostGate.failedCommands.map(c => `\`${cell(c)}\``).join(', ')}`)
+          }
+        }
         if (Array.isArray(blockers) && blockers.length > 0) {
           lines.push('', '## Blockers', '')
           for (const blocker of blockers) lines.push(`- ${String(blocker).replace(/\r?\n/gu, ' ')}`)
@@ -1271,6 +1478,29 @@ export function createMissionArtifacts({ stateDir, sessionId, now = Date.now, lo
         if (Array.isArray(notes) && notes.length > 0) {
           lines.push('', '## Notes', '')
           for (const note of notes) lines.push(`- ${String(note).replace(/\r?\n/gu, ' ')}`)
+        }
+        if (Array.isArray(findings) && findings.length > 0) {
+          lines.push('', '## Findings (Severity)', '')
+          for (const f of findings) {
+            if (!isPlainObject(f)) continue
+            const sev = f.severity ?? 'P2_EDGE_NOTE'
+            const aid = f.assertionId || f.assertion_id
+            const loc = f.fileLine || f.file_line
+            const idPart = f.id ? `\`${cell(f.id)}\` ` : ''
+            const aidPart = aid ? `(\`${cell(aid)}\`) ` : ''
+            const locPart = loc ? `\`${cell(loc)}\`: ` : ''
+            lines.push(`- ${idPart}[${cell(sev)}] ${aidPart}${locPart}${String(f.message ?? '').replace(/\r?\n/gu, ' ')}`)
+          }
+        }
+        if (isPlainObject(blockerLedger) && Array.isArray(blockerLedger.entries) && blockerLedger.entries.length > 0) {
+          lines.push('', '## Blocker Ledger', '')
+          for (const entry of blockerLedger.entries) {
+            lines.push(`- \`${cell(entry.id)}\` [${cell(entry.status)}] (${cell(entry.severity ?? 'BLOCKER')}): ${String(entry.message ?? '').replace(/\r?\n/gu, ' ')}`)
+          }
+          if (Array.isArray(scopeDriftReasons) && scopeDriftReasons.length > 0) {
+            lines.push('', '### Scope Drift Warning', '')
+            for (const r of scopeDriftReasons) lines.push(`- ${String(r).replace(/\r?\n/gu, ' ')}`)
+          }
         }
         const cleanAdversarial = Array.isArray(adversarialChecks)
           ? adversarialChecks.filter(item => typeof item === 'string' && item.trim()).map(item => item.trim())
@@ -1283,6 +1513,12 @@ export function createMissionArtifacts({ stateDir, sessionId, now = Date.now, lo
           lines.push('', '## Assertion evidence', '', '| ID | Status | Evidence |', '|---|---|---|')
           for (const item of assertionResults) {
             lines.push(`| \`${cell(item?.id ?? '?')}\` | ${cell(item?.status ?? '')} | ${cell(item?.evidence ?? '')} |`)
+          }
+        }
+        if (Array.isArray(transitions) && transitions.length > 0) {
+          lines.push('', '## Transitions', '')
+          for (const t of transitions) {
+            lines.push(`- \`${cell(t?.stage ?? '?')}\` → \`${cell(t?.status ?? '?')}\`${t?.verdict ? ` (${cell(t.verdict)})` : ''}`)
           }
         }
         atomicWriteSync(join(reportsDir, name), `${lines.join('\n').trim()}\n`)

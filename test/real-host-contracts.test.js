@@ -752,18 +752,22 @@ test('real-host: parseMissionProjectionView coerces drifted fields instead of po
 // ---------------------------------------------------------------------------
 
 test('real-host: every Config field unwraps cleanly through the single volatile path', () => {
-  assert.equal(CONFIG_FIELDS.length, 50, '50 settings registered')
+  assert.equal(CONFIG_FIELDS.length, 57, '57 settings registered')
   const ref = value => ({ get: () => value })
 
   // A ref-shaped value for EVERY field (routes, pool, scalars, MCP groups).
   const refShaped = {}
   for (const field of CONFIG_FIELDS) {
-    if (field === 'lead' || field === 'worker' || field === 'validator' || field === 'planCritic' || field === 'scrutinyValidator' || field === 'userTestingValidator') {
+    if (field === 'lead' || field === 'worker' || field === 'validator' || field === 'advisor' || field === 'planCritic' || field === 'scrutinyValidator' || field === 'userTestingValidator') {
       refShaped[field] = ref({ provider: 'fake', model: 'fake-1' })
     } else if (field === 'workerPool') {
       refShaped[field] = ref([{ provider: 'fake', model: 'fake-1', weight: 2 }])
     } else if (field === 'planningMcpGroups') {
       refShaped[field] = ref(['mcp:exa'])
+    } else if (field === 'advisorLenses') {
+      refShaped[field] = ref(['architecture', 'security'])
+    } else if (field === 'gateCommands') {
+      refShaped[field] = ref(['npm test'])
     } else if (field === 'workerPoolMode') {
       refShaped[field] = ref('priority')
     } else if (field === 'validatorMode') {
@@ -780,7 +784,7 @@ test('real-host: every Config field unwraps cleanly through the single volatile 
       refShaped[field] = ref('auto')
     } else if (field === 'planningDepth') {
       refShaped[field] = ref('auto')
-    } else if (field === 'planCriticMode') {
+    } else if (field === 'advisorMode' || field === 'planCriticMode') {
       refShaped[field] = ref('advisory')
     } else if (field === 'autoEnableTeams' || field === 'enforceSessionModelPolicy' || field === 'leadAutoApproveSensitive') {
       refShaped[field] = ref(true)
@@ -790,9 +794,11 @@ test('real-host: every Config field unwraps cleanly through the single volatile 
   }
   // Integer-range fields need in-range values; patch the ref outputs.
   const inRange = {
-    maxWorkers: 2, workerTimeoutMs: 1_200_000, validatorTimeoutMs: 600_000,
+    maxWorkers: 2, workerTimeoutMs: 1_200_000, workerSoftWrapUpLeadMs: 240_000,
+    validatorTimeoutMs: 600_000,
     reviewTimeoutMs: 1_800_000, disposeGraceMs: 15_000, stateTtlDays: 14,
-    maxValidationRounds: 3, maxPlanCriticRounds: 2, planCriticTimeoutMs: 240_000,
+    maxValidationRounds: 3, maxAdvisorRounds: 2, maxPlanCriticRounds: 2,
+    advisorTimeoutMs: 240_000, planCriticTimeoutMs: 240_000,
     planningResearchTimeoutMs: 300_000, activationWaitTimeoutMs: 120_000, stallAutoAbortMs: 0,
     stallThresholdIdleMs: 180_000, stallThresholdShellMs: 360_000,
     stallThresholdToolMs: 120_000, stallRepeatErrorStreak: 5,

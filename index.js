@@ -37,6 +37,30 @@ export {
   applyAgentIsolation,
 } from './capabilities.js'
 export { searchCapabilitiesCatalog, runPlanningResearch } from './curator.js'
+export {
+  ADVISOR_TIMEOUT_MS,
+  PLAN_ADVISOR_TIMEOUT_MS,
+  ADVISORY_VERDICTS,
+  ADVISORY_STANCES,
+  ADVISORY_CONFIDENCES,
+  ADVISORY_RISK_CATEGORIES,
+  ADVISORY_RISK_SEVERITIES,
+  ADVISORY_RECOMMENDATION_CATEGORIES,
+  ADVISORY_RECOMMENDATION_PRIORITIES,
+  ADVISORY_RESOURCE_KINDS,
+  ADVISORY_ALLOWLIST,
+  ADVISOR_ALLOWLIST,
+  ADVISORY_LENS_IDS,
+  ADVISORY_LENSES,
+  ADVISORY_OUTPUT_SCHEMA,
+  normalizeAdvisoryLens,
+  awaitAdvisorWithBudget,
+  inspectPlanSizingSignals,
+  selectAdvisorLenses,
+  buildPlanAdvisorPrompt,
+  parsePlanAdvisorOutput,
+  runPlanAdvisor,
+} from './plan-advisor.js'
 export { PLAN_CRITIC_OUTPUT_SCHEMA, PLAN_CRITIC_TIMEOUT_MS, buildPlanCriticPrompt, parsePlanCriticOutput, runPlanCritic } from './plan-critic.js'
 export { syncRepoMirror, ensureGitInfoExclude, pruneRepoMirrorDirs } from './repo-mirror.js'
 export {
@@ -209,8 +233,20 @@ function parseMissionProjectionView(value) {
     } else {
       let clean = null
       const cleanCopy = () => { if (!clean) clean = { ...last }; return clean }
-      for (const key of ['blockers', 'notes', 'assertionResults', 'adversarialChecks']) {
+      for (const key of ['blockers', 'notes', 'assertionResults', 'adversarialChecks', 'findings', 'scopeDriftReasons']) {
         if (last[key] !== undefined && !Array.isArray(last[key])) delete cleanCopy()[key]
+      }
+      if (last.hostGate !== undefined && last.hostGate !== null && !isPlainObject(last.hostGate)) {
+        delete cleanCopy().hostGate
+      }
+      if (last.blockerLedger !== undefined && last.blockerLedger !== null && !Array.isArray(last.blockerLedger) && !isPlainObject(last.blockerLedger)) {
+        delete cleanCopy().blockerLedger
+      }
+      if (last.scopeDriftWarning !== undefined
+        && typeof last.scopeDriftWarning !== 'boolean'
+        && typeof last.scopeDriftWarning !== 'string'
+        && !Array.isArray(last.scopeDriftWarning)) {
+        delete cleanCopy().scopeDriftWarning
       }
       if (last.sameModelAsWorker !== undefined && typeof last.sameModelAsWorker !== 'boolean') {
         delete cleanCopy().sameModelAsWorker
@@ -237,6 +273,9 @@ function parseMissionProjectionView(value) {
     }
   }
 
+  if (value.blockerLedger !== undefined && value.blockerLedger !== null && !Array.isArray(value.blockerLedger) && !isPlainObject(value.blockerLedger)) {
+    delete ensureCopy().blockerLedger
+  }
   for (const arrayKey of ['activeJobs', 'recentJobs', 'planVersions', 'designOptions', 'risks', 'capabilityGrants']) {
     coerceArray(arrayKey)
   }
@@ -251,7 +290,7 @@ function parseMissionProjectionView(value) {
       const ps = value.planningStats
       let cleanPs = null
       const psCopy = () => { if (!cleanPs) cleanPs = { ...ps }; return cleanPs }
-      for (const key of ['researchRuns', 'catalogSearches', 'qualityRetries', 'clarificationsAsked', 'criticRuns', 'criticLoopsUsed']) {
+      for (const key of ['researchRuns', 'catalogSearches', 'qualityRetries', 'clarificationsAsked', 'criticRuns', 'criticLoopsUsed', 'advisoryRuns', 'advisoryLoopsUsed']) {
         if (ps[key] !== undefined && !Number.isInteger(ps[key])) delete psCopy()[key]
       }
       for (const key of ['interviewDismissed', 'interviewNudged', 'pendingAskInFlight']) {
@@ -260,27 +299,29 @@ function parseMissionProjectionView(value) {
       if (ps.lastClarifications !== undefined && ps.lastClarifications !== null && !isPlainObject(ps.lastClarifications)) {
         delete psCopy().lastClarifications
       }
-      if (ps.lastCritic !== undefined && ps.lastCritic !== null) {
-        if (!isPlainObject(ps.lastCritic)) {
-          delete psCopy().lastCritic
-        } else {
-          let cleanCritic = null
-          for (const key of ['verifiedPaths', 'criticalFindings', 'warnings', 'openQuestions']) {
-            if (ps.lastCritic[key] !== undefined && !Array.isArray(ps.lastCritic[key])) {
-              if (!cleanCritic) cleanCritic = { ...ps.lastCritic }
-              delete cleanCritic[key]
+      for (const advKey of ['lastCritic', 'lastAdvisory']) {
+        if (ps[advKey] !== undefined && ps[advKey] !== null) {
+          if (!isPlainObject(ps[advKey])) {
+            delete psCopy()[advKey]
+          } else {
+            let cleanCritic = null
+            for (const key of ['verifiedPaths', 'criticalFindings', 'warnings', 'openQuestions', 'lensesApplied', 'strengths', 'gaps', 'gapsToAdd', 'risks', 'recommendations', 'challengeQuestions', 'recommendedResources']) {
+              if (ps[advKey][key] !== undefined && !Array.isArray(ps[advKey][key])) {
+                if (!cleanCritic) cleanCritic = { ...ps[advKey] }
+                delete cleanCritic[key]
+              }
             }
+            if (cleanCritic) psCopy()[advKey] = cleanCritic
           }
-          if (cleanCritic) psCopy().lastCritic = cleanCritic
         }
       }
       if (cleanPs) ensureCopy().planningStats = cleanPs
     }
   }
 
-  // Planning state machine (ADR-0010 / ADR-0013): coerce/drop drifted additive fields.
+  // Planning state machine (ADR-0010 / ADR-0013 / ADR-0014): coerce/drop drifted additive fields.
   if (value.planningState !== undefined && value.planningState !== null
-    && !['drafting', 'researching', 'validating', 'critiquing', 'card_open', 'resumable', 'stalled'].includes(value.planningState)) {
+    && !['drafting', 'researching', 'validating', 'advising', 'critiquing', 'card_open', 'resumable', 'stalled'].includes(value.planningState)) {
     ensureCopy().planningState = null
   }
   if (value.planningBlockedReason !== undefined && value.planningBlockedReason !== null
@@ -289,6 +330,9 @@ function parseMissionProjectionView(value) {
   }
   if (value.inFlightCritic !== undefined && typeof value.inFlightCritic !== 'boolean') {
     ensureCopy().inFlightCritic = false
+  }
+  if (value.inFlightAdvisor !== undefined && typeof value.inFlightAdvisor !== 'boolean') {
+    ensureCopy().inFlightAdvisor = false
   }
   for (const ok2 of ['planningDiagnostics', 'pendingReview']) {
     if (value[ok2] !== undefined && value[ok2] !== null && !isPlainObject(value[ok2])) {
@@ -300,7 +344,7 @@ function parseMissionProjectionView(value) {
     // coerced/dropped there are never resurrected from the raw input.
     const ps = (view !== value && isPlainObject(view.planningStats)) ? view.planningStats : value.planningStats
     let cleanPs2 = null
-    for (const key of ['planningBudgetMs', 'researchElapsedMs', 'criticElapsedMs', 'planningStartedAtMs']) {
+    for (const key of ['planningBudgetMs', 'researchElapsedMs', 'criticElapsedMs', 'advisoryElapsedMs', 'planningStartedAtMs']) {
       if (ps[key] !== undefined && !(key === 'planningStartedAtMs' && ps[key] === null) && !(Number.isInteger(ps[key]) && ps[key] >= 0)) {
         if (!cleanPs2) cleanPs2 = { ...ps }
         delete cleanPs2[key]
@@ -371,7 +415,7 @@ export function apply(ctx, config) {
   ctx.effect(() => registerCommandSafe(ctx, {
     name: 'mission',
     description: 'Khởi chạy và điều phối Mission tự động trên WebUI (Lead · Worker · Validator)',
-    input: { hint: '[--deep <mục tiêu> | <mục tiêu> | plan | doctor | models | critic [cancel] | board | pause | resume | history | rescue | clear | cancel | worktrees | gc]', attachments: true },
+    input: { hint: '[--deep <mục tiêu> | <mục tiêu> | plan | doctor | models | advise [lens|cancel] | critic [cancel] | board | pause | resume | history | rescue | clear | cancel | worktrees | gc]', attachments: true },
     handler: control.handler,
   }, { logger: ctx.logger }), 'mission command')
 

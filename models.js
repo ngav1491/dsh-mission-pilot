@@ -8,7 +8,7 @@ export const ROLES = Object.freeze(['lead', 'worker', 'validator'])
 const ROUTE_FIELDS = ['provider', 'model', 'reasoningEffort']
 const POOL_TIER_FIELDS = [...ROUTE_FIELDS, 'weight']
 /**
- * Canonical `Config` field list (50 settings). Exported so the host-adapter
+ * Canonical `Config` field list (57 settings). Exported so the host-adapter
  * volatile-unwrap parity test can assert EVERY field unwraps cleanly
  * through the single `readHostConfigSnapshot` path (ADR-0009).
  */
@@ -18,12 +18,14 @@ export const CONFIG_FIELDS = [
   'workerPoolMode',
   'maxWorkers',
   'workerTimeoutMs',
+  'workerSoftWrapUpLeadMs',
   'validatorTimeoutMs',
   'reviewTimeoutMs',
   'disposeGraceMs',
   'autoEnableTeams',
   'stateTtlDays',
   'validatorMode',
+  'advisor',
   'planCritic',
   'scrutinyValidator',
   'userTestingValidator',
@@ -37,9 +39,13 @@ export const CONFIG_FIELDS = [
   'repoMirrorMaxKeep',
   'fsInspectFallback',
   'planningDepth',
+  'advisorMode',
   'planCriticMode',
+  'maxAdvisorRounds',
   'maxPlanCriticRounds',
+  'advisorLenses',
   'planningMcpGroups',
+  'advisorTimeoutMs',
   'planCriticTimeoutMs',
   'planningResearchTimeoutMs',
   'activationWaitTimeoutMs',
@@ -61,10 +67,15 @@ export const CONFIG_FIELDS = [
   'maxDispatchPromptChars',
   'maxWarmRetryContextChars',
   'missionGoalMaxRounds',
+  'gateCommands',
 ]
+const INSPECT_ALLOWED_FIELDS = [...CONFIG_FIELDS, 'gate_commands']
 
 export const DEFAULT_WORKERS = 2
 export const DEFAULT_WORKER_TIMEOUT_MS = 1_200_000
+export const DEFAULT_WORKER_SOFT_WRAP_UP_LEAD_MS = 240_000
+export const MIN_WORKER_SOFT_WRAP_UP_LEAD_MS = 30_000
+export const MAX_WORKER_SOFT_WRAP_UP_LEAD_MS = 600_000
 export const DEFAULT_VALIDATOR_TIMEOUT_MS = 600_000
 export const DEFAULT_REVIEW_TIMEOUT_MS = 1_800_000
 export const DEFAULT_DISPOSE_GRACE_MS = 15_000
@@ -93,15 +104,36 @@ export const FS_INSPECT_FALLBACK_MODES = Object.freeze(['auto', 'always', 'off']
 export const DEFAULT_PLANNING_DEPTH = 'auto'
 export const PLANNING_DEPTH_MODES = Object.freeze(['auto', 'deep'])
 export const DEFAULT_PLAN_CRITIC_MODE = 'blocking'
+export const DEFAULT_ADVISOR_MODE = DEFAULT_PLAN_CRITIC_MODE
 export const PLAN_CRITIC_MODES = Object.freeze(['blocking', 'advisory', 'on_demand', 'off'])
+export const ADVISOR_MODES = PLAN_CRITIC_MODES
 const PLAN_CRITIC_MODE_SET = new Set(PLAN_CRITIC_MODES)
-// ADR-0012: blocking Plan Critic is enabled by default (deep-mode plans
-// pass through Critic REVISE verification before opening PlanReviewPanel).
+// ADR-0012: blocking Advisor (formerly Plan Critic) is enabled by default
+// (deep-mode plans pass through Advisor REVISE verification before opening PlanReviewPanel).
 export const DEFAULT_MAX_PLAN_CRITIC_ROUNDS = 2
 export const MIN_PLAN_CRITIC_ROUNDS = 0
 export const MAX_PLAN_CRITIC_ROUNDS = 5
+export const DEFAULT_MAX_ADVISOR_ROUNDS = DEFAULT_MAX_PLAN_CRITIC_ROUNDS
+export const MIN_ADVISOR_ROUNDS = MIN_PLAN_CRITIC_ROUNDS
+export const MAX_ADVISOR_ROUNDS = MAX_PLAN_CRITIC_ROUNDS
 export const MAX_PLANNING_MCP_GROUPS = 16
 export const DEFAULT_PLAN_CRITIC_TIMEOUT_MS = 240_000
+export const DEFAULT_ADVISOR_TIMEOUT_MS = DEFAULT_PLAN_CRITIC_TIMEOUT_MS
+export const ADVISOR_LENSES = Object.freeze([
+  'architecture',
+  'testability',
+  'feasibility',
+  'scope',
+  'performance',
+  'security',
+])
+const ADVISOR_LENS_SET = new Set(ADVISOR_LENSES)
+export const DEFAULT_ADVISOR_LENSES = 'auto'
+export const MAX_GATE_COMMANDS = 16
+export const MAX_GATE_COMMAND_CHARS = 512
+export const DEFAULT_GATE_COMMAND_TIMEOUT_MS = 120_000
+export const MIN_GATE_COMMAND_TIMEOUT_MS = 1_000
+export const MAX_GATE_COMMAND_TIMEOUT_MS = 600_000
 export const DEFAULT_PLANNING_RESEARCH_TIMEOUT_MS = 300_000
 export const DEFAULT_ACTIVATION_WAIT_TIMEOUT_MS = 120_000
 export const MIN_ACTIVATION_WAIT_TIMEOUT_MS = 10_000
@@ -186,6 +218,30 @@ const poolTier = z.object({
     .description('Priority quota/weight (0–32). In weighted mode it is a relative share; in priority mode it is the tier quota. 0 pauses this tier.'),
 }).description('One prioritized Worker model tier. Array order is priority order (#1 first).')
 
+const legacyRole = description => z.object({
+  provider: id().description('Exact DSH provider ID.'),
+  model: id().description('Exact model ID owned by that provider.'),
+  reasoningEffort: id().description('Optional effort ID advertised by this exact model. Omit for the model default.'),
+}).description(description).volatile()
+
+const advisorLens = z.union([
+  z.const('architecture'),
+  z.const('testability'),
+  z.const('feasibility'),
+  z.const('scope'),
+  z.const('performance'),
+  z.const('security'),
+])
+
+const gateCommandEntry = z.object({
+  command: z.string().min(1).description('Lệnh shell Host Pre-Validation Gate chạy trước Validator (ví dụ: "npm test").'),
+  label: z.string().description('Nhãn hiển thị tuỳ chọn cho lệnh gate.'),
+  timeoutMs: z.natural().min(MIN_GATE_COMMAND_TIMEOUT_MS).max(MAX_GATE_COMMAND_TIMEOUT_MS)
+    .description('Thời gian chờ tối đa (ms) cho lệnh này (1.000–600.000 ms).'),
+  cwd: z.string().description('Thư mục con tương đối để chạy lệnh gate.'),
+  required: z.boolean().default(true).description('Nếu true (mặc định), lệnh fail sẽ làm Host Gate fail.'),
+}).description('Cấu hình chi tiết một lệnh Host Pre-Validation Gate.')
+
 const timeoutField = (defaultValue, description) => z.union([
   z.const(0),
   z.natural().min(MIN_TIMEOUT_MS).max(MAX_TIMEOUT_MS),
@@ -209,13 +265,20 @@ export const Config = z.object({
   ).volatile(),
   scrutinyValidator: role('Scrutiny Validator (tuỳ chọn): model rà soát mã nguồn/diff. Để trống sẽ kế thừa model Validator chính.'),
   userTestingValidator: role('User Testing Validator (tuỳ chọn): model kiểm chứng hành vi black-box. Để trống sẽ kế thừa model Validator chính.'),
-  planCritic: role('Plan Critic (tuỳ chọn): model phản biện độc lập kiểm chứng kế hoạch trước khi mở Thẻ Duyệt. Để trống sẽ kế thừa Scrutiny Validator → Validator → Worker Pool → Lead.'),
+  advisor: role('Planning Advisor (tuỳ chọn): model phản biện độc lập kiểm chứng kế hoạch trước khi mở Thẻ Duyệt. Để trống sẽ kế thừa Scrutiny Validator → Validator → Worker Pool → Lead.'),
+  planCritic: legacyRole('Plan Critic (khoá cũ, tương thích 0.6.0 cho advisor): nếu cấu hình và advisor đang trống sẽ dùng giá trị này.'),
   maxWorkers: z.natural().min(1).max(8).default(DEFAULT_WORKERS)
     .description('Trần số worker chạy đồng thời tối đa (1–8, mặc định 2). Lead tự quyết định số worker phù hợp từ 1 đến maxWorkers cho từng Mission.').volatile(),
   workerTimeoutMs: timeoutField(
     DEFAULT_WORKER_TIMEOUT_MS,
     'Thời gian chờ tối đa (ms) cho mỗi lượt Worker (60.000–7.200.000 ms, mặc định 1.200.000 ms = 20 phút; đặt 0 để tắt).',
   ),
+  workerSoftWrapUpLeadMs: z.union([
+    z.const(0),
+    z.natural().min(MIN_WORKER_SOFT_WRAP_UP_LEAD_MS).max(MAX_WORKER_SOFT_WRAP_UP_LEAD_MS),
+  ]).default(DEFAULT_WORKER_SOFT_WRAP_UP_LEAD_MS).description(
+    'Khoảng thời gian báo trước (ms) trước workerTimeoutMs để Worker tự chốt commit và kết thúc gọn (30.000–600.000 ms, mặc định 240.000 ms = T - 240s; đặt 0 để tắt pha báo trước cố định).',
+  ).volatile(),
   validatorTimeoutMs: timeoutField(
     DEFAULT_VALIDATOR_TIMEOUT_MS,
     'Thời gian chờ tối đa (ms) cho mỗi lượt Validator (60.000–7.200.000 ms, mặc định 600.000 ms = 10 phút; đặt 0 để tắt).',
@@ -270,13 +333,23 @@ export const Config = z.object({
     .default(DEFAULT_PLANNING_DEPTH)
     .description('Độ sâu lập kế hoạch của Lead: "auto" (mặc định, thích ứng theo quy mô) hoặc "deep" (luôn bật lập kế hoạch chuyên sâu như --deep: khảo sát song song, phương án thiết kế, rủi ro và kiểm định chất lượng kế hoạch nghiêm ngặt).')
     .volatile(),
+  advisorMode: z.union([z.const('blocking'), z.const('advisory'), z.const('on_demand'), z.const('off')])
+    .default(DEFAULT_ADVISOR_MODE)
+    .description('Chế độ Planning Advisor cho deep planning: "blocking" (mặc định — Advisor phản biện và ép Lead sửa xong thành final plan trước khi mở Thẻ Duyệt, lỗi/timeout sẽ dừng và báo người dùng), "advisory" (mở thẻ ngay, Advisor chạy nền), "on_demand" (chỉ chạy khi gọi), "off" (tắt hoàn toàn).')
+    .volatile(),
   planCriticMode: z.union([z.const('blocking'), z.const('advisory'), z.const('on_demand'), z.const('off')])
-    .default(DEFAULT_PLAN_CRITIC_MODE)
-    .description('Chế độ Plan Critic cho deep planning: "blocking" (mặc định — Critic phản biện và ép Lead sửa xong thành final plan trước khi mở Thẻ Duyệt, lỗi/timeout sẽ dừng và báo người dùng), "advisory" (mở thẻ ngay, Critic chạy nền), "on_demand" (chỉ chạy qua /mission critic), "off" (tắt hoàn toàn).')
+    .description('Khoá cũ (tương thích 0.6.0) của advisorMode.')
+    .volatile(),
+  maxAdvisorRounds: z.natural().min(MIN_ADVISOR_ROUNDS).max(MAX_ADVISOR_ROUNDS)
+    .default(DEFAULT_MAX_ADVISOR_ROUNDS)
+    .description('Số vòng phản biện tối đa khi Planning Advisor trả REVISE trong deep mode ở chế độ advisorMode="blocking" (0–5, mặc định 2; đặt 0 hoặc advisorMode="off" để tắt chặn Advisor).')
     .volatile(),
   maxPlanCriticRounds: z.natural().min(MIN_PLAN_CRITIC_ROUNDS).max(MAX_PLAN_CRITIC_ROUNDS)
-    .default(DEFAULT_MAX_PLAN_CRITIC_ROUNDS)
-    .description('Số vòng phản biện tối đa khi Plan Critic trả REVISE trong deep mode ở chế độ planCriticMode="blocking" (0–5, mặc định 2; ở chế độ blocking, 0 nghĩa là 1 vòng; đặt planCriticMode="off" để tắt Plan Critic).')
+    .description('Khoá cũ (tương thích 0.6.0) của maxAdvisorRounds.')
+    .volatile(),
+  advisorLenses: z.union([z.const('auto'), z.array(advisorLens)])
+    .default(DEFAULT_ADVISOR_LENSES)
+    .description('Bộ góc nhìn (lenses) cho Planning Advisor: "auto" (mặc định) hoặc mảng trong [architecture, testability, feasibility, scope, performance, security].')
     .volatile(),
   planningMcpGroups: z.array(z.string()).default([])
     .description('Tuỳ chọn: danh sách nhóm MCP chỉ đọc bổ sung (vd: mcp:my-docs) cho Leader khi lập kế hoạch và Web Researcher (chặn nhóm nhạy cảm/Hard-Denylist).')
@@ -285,9 +358,12 @@ export const Config = z.object({
     DEFAULT_STALL_AUTO_ABORT_MS,
     'Thời gian chờ tối đa (ms) trước khi Zero-LLM Stall Watchdog tự động ngắt Worker/Validator đã bị đánh dấu stalled (60.000–7.200.000 ms; mặc định 0 = chỉ cảnh báo & hiện nút Rescue, không tự ngắt).',
   ),
+  advisorTimeoutMs: z.natural().min(MIN_TIMEOUT_MS).max(MAX_TIMEOUT_MS)
+    .default(DEFAULT_ADVISOR_TIMEOUT_MS)
+    .description('Thời gian chờ tối đa (ms) cho Planning Advisor (60.000–7.200.000 ms; mặc định 240.000 = 4 phút; ở chế độ blocking, quá hạn sẽ dừng planning và báo người dùng).')
+    .volatile(),
   planCriticTimeoutMs: z.natural().min(MIN_TIMEOUT_MS).max(MAX_TIMEOUT_MS)
-    .default(DEFAULT_PLAN_CRITIC_TIMEOUT_MS)
-    .description('Thời gian chờ tối đa (ms) cho Adversarial Plan Critic (60.000–7.200.000 ms; mặc định 240.000 = 4 phút; ở chế độ blocking, quá hạn sẽ dừng planning và báo người dùng thay vì chạy tiếp plan chưa hoàn thiện).')
+    .description('Khoá cũ (tương thích 0.6.0) của advisorTimeoutMs.')
     .volatile(),
   planningResearchTimeoutMs: z.natural().min(MIN_TIMEOUT_MS).max(MAX_TIMEOUT_MS)
     .default(DEFAULT_PLANNING_RESEARCH_TIMEOUT_MS)
@@ -365,10 +441,13 @@ export const Config = z.object({
     .default(DEFAULT_MISSION_GOAL_MAX_ROUNDS)
     .description('Số lượt maxGoalRounds gán cho thanh Goal UI của Mission (5–200; mặc định 48).')
     .volatile(),
+  gateCommands: z.union([z.array(z.string()), z.array(gateCommandEntry)])
+    .default([])
+    .description('Danh sách lệnh Host Pre-Validation Gate chạy trước Validator (để trống [] để tự phát hiện từ workspace, hoặc nhập chuỗi lệnh như "npm test").')
+    .volatile(),
 })
 
 const ADVANCED_INT_SPECS = Object.freeze([
-  ['planCriticTimeoutMs', DEFAULT_PLAN_CRITIC_TIMEOUT_MS, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS],
   ['planningResearchTimeoutMs', DEFAULT_PLANNING_RESEARCH_TIMEOUT_MS, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS],
   ['activationWaitTimeoutMs', DEFAULT_ACTIVATION_WAIT_TIMEOUT_MS, MIN_ACTIVATION_WAIT_TIMEOUT_MS, MAX_ACTIVATION_WAIT_TIMEOUT_MS],
   ['stallThresholdIdleMs', DEFAULT_STALL_THRESHOLD_IDLE_MS, MIN_STALL_THRESHOLD_IDLE_MS, MAX_STALL_THRESHOLD_MS],
@@ -562,21 +641,214 @@ function readPlanningDepth(raw) {
   return value
 }
 
-export function readPlanCriticMode(raw) {
+export function readWorkerSoftWrapUpLeadMs(raw, label = 'workerSoftWrapUpLeadMs') {
+  const n = unwrap(raw) === undefined ? DEFAULT_WORKER_SOFT_WRAP_UP_LEAD_MS : unwrap(raw)
+  if (
+    !Number.isSafeInteger(n)
+    || (n !== 0 && (n < MIN_WORKER_SOFT_WRAP_UP_LEAD_MS || n > MAX_WORKER_SOFT_WRAP_UP_LEAD_MS))
+  ) {
+    throw new Error(
+      `${label} must be 0 or an integer from ${MIN_WORKER_SOFT_WRAP_UP_LEAD_MS} to ${MAX_WORKER_SOFT_WRAP_UP_LEAD_MS}`,
+    )
+  }
+  return n
+}
+
+export function sanitizeWorkerSoftWrapUpLeadMs(raw, fallback = DEFAULT_WORKER_SOFT_WRAP_UP_LEAD_MS) {
   const value = unwrap(raw)
-  if (value === undefined || value === null || value === '') return DEFAULT_PLAN_CRITIC_MODE
+  if (value === undefined || value === null || value === '') return fallback
+  const n = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(n) || n < 0) return fallback
+  const rounded = Math.round(n)
+  if (rounded === 0) return 0
+  if (rounded < MIN_WORKER_SOFT_WRAP_UP_LEAD_MS) return MIN_WORKER_SOFT_WRAP_UP_LEAD_MS
+  if (rounded > MAX_WORKER_SOFT_WRAP_UP_LEAD_MS) return MAX_WORKER_SOFT_WRAP_UP_LEAD_MS
+  return rounded
+}
+
+/**
+ * Compute Worker soft wrap-up delay (ms after turn start) from `workerTimeoutMs`
+ * and `workerSoftWrapUpLeadMs`. Applies fixed lead (`T - leadMs`) alongside the
+ * 80% ceiling when `timeoutMs >= 300_000` and `leadMs > 0`; returns `null` when
+ * timeout is disabled (`0` or invalid).
+ */
+export function computeWorkerSoftWrapUpAtMs(timeoutMs, leadMs = DEFAULT_WORKER_SOFT_WRAP_UP_LEAD_MS) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return null
+  const pctAtMs = Math.floor(timeoutMs * 0.8)
+  if (pctAtMs <= 0) return null
+  const safeLeadMs = sanitizeWorkerSoftWrapUpLeadMs(leadMs)
+  if (timeoutMs >= 300_000 && safeLeadMs > 0) {
+    const leadAtMs = timeoutMs - safeLeadMs
+    if (leadAtMs > 0 && leadAtMs < timeoutMs) {
+      return Math.min(pctAtMs, leadAtMs)
+    }
+  }
+  return pctAtMs
+}
+
+export function readAdvisorMode(raw, label = 'advisorMode') {
+  const value = unwrap(raw)
+  if (value === undefined || value === null || value === '') return DEFAULT_ADVISOR_MODE
   if (typeof value !== 'string' || !PLAN_CRITIC_MODE_SET.has(value)) {
-    throw new Error(`planCriticMode must be one of: ${PLAN_CRITIC_MODES.join(', ')}`)
+    throw new Error(`${label} must be one of: ${ADVISOR_MODES.join(', ')}`)
   }
   return value
 }
 
-/** Effective blocking rounds: only `blocking` mode uses maxPlanCriticRounds
- * (default 2; explicit 0 disables blocking Plan Critic); advisory/on_demand ignore it. */
+export function readPlanCriticMode(raw) {
+  return readAdvisorMode(raw, 'planCriticMode')
+}
+
+export function readAdvisorLenses(raw, label = 'advisorLenses') {
+  const value = unwrap(raw)
+  if (value === undefined || value === null || value === '' || value === DEFAULT_ADVISOR_LENSES) {
+    return DEFAULT_ADVISOR_LENSES
+  }
+  if (!Array.isArray(value)) {
+    throw new Error(`${label} must be "auto" or an array of lens names (${ADVISOR_LENSES.join(', ')})`)
+  }
+  const seen = new Set()
+  const out = []
+  for (let i = 0; i < value.length; i++) {
+    const item = value[i]
+    if (typeof item !== 'string') {
+      throw new Error(`${label}[${i}] must be a lens string`)
+    }
+    const normalized = item.trim().toLowerCase()
+    if (!normalized) continue
+    if (!ADVISOR_LENS_SET.has(normalized)) {
+      throw new Error(`${label}[${i}] ("${item}") must be one of: ${ADVISOR_LENSES.join(', ')}`)
+    }
+    if (seen.has(normalized)) continue
+    seen.add(normalized)
+    out.push(normalized)
+  }
+  return out
+}
+
+const GATE_COMMAND_FIELDS = ['command', 'cmd', 'label', 'name', 'timeoutMs', 'cwd', 'required']
+const GATE_COMMAND_CONTROL_RE = /[\0\r\n]/u
+
+function parseSingleGateCommand(item, label) {
+  if (typeof item === 'string') {
+    const command = item.trim()
+    if (!command || GATE_COMMAND_CONTROL_RE.test(command) || command.length > MAX_GATE_COMMAND_CHARS) {
+      throw new Error(`${label} must be a non-empty single-line shell command (<= ${MAX_GATE_COMMAND_CHARS} chars)`)
+    }
+    return { kind: 'string', command, cwd: null, entry: command }
+  }
+  if (item === null || typeof item !== 'object' || Array.isArray(item)
+      || ![null, Object.prototype].includes(Object.getPrototypeOf(item))) {
+    throw new Error(`${label} must be a non-empty command string or object`)
+  }
+  fields(item, GATE_COMMAND_FIELDS, label)
+  const rawCommand = item.command !== undefined ? item.command : item.cmd
+  if (typeof rawCommand !== 'string') {
+    throw new Error(`${label}.command must be a non-empty string`)
+  }
+  const command = rawCommand.trim()
+  if (!command || GATE_COMMAND_CONTROL_RE.test(command) || command.length > MAX_GATE_COMMAND_CHARS) {
+    throw new Error(`${label}.command must be a non-empty single-line shell command (<= ${MAX_GATE_COMMAND_CHARS} chars)`)
+  }
+  const clean = { command }
+  const rawLabel = item.label !== undefined ? item.label : item.name
+  if (rawLabel !== undefined && rawLabel !== null && rawLabel !== '') {
+    if (typeof rawLabel !== 'string' || GATE_COMMAND_CONTROL_RE.test(rawLabel) || rawLabel.trim().length > 120) {
+      throw new Error(`${label}.label must be a single-line string (<= 120 chars)`)
+    }
+    clean.label = rawLabel.trim()
+  }
+  if (item.timeoutMs !== undefined) {
+    clean.timeoutMs = readIntegerRange(
+      item.timeoutMs,
+      DEFAULT_GATE_COMMAND_TIMEOUT_MS,
+      MIN_GATE_COMMAND_TIMEOUT_MS,
+      MAX_GATE_COMMAND_TIMEOUT_MS,
+      `${label}.timeoutMs`,
+    )
+  }
+  let cwd = null
+  if (item.cwd !== undefined && item.cwd !== null && item.cwd !== '') {
+    if (typeof item.cwd !== 'string' || GATE_COMMAND_CONTROL_RE.test(item.cwd)) {
+      throw new Error(`${label}.cwd must be a valid path string`)
+    }
+    cwd = item.cwd.trim()
+    if (cwd) clean.cwd = cwd
+  }
+  if (item.required !== undefined) {
+    if (typeof item.required !== 'boolean') {
+      throw new Error(`${label}.required must be a boolean`)
+    }
+    clean.required = item.required
+  }
+  return { kind: 'object', command, cwd: cwd || null, entry: clean }
+}
+
+/** Validate `gateCommands` preserving string entries or structured objects cleanly. */
+export function readGateCommands(raw, label = 'gateCommands') {
+  const value = unwrap(raw)
+  if (value === undefined || value === null) return []
+  if (!Array.isArray(value)) {
+    throw new Error(`${label} must be an array of command strings or command objects`)
+  }
+  if (value.length > MAX_GATE_COMMANDS) {
+    throw new Error(`${label} supports at most ${MAX_GATE_COMMANDS} commands`)
+  }
+  const seen = new Set()
+  const out = []
+  for (let i = 0; i < value.length; i++) {
+    const parsed = parseSingleGateCommand(value[i], `${label}[${i}]`)
+    const dedupKey = `${parsed.command}\0${parsed.cwd ?? ''}`
+    if (seen.has(dedupKey)) continue
+    seen.add(dedupKey)
+    out.push(parsed.entry)
+  }
+  return out
+}
+
+/**
+ * Normalize `gateCommands` into uniform executable entries for the Wave 2
+ * Host Pre-Validation Gate.
+ */
+export function normalizeGateCommands(raw, label = 'gateCommands') {
+  return readGateCommands(raw, label).map(item => {
+    if (typeof item === 'string') {
+      return {
+        command: item,
+        label: item,
+        timeoutMs: DEFAULT_GATE_COMMAND_TIMEOUT_MS,
+        cwd: null,
+        required: true,
+      }
+    }
+    return {
+      command: item.command,
+      label: item.label || item.command,
+      timeoutMs: item.timeoutMs ?? DEFAULT_GATE_COMMAND_TIMEOUT_MS,
+      cwd: item.cwd ?? null,
+      required: item.required ?? true,
+    }
+  })
+}
+
+/** Effective blocking rounds: only `blocking` mode uses maxAdvisorRounds / maxPlanCriticRounds
+ * (default 2; explicit 0 disables blocking Advisor); advisory/on_demand ignore it. */
+export function effectiveBlockingAdvisorRounds({
+  advisorMode,
+  maxAdvisorRounds,
+  planCriticMode,
+  maxPlanCriticRounds,
+} = {}) {
+  const mode = advisorMode ?? planCriticMode
+  if (mode !== 'blocking') return 0
+  const raw = Number.isInteger(maxAdvisorRounds)
+    ? maxAdvisorRounds
+    : (Number.isInteger(maxPlanCriticRounds) ? maxPlanCriticRounds : DEFAULT_MAX_ADVISOR_ROUNDS)
+  return raw >= 0 ? raw : DEFAULT_MAX_ADVISOR_ROUNDS
+}
+
 export function effectiveBlockingCriticRounds({ planCriticMode, maxPlanCriticRounds } = {}) {
-  if (planCriticMode !== 'blocking') return 0
-  const raw = Number.isInteger(maxPlanCriticRounds) ? maxPlanCriticRounds : DEFAULT_MAX_PLAN_CRITIC_ROUNDS
-  return raw >= 0 ? raw : DEFAULT_MAX_PLAN_CRITIC_ROUNDS
+  return effectiveBlockingAdvisorRounds({ planCriticMode, maxPlanCriticRounds })
 }
 
 export function computePlanningBudgetMs(cfg, { deepPlanning = false } = {}) {
@@ -584,18 +856,21 @@ export function computePlanningBudgetMs(cfg, { deepPlanning = false } = {}) {
     ? cfg.planningResearchTimeoutMs
     : DEFAULT_PLANNING_RESEARCH_TIMEOUT_MS
   if (!deepPlanning) return researchMs
-  const mode = typeof cfg?.planCriticMode === 'string' && PLAN_CRITIC_MODE_SET.has(cfg.planCriticMode)
-    ? cfg.planCriticMode
-    : DEFAULT_PLAN_CRITIC_MODE
+  const rawMode = cfg?.advisorMode ?? cfg?.planCriticMode
+  const mode = typeof rawMode === 'string' && PLAN_CRITIC_MODE_SET.has(rawMode)
+    ? rawMode
+    : DEFAULT_ADVISOR_MODE
   if (mode !== 'blocking') return researchMs
-  const criticMs = Number.isSafeInteger(cfg?.planCriticTimeoutMs) && cfg.planCriticTimeoutMs > 0
-    ? cfg.planCriticTimeoutMs
-    : DEFAULT_PLAN_CRITIC_TIMEOUT_MS
-  const rounds = effectiveBlockingCriticRounds({
-    planCriticMode: mode,
+  const rawTimeout = cfg?.advisorTimeoutMs ?? cfg?.planCriticTimeoutMs
+  const advisorMs = Number.isSafeInteger(rawTimeout) && rawTimeout > 0
+    ? rawTimeout
+    : DEFAULT_ADVISOR_TIMEOUT_MS
+  const rounds = effectiveBlockingAdvisorRounds({
+    advisorMode: mode,
+    maxAdvisorRounds: cfg?.maxAdvisorRounds,
     maxPlanCriticRounds: cfg?.maxPlanCriticRounds,
   })
-  return researchMs + criticMs * rounds
+  return researchMs + advisorMs * rounds
 }
 
 export function readPlanningMcpGroups(raw) {
@@ -629,23 +904,64 @@ export function readPlanningMcpGroups(raw) {
   return out
 }
 
+function isFullConfigSnapshotShape(config) {
+  return Object.keys(config).length >= CONFIG_FIELDS.length - 5
+}
+
+function resolveCanonicalOrLegacyPair(config, canonicalKey, legacyKey, defaultValue, readPairFn) {
+  const rawCanonical = config[canonicalKey]
+  const rawLegacy = config[legacyKey]
+  const canonicalIsVolatile = typeof rawCanonical?.get === 'function'
+  const canUnwrapped = unwrap(rawCanonical)
+  const legUnwrapped = unwrap(rawLegacy)
+  const hasCanonical = canUnwrapped !== undefined && canUnwrapped !== null && canUnwrapped !== ''
+  const hasLegacy = legUnwrapped !== undefined && legUnwrapped !== null && legUnwrapped !== ''
+
+  const legVal = hasLegacy ? readPairFn(legUnwrapped, legacyKey) : undefined
+  const canVal = hasCanonical ? readPairFn(canUnwrapped, canonicalKey) : undefined
+
+  if (!hasCanonical) return hasLegacy ? legVal : defaultValue
+  if (!hasLegacy) return canVal
+
+  // When loaded via Schemastery `Config(...)` or `readHostConfigSnapshot(...)`,
+  // canonical fields receive Schemastery defaults even if the YAML only set legacy keys.
+  // If canonical is still at default and legacy specifies a non-default override, honor legacy.
+  if (!canonicalIsVolatile && !isFullConfigSnapshotShape(config)) {
+    return canVal
+  }
+  if (canVal !== defaultValue) return canVal
+  if (legVal !== defaultValue) return legVal
+  return canVal
+}
+
 /** Snapshot the live form, including unfinished routes, for read-only display. */
 export function inspectConfig(config = {}) {
-  fields(config, CONFIG_FIELDS, 'Mission configuration')
+  fields(config, INSPECT_ALLOWED_FIELDS, 'Mission configuration')
   const result = {}
   for (const name of ROLES) {
     const value = unwrap(config[name])
     result[name] = readRoute(value === undefined ? {} : value, name, true)
   }
-  for (const name of ['planCritic', 'scrutinyValidator', 'userTestingValidator']) {
+  for (const name of ['scrutinyValidator', 'userTestingValidator']) {
     const value = unwrap(config[name])
     result[name] = readRoute(value === undefined || value === null ? {} : value, name, true)
   }
+  const rawAdvisorRoute = unwrap(config.advisor)
+  const rawCriticRoute = unwrap(config.planCritic)
+  const advisorCandidate = readRoute(rawAdvisorRoute === undefined || rawAdvisorRoute === null ? {} : rawAdvisorRoute, 'advisor', true)
+  const criticCandidate = readRoute(rawCriticRoute === undefined || rawCriticRoute === null ? {} : rawCriticRoute, 'planCritic', true)
+  const effectiveAdvisorRoute = Object.keys(advisorCandidate).length > 0
+    ? advisorCandidate
+    : (Object.keys(criticCandidate).length > 0 ? criticCandidate : {})
+  result.advisor = { ...effectiveAdvisorRoute }
+  result.planCritic = { ...effectiveAdvisorRoute }
+
   const validatorMode = readValidatorMode(config.validatorMode)
   const workerPool = readWorkerPool(config.workerPool)
   const workerPoolMode = readPoolMode(config.workerPoolMode)
   const maxWorkers = readIntegerRange(unwrap(config.maxWorkers), DEFAULT_WORKERS, 1, 8, 'maxWorkers')
   const workerTimeoutMs = readTimeoutMs(unwrap(config.workerTimeoutMs), DEFAULT_WORKER_TIMEOUT_MS, 'workerTimeoutMs')
+  const workerSoftWrapUpLeadMs = readWorkerSoftWrapUpLeadMs(config.workerSoftWrapUpLeadMs)
   const validatorTimeoutMs = readTimeoutMs(unwrap(config.validatorTimeoutMs), DEFAULT_VALIDATOR_TIMEOUT_MS, 'validatorTimeoutMs')
   const reviewTimeoutMs = readReviewTimeoutMs(unwrap(config.reviewTimeoutMs))
   const disposeGraceMs = readIntegerRange(
@@ -687,16 +1003,43 @@ export function inspectConfig(config = {}) {
   )
   const fsInspectFallback = readFsInspectFallback(config.fsInspectFallback)
   const planningDepth = readPlanningDepth(config.planningDepth)
-  const planCriticMode = readPlanCriticMode(config.planCriticMode)
-  const maxPlanCriticRounds = readIntegerRange(
-    unwrap(config.maxPlanCriticRounds),
-    DEFAULT_MAX_PLAN_CRITIC_ROUNDS,
-    MIN_PLAN_CRITIC_ROUNDS,
-    MAX_PLAN_CRITIC_ROUNDS,
-    'maxPlanCriticRounds',
+  const advisorMode = resolveCanonicalOrLegacyPair(
+    config,
+    'advisorMode',
+    'planCriticMode',
+    DEFAULT_ADVISOR_MODE,
+    readAdvisorMode,
   )
+  const planCriticMode = advisorMode
+  const maxAdvisorRounds = resolveCanonicalOrLegacyPair(
+    config,
+    'maxAdvisorRounds',
+    'maxPlanCriticRounds',
+    DEFAULT_MAX_ADVISOR_ROUNDS,
+    (v, lbl) => readIntegerRange(v, DEFAULT_MAX_ADVISOR_ROUNDS, MIN_ADVISOR_ROUNDS, MAX_ADVISOR_ROUNDS, lbl),
+  )
+  const maxPlanCriticRounds = maxAdvisorRounds
+  const advisorLenses = readAdvisorLenses(config.advisorLenses)
+  const advisorTimeoutMs = resolveCanonicalOrLegacyPair(
+    config,
+    'advisorTimeoutMs',
+    'planCriticTimeoutMs',
+    DEFAULT_ADVISOR_TIMEOUT_MS,
+    (v, lbl) => readIntegerRange(v, DEFAULT_ADVISOR_TIMEOUT_MS, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS, lbl),
+  )
+  const planCriticTimeoutMs = advisorTimeoutMs
   const planningMcpGroups = readPlanningMcpGroups(config.planningMcpGroups)
   const stallAutoAbortMs = readTimeoutMs(unwrap(config.stallAutoAbortMs), DEFAULT_STALL_AUTO_ABORT_MS, 'stallAutoAbortMs')
+  const rawGateCamel = unwrap(config.gateCommands)
+  const rawGateSnake = unwrap(config.gate_commands)
+  const camelVolatile = typeof config.gateCommands?.get === 'function'
+  const parsedGateSnake = rawGateSnake !== undefined ? readGateCommands(rawGateSnake, 'gate_commands') : undefined
+  const parsedGateCamel = rawGateCamel !== undefined ? readGateCommands(rawGateCamel, 'gateCommands') : []
+  const gateCommands = rawGateSnake === undefined
+    ? parsedGateCamel
+    : ((!camelVolatile && !isFullConfigSnapshotShape(config) && rawGateCamel !== undefined)
+        ? parsedGateCamel
+        : (parsedGateCamel.length > 0 ? parsedGateCamel : parsedGateSnake))
   const extraAdvancedInts = {}
   for (const [key, fallback, min, max] of ADVANCED_INT_SPECS) {
     extraAdvancedInts[key] = readIntegerRange(unwrap(config[key]), fallback, min, max, key)
@@ -707,6 +1050,7 @@ export function inspectConfig(config = {}) {
     workerPoolMode,
     maxWorkers,
     workerTimeoutMs,
+    workerSoftWrapUpLeadMs,
     validatorTimeoutMs,
     reviewTimeoutMs,
     disposeGraceMs,
@@ -723,10 +1067,16 @@ export function inspectConfig(config = {}) {
     repoMirrorMaxKeep,
     fsInspectFallback,
     planningDepth,
+    advisorMode,
     planCriticMode,
+    maxAdvisorRounds,
     maxPlanCriticRounds,
+    advisorLenses,
     planningMcpGroups,
     stallAutoAbortMs,
+    advisorTimeoutMs,
+    planCriticTimeoutMs,
+    gateCommands,
     ...extraAdvancedInts,
   }
 }
@@ -738,6 +1088,7 @@ export function normalizeConfig(config = {}) {
     lead,
     worker,
     validator,
+    advisor,
     planCritic,
     scrutinyValidator,
     userTestingValidator,
@@ -746,6 +1097,7 @@ export function normalizeConfig(config = {}) {
     workerPoolMode,
     maxWorkers,
     workerTimeoutMs,
+    workerSoftWrapUpLeadMs,
     validatorTimeoutMs,
     reviewTimeoutMs,
     disposeGraceMs,
@@ -761,18 +1113,27 @@ export function normalizeConfig(config = {}) {
     repoMirrorMaxKeep,
     fsInspectFallback,
     planningDepth,
+    advisorMode,
     planCriticMode,
+    maxAdvisorRounds,
     maxPlanCriticRounds,
+    advisorLenses,
     planningMcpGroups,
     stallAutoAbortMs,
+    advisorTimeoutMs,
+    planCriticTimeoutMs,
+    gateCommands,
   } = inspected
   const extraAdvancedInts = {}
   for (const [key] of ADVANCED_INT_SPECS) extraAdvancedInts[key] = inspected[key]
+  const normalizedAdvisor = Object.keys(advisor).length ? readRoute(advisor, 'advisor') : undefined
+  const normalizedPlanCritic = Object.keys(planCritic).length ? readRoute(planCritic, 'planCritic') : undefined
   return {
     lead: Object.keys(lead).length ? readRoute(lead, 'lead') : undefined,
     worker: Object.keys(worker).length ? readRoute(worker, 'worker') : undefined,
     validator: Object.keys(validator).length ? readRoute(validator, 'validator') : undefined,
-    planCritic: Object.keys(planCritic).length ? readRoute(planCritic, 'planCritic') : undefined,
+    advisor: normalizedAdvisor,
+    planCritic: normalizedPlanCritic,
     scrutinyValidator: Object.keys(scrutinyValidator).length ? readRoute(scrutinyValidator, 'scrutinyValidator') : undefined,
     userTestingValidator: Object.keys(userTestingValidator).length ? readRoute(userTestingValidator, 'userTestingValidator') : undefined,
     validatorMode,
@@ -780,6 +1141,7 @@ export function normalizeConfig(config = {}) {
     workerPoolMode,
     maxWorkers,
     workerTimeoutMs,
+    workerSoftWrapUpLeadMs,
     validatorTimeoutMs,
     reviewTimeoutMs,
     disposeGraceMs,
@@ -795,10 +1157,16 @@ export function normalizeConfig(config = {}) {
     repoMirrorMaxKeep,
     fsInspectFallback,
     planningDepth,
+    advisorMode,
     planCriticMode,
+    maxAdvisorRounds,
     maxPlanCriticRounds,
+    advisorLenses,
     planningMcpGroups,
     stallAutoAbortMs,
+    advisorTimeoutMs,
+    planCriticTimeoutMs,
+    gateCommands,
     ...extraAdvancedInts,
   }
 }
@@ -1001,10 +1369,15 @@ export async function validateLiveRoute(ctx, input, agent, signal) {
 export async function validateLiveConfig(ctx, config, agent, signal) {
   signal?.throwIfAborted()
   const normalizedCfg = normalizeConfig(config)
+  const rawAdvisorSet = Boolean(config?.advisor && Object.keys(unwrap(config.advisor) ?? {}).length > 0)
+  const rawCriticSet = Boolean(config?.planCritic && Object.keys(unwrap(config.planCritic) ?? {}).length > 0)
+  const advisorRoleLabel = !rawAdvisorSet && rawCriticSet ? 'planCritic' : 'advisor'
+  const advisorDisplayLabel = !rawAdvisorSet && rawCriticSet ? 'Plan Critic' : 'Advisor'
   const {
     lead: configuredLead,
     worker: configuredWorker,
     validator: configuredValidator,
+    advisor: configuredAdvisor,
     planCritic: configuredPlanCritic,
     scrutinyValidator: configuredScrutiny,
     userTestingValidator: configuredUserTesting,
@@ -1013,6 +1386,7 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     workerPoolMode,
     maxWorkers,
     workerTimeoutMs,
+    workerSoftWrapUpLeadMs,
     validatorTimeoutMs,
     reviewTimeoutMs,
     disposeGraceMs,
@@ -1028,10 +1402,16 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     repoMirrorMaxKeep,
     fsInspectFallback,
     planningDepth,
+    advisorMode,
     planCriticMode,
+    maxAdvisorRounds,
     maxPlanCriticRounds,
+    advisorLenses,
     planningMcpGroups,
     stallAutoAbortMs,
+    advisorTimeoutMs,
+    planCriticTimeoutMs,
+    gateCommands,
   } = normalizedCfg
   const extraAdvancedInts = {}
   for (const [key] of ADVANCED_INT_SPECS) extraAdvancedInts[key] = normalizedCfg[key]
@@ -1096,29 +1476,32 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
   const userTestingValidator = configuredUserTesting
     ? await resolveRole('User Testing Validator', configuredUserTesting)
     : { ...validator }
-  let planCriticInherited = !configuredPlanCritic
-  let planCritic = { ...scrutinyValidator }
-  if (planCriticMode !== 'off' && configuredPlanCritic) {
+  const activeAdvisorRoute = configuredAdvisor ?? configuredPlanCritic
+  let advisorInherited = !activeAdvisorRoute
+  let advisor = { ...scrutinyValidator }
+  if ((advisorMode ?? planCriticMode) !== 'off' && activeAdvisorRoute) {
     try {
-      planCritic = await resolveRole('Plan Critic', configuredPlanCritic)
+      advisor = await resolveRole(advisorDisplayLabel, activeAdvisorRoute)
     } catch (error) {
-      planCriticInherited = true
+      advisorInherited = true
       const detail = error?.message || String(error)
-      const routeLabel = routeKey(configuredPlanCritic) || formatRoute(configuredPlanCritic)
+      const routeLabel = routeKey(activeAdvisorRoute) || formatRoute(activeAdvisorRoute)
       const fallbackLabel = `${scrutinyValidator.provider}/${scrutinyValidator.model}`
       policyWarnings.push({
-        role: 'planCritic',
+        role: advisorRoleLabel,
         route: routeLabel,
         error: `${detail} (tự động dự phòng về ${fallbackLabel})`,
         advisory: true,
       })
       ctx?.logger?.warn?.(
-        `Mission: Plan Critic route (${routeLabel}) không khả dụng (${detail}); tự động dự phòng về ${fallbackLabel}.`,
+        `Mission: ${advisorDisplayLabel} route (${routeLabel}) không khả dụng (${detail}); tự động dự phòng về ${fallbackLabel}.`,
       )
     }
   } else {
-    planCriticInherited = true
+    advisorInherited = true
   }
+  const planCritic = { ...advisor }
+  const planCriticInherited = advisorInherited
 
   const poolConfigured = configuredPool.length > 0
   let worker
@@ -1240,8 +1623,8 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
       ...(configuredUserTesting && !sameRoute(userTestingValidator, validator)
         ? [{ role: 'userTestingValidator', route: userTestingValidator }]
         : []),
-      ...(configuredPlanCritic && !sameRoute(planCritic, scrutinyValidator)
-        ? [{ role: 'planCritic', route: planCritic }]
+      ...(activeAdvisorRoute && !sameRoute(advisor, scrutinyValidator)
+        ? [{ role: advisorRoleLabel, route: advisor }]
         : []),
     ]
     const deniedRoles = []
@@ -1291,6 +1674,7 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     lead,
     worker,
     validator,
+    advisor,
     planCritic,
     scrutinyValidator,
     userTestingValidator,
@@ -1304,6 +1688,7 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     policyWarnings,
     maxWorkers,
     workerTimeoutMs,
+    workerSoftWrapUpLeadMs,
     validatorTimeoutMs,
     reviewTimeoutMs,
     disposeGraceMs,
@@ -1319,10 +1704,16 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
     repoMirrorMaxKeep,
     fsInspectFallback,
     planningDepth,
+    advisorMode: advisorMode ?? DEFAULT_ADVISOR_MODE,
     planCriticMode: planCriticMode ?? DEFAULT_PLAN_CRITIC_MODE,
+    maxAdvisorRounds,
     maxPlanCriticRounds,
+    advisorLenses,
     planningMcpGroups,
     stallAutoAbortMs,
+    advisorTimeoutMs,
+    planCriticTimeoutMs,
+    gateCommands,
     ...extraAdvancedInts,
     sessionPolicy: sessionPolicy ?? null,
     sessionPolicyAvailable: policyInfo.available,
@@ -1334,6 +1725,7 @@ export async function validateLiveConfig(ctx, config, agent, signal) {
       // A configured pool supplies the Worker route, so it is not “inherited”.
       worker: poolConfigured ? false : !configuredWorker,
       validator: !configuredValidator,
+      advisor: advisorInherited,
       planCritic: planCriticInherited,
       scrutinyValidator: !configuredScrutiny,
       userTestingValidator: !configuredUserTesting,

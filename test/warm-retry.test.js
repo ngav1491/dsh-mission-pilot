@@ -19,6 +19,7 @@ const {
 } = await import('../plan-review.js')
 const { buildMissionWireView } = await import('../projection.js')
 const { missionProjectionDefinition } = await import('../index.js')
+const { ensureIntegrationWorktree, mergeTaskBranch, checkTaskScopeDiff } = await import('../integration.js')
 
 const leadRoute = { provider: 'p', model: 'lead-1' }
 const workerRoute = { provider: 'p', model: 'worker-1' }
@@ -985,6 +986,130 @@ test('E2E regression: expand_write_scopes rolls back memory, milestone receipt, 
           assert.deepEqual(persistedT1.scopeExpansions ?? [], [])
         }
       }
+    } finally {
+      await h.control.dispose()
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('E2E ADR-0014: 3-dot merge-base scope attribution excludes integrated sibling commits when task merges integrationHead, and empty noChanges rejects without integration prompt', async () => {
+  const { base, repoDir, stateDir, git } = makeGitRepo('mission-warm-3dot-')
+  try {
+    const h = createHarness({ repoDir, stateDir })
+    try {
+      await h.control.handler({
+        agent: h.leadAgent,
+        rawInput: 'Test 3-dot merge-base after integration merge and empty noChanges rejection',
+        attachments: [],
+        signal: new AbortController().signal,
+      })
+      await h.control.proposePlan(h.leadAgent, {
+        title: 'Warm merge-base and noChanges gate',
+        summary: 'Verify 3-dot scope attribution and empty worktree rejection.',
+        risks: [{ risk: 'Sibling commits trigger false out_of_scope', mitigation: 'Evaluate checkTaskScopeDiff against merge-base(integrationHead, taskHead)' }],
+        assertions: [{ id: 'A1', description: 't0 and t1 converge cleanly', verify_hint: 'node -e "1"', verifier: 'both' }],
+        tasks: [
+          {
+            id: 't0',
+            subject: 'Sibling task',
+            description: 'Modify src/b.js export constant b to 200 inside isolated worktree, commit cleanly, and verify via node --check src/b.js before integration.',
+            mode: 'worktree',
+            write_scopes: ['src/b.js'],
+            assertion_ids: ['A1'],
+          },
+          {
+            id: 't1',
+            subject: 'Main task',
+            description: 'Merge upstream integration changes and update src/a.js export constant a to 42 inside write_scopes without violating sibling edits; check node --check src/a.js.',
+            mode: 'worktree',
+            write_scopes: ['src/a.js'],
+            assertion_ids: ['A1'],
+          },
+          {
+            id: 't2',
+            subject: 'Empty vs exempted check',
+            description: 'Verify src/outside.js contract compliance; only emit empty or substantive no-change summary when checking worker empty_no_changes enforcement via node --check.',
+            mode: 'worktree',
+            write_scopes: ['src/outside.js'],
+            assertion_ids: ['A1'],
+          },
+        ],
+      }, { signal: new AbortController().signal, concludeTurn: () => {} })
+      const plan = h.control.getPlan(h.leadAgent)
+      const wtRoot = join(base, 'int-wts')
+      const intInfo = await ensureIntegrationWorktree(repoDir, {
+        worktreeRoot: wtRoot,
+        sessionId: h.leadAgent.session.id,
+        missionId: plan.id,
+      })
+      plan.integration = { ...intInfo }
+
+      // Dispatch t0 and t1 from initial HEAD.
+      await h.control.dispatchTasks(h.leadAgent, { taskIds: ['t0', 't1'] }, new AbortController().signal)
+      const job0 = [...plan.jobs].find(j => j.taskId === 't0')
+      const job1 = [...plan.jobs].find(j => j.taskId === 't1')
+
+      // t0 commits src/b.js and merges onto integration branch!
+      writeFileSync(join(job0.worktreeTop, 'src', 'b.js'), 'export const b = 200\n', 'utf8')
+      git(job0.worktreeTop, 'add', 'src/b.js')
+      git(job0.worktreeTop, 'commit', '-qm', 'feat(t0): update b.js')
+      h.pendingActivations.get(job0.childId).resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'Updated src/b.js' }] })
+      await job0.settled
+      const t0 = plan.tasks.find(t => t.id === 't0')
+      assert.equal(t0.status, 'completed')
+      const mergeRes = await mergeTaskBranch({
+        repoRoot: repoDir,
+        integrationWorktree: plan.integration.worktreePath,
+        integrationHead: plan.integration.headSha,
+        branch: job0.branch,
+        taskHead: t0.gitSummary.head,
+      })
+      assert.equal(mergeRes.status, 'integrated')
+      plan.integration.headSha = mergeRes.headSha
+
+      // t1 merges integration (picking up src/b.js) AND commits its own scoped src/a.js!
+      git(job1.worktreeTop, 'merge', '--no-ff', '--no-edit', plan.integration.headSha)
+      writeFileSync(join(job1.worktreeTop, 'src', 'a.js'), 'export const a = 42\n', 'utf8')
+      git(job1.worktreeTop, 'add', 'src/a.js')
+      git(job1.worktreeTop, 'commit', '-qm', 'feat(t1): update a.js')
+
+      // Even though raw baseHead..HEAD touches src/b.js, checkTaskScopeDiff against integrationHead passes cleanly!
+      const t1Head = git(job1.worktreeTop, 'rev-parse', 'HEAD').trim()
+      const naiveScope = await checkTaskScopeDiff(job1.worktreeTop, plan.worktrees.t1.baseHead, t1Head, ['src/a.js'])
+      assert.equal(naiveScope.ok, false)
+      assert.deepEqual(naiveScope.violatingPaths, ['src/b.js'])
+
+      h.pendingActivations.get(job1.childId).resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'Updated src/a.js cleanly after merge' }] })
+      await job1.settled
+      const t1 = plan.tasks.find(t => t.id === 't1')
+      assert.equal(t1.status, 'completed')
+      assert.equal(t1.integrationStatus, null, 'must NOT trigger false out_of_scope when sibling commit came from integrationHead')
+
+      // t2 empty output + 0 commits + 0 dirty -> MUST reject as failed (empty_no_changes) without prompting mission_integrate.
+      h.followups.length = 0
+      await h.control.dispatchTasks(h.leadAgent, { taskIds: ['t2'] }, new AbortController().signal)
+      const job2Empty = [...plan.jobs].find(j => j.taskId === 't2')
+      h.pendingActivations.get(job2Empty.childId).resolve({ stopReason: 'completed', output: [] })
+      await job2Empty.settled
+      const t2 = plan.tasks.find(t => t.id === 't2')
+      assert.equal(t2.status, 'failed')
+      assert.equal(t2.runHistory.at(-1)?.status, 'failed')
+      const emptyWake = h.followups.at(-1)?.content?.[0]?.text ?? ''
+      assert.match(emptyWake, /EMPTY NO-CHANGES|empty_no_changes/)
+      assert.doesNotMatch(emptyWake, /Hãy gọi `mission_integrate`/)
+
+      // Re-dispatch t2 with substantive no-change summary -> exempted no_changes completion succeeds.
+      await h.control.dispatchTasks(h.leadAgent, { taskIds: ['t2'] }, new AbortController().signal)
+      const job2NonEmpty = [...plan.jobs].find(j => j.taskId === 't2')
+      h.pendingActivations.get(job2NonEmpty.childId).resolve({
+        stopReason: 'completed',
+        output: [{ type: 'text', text: 'Verified src/outside.js already matches target requirements; no changes needed.' }],
+      })
+      await job2NonEmpty.settled
+      assert.equal(t2.status, 'completed')
+      assert.equal(t2.integrationStatus, 'no_changes')
     } finally {
       await h.control.dispose()
     }

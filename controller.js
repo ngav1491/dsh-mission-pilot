@@ -1,9 +1,9 @@
 // Mission controller core: per-root state, session persistence, job lifecycle,
 // integration/lineage, completion/seal, and wiring of the extracted modules.
-import { execFile } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { existsSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { dispatchRole } from './dispatch.js'
 import {
@@ -52,6 +52,7 @@ import {
   resolveGitRev,
   restoreUserTestingWorktree,
   retireIntegrationWorktree,
+  scopesOverlap,
   topologicalTaskOrder,
 } from './integration.js'
 import * as contractMod from './contract.js'
@@ -81,7 +82,14 @@ import {
   validationBudgetKey,
   validationBudgetState,
 } from './contract.js'
-import { createValidatorRunner, extractValidatorOutcome, isPassingValidatorVerdict, VALIDATOR_RUNNER_PORT_KEYS } from './validation.js'
+import {
+  buildValidatorWrapUpContextSpec,
+  buildValidatorWrapUpNotice,
+  createValidatorRunner,
+  extractValidatorOutcome,
+  isPassingValidatorVerdict,
+  VALIDATOR_RUNNER_PORT_KEYS,
+} from './validation.js'
 import { createMissionArtifacts, readArtifact } from './artifacts.js'
 import {
   DEFAULT_MAX_VALIDATION_ROUNDS,
@@ -96,14 +104,24 @@ import {
 } from './state.js'
 import * as guardMod from './guard.js'
 import {
+  DEFAULT_SCRUTINY_HARD_READ_LIMIT,
+  DEFAULT_SCRUTINY_SOFT_READ_LIMIT,
   PLAN_CRITIC_READ_BUDGET_TOOLS,
+  SCRUTINY_READ_BUDGET_TOOLS,
+  checkGoalLoopDrift,
+  checkGoalResumeGuard,
   checkGoalTool,
+  checkLeadTurnOwnership,
   checkMissionLeadTool,
+  checkNodeModulesRead,
   checkPlanCriticReadBudget,
   checkPlanningTool,
   checkReadonlyTool,
   checkRuntimeProtectedTool,
+  checkScrutinyReadBudget,
+  checkScrutinyTool,
   checkUserTestingTool,
+  computeScrutinyReadBudget,
 } from './guard.js'
 import {
   MISSION_GOAL_MAX_ROUNDS,
@@ -122,13 +140,17 @@ import {
   buildEscalationMarkdown,
   createPlanReview,
   PLAN_REVIEW_PORT_KEYS,
+  resolvePlanAdvisorMode,
   resolvePlanCriticMode,
 } from './plan-review.js'
 import {
   cancellableSleep,
   classifyTransientUpstreamError,
   computeTransientRetryDelayMs,
+  computeWorkerSoftWrapUpAtMs,
   createWorkerRunner,
+  deliverSoftWrapUpNotice,
+  evaluateTimedOutWorkerSalvage,
   resolveTransientRetryConfig,
   WORKER_RUNNER_PORT_KEYS,
 } from './worker-runner.js'
@@ -148,6 +170,10 @@ import {
 } from './util.js'
 import {
   DEFAULT_ACTIVATION_WAIT_TIMEOUT_MS,
+  DEFAULT_ADVISOR_LENSES,
+  DEFAULT_ADVISOR_MODE,
+  DEFAULT_ADVISOR_TIMEOUT_MS,
+  DEFAULT_MAX_ADVISOR_ROUNDS,
   DEFAULT_MAX_ASSERTIONS,
   DEFAULT_MAX_DISPATCH_PROMPT_CHARS,
   DEFAULT_MAX_MILESTONES,
@@ -169,6 +195,7 @@ import {
   DEFAULT_STALL_THRESHOLD_SHELL_MS,
   DEFAULT_STALL_THRESHOLD_TOOL_MS,
   DEFAULT_TRANSIENT_MAX_RETRIES,
+  DEFAULT_WORKER_SOFT_WRAP_UP_LEAD_MS,
   inspectConfig as inspectConfigLocal,
 } from './models.js'
 import {
@@ -184,8 +211,8 @@ import {
   isWriteOrMutatingTool,
   lookupAgencyExpert,
 } from './capabilities.js'
-import * as planCriticModule from './plan-critic.js'
-import { CRITIC_PORT_KEYS, CURATOR_PORT_KEYS } from './ports.js'
+import * as planAdvisorModule from './plan-advisor.js'
+import { ADVISOR_PORT_KEYS, CRITIC_PORT_KEYS, CURATOR_PORT_KEYS, SESSION_LIFECYCLE_PORT_KEYS } from './ports.js'
 import { createSessionLifecycle } from './session-lifecycle.js'
 import { createPlanningOrchestrator } from './planning-orchestrator.js'
 import { PLANNING_ORCHESTRATOR_PORT_KEYS, WATCHDOG_PORT_KEYS } from './ports.js'
@@ -409,7 +436,9 @@ export function createController(
     maxValidationRounds = undefined,
     wakeBatchMs = DEFAULT_WAKE_BATCH_MS,
     planningResearchTimeoutMs = undefined,
+    advisorTimeoutMs = undefined,
     planCriticTimeoutMs = undefined,
+    planAdvisor = undefined,
     planCritic = undefined,
     transientRetryOptions = undefined,
     stallWatchdogIntervalMs = undefined,
@@ -472,6 +501,7 @@ export function createController(
       repeatErrorStreakThreshold: pickPosInt(rawWatchdog.repeatErrorStreakThreshold, DEFAULT_REPEAT_ERROR_STALL_STREAK),
     }
   })()
+  const resolvedAdvisorTimeoutMs = advisorTimeoutMs ?? planCriticTimeoutMs
   const resolvedStateDir = stateDir !== undefined
     ? stateDir
     : (typeof ctx?.effect === 'function' ? defaultStorageRoot(ctx) : null)
@@ -539,6 +569,11 @@ export function createController(
     registerPendingChildIsolation,
     clearPendingChildIsolation,
     disposeChildIsolation,
+    disposeChildRuntime,
+    clearChildSettlementState,
+    setChildWrapUpNotice,
+    clearChildWrapUpNotice,
+    settleChildTerminal,
     recoverResumedChildProfile,
     withPlanLock,
     ensureRuntimeFields,
@@ -655,12 +690,14 @@ export function createController(
         workerPoolMode: 'weighted',
         maxWorkers: 2,
         workerTimeoutMs: 1_200_000,
+        workerSoftWrapUpLeadMs: DEFAULT_WORKER_SOFT_WRAP_UP_LEAD_MS,
         validatorTimeoutMs: 600_000,
         reviewTimeoutMs: DEFAULT_REVIEW_TIMEOUT_MS,
         disposeGraceMs: 15_000,
         autoEnableTeams: true,
         stateTtlDays: 14,
         validatorMode: 'dual',
+        advisor: {},
         planCritic: {},
         scrutinyValidator: {},
         userTestingValidator: {},
@@ -674,10 +711,15 @@ export function createController(
         repoMirrorMaxKeep: 10,
         fsInspectFallback: 'auto',
         planningDepth: 'auto',
+        advisorMode: DEFAULT_ADVISOR_MODE,
         planCriticMode: DEFAULT_PLAN_CRITIC_MODE,
+        maxAdvisorRounds: DEFAULT_MAX_ADVISOR_ROUNDS,
         maxPlanCriticRounds: DEFAULT_MAX_PLAN_CRITIC_ROUNDS,
+        advisorLenses: DEFAULT_ADVISOR_LENSES,
         planningMcpGroups: [],
+        advisorTimeoutMs: DEFAULT_ADVISOR_TIMEOUT_MS,
         planCriticTimeoutMs: DEFAULT_PLAN_CRITIC_TIMEOUT_MS,
+        gateCommands: [],
         planningResearchTimeoutMs: DEFAULT_PLANNING_RESEARCH_TIMEOUT_MS,
         activationWaitTimeoutMs: DEFAULT_ACTIVATION_WAIT_TIMEOUT_MS,
         stallAutoAbortMs: 0,
@@ -879,7 +921,7 @@ export function createController(
         const resumedTask = profile.task ?? null
         const resumedRole = profile.role === 'validator_scrutiny' || profile.role === 'validator_user_testing'
           ? 'validator'
-          : profile.role === 'planning_critic'
+          : (profile.role === 'planning_critic' || profile.role === 'planning_advisor' || profile.role === 'plan_advisor')
             ? 'planning_critic'
             : (profile.role === 'research' || profile.role?.startsWith?.('research_'))
               ? 'research'
@@ -908,6 +950,11 @@ export function createController(
     // `session.header.id` hashed by `@deepseek-ai/dsh-spill-policy`) into the
     // owning Mission's spill-ID set before Turn 1 executes.
     const trackedForSpill = [...missionChildren.values()].find(e => e.childId === childId) ?? null
+    if (trackedForSpill) {
+      if (profile.scrutinyReadBudget) trackedForSpill.scrutinyReadBudget = profile.scrutinyReadBudget
+      if (Array.isArray(profile.allowedNodeModulesPaths)) trackedForSpill.allowedNodeModulesPaths = profile.allowedNodeModulesPaths
+      if (Array.isArray(profile.approvedDepRoots)) trackedForSpill.approvedDepRoots = profile.approvedDepRoots
+    }
     let rootSpillSessionId = trackedForSpill?.sessionId ?? null
     if (!rootSpillSessionId && profile.plan) {
       for (const [rootAgent, candidate] of plans.entries()) {
@@ -926,8 +973,12 @@ export function createController(
     childIsolationDisposers.set(childId, disposeResilience)
     try {
       let effectiveProfile = profile
-      if (profile.role === 'planning_critic') {
-        requireGuardForReadonly('Plan critic subagent')
+      const isAdvisorProfile = profile.role === 'planning_critic'
+        || profile.role === 'planning_advisor'
+        || profile.role === 'plan_advisor'
+        || profile.role === 'advise'
+      if (isAdvisorProfile) {
+        requireGuardForReadonly('Planning advisory subagent')
         effectiveProfile = {
           ...profile,
           allowMnemon: profile.allowMnemon ?? true,
@@ -965,14 +1016,17 @@ export function createController(
       })
       let disposeWrapUpCtx = null
       const childSystemPrompt = childAgent?.ctx?.systemPrompt ?? childAgent?.ctx?.get?.('systemPrompt')
-      if (effectiveProfile.role === 'planning_critic' && typeof childSystemPrompt?.context === 'function') {
+      const needsWrapUpNoticeCtx = isAdvisorProfile
+        || effectiveProfile.role === 'validator_scrutiny'
+        || effectiveProfile.wrapUpNoticeChannel === 'mission:wrapup-notice'
+        || effectiveProfile.hasOutputSchema === true
+        || effectiveProfile.role === 'worker_worktree'
+        || effectiveProfile.role === 'worker_readonly'
+      if (needsWrapUpNoticeCtx && typeof childSystemPrompt?.context === 'function') {
         try {
-          disposeWrapUpCtx = childSystemPrompt.context({
-            name: 'mission:wrapup-notice',
-            order: 660,
-            required: true,
-            text: () => childWrapUpNotices.get(childId) || '',
-          })
+          disposeWrapUpCtx = childSystemPrompt.context(
+            buildValidatorWrapUpContextSpec(() => childWrapUpNotices.get(childId) || ''),
+          )
         } catch {
           disposeWrapUpCtx = null
         }
@@ -1206,10 +1260,53 @@ export function createController(
       }
       const goalDenial = checkGoalTool(exec.name, { isMissionLead: true, plan })
       if (goalDenial) return finishLeadDenial(goalDenial)
+      if (plan?.activeLeadTurn || plan?.ownerSessionId) {
+        const turnOwnership = checkLeadTurnOwnership({
+          plan,
+          turnToken: exec?.turnToken ?? null,
+          activeTurnToken: plan?.activeLeadTurn?.token ?? null,
+          ownerSessionId: plan?.ownerSessionId ?? null,
+          callerSessionId: exec?.agent?.session?.id ?? null,
+          expectedRevision: exec?.expectedRevision ?? null,
+          now: at,
+        })
+        if (turnOwnership && turnOwnership.allowed === false) {
+          return finishLeadDenial({
+            reason: turnOwnership.reason,
+            info: {
+              name: 'MissionLeadTurnOwnershipError',
+              code: turnOwnership.code || 'MISSION_LEAD_STALE_TURN',
+            },
+          })
+        }
+      }
+      const leadCwd = cwdOf(exec.agent)
       const leadCheck = checkMissionLeadTool(exec.name, toolArgs, {
         dshHome: resolveDshHome(),
         storageDir: store.stateDir ?? undefined,
-        cwd: cwdOf(exec.agent),
+        cwd: leadCwd,
+        repoRoot: leadCwd,
+        phase: plan?.phase ?? null,
+        integrationBranch: plan?.integration?.branch ?? null,
+        plan,
+        isGitRepo: isGitReadyForAgent(exec.agent),
+        allowedUntrackedPaths: [plan?.artifactsDir, store.reportsDir].filter(Boolean),
+        isTrackedFile: target => {
+          if (/(?:^|[\\/])\.git(?:[\\/]|$)/u.test(target)) return true
+          if (!leadCwd) return false
+          const rel = relative(leadCwd, target)
+          if (!rel || rel.startsWith('..') || isAbsolute(rel)) return false
+          try {
+            execFileSync('git', ['ls-files', '--error-unmatch', '--', rel], {
+              cwd: leadCwd,
+              stdio: 'ignore',
+              timeout: 1_000,
+            })
+            return true
+          } catch {
+            return false
+          }
+        },
       })
       if (leadCheck && leadCheck.allowed === false) {
         return finishLeadDenial({
@@ -1226,10 +1323,11 @@ export function createController(
       const planningJobs = [...(plan?.jobs ?? [])]
       const hasResearchInFlight = planningJobs.some(j => j?.role === 'research') || plan?.planningState === 'researching'
       const hasBlockingCriticInFlight = (
-        Boolean(plan?.inFlightCritic)
+        Boolean(plan?.inFlightCritic || plan?.inFlightAdvisor)
         || plan?.planningState === 'critiquing'
-        || planningJobs.some(j => j?.role === 'planning_critic')
-      ) && resolvePlanCriticMode(safeConfigSnapshot(exec.agent)) === 'blocking'
+        || plan?.planningState === 'advising'
+        || planningJobs.some(j => isAdvisorJobRole(j?.role))
+      ) && resolvePlanAdvisorMode(safeConfigSnapshot(exec.agent)) === 'blocking'
       const planningDenial = checkPlanningTool(exec.name, {
         approved: Boolean(plan?.approved),
         phase: plan?.phase ?? 'planning',
@@ -1285,19 +1383,75 @@ export function createController(
         isGitReady: tracked.isGitReady,
         fsInspectActive: childFsInspectActive,
       })
-    } else if (tracked.isReadonly) {
-      // Fail closed for a tracked read-only child: validate readonly allowlist
-      // + containment first so denied calls never burn the Plan Critic read
-      // budget, then enforce pre-execution read-call budget before allowing.
+    } else if (tracked.validatorKind === 'scrutiny') {
+      const budget = tracked.scrutinyReadBudget ?? computeScrutinyReadBudget({
+        changedFilesCount: 0,
+        softLimit: DEFAULT_SCRUTINY_SOFT_READ_LIMIT,
+        hardLimit: DEFAULT_SCRUTINY_HARD_READ_LIMIT,
+      })
+      const allowedNm = tracked.allowedNodeModulesPaths ?? childPlan?.allowedNodeModulesPaths ?? []
+      const approvedDeps = tracked.approvedDepRoots ?? DSH_PACKAGE_DEP_ROOTS
+      const usedReads = tracked.scrutinyReadCalls ?? 0
       denialObj = checkReadonlyTool(exec.name, toolArgs, {
         allowedRoots: tracked.allowedRoots,
         readonlyDepRoots: tracked.readonlyDepRoots,
+        allowedNodeModulesPaths: allowedNm,
+        approvedDepRoots: approvedDeps,
+        restrictNodeModules: true,
+        blockWorkspaceNodeModules: true,
         extraAllowedTools: tracked.extraAllowedTools,
         ...spillContext,
         isGitReady: tracked.isGitReady,
         fsInspectActive: childFsInspectActive,
       })
-      if (!denialObj && tracked.role === 'planning_critic' && PLAN_CRITIC_READ_BUDGET_TOOLS.has(exec.name)) {
+      if (!denialObj && SCRUTINY_READ_BUDGET_TOOLS.has(exec.name)) {
+        const nextCount = usedReads + 1
+        if (nextCount >= budget.softLimit && tracked.childId && !childWrapUpNotices.has(tracked.childId)) {
+          setChildWrapUpNotice(
+            tracked.childId,
+            buildValidatorWrapUpNotice({
+              used: nextCount,
+              hardLimit: budget.hardLimit,
+              round: (childPlan?.roundsUsed ?? 0) + 1,
+              isDelta: Boolean(childPlan?.lastValidation?.headSha),
+            }),
+          )
+        }
+        denialObj = checkScrutinyReadBudget(exec.name, usedReads, budget)
+        if (!denialObj) {
+          denialObj = checkScrutinyTool(exec.name, toolArgs, {
+            readCallsCount: usedReads,
+            maxReadCalls: budget.hardLimit,
+            allowedRoots: tracked.allowedRoots,
+            readonlyDepRoots: tracked.readonlyDepRoots,
+            allowedNodeModulesPaths: allowedNm,
+            approvedDepRoots: approvedDeps,
+            extraAllowedTools: tracked.extraAllowedTools,
+            ...spillContext,
+            isGitReady: tracked.isGitReady,
+            fsInspectActive: childFsInspectActive,
+          })
+        }
+        if (!denialObj) tracked.scrutinyReadCalls = nextCount
+      }
+    } else if (tracked.isReadonly) {
+      // Fail closed for a tracked read-only child: validate readonly allowlist
+      // + containment first so denied calls never burn the Plan Critic / Advisory
+      // read budget, then enforce pre-execution read-call budget before allowing.
+      const isAdvisor = isAdvisorJobRole(tracked.role)
+      denialObj = checkReadonlyTool(exec.name, toolArgs, {
+        allowedRoots: tracked.allowedRoots,
+        readonlyDepRoots: tracked.readonlyDepRoots,
+        allowedNodeModulesPaths: tracked.allowedNodeModulesPaths ?? childPlan?.allowedNodeModulesPaths ?? [],
+        approvedDepRoots: tracked.approvedDepRoots ?? DSH_PACKAGE_DEP_ROOTS,
+        restrictNodeModules: tracked.role === 'worker' || isAdvisor,
+        blockWorkspaceNodeModules: true,
+        extraAllowedTools: tracked.extraAllowedTools,
+        ...spillContext,
+        isGitReady: tracked.isGitReady,
+        fsInspectActive: childFsInspectActive,
+      })
+      if (!denialObj && isAdvisor && PLAN_CRITIC_READ_BUDGET_TOOLS.has(exec.name)) {
         const nextCount = (tracked.criticReadCalls ?? 0) + 1
         if (nextCount >= CRITIC_SOFT_READ_LIMIT && tracked.childId && !childWrapUpNotices.has(tracked.childId)) {
           setChildWrapUpNotice(
@@ -1312,7 +1466,8 @@ export function createController(
     } else {
       // Writable worktree worker: allow normal coding tools inside its own
       // worktree, while still protecting Mission Pilot runtime storage,
-      // repo `.mission` mirror, installed bundles/plugins, and dsh-web.service.
+      // repo `.mission` mirror, installed bundles/plugins, dsh-web.service,
+      // and blocking exploratory workspace node_modules/ reads.
       const runtimeCheck = checkRuntimeProtectedTool(exec.name, toolArgs, {
         dshHome: resolveDshHome(),
         storageDir: store.stateDir ?? undefined,
@@ -1329,6 +1484,12 @@ export function createController(
             code: runtimeCheck.code || 'MISSION_RUNTIME_PROTECTED',
           },
         }
+      } else {
+        denialObj = checkNodeModulesRead(exec.name, toolArgs, {
+          allowedRoots: tracked.allowedRoots,
+          allowedNodeModulesPaths: tracked.allowedNodeModulesPaths ?? childPlan?.allowedNodeModulesPaths ?? [],
+          approvedDepRoots: tracked.approvedDepRoots ?? DSH_PACKAGE_DEP_ROOTS,
+        })
       }
     }
 
@@ -1966,14 +2127,37 @@ export function createController(
     stopStallWatchdog,
     attachChildResilienceHooks,
     getLiveActivity,
-    setChildWrapUpNotice,
   } = watchdog
 
   // Planning orchestrator (Phase 3 · planning-orchestrator.js): Interviewer
   // observation, planning-stats accounting, stalled-turn detection, and the
-  // Post-Card Advisory Critic registry. `runCritic` delegates to the real
-  // plan-critic.js runner (or an injected override) with the controller svc
-  // port, exactly as the pre-decomposition `runPlanCritic` did.
+  // Unified Planning Advisory registry. `runAdvisor` delegates to `plan-advisor.js`
+  // (or an injected override) with the controller svc port.
+  const runUnifiedAdvisoryRunner = (agent, candidatePlan, signal, opts) => {
+    if (typeof planAdvisor === 'function') {
+      return planAdvisor(criticSvcPort, agent, candidatePlan, signal, opts)
+    }
+    if (typeof planCritic === 'function') {
+      return planCritic(criticSvcPort, agent, candidatePlan, signal, opts)
+    }
+    if (typeof planAdvisorModule.runPlanAdvisor === 'function') {
+      return planAdvisorModule.runPlanAdvisor(criticSvcPort, agent, candidatePlan, signal, opts)
+    }
+    return {
+      ok: false,
+      verdict: 'SKIPPED',
+      summary: 'Planning advisory module is not available.',
+      verifiedPaths: [],
+      criticalFindings: [],
+      warnings: [],
+      openQuestions: [],
+      childId: null,
+      modelLabel: null,
+      error: null,
+      at: new Date(now()).toISOString(),
+    }
+  }
+
   const planningOrchestrator = createPlanningOrchestrator({
     ports: {
       now,
@@ -1990,39 +2174,27 @@ export function createController(
       cwdOf: (...a) => cwdOf(...a),
       resolveRootCwdForSession: (...a) => resolveRootCwdForSession(...a),
     },
-    runCritic: (agent, candidatePlan, signal, opts) => {
-      if (typeof planCritic === 'function') {
-        return planCritic(criticSvcPort, agent, candidatePlan, signal, opts)
-      }
-      if (typeof planCriticModule.runPlanCritic === 'function') {
-        return planCriticModule.runPlanCritic(criticSvcPort, agent, candidatePlan, signal, opts)
-      }
-      return {
-        ok: false,
-        verdict: 'SKIPPED',
-        summary: 'Plan critic module is not available.',
-        verifiedPaths: [],
-        criticalFindings: [],
-        warnings: [],
-        openQuestions: [],
-        childId: null,
-        modelLabel: null,
-        error: null,
-        at: new Date(now()).toISOString(),
-      }
-    },
+    runAdvisor: runUnifiedAdvisoryRunner,
+    runCritic: runUnifiedAdvisoryRunner,
   })
   const {
+    ADVISORY_JOB_ROLES,
+    isAdvisorJobRole,
     extractToolResultText,
     parseAskUserAnswers,
     isPendingAskResult,
     recordLeadClarificationResult,
+    recordAdvisoryOutcome,
     ensurePlanningStats,
     recordPlanningResearch,
     searchCatalog,
+    runPlanAdvisor,
     runPlanCritic,
+    trackAdvisoryJob,
     trackAdvisoryCritic,
+    hasInFlightAdvisor,
     hasInFlightCritic,
+    cancelInFlightAdvisor,
     cancelInFlightCritic,
     noteLeadPlanningActivity,
     noteLeadTurnEnded,
@@ -2161,8 +2333,10 @@ export function createController(
     }
 
     job.state = terminalState
-    if (job.childId) pendingChildEscalations.delete(job.childId)
-    disposeChildIsolation(job.childId)
+    if (job.childId) {
+      disposeChildRuntime(job.childId)
+      clearChildSettlementState(job.childId)
+    }
     releaseActivationBudgetTokenNow(job.runId)
     untrackMissionChild(job.runId)
     plan.jobs.delete(job)
@@ -2263,7 +2437,7 @@ export function createController(
     })()
   }
 
-  function armJobDeadline(agent, plan, job, timeoutMs, graceMs) {
+  function armJobDeadline(agent, plan, job, timeoutMs, graceMs, { softWrapUpLeadMs = undefined } = {}) {
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) return
     if (job.timer) {
       clearTimeout(job.timer)
@@ -2273,34 +2447,31 @@ export function createController(
       clearTimeout(job.softTimer)
       job.softTimer = null
     }
-    if (job.role === 'worker' && timeoutMs >= 300_000) {
-      const softAtMs = Math.max(Math.floor(timeoutMs * 0.8), timeoutMs - 120_000)
-      if (softAtMs > 0 && softAtMs < timeoutMs) {
-        job.softTimer = setTimeout(() => {
-          job.softTimer = null
-          if (job.finished || job.state !== 'running' || !job.childId) return
-          const remainingSec = Math.max(1, Math.round((timeoutMs - softAtMs) / 1000))
-          // Centralized zero-steer invariant (F-03, ADR-0009): never steer
-          // a structured child, whatever role string it carries. The
-          // single enforcement point is `safeSteerChild`.
-          const structuredChild = { ...job, hasOutputSchema: job.hasOutputSchema === true }
-          if (!canSteerChild(structuredChild)) return
-          try {
-            const childAgent = ctx.get('agents')?.get?.(job.childId)
-            const steered = safeSteerChild(childAgent, structuredChild, requireMissionMessage(
-              `[DSH Mission] Cảnh báo thời gian: bạn còn khoảng ${remainingSec}s trước khi hết hạn cho task "${job.taskId ?? job.name}". `
-              + 'Hãy dừng mở rộng phạm vi, commit ngay các thay đổi sạch trong write_scopes (nếu là worktree), và xuất báo cáo ngắn gọn nêu rõ phần đã hoàn tất và phần còn lại.',
-              `Wrap-up warning (${remainingSec}s left)`,
-            ))
-            if (!steered) {
-              ctx.logger?.warn?.(`Mission: không thể gửi soft wrap-up steer tới @${job.name}`)
-            }
-          } catch (error) {
-            ctx.logger?.warn?.(`Mission: không thể gửi soft wrap-up steer tới @${job.name}: ${error?.message || String(error)}`)
+    const leadMs = softWrapUpLeadMs ?? job.softWrapUpLeadMs ?? safeConfigSnapshot(agent)?.workerSoftWrapUpLeadMs
+    const softAtMs = job.role === 'worker' ? computeWorkerSoftWrapUpAtMs(timeoutMs, leadMs) : null
+    if (softAtMs !== null) {
+      job.softTimer = setTimeout(() => {
+        job.softTimer = null
+        if (job.finished || job.state !== 'running' || !job.childId) return
+        const remainingSec = Math.max(1, Math.round((timeoutMs - softAtMs) / 1000))
+        const childAgent = ctx.get('agents')?.get?.(job.childId) ?? resolveChildAgent(job.childId)
+        try {
+          const res = deliverSoftWrapUpNotice({
+            job,
+            remainingSec,
+            childAgent,
+            createMessage: requireMissionMessage,
+            setChildWrapUpNotice,
+            logger: ctx?.logger,
+          })
+          if (!res.delivered) {
+            ctx.logger?.warn?.(`Mission: không thể gửi soft wrap-up notice tới @${job.name}`)
           }
-        }, softAtMs)
-        job.softTimer.unref?.()
-      }
+        } catch (error) {
+          ctx.logger?.warn?.(`Mission: không thể gửi soft wrap-up notice tới @${job.name}: ${error?.message || String(error)}`)
+        }
+      }, softAtMs)
+      job.softTimer.unref?.()
     }
     job.timer = setTimeout(() => {
       job.timer = null
@@ -2340,8 +2511,22 @@ export function createController(
               wakeCommits = task.gitSummary.commits.length
               wakeDirtyCount = task.gitSummary.dirtyFiles.length
             }
+            let wakeSalvage = null
+            if (task.mode === 'worktree' && job.worktreeTop && existsSync(job.worktreeTop)) {
+              const salvage = await evaluateTimedOutWorkerSalvage({
+                task,
+                worktreeTop: job.worktreeTop,
+                baseHead,
+                integrationHead: plan.integration?.headSha ?? null,
+                checkScope: checkTaskScopeDiff,
+              }).catch(() => null)
+              if (salvage?.hasCommits) {
+                task.salvageable = salvage
+                wakeSalvage = salvage
+              }
+            }
             const progressParts = []
-            if (wakeCommits > 0) progressParts.push(`${wakeCommits} commit đã ghi`)
+            if (wakeCommits > 0) progressParts.push(`${wakeCommits} commit đã ghi${wakeSalvage?.salvageable ? ' (salvageable)' : ''}`)
             if (wakeDirtyCount > 0) progressParts.push(`${wakeDirtyCount} tệp đang sửa dở`)
             wakeSummary = progressParts.length > 0
               ? `${timeoutMsg} Tiến độ từng phần trong worktree: ${progressParts.join(', ')}.`
@@ -2467,6 +2652,12 @@ export function createController(
             branch: wakeBranch,
             commits: wakeCommits,
             dirtyCount: wakeDirtyCount,
+            ...(job.role === 'worker' && job.taskId
+              ? (() => {
+                const timedOutTask = (plan.tasks ?? []).find(t => t.id === job.taskId)
+                return timedOutTask?.salvageable?.hasCommits ? { salvageable: timedOutTask.salvageable } : {}
+              })()
+              : {}),
             ...(wakeReportPath ? { reportPath: wakeReportPath } : {}),
             stopReason: 'timeout',
             verdict: job.role === 'validator' ? 'ERROR' : null,
@@ -2512,7 +2703,10 @@ export function createController(
       }
       if (skipStopWait) {
         job.ctrl.abort()
-        if (job.childId) pendingChildEscalations.delete(job.childId)
+        if (job.childId) {
+          disposeChildRuntime(job.childId)
+          clearChildSettlementState(job.childId)
+        }
         releaseActivationBudgetTokenNow(job.runId)
         untrackMissionChild(job.runId)
         plan.jobs.delete(job)
@@ -2558,8 +2752,8 @@ export function createController(
 
   function onAgentDisposed(agent) {
     const sessionId = agent?.session?.id
-    try { cancelInFlightCritic(agent, 'disposed') } catch { /* best-effort */ }
-    disposeChildIsolation(agent?.id ?? sessionId)
+    try { cancelInFlightAdvisor(agent, 'disposed') } catch { /* best-effort */ }
+    disposeChildRuntime(agent?.id ?? sessionId)
     const res = forget(agent, { deletePersisted: false })
     setDenialStreak(agent, null)
     if (sessionId) {
@@ -2653,7 +2847,8 @@ export function createController(
           ? ` reason=${t.blockInfo.reasonCode}`
           : ''
         const supBit = t.supersededBy ? ` supersededBy=${t.supersededBy}` : ''
-        taskLines.push(`  - ${t.id}: status=${t.status}${blockedBit}${supBit} mode=${t.mode}${model}${deps}${worker}${branch} — ${clipText(t.subject, 140)}`)
+        const salvageBit = t.salvageable?.hasCommits ? ` salvageable=${Boolean(t.salvageable.salvageable)}` : ''
+        taskLines.push(`  - ${t.id}: status=${t.status}${blockedBit}${supBit}${salvageBit} mode=${t.mode}${model}${deps}${worker}${branch} — ${clipText(t.subject, 140)}`)
       }
     }
 
@@ -2724,8 +2919,13 @@ export function createController(
         : `của ${budgetTarget.cumulative ? 'vòng nghiệm thu cuối' : `milestone ${budgetTarget.milestoneId}`}`} `
         + `(${budgetUsed}/${budgetView.max} lượt): hãy gọi mission_complete ngay để mở thẻ xin quyết định của người dùng (không gọi mission_validate thêm).`
       : null
+    const goalGuardRes = checkGoalResumeGuard({ plan, action: 'turn' })
     const blockedLine = plan.blockedReason
       ? `Goal đang tạm chặn (${plan.blockedReason.code}): ${clipText(plan.blockedReason.message, 160)}`
+      : null
+    const goalDriftLine = (goalGuardRes && goalGuardRes.allowed === false && goalGuardRes.code === 'MISSION_GOAL_BUDGET_BLOCKED')
+      || plan.goalDriftWarning
+      ? `⚠️ GOAL LOOP DRIFT GUARD: ${clipText(plan.goalDriftWarning || goalGuardRes.reason, 220)} — TUYỆT ĐỐI KHÔNG bỏ qua để chạy trên master; hãy gọi mission_complete hoặc dùng /mission clear.`
       : null
     const objectiveLine = plan.phase === 'planning' ? plan.objective : clipText(plan.objective, 200)
     const conflicts = Object.keys(plan.integration?.conflicts ?? {})
@@ -2758,17 +2958,23 @@ export function createController(
       clarificationsAsked: Number.isInteger(plan.planningStats?.clarificationsAsked) ? plan.planningStats.clarificationsAsked : 0,
       interviewDismissed: Boolean(plan.planningStats?.interviewDismissed),
       pendingAskInFlight: Boolean(isPlanningPhase && !plan.approved && plan.pendingAskInFlight),
-      criticRuns: Number.isInteger(plan.planningStats?.criticRuns) ? plan.planningStats.criticRuns : 0,
-      criticLoopsUsed: Number.isInteger(plan.planningStats?.criticLoopsUsed) ? plan.planningStats.criticLoopsUsed : 0,
-      lastCritic: isPlainObject(plan.planningStats?.lastCritic) ? plan.planningStats.lastCritic : null,
+      criticRuns: Number.isInteger(plan.planningStats?.advisorRuns ?? plan.planningStats?.criticRuns)
+        ? (plan.planningStats?.advisorRuns ?? plan.planningStats?.criticRuns)
+        : 0,
+      criticLoopsUsed: Number.isInteger(plan.planningStats?.advisorLoopsUsed ?? plan.planningStats?.criticLoopsUsed)
+        ? (plan.planningStats?.advisorLoopsUsed ?? plan.planningStats?.criticLoopsUsed)
+        : 0,
+      lastCritic: isPlainObject(plan.planningStats?.lastAdvisory ?? plan.planningStats?.lastCritic)
+        ? (plan.planningStats?.lastAdvisory ?? plan.planningStats?.lastCritic)
+        : null,
     }
     const planningProgressLine = isPlanningPhase
       ? `Tiến độ lập kế hoạch: planningState=${plan.planningState ?? 'drafting'}${plan.planningBlockedReason ? ` · blockedReason=${plan.planningBlockedReason}` : ''} · planningDepth=${planningDepth} · researchRuns=${planningStats.researchRuns} · catalogSearches=${planningStats.catalogSearches}`
         + ` · clarificationsAsked=${planningStats.clarificationsAsked}`
         + `${planningStats.interviewDismissed ? ' · interviewDismissed=true' : ''}`
         + `${planningStats.pendingAskInFlight ? ' · pendingAskInFlight=true (awaiting_clarification)' : ''}`
-        + `${planningStats.criticRuns > 0 ? ` · criticRuns=${planningStats.criticRuns}` : ''}`
-        + `${planningStats.lastCritic?.verdict ? ` · lastCritic=${planningStats.lastCritic.verdict}` : ''}`
+        + `${planningStats.criticRuns > 0 ? ` · advisorRuns=${planningStats.criticRuns}` : ''}`
+        + `${planningStats.lastCritic?.verdict ? ` · lastAdvisory=${planningStats.lastCritic.verdict}` : ''}`
         + `${planningStats.researchArtifact ? ` · researchArtifact=${planningStats.researchArtifact}` : ''}`
         + `${planningStats.qualityRetries > 0 ? ` · qualityRetries=${planningStats.qualityRetries}` : ''}`
       : null
@@ -2776,7 +2982,8 @@ export function createController(
       ? 'Lưu ý Interview (interviewDismissed=true): người dùng đã đóng/hủy thẻ hỏi làm rõ — KHÔNG mở lại popup ask_user_question ngay; hãy trao đổi qua văn bản hoặc chốt giả định an toàn trong clarifications (status="skipped_by_user") khi trình kế hoạch.'
       : null
     const criticStateLine = isPlanningPhase && planningStats.lastCritic?.verdict
-      ? `Plan Critic gần nhất: verdict=${planningStats.lastCritic.verdict}`
+      ? `Planning Advisory gần nhất: verdict=${planningStats.lastCritic.verdict}`
+        + `${planningStats.lastCritic.stance ? ` stance=${planningStats.lastCritic.stance}` : ''}`
         + `${Array.isArray(planningStats.lastCritic.criticalFindings) && planningStats.lastCritic.criticalFindings.length > 0
           ? ` (${planningStats.lastCritic.criticalFindings.length} critical finding)`
           : ''}`
@@ -2814,6 +3021,7 @@ export function createController(
       integrationLine,
       blockedTasksAlert,
       blockedLine,
+      goalDriftLine,
       limitAlert,
       '</mission-state>',
     ].filter(Boolean).join('\n')
@@ -3015,7 +3223,9 @@ export function createController(
         if (entry.writeScopes.length > 0) {
           const diffCwd = entry.worktreePath && existsSync(entry.worktreePath) ? entry.worktreePath : repo.topLevel
           const baseSha = entry.baseHead ?? plan.integration?.baseHead ?? repo.head
-          const scopeCheck = await checkTaskScopeDiff(diffCwd, baseSha, head, entry.writeScopes)
+          const scopeCheck = await checkTaskScopeDiff(diffCwd, baseSha, head, entry.writeScopes, {
+            integrationHead: plan.integration?.headSha ?? null,
+          })
           if (scopeCheck.enforced && !scopeCheck.ok) {
             task.integrationStatus = INTEGRATION_TASK_STATUS.outOfScope
             task.scopeViolation = { violatingPaths: scopeCheck.violatingPaths, checkedAt: now() }
@@ -3419,7 +3629,7 @@ export function createController(
     let startGen
     let added = []
     let pendingScopeConfirm = null
-    const assertFixAddReady = currentPlan => {
+    const assertFixAddReady = (currentPlan, candidateTasks = []) => {
       ensureLegacyMilestones(currentPlan)
       if (!currentPlan || !currentPlan.approved) throw new Error('Kế hoạch Mission chưa được duyệt.')
       if (currentPlan.phase === 'completed') throw new Error('Mission này đã đóng.')
@@ -3427,13 +3637,47 @@ export function createController(
       if (currentPlan.completing) throw new Error('Mission đang trong quá trình đóng (seal).')
       const unconfirmedErr = stoppingUnconfirmedError(currentPlan, 'thêm fix task')
       if (unconfirmedErr) throw unconfirmedErr
-      if (currentPlan.jobs.size > 0 || currentPlan.dispatchingTasks.size > 0 || currentPlan.validatingStarting) {
-        throw new Error('Vẫn còn Worker/Validator đang chạy; hãy đợi hoàn tất rồi mới thêm fix task.')
+      if (currentPlan.validatingStarting) {
+        throw new Error('Validator đang khởi chạy; hãy đợi kiểm định hoàn tất rồi mới thêm fix task.')
+      }
+      const runningJobs = [...(currentPlan.jobs ?? [])]
+      const nonWorkerJob = runningJobs.find(j => j?.role !== 'worker')
+      if (nonWorkerJob) {
+        throw new Error(`Vẫn còn ${nonWorkerJob.role === 'validator' ? 'Validator' : nonWorkerJob.role} đang chạy; hãy đợi hoàn tất rồi mới thêm fix task.`)
+      }
+      const activeWorkerTaskIds = new Set([
+        ...runningJobs.filter(j => j?.role === 'worker' && j.taskId).map(j => j.taskId),
+        ...(currentPlan.dispatchingTasks ?? []),
+      ])
+      if (activeWorkerTaskIds.size > 0) {
+        const activeWorkers = (currentPlan.tasks ?? []).filter(t => activeWorkerTaskIds.has(t.id) && t.mode === 'worktree')
+        if (activeWorkers.length > 0) {
+          const list = Array.isArray(candidateTasks) ? candidateTasks : []
+          for (const rawTask of list) {
+            const scopesRaw = Array.isArray(rawTask?.write_scopes)
+              ? rawTask.write_scopes
+              : (Array.isArray(rawTask?.writeScopes) ? rawTask.writeScopes : [])
+            const explicitMode = rawTask?.mode === 'readonly' || rawTask?.mode === 'worktree' ? rawTask.mode : null
+            const effectiveMode = explicitMode ?? (scopesRaw.length > 0 ? 'worktree' : 'readonly')
+            if (effectiveMode !== 'worktree') continue
+            if (scopesRaw.length === 0) {
+              throw new Error('Có Worker đang chạy và fix task mới khai báo mode="worktree" nhưng chưa có write_scopes tách biệt.')
+            }
+            for (const active of activeWorkers) {
+              const activeScopes = Array.isArray(active.writeScopes) ? active.writeScopes : []
+              if (activeScopes.length === 0 || scopesRaw.some(s => activeScopes.some(a => scopesOverlap(s, a)))) {
+                throw new Error(
+                  `Fix task "${rawTask?.id ?? '?'}" có write_scopes chồng lấn với Worker "${active.id}" đang chạy; hãy đợi Worker hoàn tất hoặc chọn phạm vi tách biệt.`,
+                )
+              }
+            }
+          }
+        }
       }
     }
     await withPlanLock(sessionId, async () => {
       plan = getPlan(agent)
-      assertFixAddReady(plan)
+      assertFixAddReady(plan, tasks)
       startGen = plan.generation
       const fixCfg = safeConfigSnapshot(agent)
       validateFixTasksToolGroups(plan, tasks, fixCfg)
@@ -3502,7 +3746,7 @@ export function createController(
           throw new Error('Phiên Mission đã thay đổi trong lúc chờ xác nhận mở rộng write_scopes.')
         }
         plan = getPlan(agent)
-        assertFixAddReady(plan)
+        assertFixAddReady(plan, tasks)
         const fixCfg = safeConfigSnapshot(agent)
         validateFixTasksToolGroups(plan, tasks, fixCfg)
         const maxTotalTasks = Math.max(32, (fixCfg.maxMissionTasks ?? DEFAULT_MAX_MISSION_TASKS) * 2)
@@ -3872,6 +4116,15 @@ export function createController(
         const isAbort = selected.length === 1 && selected[0] === ABORT_MISSION_LABEL
 
         if (!isSeal && !isExtend && !isAbort) {
+          exec?.concludeTurn?.()
+          if (isCurrentPlan(agent, plan)) {
+            syncGoalBlock(
+              agent,
+              plan,
+              'validation-limit-reached',
+              `Phản hồi thẻ quyết định kiểm định không hợp lệ tại trần ${roundsUsed}/${maxRounds}; tạm dừng lặp Goal.`,
+            )
+          }
           return {
             status: 'invalid_answer',
             validator_verdict: plan.lastValidation?.verdict ?? 'RETRY',
@@ -4691,9 +4944,9 @@ export function createController(
         throw new Error('kind="validator_report" yêu cầu name bắt đầu bằng "validator-" hoặc "candidate-" (ví dụ "validator-r1-a1.md").')
       }
       resolvedKind = 'report'
-    } else if (kind === 'critic_report') {
+    } else if (kind === 'critic_report' || kind === 'advisor_report') {
       if (!resolvedName || !resolvedName.startsWith('critic-')) {
-        throw new Error('kind="critic_report" yêu cầu name bắt đầu bằng "critic-" (ví dụ "critic-r1-abc123.md").')
+        throw new Error(`kind="${kind}" yêu cầu name bắt đầu bằng "critic-" (ví dụ "critic-r1-abc123.md").`)
       }
       resolvedKind = 'report'
     } else if (kind === 'research_report') {
@@ -5102,7 +5355,8 @@ export function createController(
     defaultMaxValidationRounds,
     defaultValidationBudgetScope,
     planningResearchTimeoutMs,
-    planCriticTimeoutMs,
+    planCriticTimeoutMs: resolvedAdvisorTimeoutMs,
+    advisorTimeoutMs: resolvedAdvisorTimeoutMs,
     transientRetryOptions,
     getTrackedChildError,
     controllerDefaults,
@@ -5130,10 +5384,15 @@ export function createController(
     maybeRunLazyGc,
     artifactsFor,
     recordPlanningResearch,
+    recordAdvisoryOutcome,
     runPlanCritic,
+    runPlanAdvisor,
     trackAdvisoryCritic,
+    trackAdvisoryJob,
     cancelInFlightCritic,
+    cancelInFlightAdvisor,
     hasInFlightCritic,
+    hasInFlightAdvisor,
     noteLeadTurnEnded,
     noteLeadPlanningActivity,
     syncMissionArtifacts,
@@ -5161,7 +5420,11 @@ export function createController(
     registerPendingChildIsolation,
     clearPendingChildIsolation,
     disposeChildIsolation,
+    disposeChildRuntime,
+    clearChildSettlementState,
     setChildWrapUpNotice,
+    clearChildWrapUpNotice,
+    settleChildTerminal,
     purgeQueuedMissionWakes,
     recordRecentJob,
     claimTerminalSettlement,
@@ -5203,6 +5466,7 @@ export function createController(
   const validatorRunner = createValidatorRunner(validatorRunnerPort)
   const commands = createCommands(commandsPort)
 
+  const advisePlan = planReview.advisePlan ?? planReview.criticPlan
   const criticPlan = planReview.criticPlan
   const proposePlan = planReview.proposePlan
   const dispatchTasks = workerRunner.dispatchTasks
@@ -5231,6 +5495,7 @@ export function createController(
     markGuardInstalled,
     isGuardInstalled,
     renderPromptContext,
+    advisePlan,
     criticPlan,
     proposePlan,
     dispatchTasks,
@@ -5244,8 +5509,14 @@ export function createController(
     searchCatalog,
     runPlanningResearch,
     runPlanCritic,
+    runPlanAdvisor,
+    recordAdvisoryOutcome,
+    trackAdvisoryJob,
     cancelInFlightCritic,
+    cancelInFlightAdvisor,
     hasInFlightCritic,
+    hasInFlightAdvisor,
+    cwdOf,
     noteLeadTurnEnded,
     noteLeadPlanningActivity,
     grantCapabilities,

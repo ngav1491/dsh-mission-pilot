@@ -281,6 +281,7 @@ test('End-to-end WebUI Mission flow: PlanReviewPanel contract, dynamic limit, re
       assembly.tools.map(t => t.name).sort(),
       [
         'mission_add_fix_tasks',
+        'mission_advise_plan',
         'mission_catalog_search',
         'mission_complete',
         'mission_critic_plan',

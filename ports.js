@@ -34,11 +34,21 @@ export const CRITIC_PORT_KEYS = Object.freeze([
   'registerPendingChildIsolation', 'clearPendingChildIsolation',
   'disposeChildIsolation', 'dispatch', 'isFsInspectActiveFor',
   'isGitReadyForAgent', 'artifactsFor', 'getTrackedChildError',
-  'planCriticTimeoutMs', 'transientRetryOptions', 'now',
+  'planCriticTimeoutMs', 'advisorTimeoutMs', 'transientRetryOptions', 'now',
   'setChildWrapUpNotice', 'ctx',
   // Guarded optional reads in plan-critic.js (fallbacks are production
   // paths; the host never supplies them — declared for manifest honesty).
   'getEffectiveConfig', 'getGitStatus', 'getArtifactsDir',
+])
+
+export const ADVISOR_PORT_KEYS = CRITIC_PORT_KEYS
+
+export const SESSION_LIFECYCLE_PORT_KEYS = Object.freeze([
+  'disposeChildRuntime',
+  'clearChildSettlementState',
+  'setChildWrapUpNotice',
+  'clearChildWrapUpNotice',
+  'settleChildTerminal',
 ])
 
 export const PLANNING_ORCHESTRATOR_PORT_KEYS = Object.freeze([

@@ -6,6 +6,7 @@ import {
   DEFAULT_AUTO_ENABLE_TEAMS,
   DEFAULT_DISPOSE_GRACE_MS,
   DEFAULT_ENFORCE_SESSION_MODEL_POLICY,
+  DEFAULT_MAX_ADVISOR_ROUNDS,
   DEFAULT_MAX_PLAN_CRITIC_ROUNDS,
   DEFAULT_MAX_VALIDATION_ROUNDS,
   DEFAULT_VALIDATION_BUDGET_SCOPE,
@@ -14,16 +15,23 @@ import {
   DEFAULT_STATE_TTL_DAYS,
   DEFAULT_VALIDATOR_TIMEOUT_MS,
   DEFAULT_WORKERS,
+  DEFAULT_WORKER_SOFT_WRAP_UP_LEAD_MS,
   DEFAULT_WORKER_TIMEOUT_MS,
   MAX_PLANNING_MCP_GROUPS,
   MAX_PLAN_CRITIC_ROUNDS,
   MIN_PLAN_CRITIC_ROUNDS,
   assertChildRouteAllowed,
+  computePlanningBudgetMs,
+  computeWorkerSoftWrapUpAtMs,
   currentSessionRoute,
   ensureMissionRoutes,
   inspectConfig,
   normalizeConfig,
+  normalizeGateCommands,
+  readAdvisorLenses,
+  readGateCommands,
   readSessionModelPolicy,
+  sanitizeWorkerSoftWrapUpLeadMs,
   validateLiveConfig,
   validateLiveRoute,
 } from '../models.js'
@@ -39,6 +47,7 @@ const DEFAULT_EXTRAS = {
   workerPool: [],
   workerPoolMode: 'weighted',
   workerTimeoutMs: DEFAULT_WORKER_TIMEOUT_MS,
+  workerSoftWrapUpLeadMs: DEFAULT_WORKER_SOFT_WRAP_UP_LEAD_MS,
   validatorTimeoutMs: DEFAULT_VALIDATOR_TIMEOUT_MS,
   reviewTimeoutMs: DEFAULT_REVIEW_TIMEOUT_MS,
   disposeGraceMs: DEFAULT_DISPOSE_GRACE_MS,
@@ -55,9 +64,13 @@ const DEFAULT_EXTRAS = {
   repoMirrorMaxKeep: 10,
   fsInspectFallback: 'auto',
   planningDepth: 'auto',
-  maxPlanCriticRounds: DEFAULT_MAX_PLAN_CRITIC_ROUNDS,
+  advisorMode: 'blocking',
   planCriticMode: 'blocking',
+  maxAdvisorRounds: DEFAULT_MAX_ADVISOR_ROUNDS,
+  maxPlanCriticRounds: DEFAULT_MAX_PLAN_CRITIC_ROUNDS,
+  advisorLenses: models.DEFAULT_ADVISOR_LENSES,
   planningMcpGroups: [],
+  advisorTimeoutMs: models.DEFAULT_ADVISOR_TIMEOUT_MS,
   planCriticTimeoutMs: models.DEFAULT_PLAN_CRITIC_TIMEOUT_MS,
   planningResearchTimeoutMs: models.DEFAULT_PLANNING_RESEARCH_TIMEOUT_MS,
   activationWaitTimeoutMs: models.DEFAULT_ACTIVATION_WAIT_TIMEOUT_MS,
@@ -79,6 +92,7 @@ const DEFAULT_EXTRAS = {
   maxDispatchPromptChars: models.DEFAULT_MAX_DISPATCH_PROMPT_CHARS,
   maxWarmRetryContextChars: models.DEFAULT_MAX_WARM_RETRY_CONTEXT_CHARS,
   missionGoalMaxRounds: models.DEFAULT_MISSION_GOAL_MAX_ROUNDS,
+  gateCommands: [],
 }
 
 function context(policy = [worker, validator], resolve = async route => route, target = agent) {
@@ -112,13 +126,14 @@ test('actual DSH schema exposes editable volatile fields with safe defaults and 
     assert.deepEqual(Object.keys(Config.dict[key].dict), ['provider', 'model', 'reasoningEffort'])
     assert.deepEqual(value[key].get(), {})
   }
-  for (const key of ['maxWorkers', 'workerTimeoutMs', 'validatorTimeoutMs', 'reviewTimeoutMs', 'disposeGraceMs', 'autoEnableTeams', 'stateTtlDays', 'workerPool', 'workerPoolMode', 'validatorMode', 'planCritic', 'scrutinyValidator', 'userTestingValidator', 'maxValidationRounds', 'validationBudgetScope', 'enforceSessionModelPolicy', 'toolIsolation', 'leadAutoApproveSensitive', 'capabilityCurator', 'repoMirrorMode', 'repoMirrorMaxKeep', 'fsInspectFallback', 'planningDepth', 'maxPlanCriticRounds', 'planningMcpGroups', 'planCriticTimeoutMs', 'planningResearchTimeoutMs', 'activationWaitTimeoutMs', 'stallAutoAbortMs', 'stallThresholdIdleMs', 'stallThresholdShellMs', 'stallThresholdToolMs', 'stallRepeatErrorStreak', 'transientMaxRetries', 'maxMissionTasks', 'maxMilestones', 'maxAssertions', 'planQualityMinDescStandard', 'planQualityMinDescDeep', 'maxResearchAgents', 'maxResearchSummaryChars', 'maxPersonaChars', 'maxSkillChars', 'maxDispatchPromptChars', 'maxWarmRetryContextChars', 'missionGoalMaxRounds']) {
+  for (const key of ['maxWorkers', 'workerTimeoutMs', 'workerSoftWrapUpLeadMs', 'validatorTimeoutMs', 'reviewTimeoutMs', 'disposeGraceMs', 'autoEnableTeams', 'stateTtlDays', 'workerPool', 'workerPoolMode', 'validatorMode', 'advisor', 'planCritic', 'scrutinyValidator', 'userTestingValidator', 'maxValidationRounds', 'validationBudgetScope', 'enforceSessionModelPolicy', 'toolIsolation', 'leadAutoApproveSensitive', 'capabilityCurator', 'repoMirrorMode', 'repoMirrorMaxKeep', 'fsInspectFallback', 'planningDepth', 'advisorMode', 'maxAdvisorRounds', 'maxPlanCriticRounds', 'advisorLenses', 'planningMcpGroups', 'advisorTimeoutMs', 'planCriticTimeoutMs', 'planningResearchTimeoutMs', 'activationWaitTimeoutMs', 'stallAutoAbortMs', 'stallThresholdIdleMs', 'stallThresholdShellMs', 'stallThresholdToolMs', 'stallRepeatErrorStreak', 'transientMaxRetries', 'maxMissionTasks', 'maxMilestones', 'maxAssertions', 'planQualityMinDescStandard', 'planQualityMinDescDeep', 'maxResearchAgents', 'maxResearchSummaryChars', 'maxPersonaChars', 'maxSkillChars', 'maxDispatchPromptChars', 'maxWarmRetryContextChars', 'missionGoalMaxRounds', 'gateCommands']) {
     assert.equal(Config.dict[key].meta.volatile, true)
   }
   assert.deepEqual(value.workerPool.get(), [])
   assert.equal(value.workerPoolMode.get(), 'weighted')
   assert.equal(DEFAULT_WORKERS, 2)
   assert.equal(DEFAULT_WORKER_TIMEOUT_MS, 1_200_000)
+  assert.equal(DEFAULT_WORKER_SOFT_WRAP_UP_LEAD_MS, 240_000)
   assert.equal(DEFAULT_VALIDATOR_TIMEOUT_MS, 600_000)
   assert.equal(DEFAULT_REVIEW_TIMEOUT_MS, 1_800_000)
   assert.equal(DEFAULT_DISPOSE_GRACE_MS, 15_000)
@@ -129,10 +144,10 @@ test('actual DSH schema exposes editable volatile fields with safe defaults and 
   assert.equal(DEFAULT_ENFORCE_SESSION_MODEL_POLICY, false)
   assert.match(Config.dict.maxWorkers.meta.description, /1.*maxWorkers/)
 
-  assert.deepEqual(inspectConfig(value), { lead: {}, worker: {}, validator: {}, planCritic: {}, scrutinyValidator: {}, userTestingValidator: {}, maxWorkers: 2, planCriticMode: 'blocking', ...DEFAULT_EXTRAS })
-  assert.deepEqual(normalizeConfig(value), { lead: undefined, worker: undefined, validator: undefined, planCritic: undefined, scrutinyValidator: undefined, userTestingValidator: undefined, maxWorkers: 2, planCriticMode: 'blocking', ...DEFAULT_EXTRAS })
-  assert.deepEqual(normalizeConfig(Config(config)), { lead: undefined, worker, validator, planCritic: undefined, scrutinyValidator: undefined, userTestingValidator: undefined, maxWorkers: 2, ...DEFAULT_EXTRAS })
-  assert.deepEqual(normalizeConfig({}), { lead: undefined, worker: undefined, validator: undefined, planCritic: undefined, scrutinyValidator: undefined, userTestingValidator: undefined, maxWorkers: 2, planCriticMode: 'blocking', ...DEFAULT_EXTRAS })
+  assert.deepEqual(inspectConfig(value), { lead: {}, worker: {}, validator: {}, advisor: {}, planCritic: {}, scrutinyValidator: {}, userTestingValidator: {}, maxWorkers: 2, advisorMode: 'blocking', planCriticMode: 'blocking', ...DEFAULT_EXTRAS })
+  assert.deepEqual(normalizeConfig(value), { lead: undefined, worker: undefined, validator: undefined, advisor: undefined, planCritic: undefined, scrutinyValidator: undefined, userTestingValidator: undefined, maxWorkers: 2, advisorMode: 'blocking', planCriticMode: 'blocking', ...DEFAULT_EXTRAS })
+  assert.deepEqual(normalizeConfig(Config(config)), { lead: undefined, worker, validator, advisor: undefined, planCritic: undefined, scrutinyValidator: undefined, userTestingValidator: undefined, maxWorkers: 2, ...DEFAULT_EXTRAS })
+  assert.deepEqual(normalizeConfig({}), { lead: undefined, worker: undefined, validator: undefined, advisor: undefined, planCritic: undefined, scrutinyValidator: undefined, userTestingValidator: undefined, maxWorkers: 2, advisorMode: 'blocking', planCriticMode: 'blocking', ...DEFAULT_EXTRAS })
 })
 
 test('worker bound is a true integer range in both schema and execution', () => {
@@ -268,6 +283,7 @@ test('validateLiveConfig inherits omitted worker/validator from lead or current 
     lead: true,
     worker: true,
     validator: true,
+    advisor: true,
     planCritic: true,
     scrutinyValidator: true,
     userTestingValidator: true,
@@ -752,11 +768,12 @@ test('0.5.1: planCritic route inheritance, maxPlanCriticRounds (0..5), and plann
   assert.equal(liveFromValidator.inherited.planCritic, true)
 })
 
-test('0.5.1 Group A & B: all 19 global-only Advanced settings validate bounds and stay outside workspace overrides', async () => {
+test('0.5.1 Group A & B: all global-only Advanced settings validate bounds and stay outside workspace overrides', async () => {
   const { ALLOWED_WORKSPACE_OVERRIDE_KEYS } = await import('../workspace-config.js')
-  assert.equal(ALLOWED_WORKSPACE_OVERRIDE_KEYS.length, 23)
+  assert.equal(ALLOWED_WORKSPACE_OVERRIDE_KEYS.length, 29)
 
   const cases = [
+    ['advisorTimeoutMs', 300_000, [59_999, 7_200_001, 0, '300000']],
     ['planCriticTimeoutMs', 300_000, [59_999, 7_200_001, 0, '300000']],
     ['planningResearchTimeoutMs', 420_000, [59_999, 7_200_001, 0]],
     ['stallThresholdIdleMs', 240_000, [29_999, 3_600_001]],
@@ -824,4 +841,172 @@ test('validateLiveConfig skips offline planCritic when disabled and falls back w
   assert.deepEqual(fallbackLive.planCritic, scrutinyRoute)
   assert.equal(fallbackLive.inherited.planCritic, true)
   assert.equal(fallbackLive.policyWarnings.some(w => w.role === 'planCritic' && w.advisory === true), true)
+})
+
+test('ADR-0014 workerSoftWrapUpLeadMs validates bounds, sanitizes permissively, overrides per workspace, and computes soft wrap-up deadlines', async () => {
+  const { validateWorkspaceOverrides, mergeWorkspaceConfig } = await import('../workspace-config.js')
+  assert.equal(normalizeConfig({}).workerSoftWrapUpLeadMs, 240_000)
+  assert.equal(normalizeConfig(Config({})).workerSoftWrapUpLeadMs, 240_000)
+  assert.equal(normalizeConfig(Config({ workerSoftWrapUpLeadMs: 0 })).workerSoftWrapUpLeadMs, 0)
+  assert.equal(normalizeConfig(Config({ workerSoftWrapUpLeadMs: 30_000 })).workerSoftWrapUpLeadMs, 30_000)
+  assert.equal(normalizeConfig(Config({ workerSoftWrapUpLeadMs: 600_000 })).workerSoftWrapUpLeadMs, 600_000)
+  for (const bad of [29_999, 600_001, -1, 120.5, '240000']) {
+    assert.throws(() => Config({ workerSoftWrapUpLeadMs: bad }))
+    assert.throws(() => normalizeConfig({ workerSoftWrapUpLeadMs: bad }), /workerSoftWrapUpLeadMs/)
+  }
+
+  assert.equal(sanitizeWorkerSoftWrapUpLeadMs(0), 0)
+  assert.equal(sanitizeWorkerSoftWrapUpLeadMs(5_000), 30_000)
+  assert.equal(sanitizeWorkerSoftWrapUpLeadMs(900_000), 600_000)
+  assert.equal(sanitizeWorkerSoftWrapUpLeadMs(-50), 240_000)
+
+  assert.equal(computeWorkerSoftWrapUpAtMs(0, 240_000), null)
+  assert.equal(computeWorkerSoftWrapUpAtMs(1_200_000, 240_000), 960_000)
+  assert.equal(computeWorkerSoftWrapUpAtMs(600_000, 240_000), 360_000)
+  assert.equal(computeWorkerSoftWrapUpAtMs(1_800_000, 240_000), 1_440_000)
+  assert.equal(computeWorkerSoftWrapUpAtMs(1_200_000, 0), 960_000)
+  assert.equal(computeWorkerSoftWrapUpAtMs(240_000, 240_000), 192_000)
+
+  const wsValid = validateWorkspaceOverrides({ workerSoftWrapUpLeadMs: 180_000 })
+  assert.equal(wsValid.workerSoftWrapUpLeadMs, 180_000)
+  const merged = mergeWorkspaceConfig({ workerSoftWrapUpLeadMs: 240_000 }, { workerSoftWrapUpLeadMs: 120_000 })
+  assert.equal(merged.workerSoftWrapUpLeadMs, 120_000)
+})
+
+test('ADR-0014 advisor* canonical fields normalize cleanly and fall back transparently to legacy planCritic* keys', async () => {
+  const { readHostConfigSnapshot } = await import('../host-adapter.js')
+  const { validateWorkspaceOverrides, mergeWorkspaceConfig } = await import('../workspace-config.js')
+  const advisorRoute = { provider: 'p', model: 'advisor-2', reasoningEffort: 'high' }
+  const criticRoute = { provider: 'q', model: 'legacy-critic-1' }
+
+  // 1. Legacy planCritic* only via plain object, Schemastery Config, and readHostConfigSnapshot
+  const fromLegacyPlain = normalizeConfig({
+    planCritic: criticRoute,
+    planCriticMode: 'advisory',
+    maxPlanCriticRounds: 4,
+    planCriticTimeoutMs: 180_000,
+  })
+  assert.deepEqual(fromLegacyPlain.advisor, criticRoute)
+  assert.deepEqual(fromLegacyPlain.planCritic, criticRoute)
+  assert.equal(fromLegacyPlain.advisorMode, 'advisory')
+  assert.equal(fromLegacyPlain.planCriticMode, 'advisory')
+  assert.equal(fromLegacyPlain.maxAdvisorRounds, 4)
+  assert.equal(fromLegacyPlain.maxPlanCriticRounds, 4)
+  assert.equal(fromLegacyPlain.advisorTimeoutMs, 180_000)
+  assert.equal(fromLegacyPlain.planCriticTimeoutMs, 180_000)
+  assert.equal(fromLegacyPlain.advisorLenses, 'auto')
+
+  const legacySchema = Config({
+    planCritic: criticRoute,
+    planCriticMode: 'on_demand',
+    maxPlanCriticRounds: 0,
+    planCriticTimeoutMs: 120_000,
+  })
+  const fromLegacySchema = readHostConfigSnapshot(legacySchema, inspectConfig)
+  assert.deepEqual(fromLegacySchema.advisor, criticRoute)
+  assert.equal(fromLegacySchema.advisorMode, 'on_demand')
+  assert.equal(fromLegacySchema.maxAdvisorRounds, 0)
+  assert.equal(fromLegacySchema.advisorTimeoutMs, 120_000)
+
+  // 2. Canonical advisor* takes precedence over legacy planCritic* when both present
+  const canonicalWins = normalizeConfig({
+    advisor: advisorRoute,
+    planCritic: criticRoute,
+    advisorMode: 'blocking',
+    planCriticMode: 'off',
+    maxAdvisorRounds: 3,
+    maxPlanCriticRounds: 0,
+    advisorTimeoutMs: 360_000,
+    planCriticTimeoutMs: 90_000,
+    advisorLenses: ['Security', 'architecture', 'security'],
+  })
+  assert.deepEqual(canonicalWins.advisor, advisorRoute)
+  assert.deepEqual(canonicalWins.planCritic, advisorRoute)
+  assert.equal(canonicalWins.advisorMode, 'blocking')
+  assert.equal(canonicalWins.maxAdvisorRounds, 3)
+  assert.equal(canonicalWins.advisorTimeoutMs, 360_000)
+  assert.deepEqual(canonicalWins.advisorLenses, ['security', 'architecture'])
+  assert.equal(computePlanningBudgetMs(canonicalWins, { deepPlanning: true }), 300_000 + 360_000 * 3)
+
+  // 3. advisorLenses rejects unknown lenses
+  assert.deepEqual(readAdvisorLenses('auto'), 'auto')
+  assert.throws(() => normalizeConfig({ advisorLenses: ['unknown-lens'] }), /advisorLenses/)
+
+  // 4. Workspace overrides sync paired advisor* <-> planCritic* keys cleanly
+  const wsMergedFromLegacy = mergeWorkspaceConfig(
+    { advisorMode: 'blocking', maxAdvisorRounds: 2, advisor: advisorRoute },
+    { planCriticMode: 'advisory', maxPlanCriticRounds: 1, planCritic: {} },
+  )
+  assert.equal(wsMergedFromLegacy.advisorMode, 'advisory')
+  assert.equal(wsMergedFromLegacy.maxAdvisorRounds, 1)
+  assert.deepEqual(wsMergedFromLegacy.advisor, {})
+
+  const wsMergedCanonical = mergeWorkspaceConfig(
+    { planCriticMode: 'advisory', maxPlanCriticRounds: 4 },
+    { advisorMode: 'off', maxAdvisorRounds: 0, advisorLenses: ['testability', 'scope'] },
+  )
+  assert.equal(wsMergedCanonical.advisorMode, 'off')
+  assert.equal(wsMergedCanonical.planCriticMode, 'off')
+  assert.equal(wsMergedCanonical.maxPlanCriticRounds, 0)
+  assert.deepEqual(wsMergedCanonical.advisorLenses, ['testability', 'scope'])
+
+  assert.throws(() => validateWorkspaceOverrides({ advisorTimeoutMs: 120_000 }), /not allowed/)
+})
+
+test('ADR-0014 gateCommands and gate_commands validate strings/objects, workspace overrides, and optional auto-detect fallback', async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const { tmpdir } = await import('node:os')
+  const {
+    validateWorkspaceOverrides,
+    mergeWorkspaceConfig,
+    detectWorkspaceGateCommands,
+    resolveWorkspaceGateCommands,
+  } = await import('../workspace-config.js')
+
+  const strCfg = normalizeConfig(Config({ gateCommands: ['  npm test  ', 'npm run check:client', 'npm test'] }))
+  assert.deepEqual(strCfg.gateCommands, ['npm test', 'npm run check:client'])
+
+  const snakeCfg = normalizeConfig({ gate_commands: [{ command: 'node --test', label: 'Unit', timeoutMs: 60_000, required: true }] })
+  assert.deepEqual(snakeCfg.gateCommands, [{ command: 'node --test', label: 'Unit', timeoutMs: 60_000, required: true }])
+  assert.deepEqual(normalizeGateCommands(snakeCfg.gateCommands), [{
+    command: 'node --test',
+    label: 'Unit',
+    timeoutMs: 60_000,
+    cwd: null,
+    required: true,
+  }])
+
+  assert.throws(() => readGateCommands(['']), /gateCommands/)
+  assert.throws(() => readGateCommands(['npm test\nrm -rf /']), /gateCommands/)
+  assert.throws(() => readGateCommands([{ command: 'npm test', timeoutMs: 100 }]), /timeoutMs/)
+
+  const wsSnake = validateWorkspaceOverrides({ gate_commands: ['npm test'] })
+  assert.deepEqual(wsSnake, { gateCommands: ['npm test'] })
+  const wsMerged = mergeWorkspaceConfig({ gateCommands: ['npm test'] }, { gateCommands: ['pnpm test'] })
+  assert.deepEqual(wsMerged.gateCommands, ['pnpm test'])
+
+  const dir = mkdtempSync(join(tmpdir(), 'mp-gate-detect-'))
+  try {
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({
+      name: 'demo',
+      scripts: { typecheck: 'tsc --noEmit', test: 'node --test' },
+    }), 'utf8')
+    const detected = detectWorkspaceGateCommands(dir)
+    assert.deepEqual(detected.map(d => d.command), ['npm run typecheck', 'npm test'])
+
+    const fromAuto = resolveWorkspaceGateCommands({ gateCommands: [] }, dir)
+    assert.equal(fromAuto.source, 'auto-detected')
+    assert.deepEqual(fromAuto.commands.map(d => d.command), ['npm run typecheck', 'npm test'])
+
+    const fromExplicit = resolveWorkspaceGateCommands({ gateCommands: ['npm run custom'] }, dir)
+    assert.equal(fromExplicit.source, 'configured')
+    assert.deepEqual(fromExplicit.commands.map(d => d.command), ['npm run custom'])
+
+    const disabledAuto = resolveWorkspaceGateCommands({ gateCommands: [] }, dir, { autoDetect: false })
+    assert.equal(disabledAuto.source, 'none')
+    assert.deepEqual(disabledAuto.commands, [])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

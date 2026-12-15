@@ -2,8 +2,13 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import {
+  ADVISOR_LENSES,
+  DEFAULT_ADVISOR_LENSES,
+  DEFAULT_ADVISOR_MODE,
+  DEFAULT_MAX_ADVISOR_ROUNDS,
   DEFAULT_MAX_PLAN_CRITIC_ROUNDS,
   DEFAULT_PLAN_CRITIC_MODE,
+  DEFAULT_WORKER_SOFT_WRAP_UP_LEAD_MS,
   ROLES,
   computePlanningBudgetMs,
   ensureMissionRoutes,
@@ -12,6 +17,7 @@ import {
   resolveDisplayNames,
   validateLiveConfig,
 } from './models.js'
+import { ADVISORY_LENS_IDS } from './plan-advisor.js'
 import { cleanupMissionWorktrees, inspectGitRepo } from './worktree.js'
 import { INTEGRATION_TASK_STATUS } from './integration.js'
 import { formatEnvironmentDoctorText, runEnvironmentDoctor } from './platform.js'
@@ -52,8 +58,9 @@ const HELP = `Mission — điều phối tự động trên DSH WebUI (Lead · W
 /mission pause | resume — tạm dừng hoặc mở lại việc cấp phát Worker/Validator mới
 /mission resume <missionId> — khôi phục Mission đã tạm dừng/đang dở từ lịch sử vào phiên hiện tại (hoặc in bản tổng kết nếu đã hoàn tất)
 /mission rescue [taskId|runId] — ngắt và giải phóng đúng 1 Worker/Validator đang treo theo taskId/runId/childId (hoặc tất cả nếu bỏ trống), giữ nguyên toàn bộ worktree
-/mission critic — chạy Plan Critic theo yêu cầu cho pendingReview hiện tại (chế độ on_demand)
-/mission critic cancel — hủy lượt Plan Critic nền đang chạy (advisory) mà không cần /mission clear
+/mission advise [lens] — chạy Planning Advisory bất đồng bộ cho pendingReview hiện tại (tùy chọn lens: technical, delivery, security, domain)
+/mission advise cancel — hủy lượt Planning Advisory / Plan Critic nền đang chạy mà không cần /mission clear
+/mission critic [cancel] — bí danh tương thích của /mission advise [cancel]
 /mission clear [--force] | cancel [--force] — đóng/xóa Mission hiện tại và khôi phục toàn bộ tool của Lead (dùng --force để cưỡng bức tách phiên khi có tác vụ stopping-unconfirmed, vẫn giữ nguyên worktree)
 /mission worktrees — liệt kê các worktree tạm đang được giữ lại (kept) và cảnh báo bản cũ >7 ngày
 /mission gc [--prune-kept] — dọn trạng thái Mission đã hết hạn TTL (thêm --prune-kept để dọn các worktree kept cũ >7 ngày đã sạch/hợp nhất)`
@@ -128,21 +135,30 @@ export const COMMANDS_PORT_KEYS = Object.freeze([
   'defaultMaxValidationRounds',
   'applyLeadIsolation',
   'cancelInFlightCritic',
+  'cancelInFlightAdvisor',
+  'clearChildSettlementState',
   'disposeChildIsolation',
+  'disposeChildRuntime',
   'disposeLeadIsolation',
   'effectiveConfigFor',
+  'enqueueLeadWake',
   'explicitMaxValidationRounds',
   'getWorkspaceProfileFor',
   'hasInFlightCritic',
+  'hasInFlightAdvisor',
   'isCurrentPlan',
   'leases',
   'planningInFlight',
   'probeHostModuleIdentity',
+  'recordAdvisoryOutcome',
   'releaseActivationBudgetToken',
   'releaseActivationBudgetTokenNow',
   'releaseLock',
   'runPlanCritic',
+  'runPlanAdvisor',
   'syncTeamTaskOnFinish',
+  'trackAdvisoryCritic',
+  'trackAdvisoryJob',
   'untrackMissionChild',
   'untrackReadonlyChild',
 ])
@@ -201,8 +217,21 @@ export function createCommands(svc) {
       preflightError = error?.message
     }
     const display = live
-      ? await resolveDisplayNames(ctx, [live.lead, live.worker, live.validator, live.planCritic])
+      ? await resolveDisplayNames(ctx, [live.lead, live.worker, live.validator, live.advisor ?? live.planCritic])
       : new Map()
+    const advisorRouteCfg = Object.keys(cfg.advisor ?? {}).length ? cfg.advisor : (cfg.planCritic ?? {})
+    const advisorLiveRoute = live?.advisor ?? live?.planCritic
+    const advisorInherited = live?.inherited?.advisor ?? live?.inherited?.planCritic
+    const effectiveAdvisorMode = cfg.advisorMode ?? cfg.planCriticMode ?? DEFAULT_ADVISOR_MODE
+    const effectiveMaxAdvisorRounds = cfg.maxAdvisorRounds ?? cfg.maxPlanCriticRounds ?? DEFAULT_MAX_ADVISOR_ROUNDS
+    const effectiveAdvisorTimeoutMs = cfg.advisorTimeoutMs ?? cfg.planCriticTimeoutMs
+    const effectiveAdvisorLenses = Array.isArray(cfg.advisorLenses)
+      ? cfg.advisorLenses.join(', ')
+      : (cfg.advisorLenses ?? DEFAULT_ADVISOR_LENSES)
+    const effectiveSoftWrapUpMs = cfg.workerSoftWrapUpLeadMs ?? DEFAULT_WORKER_SOFT_WRAP_UP_LEAD_MS
+    const effectiveGateCommands = Array.isArray(cfg.gateCommands) && cfg.gateCommands.length > 0
+      ? cfg.gateCommands.join(' && ')
+      : '(auto/none)'
     const lines = [
       ...(wsProfile?.hasWorkspaceProfile
         ? [`Phạm vi cấu hình: Dự án hiện tại (${wsProfile.workspaceName}) — đang ghi đè Global Defaults (${Object.keys(wsProfile.overrides ?? {}).join(', ')})`]
@@ -217,8 +246,8 @@ export function createCommands(svc) {
         return `${role}: ${Object.keys(cfg[role]).length ? formatRoute(cfg[role]) : 'kế thừa mặc định'}`
       }),
       live
-        ? `planCritic: ${formatRoute(live.planCritic, display)}${live.inherited?.planCritic ? ' [kế thừa Scrutiny/Validator/Lead]' : ''}`
-        : `planCritic: ${Object.keys(cfg.planCritic ?? {}).length ? formatRoute(cfg.planCritic) : 'kế thừa mặc định'}`,
+        ? `advisor (planCritic): ${formatRoute(advisorLiveRoute, display)}${advisorInherited ? ' [kế thừa Scrutiny/Validator/Lead]' : ''}`
+        : `advisor (planCritic): ${Object.keys(advisorRouteCfg).length ? formatRoute(advisorRouteCfg) : 'kế thừa mặc định'}`,
     ]
     if (cfg.workerPool.length > 0 || live?.workerPoolConfigured) {
       const pool = live?.workerPoolConfigured ? live.workerPool : cfg.workerPool
@@ -254,8 +283,8 @@ export function createCommands(svc) {
     lines.push(
       `maxWorkers: ${cfg.maxWorkers} (Lead tự chọn 1–${cfg.maxWorkers} worker song song theo độ phức tạp)`,
       `Ngân sách kiểm định: ${budgetScope === 'mission' ? 'toàn Mission' : 'theo từng milestone'} · tối đa ${budgetMax} lượt/đơn vị (ERROR/timeout vẫn tính lượt)`,
-      `autoEnableTeams: ${cfg.autoEnableTeams} | workerTimeoutMs: ${cfg.workerTimeoutMs} | validatorTimeoutMs: ${cfg.validatorTimeoutMs} | planCriticTimeoutMs: ${cfg.planCriticTimeoutMs} | planningResearchTimeoutMs: ${cfg.planningResearchTimeoutMs} | activationWaitTimeoutMs: ${cfg.activationWaitTimeoutMs} | disposeGraceMs: ${cfg.disposeGraceMs} | stateTtlDays: ${cfg.stateTtlDays}`,
-      `toolIsolation: ${cfg.toolIsolation} | capabilityCurator: ${cfg.capabilityCurator} | leadAutoApproveSensitive: ${cfg.leadAutoApproveSensitive} | repoMirrorMode: ${cfg.repoMirrorMode} (maxKeep=${cfg.repoMirrorMaxKeep}) | fsInspectFallback: ${cfg.fsInspectFallback} | planningDepth: ${cfg.planningDepth} | planCriticMode: ${cfg.planCriticMode ?? DEFAULT_PLAN_CRITIC_MODE} | maxPlanCriticRounds: ${cfg.maxPlanCriticRounds ?? DEFAULT_MAX_PLAN_CRITIC_ROUNDS}${Array.isArray(cfg.planningMcpGroups) && cfg.planningMcpGroups.length > 0 ? ` | planningMcpGroups: ${cfg.planningMcpGroups.join(', ')}` : ''}`,
+      `autoEnableTeams: ${cfg.autoEnableTeams} | workerTimeoutMs: ${cfg.workerTimeoutMs} | workerSoftWrapUpLeadMs: ${effectiveSoftWrapUpMs} | validatorTimeoutMs: ${cfg.validatorTimeoutMs} | advisorTimeoutMs: ${effectiveAdvisorTimeoutMs} (planCriticTimeoutMs=${cfg.planCriticTimeoutMs}) | planningResearchTimeoutMs: ${cfg.planningResearchTimeoutMs} | activationWaitTimeoutMs: ${cfg.activationWaitTimeoutMs} | disposeGraceMs: ${cfg.disposeGraceMs} | stateTtlDays: ${cfg.stateTtlDays}`,
+      `toolIsolation: ${cfg.toolIsolation} | capabilityCurator: ${cfg.capabilityCurator} | leadAutoApproveSensitive: ${cfg.leadAutoApproveSensitive} | repoMirrorMode: ${cfg.repoMirrorMode} (maxKeep=${cfg.repoMirrorMaxKeep}) | fsInspectFallback: ${cfg.fsInspectFallback} | planningDepth: ${cfg.planningDepth} | advisorMode: ${effectiveAdvisorMode} (planCriticMode=${cfg.planCriticMode ?? DEFAULT_PLAN_CRITIC_MODE}) | maxAdvisorRounds: ${effectiveMaxAdvisorRounds} | advisorLenses: ${effectiveAdvisorLenses} | gateCommands: ${effectiveGateCommands}${Array.isArray(cfg.planningMcpGroups) && cfg.planningMcpGroups.length > 0 ? ` | planningMcpGroups: ${cfg.planningMcpGroups.join(', ')}` : ''}`,
       live
         ? 'Preflight: SẴN SÀNG (cả 3 vai trò đều hợp lệ trên DSH runtime).'
         : `Preflight: LỖI — ${preflightError ?? 'kiểm tra cấu hình model/effort trong Plugins → Mission pilot.'}`,
@@ -301,12 +330,12 @@ export function createCommands(svc) {
       `Mission [${plan.id}]: ${phaseLabel(plan)}`,
       ...(plan.title ? [`Tiêu đề: ${plan.title}`] : []),
       `Mục tiêu: ${plan.objective}`,
-      ...(plan.phase === 'planning' ? [`Planning: ${plan.planningState ?? 'drafting'}${plan.planningBlockedReason ? ` (${plan.planningBlockedReason})` : ''}${plan.pendingReview?.candidatePlanHash ? ` · pendingReview=${String(plan.pendingReview.candidatePlanHash).slice(0, 12)}…/${plan.pendingReview.status ?? 'resumable'}` : ''}${plan.inFlightCritic ? ' · Critic đang chạy nền' : ''}`] : []),
+      ...(plan.phase === 'planning' ? [`Planning: ${plan.planningState ?? 'drafting'}${plan.planningBlockedReason ? ` (${plan.planningBlockedReason})` : ''}${plan.pendingReview?.candidatePlanHash ? ` · pendingReview=${String(plan.pendingReview.candidatePlanHash).slice(0, 12)}…/${plan.pendingReview.status ?? 'resumable'}` : ''}${plan.inFlightAdvisor || plan.inFlightCritic ? ' · Planning Advisory đang chạy nền' : ''}`] : []),
       ...(plan.blockedReason ? [`Lý do chặn Goal: [${plan.blockedReason.code}] ${plan.blockedReason.message}`] : []),
       ...(liveGoal ? [`Goal UI: ${liveGoal.phase} (${liveGoal.activation}) — ${liveGoal.objective}`] : []),
       taskProgress,
       ...(plan.tasks ?? []).map(t =>
-        `  • [${t.status}] ${t.id} (${t.mode}${t.route ? ` · ${poolTierModel(t.route)}` : ''}${t.workerName ? ` · @${t.workerName}` : ''}${t.branch ? ` · ${t.branch}` : ''}) — ${t.subject}`),
+        `  • [${t.status}] ${t.id} (${t.mode}${t.route ? ` · ${poolTierModel(t.route)}` : ''}${t.workerName ? ` · @${t.workerName}` : ''}${t.branch ? ` · ${t.branch}` : ''}${t.salvageable?.hasCommits ? ` · salvageable(${Array.isArray(t.salvageable.commits) ? t.salvageable.commits.length : (t.salvageable.commits ?? 1)}c)` : ''}) — ${t.subject}`),
       runningSummary,
       ...[...plan.jobs].map(j => `  • @${j.name} (${j.role}${j.state !== 'running' ? ` · ${j.state}` : ''} · ${formatRoute(j.route)}) — ${j.cwd}`),
       ...(isPlainObject(plan.poolDegraded) && Object.keys(plan.poolDegraded).length > 0
@@ -583,6 +612,7 @@ export function createCommands(svc) {
           planningDiagnostics: null,
           pendingReview: null,
           inFlightCritic: false,
+          inFlightAdvisor: false,
           planningStats: {
             researchRuns: 0,
             catalogSearches: 0,
@@ -591,10 +621,13 @@ export function createCommands(svc) {
             clarificationsAsked: 0,
             criticRuns: 0,
             criticLoopsUsed: 0,
+            advisorRuns: 0,
+            advisorLoopsUsed: 0,
             planningStartedAtMs: now(),
             planningBudgetMs: computePlanningBudgetMs(cfg, { deepPlanning }),
             researchElapsedMs: 0,
             criticElapsedMs: 0,
+            advisorElapsedMs: 0,
           },
           epoch: 0,
           validationCycle: 0,
@@ -780,7 +813,9 @@ export function createCommands(svc) {
         }
       }
       if (job.childId) {
-        svc.disposeChildIsolation?.(job.childId)
+        if (typeof svc.disposeChildRuntime === 'function') svc.disposeChildRuntime(job.childId)
+        else svc.disposeChildIsolation?.(job.childId)
+        svc.clearChildSettlementState?.(job.childId)
       }
       svc.untrackMissionChild?.(job.runId) ?? svc.untrackReadonlyChild(job.runId)
       job.terminalSettled = true
@@ -807,12 +842,14 @@ export function createCommands(svc) {
       plan.planningState = 'drafting'
       plan.planningBlockedReason = 'rescued'
     }
-    const rescuedCritic = rescuedJobs.some(job => job.role === 'planning_critic')
-    const hasRemainingCritic = [...plan.jobs].some(job => job.role === 'planning_critic')
+    const isAdvisorRole = r => ['planning_critic', 'planning_advisor', 'plan_advisor', 'advise'].includes(r)
+    const rescuedCritic = rescuedJobs.some(job => isAdvisorRole(job.role))
+    const hasRemainingCritic = [...plan.jobs].some(job => isAdvisorRole(job.role))
     if (rescuedCritic && !hasRemainingCritic) {
       plan.inFlightCritic = false
+      plan.inFlightAdvisor = false
       plan.criticStartedAt = null
-      if (plan.phase === 'planning' && (plan.planningState === 'critiquing' || plan.planningState === 'drafting')) {
+      if (plan.phase === 'planning' && (plan.planningState === 'critiquing' || plan.planningState === 'advising' || plan.planningState === 'drafting')) {
         plan.planningState = 'drafting'
         plan.planningBlockedReason = 'rescued'
       }
@@ -876,11 +913,11 @@ export function createCommands(svc) {
         '--- Cấu hình Model Mission ---',
         models.text,
         '',
-        'Lệnh nhanh: `/mission <mục tiêu>` | `/mission doctor` | `/mission models` | `/mission critic [cancel]` | `/mission pause` | `/mission resume` | `/mission history` | `/mission rescue` | `/mission clear` | `/mission worktrees` | `/mission gc`',
+        'Lệnh nhanh: `/mission <mục tiêu>` | `/mission doctor` | `/mission models` | `/mission advise [lens|cancel]` | `/mission critic [cancel]` | `/mission pause` | `/mission resume` | `/mission history` | `/mission rescue` | `/mission clear` | `/mission worktrees` | `/mission gc`',
       ].join('\n'))
     }
 
-    const COMMAND_HEAD_RE = /^(help|models|doctor|status|board|history|pause|resume|clear|rescue|worktrees|gc|start|confirm|plan|critic)(?:\s|$)/u
+    const COMMAND_HEAD_RE = /^(help|models|doctor|status|board|history|pause|resume|clear|rescue|worktrees|gc|start|confirm|plan|advise|critic)(?:\s|$)/u
     const isCancelCmd = line === 'cancel' || line === 'cancel --force'
     const isDeepObjective = /^--deep(?:\s|$)/u.test(line)
     const isCreateInput = isDeepObjective || /^plan\s/u.test(line) || (!COMMAND_HEAD_RE.test(line) && !isCancelCmd)
@@ -1070,36 +1107,59 @@ export function createCommands(svc) {
 
     if (!plan) return usage('Chưa có Mission đang mở. Dùng `/mission <mục tiêu>` để bắt đầu.')
 
-    if (line === 'critic' || line === 'critic cancel') {
-      if (line === 'critic cancel') {
-        const cancelled = svc.cancelInFlightCritic?.(agent, 'user') ?? false
+    const isAdviseCmd = line === 'advise' || line.startsWith('advise ')
+    const isCriticCmd = line === 'critic' || line.startsWith('critic ')
+    if (isAdviseCmd || isCriticCmd) {
+      const cmdPrefix = isAdviseCmd ? 'advise' : 'critic'
+      const argStr = line.slice(cmdPrefix.length).trim()
+      if (argStr === 'cancel') {
+        const cancelFn = svc.cancelInFlightAdvisor ?? svc.cancelInFlightCritic
+        const cancelled = cancelFn?.(agent, 'user') ?? false
         return ok(cancelled
-          ? 'Đã hủy lượt Plan Critic nền đang chạy.'
-          : 'Không có lượt Plan Critic nền nào đang chạy để hủy.')
+          ? 'Đã hủy lượt Planning Advisory / Plan Critic nền đang chạy.'
+          : 'Không có lượt Planning Advisory / Plan Critic nền nào đang chạy để hủy.')
       }
-      // On-demand Critic for the resumable candidate (ADR-0010).
+      let requestedLenses = null
+      if (argStr) {
+        const validLenses = [...new Set([...ADVISOR_LENSES, ...ADVISORY_LENS_IDS])]
+        const parsedLenses = argStr.split(/[\s,]+/u).map(s => s.trim().toLowerCase()).filter(Boolean)
+        const invalidLens = parsedLenses.find(l => !validLenses.includes(l))
+        if (invalidLens) {
+          return usage(`Góc nhìn lens không hợp lệ ("${invalidLens}"). Các lens hợp lệ: ${validLenses.join(', ')}.`)
+        }
+        if (parsedLenses.length > 0) requestedLenses = [...new Set(parsedLenses)]
+      }
+
+      // On-demand Unified Advisory (async background subagent, ADR-0010 / ADR-0014 §6).
       const cfgNow = safeConfigSnapshot(agent)
-      if ((cfgNow?.planCriticMode ?? 'advisory') === 'off') {
-        return err('Plan Critic đang tắt (planCriticMode="off"). Hãy đổi planCriticMode trước khi chạy /mission critic.')
+      const effectiveMode = cfgNow?.advisorMode ?? cfgNow?.planCriticMode ?? DEFAULT_ADVISOR_MODE
+      if (effectiveMode === 'off') {
+        return err('Planning Advisory đang tắt (advisorMode="off" / planCriticMode="off"). Hãy đổi advisorMode trước khi chạy /mission advise.')
       }
       if (!isPlainObject(plan.pendingReview)) {
-        return err('Chưa có pendingReview để chạy Critic theo yêu cầu. Hãy để Lead gọi mission_propose_plan trước (dry_run=false) để tạo ứng viên, rồi dùng /mission critic.')
+        return err('Chưa có pendingReview để chạy Planning Advisory theo yêu cầu. Hãy để Lead gọi mission_propose_plan hoặc mission_advise_plan trước để tạo ứng viên, rồi dùng /mission advise.')
       }
-      if (plan.phase !== 'planning' || plan.approved) return err('Chỉ chạy Plan Critic trong giai đoạn planning chưa duyệt.')
-      if (plan.inFlightCritic || svc.hasInFlightCritic?.(agent)) {
-        return err('Đang có lượt Plan Critic đang chạy; hãy chờ hoàn tất hoặc hủy bằng /mission critic cancel.')
+      if (plan.phase !== 'planning' || plan.approved) return err('Chỉ chạy Planning Advisory trong giai đoạn planning chưa duyệt.')
+      const hasInFlightFn = svc.hasInFlightAdvisor ?? svc.hasInFlightCritic
+      if (plan.inFlightCritic || plan.inFlightAdvisor || hasInFlightFn?.(agent)) {
+        return err('Đang có lượt Plan Critic / Planning Advisory đang chạy; hãy chờ hoàn tất hoặc hủy bằng /mission advise cancel.')
       }
-      if (typeof svc.runPlanCritic !== 'function') return err('Plan Critic không khả dụng trong phiên này.')
+      const advisorRunner = svc.runPlanAdvisor ?? svc.runPlanCritic
+      if (typeof advisorRunner !== 'function') return err('Planning Advisory không khả dụng trong phiên này.')
       const hash = plan.pendingReview.candidatePlanHash
       const stats = isPlainObject(plan.planningStats) ? plan.planningStats : {}
-      const prior = isPlainObject(plan.pendingReview.advisoryCritic) ? plan.pendingReview.advisoryCritic : stats.lastCritic
-      if (prior && prior.planHash === hash && prior.verdict !== 'ERROR' && prior.verdict !== 'SKIPPED') {
-        return ok(`Plan Critic đã có verdict cho ứng viên hiện tại: ${prior.verdict}${prior.summary ? ` — ${String(prior.summary).slice(0, 400)}` : ''}`)
+      const prior = isPlainObject(plan.pendingReview.advisory)
+        ? plan.pendingReview.advisory
+        : (isPlainObject(plan.pendingReview.advisoryCritic)
+          ? plan.pendingReview.advisoryCritic
+          : (stats.lastAdvisory ?? stats.lastCritic))
+      if (!requestedLenses && prior && prior.planHash === hash && prior.verdict !== 'ERROR' && prior.verdict !== 'SKIPPED') {
+        return ok(`Planning Advisory đã có verdict cho ứng viên hiện tại: ${prior.verdict}${prior.summary ? ` — ${String(prior.summary).slice(0, 400)}` : ''}`)
       }
       const prop = isPlainObject(plan.pendingReview.proposal) ? plan.pendingReview.proposal : {}
       const candidateTasks = Array.isArray(prop.tasks) ? prop.tasks : []
       if (candidateTasks.length === 0) {
-        return err('Ứng viên pendingReview chưa lưu danh sách tasks đầy đủ để phản biện; hãy để Lead gọi lại mission_propose_plan rồi chạy /mission critic.')
+        return err('Ứng viên pendingReview chưa lưu danh sách tasks đầy đủ để thẩm định; hãy để Lead gọi lại mission_advise_plan / mission_propose_plan rồi chạy /mission advise.')
       }
       const title = (typeof prop.title === 'string' && prop.title) ? prop.title : (typeof plan.title === 'string' && plan.title ? plan.title : plan.objective)
       const summary = typeof prop.summary === 'string' ? prop.summary : ''
@@ -1112,11 +1172,12 @@ export function createCommands(svc) {
       const startGen = plan.generation
       const startEpoch = plan.epoch
       const startedAt = now()
+      const jobCtrl = new AbortController()
       const criticJob = {
         runId: `pc-${token()}`,
         childId: randomUUID(),
         sessionId: agent?.session?.id ?? plan.sessionId ?? null,
-        name: makeSubagentName('validator', 'plan-critic'),
+        name: makeSubagentName('validator', 'plan-advisor'),
         role: 'planning_critic',
         mode: 'readonly',
         taskId: null,
@@ -1126,107 +1187,202 @@ export function createCommands(svc) {
         startedAt,
         state: 'running',
         stopping: null,
+        ctrl: jobCtrl,
         extraAllowedTools: [],
       }
       plan.jobs.add(criticJob)
       plan.inFlightCritic = true
+      plan.inFlightAdvisor = true
       plan.criticStartedAt = startedAt
       try { persist(agent, plan) } catch { /* best-effort */ }
-      let raw
-      let stillActive = false
-      try {
-        raw = await svc.runPlanCritic(agent, {
-          title, objective: plan.objective, summary,
-          tasks: candidateTasks, milestones, validationContract,
-          designOptions, risks, capabilities, clarifications,
-          planHash: hash, deepPlanning: Boolean(plan.deepPlanning),
-          artifactsDir: plan.artifactsDir ?? null,
-          researchArtifact: stats.researchArtifact ?? null,
-        }, signal, { sharedJob: criticJob })
-        stillActive = Boolean(plan.inFlightCritic && plan.criticStartedAt === startedAt)
-      } catch (error) {
-        raw = { ok: false, verdict: 'ERROR', error: error?.message || String(error) }
-      } finally {
-        plan.jobs.delete(criticJob)
-        if (plan.criticStartedAt === startedAt) {
-          plan.inFlightCritic = false
-          plan.criticStartedAt = null
+
+      const trackerFn = svc.trackAdvisoryJob ?? svc.trackAdvisoryCritic
+      let trackedSignal = null
+      const combinedCtrl = new AbortController()
+      const forwardAbort = () => {
+        if (!combinedCtrl.signal.aborted) {
+          try { combinedCtrl.abort() } catch { /* ignore */ }
         }
       }
-      const artifacts = agent?.session?.id ? artifactsFor(agent.session.id) : null
-      const finishedAt = now()
-      let reportName = null
-      if (artifacts && typeof artifacts.writeCriticReport === 'function') {
-        try {
-          reportName = artifacts.writeCriticReport({
-            runId: criticJob.runId,
-            round: (Number.isInteger(plan.planningStats?.criticRuns) ? plan.planningStats.criticRuns : 0) + 1,
-            verdict: typeof raw?.verdict === 'string' ? raw.verdict : 'ERROR',
-            model: typeof raw?.modelLabel === 'string' ? raw.modelLabel : null,
+      jobCtrl.signal.addEventListener('abort', forwardAbort, { once: true })
+
+      const jobPromise = Promise.resolve()
+        .then(() => {
+          if (trackedSignal) {
+            if (trackedSignal.aborted) forwardAbort()
+            else trackedSignal.addEventListener('abort', forwardAbort, { once: true })
+          }
+          if (combinedCtrl.signal.aborted) {
+            return { ok: false, verdict: 'ERROR', error: 'Planning Advisory bị hủy (aborted).' }
+          }
+          return advisorRunner(agent, {
+            title,
+            objective: plan.objective,
+            summary,
+            tasks: candidateTasks,
+            milestones,
+            validationContract,
+            designOptions,
+            risks,
+            capabilities,
+            clarifications,
+            lenses: requestedLenses ?? cfgNow?.advisorLenses ?? null,
             planHash: hash,
+            deepPlanning: Boolean(plan.deepPlanning),
+            artifactsDir: plan.artifactsDir ?? null,
+            researchArtifact: stats.researchArtifact ?? null,
+          }, combinedCtrl.signal, { sharedJob: criticJob, lenses: requestedLenses ?? null, mode: 'advise' })
+        })
+        .catch(error => ({ ok: false, verdict: 'ERROR', error: error?.message || String(error) }))
+        .then(raw => {
+          const finishedAt = now()
+          const stillActive = plan.jobs.has(criticJob)
+            && Boolean(plan.inFlightCritic || plan.inFlightAdvisor || !trackerFn || hasInFlightFn?.(agent))
+          plan.jobs.delete(criticJob)
+          const artifacts = agent?.session?.id ? artifactsFor(agent.session.id) : null
+          const rawVerdict = typeof raw?.verdict === 'string' ? raw.verdict : 'ERROR'
+          let reportName = null
+          if (artifacts && typeof artifacts.writeCriticReport === 'function') {
+            try {
+              const runsSoFar = Math.max(
+                Number.isInteger(plan.planningStats?.advisorRuns) ? plan.planningStats.advisorRuns : 0,
+                Number.isInteger(plan.planningStats?.criticRuns) ? plan.planningStats.criticRuns : 0,
+              )
+              reportName = artifacts.writeCriticReport({
+                runId: criticJob.runId,
+                round: runsSoFar + 1,
+                verdict: rawVerdict,
+                model: typeof raw?.modelLabel === 'string' ? raw.modelLabel : null,
+                planHash: hash,
+                summary: typeof raw?.summary === 'string' ? raw.summary : '',
+                verifiedPaths: Array.isArray(raw?.verifiedPaths) ? raw.verifiedPaths : [],
+                criticalFindings: Array.isArray(raw?.criticalFindings) ? raw.criticalFindings : [],
+                warnings: Array.isArray(raw?.warnings) ? raw.warnings : [],
+                openQuestions: Array.isArray(raw?.openQuestions) ? raw.openQuestions : [],
+                error: typeof raw?.error === 'string' ? raw.error : null,
+              })
+              if (reportName && !plan.artifactsDir && artifacts.dir) plan.artifactsDir = artifacts.dir
+            } catch { /* best-effort report */ }
+          }
+          if (typeof svc.recordRecentJob === 'function') {
+            try {
+              svc.recordRecentJob(plan, criticJob, {
+                status: combinedCtrl.signal.aborted ? 'aborted' : (rawVerdict === 'ERROR' ? 'error' : 'completed'),
+                stopReason: combinedCtrl.signal.aborted ? 'aborted' : (rawVerdict === 'ERROR' ? 'error' : 'completed'),
+                verdict: rawVerdict,
+                summary: clipText(String(raw?.summary || raw?.error || rawVerdict), 260),
+                reportName,
+                finishedAt,
+              })
+            } catch { /* best-effort */ }
+          }
+          const staleOrApproved = !stillActive
+            || combinedCtrl.signal.aborted
+            || isClosed()
+            || !rootIsLive(agent)
+            || (typeof svc.isCurrentPlan === 'function' && !svc.isCurrentPlan(agent, plan))
+            || plan.approved
+            || plan.phase !== 'planning'
+            || plan.generation !== startGen
+            || plan.epoch !== startEpoch
+          if (!trackerFn || !hasInFlightFn?.(agent)) {
+            plan.inFlightCritic = false
+            plan.inFlightAdvisor = false
+            plan.criticStartedAt = null
+          }
+          if (staleOrApproved) {
+            try { persist(agent, plan) } catch { /* best-effort */ }
+            return null
+          }
+          const elapsedMs = Math.max(0, finishedAt - startedAt)
+          if (typeof svc.recordAdvisoryOutcome === 'function') {
+            svc.recordAdvisoryOutcome(agent, plan, raw, {
+              candidatePlanHash: hash,
+              reportName,
+              elapsedMs,
+              incrementLoop: false,
+              persistResult: false,
+            })
+          } else {
+            const verdict = typeof raw?.verdict === 'string' ? raw.verdict : 'ERROR'
+            const normalized = {
+              ok: raw?.ok !== false && verdict !== 'ERROR',
+              verdict,
+              planHash: hash,
+              summary: typeof raw?.summary === 'string' ? raw.summary.slice(0, 2_000) : '',
+              verifiedPaths: Array.isArray(raw?.verifiedPaths) ? raw.verifiedPaths.slice(0, 64) : [],
+              criticalFindings: Array.isArray(raw?.criticalFindings) ? raw.criticalFindings.slice(0, 24) : [],
+              warnings: Array.isArray(raw?.warnings) ? raw.warnings.slice(0, 24) : [],
+              openQuestions: Array.isArray(raw?.openQuestions) ? raw.openQuestions.slice(0, 16) : [],
+              ...(Array.isArray(raw?.lensesApplied) ? { lensesApplied: raw.lensesApplied } : {}),
+              ...(typeof raw?.stance === 'string' ? { stance: raw.stance } : {}),
+              ...(Array.isArray(raw?.gaps) ? { gaps: raw.gaps, gapsToAdd: raw.gaps } : {}),
+              ...(Array.isArray(raw?.risks) ? { risks: raw.risks } : {}),
+              ...(Array.isArray(raw?.tradeoffs) ? { tradeoffs: raw.tradeoffs, adjustmentsAndTradeoffs: raw.tradeoffs } : {}),
+              ...(Array.isArray(raw?.recommendations) ? { recommendations: raw.recommendations } : {}),
+              ...(Array.isArray(raw?.challengeQuestions) ? { challengeQuestions: raw.challengeQuestions } : {}),
+              ...(Array.isArray(raw?.recommendedResources) ? { recommendedResources: raw.recommendedResources } : {}),
+              childId: typeof raw?.childId === 'string' ? raw.childId : null,
+              modelLabel: typeof raw?.modelLabel === 'string' ? raw.modelLabel : null,
+              error: typeof raw?.error === 'string' ? raw.error.slice(0, 600) : null,
+              at: new Date(finishedAt).toISOString(),
+            }
+            if (!isPlainObject(plan.planningStats)) plan.planningStats = {}
+            const nextRuns = (Number.isInteger(plan.planningStats.criticRuns) ? plan.planningStats.criticRuns : 0) + 1
+            plan.planningStats.criticRuns = nextRuns
+            plan.planningStats.advisorRuns = nextRuns
+            plan.planningStats.lastCritic = normalized
+            plan.planningStats.lastAdvisory = normalized
+            plan.advisory = normalized
+            const nextElapsed = (Number.isInteger(plan.planningStats.criticElapsedMs) ? plan.planningStats.criticElapsedMs : 0) + elapsedMs
+            plan.planningStats.criticElapsedMs = nextElapsed
+            plan.planningStats.advisorElapsedMs = nextElapsed
+            if (isPlainObject(plan.pendingReview) && plan.pendingReview.candidatePlanHash === hash) {
+              plan.pendingReview = {
+                ...plan.pendingReview,
+                advisoryCritic: normalized,
+                advisory: normalized,
+                updatedAt: new Date(finishedAt).toISOString(),
+              }
+            }
+          }
+          if (artifacts && typeof artifacts.appendPlanCritic === 'function') {
+            const settledRec = plan.planningStats?.lastAdvisory ?? plan.planningStats?.lastCritic ?? raw
+            const artName = artifacts.appendPlanCritic({ objective: plan.objective, ...settledRec, at: finishedAt })
+            if (artName) {
+              if (!plan.artifactsDir && artifacts.dir) plan.artifactsDir = artifacts.dir
+              if (isPlainObject(plan.planningStats)) plan.planningStats.researchArtifact = artName
+            }
+          }
+          if (!trackerFn || !hasInFlightFn?.(agent)) {
+            plan.inFlightCritic = false
+            plan.inFlightAdvisor = false
+            plan.criticStartedAt = null
+          }
+          try { persist(agent, plan) } catch { /* best-effort */ }
+          svc.enqueueLeadWake?.(agent, plan, {
+            role: 'planning_critic',
+            name: criticJob.name,
+            round: 1,
+            maxRounds: 1,
+            advisoryOnly: true,
+            verdict: rawVerdict,
+            reportName,
             summary: typeof raw?.summary === 'string' ? raw.summary : '',
-            verifiedPaths: Array.isArray(raw?.verifiedPaths) ? raw.verifiedPaths : [],
             criticalFindings: Array.isArray(raw?.criticalFindings) ? raw.criticalFindings : [],
             warnings: Array.isArray(raw?.warnings) ? raw.warnings : [],
             openQuestions: Array.isArray(raw?.openQuestions) ? raw.openQuestions : [],
             error: typeof raw?.error === 'string' ? raw.error : null,
-          })
-          if (reportName && !plan.artifactsDir && artifacts.dir) plan.artifactsDir = artifacts.dir
-        } catch { /* best-effort report */ }
+          }, { immediate: true })
+          return raw
+        })
+
+      if (typeof trackerFn === 'function') {
+        trackedSignal = trackerFn(agent, plan, jobPromise, hash) ?? null
       }
-      if (typeof svc.recordRecentJob === 'function') {
-        const rawVerdict = typeof raw?.verdict === 'string' ? raw.verdict : 'ERROR'
-        try {
-          svc.recordRecentJob(plan, criticJob, {
-            status: rawVerdict === 'ERROR' ? 'error' : 'completed',
-            stopReason: rawVerdict === 'ERROR' ? 'error' : 'completed',
-            verdict: rawVerdict,
-            summary: clipText(String(raw?.summary || raw?.error || rawVerdict), 260),
-            reportName,
-            finishedAt,
-          })
-        } catch { /* best-effort */ }
-      }
-      if (!stillActive || isClosed() || !rootIsLive(agent)
-        || (typeof svc.isCurrentPlan === 'function' && !svc.isCurrentPlan(agent, plan))
-        || plan.approved || plan.phase !== 'planning'
-        || plan.generation !== startGen || plan.epoch !== startEpoch || signal?.aborted) {
-        try { persist(agent, plan) } catch { /* best-effort */ }
-        return ok('Lượt Plan Critic theo yêu cầu đã bị hủy hoặc kế hoạch đã thay đổi trước khi hoàn tất.')
-      }
-      const verdict = typeof raw?.verdict === 'string' ? raw.verdict : 'ERROR'
-      const normalized = {
-        ok: raw?.ok !== false && verdict !== 'ERROR',
-        verdict, planHash: hash,
-        summary: typeof raw?.summary === 'string' ? raw.summary.slice(0, 2_000) : '',
-        verifiedPaths: Array.isArray(raw?.verifiedPaths) ? raw.verifiedPaths.slice(0, 64) : [],
-        criticalFindings: Array.isArray(raw?.criticalFindings) ? raw.criticalFindings.slice(0, 24) : [],
-        warnings: Array.isArray(raw?.warnings) ? raw.warnings.slice(0, 24) : [],
-        openQuestions: Array.isArray(raw?.openQuestions) ? raw.openQuestions.slice(0, 16) : [],
-        childId: typeof raw?.childId === 'string' ? raw.childId : null,
-        modelLabel: typeof raw?.modelLabel === 'string' ? raw.modelLabel : null,
-        error: typeof raw?.error === 'string' ? raw.error.slice(0, 600) : null,
-        at: new Date(finishedAt).toISOString(),
-      }
-      if (!isPlainObject(plan.planningStats)) plan.planningStats = {}
-      plan.planningStats.criticRuns = (Number.isInteger(plan.planningStats.criticRuns) ? plan.planningStats.criticRuns : 0) + 1
-      plan.planningStats.lastCritic = normalized
-      plan.planningStats.criticElapsedMs = (Number.isInteger(plan.planningStats.criticElapsedMs) ? plan.planningStats.criticElapsedMs : 0) + Math.max(0, finishedAt - startedAt)
-      // P1-4: attach ONLY when the pendingReview still names the candidate
-      // this run was started for — a re-propose may have superseded it
-      // while the critic was in flight (cross-hash contamination guard).
-      if (isPlainObject(plan.pendingReview) && plan.pendingReview.candidatePlanHash === hash) {
-        plan.pendingReview = { ...plan.pendingReview, advisoryCritic: normalized, updatedAt: new Date(finishedAt).toISOString() }
-      }
-      if (artifacts && typeof artifacts.appendPlanCritic === 'function') {
-        const artName = artifacts.appendPlanCritic({ objective: plan.objective, ...normalized, at: finishedAt })
-        if (artName) {
-          if (!plan.artifactsDir && artifacts.dir) plan.artifactsDir = artifacts.dir
-          plan.planningStats.researchArtifact = artName
-        }
-      }
-      try { persist(agent, plan) } catch { /* best-effort */ }
-      return ok(`Plan Critic (on-demand): verdict=${verdict}${normalized.summary ? ` — ${normalized.summary.slice(0, 600)}` : ''}${normalized.error ? ` (lỗi: ${normalized.error})` : ''}`)
+      jobPromise.catch(() => {})
+      const lensLabel = requestedLenses ? ` (lens: ${requestedLenses.join(', ')})` : ''
+      return ok(`Đã khởi chạy Planning Advisory @${criticJob.name} chạy nền${lensLabel}. Dùng \`/mission advise cancel\` để hủy nếu cần.`)
     }
 
     if (line === 'rescue' || line === 'rescue ' || line.startsWith('rescue ')) {

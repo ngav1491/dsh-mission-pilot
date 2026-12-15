@@ -1396,7 +1396,7 @@ test('WebUI slots, MissionDock, MissionBoardTab, commandUi.decorate, session bad
   // while buildCommandOptions remains intact for reference.
   assert.equal(decoratedCommand, null)
   const opts = mod.__internals.buildCommandOptions(ctx)
-  assert.deepEqual(plain(opts.map(o => o.id)), ['status', 'models', 'doctor', 'board', 'history', 'worktrees', 'pause', 'resume', 'rescue', 'clear'])
+  assert.deepEqual(plain(opts.map(o => o.id)), ['status', 'models', 'doctor', 'board', 'history', 'worktrees', 'advise', 'pause', 'resume', 'rescue', 'clear'])
   const clearOpt = opts.find(o => o.id === 'clear')
   assert.ok(clearOpt.confirmation && clearOpt.confirmation.title && clearOpt.confirmation.confirmLabel)
 
@@ -4630,11 +4630,15 @@ test('0.4.3 Phase 1 verifier fixes: 18-key project allowlist, cross-session race
     createLocalTranslator,
   } = mod.__internals
 
-  // 1. PROJECT_OVERRIDE_KEYS matches the exact 22 backend-allowed workspace override keys, and buildWorkspaceOverrides never emits the 7 global-only keys.
-  assert.equal(PROJECT_OVERRIDE_KEYS.length, 23)
+  // 1. PROJECT_OVERRIDE_KEYS matches the exact 29 backend-allowed workspace override keys, and buildWorkspaceOverrides never emits global-only keys.
+  assert.equal(PROJECT_OVERRIDE_KEYS.length, 29)
   assert.ok(PROJECT_OVERRIDE_KEYS.includes('planningDepth'))
-  assert.ok(PROJECT_OVERRIDE_KEYS.includes('planCritic'))
-  assert.ok(PROJECT_OVERRIDE_KEYS.includes('maxPlanCriticRounds'))
+  assert.ok(PROJECT_OVERRIDE_KEYS.includes('advisor'))
+  assert.ok(PROJECT_OVERRIDE_KEYS.includes('advisorMode'))
+  assert.ok(PROJECT_OVERRIDE_KEYS.includes('maxAdvisorRounds'))
+  assert.ok(PROJECT_OVERRIDE_KEYS.includes('advisorLenses'))
+  assert.ok(PROJECT_OVERRIDE_KEYS.includes('workerSoftWrapUpLeadMs'))
+  assert.ok(PROJECT_OVERRIDE_KEYS.includes('gateCommands'))
   assert.ok(PROJECT_OVERRIDE_KEYS.includes('planningMcpGroups'))
   const baseGlobal = toDraft({
     workerTimeoutMs: 1_200_000,
@@ -5015,7 +5019,7 @@ test('0.4.5 planningDepth: DEFAULTS, 19-key PROJECT_OVERRIDE_KEYS, MissionForm (
   // 1. DEFAULTS, PLANNING_DEPTH_MODES, PROJECT_OVERRIDE_KEYS (22 keys), and 100% EN/VI parity.
   assert.equal(DEFAULTS.planningDepth, 'auto')
   assert.deepEqual(plain(PLANNING_DEPTH_MODES), ['auto', 'deep'])
-  assert.equal(PROJECT_OVERRIDE_KEYS.length, 23)
+  assert.equal(PROJECT_OVERRIDE_KEYS.length, 29)
   assert.ok(PROJECT_OVERRIDE_KEYS.includes('planningDepth'))
   assert.deepEqual(Object.keys(DICT_EN).sort(), Object.keys(DICT_VI).sort())
   assert.equal(DICT_EN['advanced.planningDepth.auto'], 'Adaptive (standard)')
@@ -5568,7 +5572,7 @@ test('0.4.6 buildWorkspaceOverrides always emits complete { provider, model, rea
 test('0.5.0 stallAutoAbortMs global-only setting, 100% EN/VI parity, package.json version & Rule R7 inject check', async () => {
   const { validateWorkspaceOverrides, ALLOWED_WORKSPACE_OVERRIDE_KEYS } = await import('../workspace-config.js')
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  assert.equal(pkg.version, '0.6.0')
+  assert.equal(pkg.version, '0.6.1')
   assert.equal(
     pkg.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-primitives'),
     false,
@@ -5623,7 +5627,7 @@ test('0.5.0 stallAutoAbortMs global-only setting, 100% EN/VI parity, package.jso
     assert.ok(String(DICT_VI[key]).trim().length > 0, `DICT_VI[${key}] must be non-empty`)
   }
   assert.equal(DEFAULTS.stallAutoAbortMs, 0)
-  assert.equal(PROJECT_OVERRIDE_KEYS.length, 23)
+  assert.equal(PROJECT_OVERRIDE_KEYS.length, 29)
   assert.deepEqual([...PROJECT_OVERRIDE_KEYS].sort(), [...ALLOWED_WORKSPACE_OVERRIDE_KEYS].sort())
   assert.equal(PROJECT_OVERRIDE_KEYS.includes('stallAutoAbortMs'), false)
 
@@ -6226,7 +6230,7 @@ test('0.5.0 FinalizedPlanView & Board Validation render Interview/Critic badges,
   assert.equal(findAll(planBoard.tree, n => n.props?.['data-mission-board-clarification-banner'] !== undefined).length, 1)
   const planBoardText = textOf(planBoard.tree)
   assert.ok(planBoardText.includes('Interview: 2 asked'))
-  assert.ok(planBoardText.includes('Plan Critic: APPROVE_WITH_NOTES'))
+  assert.ok(planBoardText.includes('Advisor: APPROVE_WITH_NOTES'))
   assert.ok(planBoardText.includes('1 warning(s)'))
   assert.ok(planBoardText.includes('Planning is awaiting your clarification response.'))
   planBoard.unmount()
@@ -6310,16 +6314,16 @@ test('0.5.0 FinalizedPlanView & Board Validation render Interview/Critic badges,
   assert.equal(findAll(planView.tree, n => n.props?.['data-mission-critic-warnings'] === '1').length, 1)
   assert.equal(findAll(planView.tree, n => n.props?.['data-mission-assertion-synthesized'] === 'OBJ-AUTO-01').length, 1)
   const pvText = textOf(planView.tree)
-  assert.ok(pvText.includes('Interview & Plan Critic'))
+  assert.ok(pvText.includes('Interview & Planning Advisory'))
   assert.ok(pvText.includes('Clarified'))
   assert.ok(pvText.includes('Keep SQLite storage format'))
   assert.ok(pvText.includes('Single-user workspace'))
-  assert.ok(pvText.includes('Plan Critic: REVISE'))
+  assert.ok(pvText.includes('Advisor: REVISE'))
   assert.ok(pvText.includes('synthesized'))
 
   planView.rerender({ ctx, sessionId: 's-v05', mission: richMission, t: tVi })
   const pvViText = textOf(planView.tree)
-  assert.ok(pvViText.includes('Phỏng vấn & Thẩm định kế hoạch'))
+  assert.ok(pvViText.includes('Phỏng vấn & Tư vấn kế hoạch'))
   assert.ok(pvViText.includes('tự tổng hợp'))
   planView.unmount()
 
@@ -6372,7 +6376,7 @@ test('0.5.0 FinalizedPlanView & Board Validation render Interview/Critic badges,
   legBoard.unmount()
 })
 
-test('0.5.1 client: planCritic effectiveRoute chain, Models tab controls, maxPlanCriticRounds/planningMcpGroups validation, always-on planning summary & liveActivity.pendingAskInFlight', async () => {
+test('0.5.1 client: advisor/planCritic effectiveRoute chain, Models tab controls, maxAdvisorRounds/planningMcpGroups validation, always-on planning summary & liveActivity.pendingAskInFlight', async () => {
   const { ALLOWED_WORKSPACE_OVERRIDE_KEYS } = await import('../workspace-config.js')
   const { React, mount } = createReactHarness()
   const { mod } = loadClient(React)
@@ -6392,8 +6396,11 @@ test('0.5.1 client: planCritic effectiveRoute chain, Models tab controls, maxPla
     MissionBoardTab,
   } = mod.__internals
 
-  assert.equal(DEFAULTS.maxPlanCriticRounds, 2) // ADR-0012 default blocking rounds
-  assert.equal(DEFAULTS.planCriticMode, 'blocking')
+  assert.equal(DEFAULTS.maxAdvisorRounds, 2) // ADR-0014 canonical default blocking rounds
+  assert.equal(DEFAULTS.advisorMode, 'blocking')
+  assert.equal(DEFAULTS.advisorLenses, 'auto')
+  assert.equal(DEFAULTS.workerSoftWrapUpLeadMs, 240_000)
+  assert.deepEqual(plain(DEFAULTS.gateCommands), [])
   assert.equal(DEFAULTS.activationWaitTimeoutMs, 120_000)
   assert.deepEqual(plain(DEFAULTS.planningMcpGroups), [])
   assert.deepEqual([...PROJECT_OVERRIDE_KEYS].sort(), [...ALLOWED_WORKSPACE_OVERRIDE_KEYS].sort())
@@ -6405,14 +6412,16 @@ test('0.5.1 client: planCritic effectiveRoute chain, Models tab controls, maxPla
     assert.ok(m[1].startsWith('--dsw-') || m[1].startsWith('--dsh-'), `invalid CSS token ${m[1]}`)
   }
 
-  // effectiveRoute must skip empty draft route objects and follow planCritic -> scrutinyValidator -> validator -> lead
+  // effectiveRoute must skip empty draft route objects and follow advisor/planCritic -> scrutinyValidator -> validator -> lead
   const baseLead = { provider: 'p', model: 'lead-1', reasoningEffort: '' }
   const dLeadOnly = toDraft({ lead: baseLead })
+  assert.deepEqual(plain(effectiveRoute(dLeadOnly, 'advisor')), { ...baseLead })
   assert.deepEqual(plain(effectiveRoute(dLeadOnly, 'planCritic')), { ...baseLead })
   assert.deepEqual(plain(effectiveRoute(dLeadOnly, 'worker')), { ...baseLead })
   assert.deepEqual(plain(effectiveRoute(dLeadOnly, 'validator')), { ...baseLead })
 
   const dWithVal = toDraft({ lead: baseLead, validator: { provider: 'p', model: 'val-1' } })
+  assert.equal(effectiveRoute(dWithVal, 'advisor').model, 'val-1')
   assert.equal(effectiveRoute(dWithVal, 'planCritic').model, 'val-1')
 
   const dWithScrutiny = toDraft({
@@ -6420,7 +6429,7 @@ test('0.5.1 client: planCritic effectiveRoute chain, Models tab controls, maxPla
     validator: { provider: 'p', model: 'val-1' },
     scrutinyValidator: { provider: 'p', model: 'scrutiny-1' },
   })
-  assert.equal(effectiveRoute(dWithScrutiny, 'planCritic').model, 'scrutiny-1')
+  assert.equal(effectiveRoute(dWithScrutiny, 'advisor').model, 'scrutiny-1')
 
   const dExplicit = toDraft({
     lead: baseLead,
@@ -6428,34 +6437,35 @@ test('0.5.1 client: planCritic effectiveRoute chain, Models tab controls, maxPla
     scrutinyValidator: { provider: 'p', model: 'scrutiny-1' },
     planCritic: { provider: 'q', model: 'critic-1' },
   })
+  assert.equal(effectiveRoute(dExplicit, 'advisor').model, 'critic-1')
   assert.equal(effectiveRoute(dExplicit, 'planCritic').model, 'critic-1')
 
-  // operations & buildWorkspaceOverrides handle planCritic, maxPlanCriticRounds, planningMcpGroups
+  // operations & buildWorkspaceOverrides handle advisor, maxAdvisorRounds, planningMcpGroups
   const edited = {
     ...dLeadOnly,
-    planCritic: { provider: 'q', model: 'critic-dedicated', reasoningEffort: '' },
-    maxPlanCriticRounds: '4',
+    advisor: { provider: 'q', model: 'advisor-dedicated', reasoningEffort: '' },
+    maxAdvisorRounds: '4',
     planningMcpGroups: 'MCP:Docs, mcp:docs, my_search',
   }
   assert.deepEqual(plain(parsePlanningMcpGroupsDraft(edited.planningMcpGroups)), ['mcp:docs', 'my_search'])
   const ops = operations(edited, dLeadOnly)
-  assert.ok(ops.some(op => op.op === 'set' && op.path[0] === 'maxPlanCriticRounds' && op.value === 4))
+  assert.ok(ops.some(op => op.op === 'set' && op.path[0] === 'maxAdvisorRounds' && op.value === 4))
   assert.ok(ops.some(op => op.op === 'set' && op.path[0] === 'planningMcpGroups' && op.value.length === 2))
   const wsOv = plain(buildWorkspaceOverrides(edited, dLeadOnly))
   assert.deepEqual(wsOv, {
-    maxPlanCriticRounds: 4,
+    maxAdvisorRounds: 4,
     planningMcpGroups: ['mcp:docs', 'my_search'],
-    planCritic: { provider: 'q', model: 'critic-dedicated' },
+    advisor: { provider: 'q', model: 'advisor-dedicated' },
   })
-  assert.throws(() => operations({ ...dLeadOnly, maxPlanCriticRounds: '6' }, dLeadOnly), /maxPlanCriticRounds/)
+  assert.throws(() => operations({ ...dLeadOnly, maxAdvisorRounds: '6' }, dLeadOnly), /maxAdvisorRounds/)
   assert.throws(() => operations({ ...dLeadOnly, planningMcpGroups: 'mcp:frida' }, dLeadOnly), /planningMcpGroups/)
 
-  // MissionForm renders planCritic role section + advanced fields when expanded
+  // MissionForm renders advisor role section + advanced fields when expanded
   const formCtx = createMockCtx({ localeActive: 'en' })
   const form = mount(MissionForm, {
     ctx: formCtx,
     form: {
-      state: { status: 'ready', writable: true, revision: 1, value: { maxPlanCriticRounds: 3, planningMcpGroups: ['mcp:docs'] } },
+      state: { status: 'ready', writable: true, revision: 1, value: { maxAdvisorRounds: 3, planningMcpGroups: ['mcp:docs'] } },
       subscribe: () => () => {},
     },
   })
@@ -6465,8 +6475,8 @@ test('0.5.1 client: planCritic effectiveRoute chain, Models tab controls, maxPla
   advBtn.props.onClick()
   form.rerender()
   const formText = textOf(form.tree)
-  assert.ok(formText.includes('Plan Critic (optional override)'))
-  assert.ok(formText.includes('Max Plan Critic rounds'))
+  assert.ok(formText.includes('Planning Advisor (optional override)'))
+  assert.ok(formText.includes('Max Advisor rounds'))
   assert.ok(formText.includes('Additional planning MCP groups'))
   form.unmount()
 
@@ -6494,7 +6504,7 @@ test('0.5.1 client: planCritic effectiveRoute chain, Models tab controls, maxPla
   const b1Text = textOf(b1.tree)
   assert.ok(b1Text.includes('Planning: Auto'))
   assert.ok(b1Text.includes('Interview: Ready'))
-  assert.ok(b1Text.includes('Plan Critic: Standby'))
+  assert.ok(b1Text.includes('Advisor: Standby'))
   assert.equal(findAll(b1.tree, n => n.props?.['data-mission-board-clarification-banner'] !== undefined).length, 0)
   b1.unmount()
 })
@@ -6517,7 +6527,7 @@ test('0.5.1 Group A & B client UI: all 19 global-only Advanced fields validate b
   } = mod.__internals
 
   assert.equal(GLOBAL_ADVANCED_INT_FIELDS.length, 20)
-  assert.equal(PROJECT_OVERRIDE_KEYS.length, 23)
+  assert.equal(PROJECT_OVERRIDE_KEYS.length, 29)
   assert.deepEqual([...PROJECT_OVERRIDE_KEYS].sort(), [...ALLOWED_WORKSPACE_OVERRIDE_KEYS].sort())
   assert.deepEqual(Object.keys(DICT_EN).sort(), Object.keys(DICT_VI).sort())
 
@@ -6557,7 +6567,7 @@ test('0.5.1 Group A & B client UI: all 19 global-only Advanced fields validate b
   assert.ok(formText.includes('Timeouts, retries & lifecycle (Global-only)'))
   assert.ok(formText.includes('Stall Watchdog thresholds (Global-only)'))
   assert.ok(formText.includes('Mission scale, quality & prompt caps (Global-only)'))
-  assert.ok(formText.includes('Plan Critic timeout (ms)'))
+  assert.ok(formText.includes('Planning Advisor timeout (ms)'))
   assert.ok(formText.includes('Planning research timeout (ms)'))
   assert.ok(formText.includes('Max proposed Mission tasks'))
   form.unmount()
@@ -6576,7 +6586,7 @@ test('0.5.1 Group A & B client UI: all 19 global-only Advanced fields validate b
     panel.rerender()
   }
   const projText = textOf(panel.tree)
-  assert.equal(projText.includes('Plan Critic timeout (ms)'), false)
+  assert.equal(projText.includes('Planning Advisor timeout (ms)'), false)
   assert.equal(projText.includes('Max proposed Mission tasks'), false)
   panel.unmount()
 })
@@ -6639,8 +6649,8 @@ test('0.6.0 MissionBoardTab: renders PlanningDiagnosticsPanel in pre-approval pl
   assert.equal(findAll(mounted.tree, n => n.props?.['data-mission-planning-resume'] !== undefined).length, 1,
     'Resume copy button renders for stalled planning state')
   const cancelBtns = findAll(mounted.tree, n => n.props?.['data-mission-critic-cancel'] !== undefined)
-  assert.equal(cancelBtns.length, 1, 'Cancel Critic button renders while inFlightCritic is true')
-  assert.equal(textOf(cancelBtns[0]), 'Cancel Critic')
+  assert.equal(cancelBtns.length, 1, 'Cancel Advisor button renders while inFlightCritic is true')
+  assert.equal(textOf(cancelBtns[0]), 'Cancel Advisor')
 
   cancelBtns[0].props.onClick()
   await new Promise(resolve => setTimeout(resolve, 15))
@@ -6649,8 +6659,8 @@ test('0.6.0 MissionBoardTab: renders PlanningDiagnosticsPanel in pre-approval pl
   assert.equal(boardCtx.executedCommands.some(c => c.line === '/mission critic cancel'), true)
   const cancelBtnsAfter = findAll(mounted.tree, n => n.props?.['data-mission-critic-cancel'] !== undefined)
   assert.equal(cancelBtnsAfter.length, 1)
-  assert.equal(textOf(cancelBtnsAfter[0]), 'Cancel Critic',
-    'failed /mission critic cancel must NOT flip label to "Critic cancelled"')
+  assert.equal(textOf(cancelBtnsAfter[0]), 'Cancel Advisor',
+    'failed cancel must NOT flip label to "Advisor cancelled"')
 
   // Settled advisoryCritic renders cleanly even when inFlightCritic settles to false
   stalledFace.set({
@@ -6672,4 +6682,605 @@ test('0.6.0 MissionBoardTab: renders PlanningDiagnosticsPanel in pre-approval pl
   const advisoryChip = findAll(mounted.tree, n => n.props?.['data-mission-advisory-critic'] === 'APPROVE_WITH_NOTES')
   assert.equal(advisoryChip.length, 1, 'settled advisoryCritic renders on Board in pre-approval planning')
   mounted.unmount()
+})
+
+test('0.6.1 Advanced settings: workerSoftWrapUpLeadMs, gateCommands, advisorLenses, legacy planCritic* fallback & reset unset, Project vs Global form, EN/VI parity', async () => {
+  const { ALLOWED_WORKSPACE_OVERRIDE_KEYS, validateWorkspaceOverrides } = await import('../workspace-config.js')
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const {
+    DEFAULTS,
+    PROJECT_OVERRIDE_KEYS,
+    ADVISOR_LENS_OPTIONS,
+    ADVISOR_MODES,
+    DICT_EN,
+    DICT_VI,
+    toDraft,
+    operations,
+    buildWorkspaceOverrides,
+    parseAdvisorLensesDraft,
+    parseGateCommandsDraft,
+    MissionForm,
+    MissionModelsPanel,
+  } = mod.__internals
+
+  assert.equal(DEFAULTS.workerSoftWrapUpLeadMs, 240_000)
+  assert.equal(DEFAULTS.advisorMode, 'blocking')
+  assert.equal(DEFAULTS.maxAdvisorRounds, 2)
+  assert.equal(DEFAULTS.advisorLenses, 'auto')
+  assert.equal(DEFAULTS.advisorTimeoutMs, 240_000)
+  assert.deepEqual(plain(DEFAULTS.gateCommands), [])
+  assert.deepEqual(plain(ADVISOR_MODES), ['blocking', 'advisory', 'on_demand', 'off'])
+  assert.deepEqual(plain(ADVISOR_LENS_OPTIONS), ['architecture', 'testability', 'feasibility', 'scope', 'performance', 'security'])
+  assert.deepEqual([...PROJECT_OVERRIDE_KEYS].sort(), [...ALLOWED_WORKSPACE_OVERRIDE_KEYS].sort())
+
+  // 100% EN/VI parity & non-empty strings
+  assert.deepEqual(Object.keys(DICT_EN).sort(), Object.keys(DICT_VI).sort())
+  for (const key of Object.keys(DICT_EN)) {
+    assert.ok(String(DICT_EN[key]).trim().length > 0, `empty EN translation ${key}`)
+    assert.ok(String(DICT_VI[key]).trim().length > 0, `empty VI translation ${key}`)
+  }
+
+  // Legacy planCritic* hydration & Schemastery non-default precedence fallback
+  const hydratedLegacy = toDraft({
+    advisor: {},
+    planCritic: { provider: 'legacy-p', model: 'legacy-critic', reasoningEffort: 'low' },
+    advisorMode: 'blocking', // schema default
+    planCriticMode: 'off', // stored legacy non-default overrides hydrated default
+    maxAdvisorRounds: 2,
+    maxPlanCriticRounds: 4,
+    advisorTimeoutMs: 240_000,
+    planCriticTimeoutMs: 120_000,
+  })
+  assert.deepEqual(plain(hydratedLegacy.advisor), { provider: 'legacy-p', model: 'legacy-critic', reasoningEffort: 'low' })
+  assert.equal(hydratedLegacy.advisorMode, 'off')
+  assert.equal(hydratedLegacy.maxAdvisorRounds, '4')
+  assert.equal(hydratedLegacy.advisorTimeoutMs, '120000')
+
+  // Canonical non-default beats legacy
+  const canonicalPreferred = toDraft({
+    advisor: { provider: 'canon-p', model: 'canon-adv' },
+    planCritic: { provider: 'legacy-p', model: 'legacy-critic' },
+    advisorMode: 'advisory',
+    planCriticMode: 'off',
+    maxAdvisorRounds: 1,
+    maxPlanCriticRounds: 4,
+    advisorTimeoutMs: 360_000,
+    planCriticTimeoutMs: 120_000,
+  })
+  assert.equal(canonicalPreferred.advisor.model, 'canon-adv')
+  assert.equal(canonicalPreferred.advisorMode, 'advisory')
+  assert.equal(canonicalPreferred.maxAdvisorRounds, '1')
+  assert.equal(canonicalPreferred.advisorTimeoutMs, '360000')
+
+  // Resetting back to defaults/empty from legacy-populated draft also unsets legacy keys
+  const resetOps = plain(operations({
+    ...hydratedLegacy,
+    advisor: { provider: '', model: '', reasoningEffort: '' },
+    advisorMode: 'blocking',
+    maxAdvisorRounds: '2',
+    advisorTimeoutMs: '240000',
+  }, hydratedLegacy))
+  assert.ok(resetOps.some(op => op.op === 'unset' && op.path[0] === 'advisor'))
+  assert.ok(resetOps.some(op => op.op === 'unset' && op.path[0] === 'planCritic'))
+  assert.ok(resetOps.some(op => op.op === 'set' && op.path[0] === 'advisorMode' && op.value === 'blocking'))
+  assert.ok(resetOps.some(op => op.op === 'unset' && op.path[0] === 'planCriticMode'))
+  assert.ok(resetOps.some(op => op.op === 'unset' && op.path[0] === 'maxPlanCriticRounds'))
+  assert.ok(resetOps.some(op => op.op === 'unset' && op.path[0] === 'planCriticTimeoutMs'))
+
+  // workerSoftWrapUpLeadMs bounds + project overrides
+  const base = toDraft({})
+  assert.deepEqual(plain(operations({ ...base, workerSoftWrapUpLeadMs: '0' }, base)), [
+    { op: 'set', path: ['workerSoftWrapUpLeadMs'], value: 0 },
+  ])
+  assert.deepEqual(plain(operations({ ...base, workerSoftWrapUpLeadMs: '30000' }, base)), [
+    { op: 'set', path: ['workerSoftWrapUpLeadMs'], value: 30_000 },
+  ])
+  assert.deepEqual(plain(operations({ ...base, workerSoftWrapUpLeadMs: '600000' }, base)), [
+    { op: 'set', path: ['workerSoftWrapUpLeadMs'], value: 600_000 },
+  ])
+  for (const bad of ['1', '29999', '600001', '-1', 'abc']) {
+    assert.throws(() => operations({ ...base, workerSoftWrapUpLeadMs: bad }, base), /workerSoftWrapUpLeadMs/)
+  }
+
+  // gateCommands multiline & unquoted comma parsing + validation + workspace override
+  assert.deepEqual(
+    plain(parseGateCommandsDraft('npm run typecheck, "node -e \'console.log(1,2)\'"\nnpm test\nnpm run typecheck')),
+    ['npm run typecheck', '"node -e \'console.log(1,2)\'"', 'npm test'],
+  )
+  assert.throws(() => parseGateCommandsDraft(Array.from({ length: 17 }, (_, i) => `cmd-${i}`)), /gateCommands/)
+  assert.throws(() => parseGateCommandsDraft('x'.repeat(513)), /gateCommands/)
+  assert.throws(() => parseGateCommandsDraft(['bad\ncmd']), /gateCommands/)
+
+  // advisorLenses normalization + strict config lens validation (rejects Stage-1 output lenses 'technical'/'delivery')
+  assert.equal(parseAdvisorLensesDraft('auto'), 'auto')
+  assert.deepEqual(plain(parseAdvisorLensesDraft('Security, architecture, security')), ['security', 'architecture'])
+  assert.throws(() => parseAdvisorLensesDraft([]), /advisorLenses/)
+  assert.throws(() => parseAdvisorLensesDraft(['technical']), /advisorLenses/)
+
+  const wsEdited = {
+    ...base,
+    workerSoftWrapUpLeadMs: '180000',
+    advisorMode: 'advisory',
+    maxAdvisorRounds: '3',
+    advisorLenses: ['security', 'testability'],
+    gateCommands: 'npm run lint\nnpm test',
+  }
+  const wsOv = plain(buildWorkspaceOverrides(wsEdited, base))
+  assert.deepEqual(wsOv, {
+    workerSoftWrapUpLeadMs: 180_000,
+    advisorMode: 'advisory',
+    maxAdvisorRounds: 3,
+    advisorLenses: ['security', 'testability'],
+    gateCommands: ['npm run lint', 'npm test'],
+  })
+  validateWorkspaceOverrides(wsOv)
+
+  // Global MissionForm Advanced renders workerSoftWrapUpLeadMs, advisorMode, maxAdvisorRounds, advisorLenses + checkboxes, gateCommands
+  const form = mount(MissionForm, {
+    ctx: createMockCtx({ localeActive: 'en' }),
+    form: {
+      state: {
+        status: 'ready',
+        writable: true,
+        revision: 1,
+        value: {
+          workerSoftWrapUpLeadMs: 180_000,
+          advisorLenses: ['architecture', 'security'],
+          gateCommands: ['npm run check'],
+        },
+      },
+      subscribe: () => () => {},
+    },
+  })
+  findAll(form.tree, n => n.type === 'button' && n.props?.id?.includes('advanced'))[0].props.onClick()
+  form.rerender()
+  assert.ok(findAll(form.tree, n => n.props?.id === 'mp-worker-soft-wrap-up-lead-ms').length === 1)
+  assert.ok(findAll(form.tree, n => n.props?.id === 'mp-advisor-mode').length === 1)
+  assert.ok(findAll(form.tree, n => n.props?.id === 'mp-max-advisor-rounds').length === 1)
+  assert.ok(findAll(form.tree, n => n.props?.id === 'mp-advisor-lenses').length === 1)
+  assert.ok(findAll(form.tree, n => n.props?.id === 'mp-advisor-lens-security')[0].props.checked === true)
+  assert.ok(findAll(form.tree, n => n.props?.id === 'mp-advisor-lens-scope')[0].props.checked === false)
+  assert.equal(findAll(form.tree, n => n.props?.id === 'mp-gate-commands')[0].props.value, 'npm run check')
+  form.unmount()
+
+  // Project-scope MissionModelsPanel renders workerSoftWrapUpLeadMs + gateCommands + advisorLenses under Advanced too!
+  const projLoad = loadClient(React, {
+    fetch: async (url, init) => {
+      const body = JSON.parse(init?.body || '{}')
+      if (url === '/api/mission-pilot/workspace-config') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            sessionId: body.sessionId,
+            workspaceRoot: '/repo-061',
+            workspaceName: 'repo-061',
+            hasWorkspaceProfile: false,
+            updatedAt: null,
+            globalConfig: { maxWorkers: 2, workerSoftWrapUpLeadMs: 240_000 },
+            workspaceOverrides: {},
+            effectiveConfig: { maxWorkers: 2, workerSoftWrapUpLeadMs: 240_000 },
+            environment: { platform: 'linux', arch: 'x64', overall: 'ok', gitState: 'ready', shellTool: 'bash', fsFallbackActive: false, checks: [] },
+          }),
+        }
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: { sessionId: body.sessionId } }) }
+    },
+    AbortController,
+  })
+  const projCtx = createMockCtx({
+    localeActive: 'en',
+    workspaceConfig: { workspaceRoot: '/repo-061', workspaceName: 'repo-061', overrides: {} },
+  })
+  const panel = mount(projLoad.mod.__internals.MissionModelsPanel, { ctx: projCtx, sessionId: 's-proj-061' })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  panel.rerender()
+  const projAdvBtn = findAll(panel.tree, n => n.type === 'button' && textOf(n).includes('Advanced'))[0]
+  assert.ok(projAdvBtn, 'Project scope Advanced toggle should render')
+  projAdvBtn.props.onClick()
+  panel.rerender()
+  const panelText = textOf(panel.tree)
+  assert.ok(panelText.includes('Worker soft wrap-up lead (ms)'))
+  assert.ok(panelText.includes('Host Pre-Validation Gate commands'))
+  assert.ok(panelText.includes('Advisor lenses'))
+  panel.unmount()
+})
+
+test('0.6.1 Unified Advisory UI: advising state, 5 blocks, 4 lenses, Check #7 qualityWarnings, /mission advise trigger & compat fallback', async () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const {
+    MissionDock,
+    MissionBoardTab,
+    FinalizedPlanView,
+    PlanningDiagnosticsPanel,
+    ActiveAgentsStrip,
+    parseMissionArtifactAddress,
+    createLocalTranslator,
+  } = mod.__internals
+
+  const tEn = createLocalTranslator('en')
+  const tVi = createLocalTranslator('vi')
+  assert.ok(parseMissionArtifactAddress('dsh-resource://mission-pilot/s-adv/report/critic-r1-adv.md'))
+
+  // 1. Dock + Pre-approval advising + /mission advise cancel
+  const ctx = createMockCtx({ localeActive: 'en' })
+  const opened = []
+  ctx.openResource = async req => { opened.push(req); return true }
+  ctx.remote.commands.execute = async (sessionId, line) => {
+    ctx.executedCommands.push({ sessionId, line })
+    return { ok: true }
+  }
+
+  const advisingFace = createObservable({
+    id: 'm-adv-1',
+    title: 'Unified Advisory mission',
+    objective: 'Ship Unified Advisory UI',
+    phase: 'planning',
+    paused: false,
+    approved: false,
+    planVersion: 0,
+    deepPlanning: true,
+    planningState: 'advising',
+    inFlightAdvisor: true,
+    inFlightCritic: true,
+    maxWorkers: 2,
+    runningWorkers: 0,
+    runningValidators: 0,
+    runningCritics: 1,
+    stoppingUnconfirmed: 0,
+    roundsUsed: 0,
+    attemptsRun: 0,
+    maxValidationRounds: 3,
+    tasks: [],
+  })
+
+  const dock = mount(MissionDock, { ctx, sessionId: 's-adv', missionFace: advisingFace })
+  assert.equal(findAll(dock.tree, n => n.props?.['data-mission-dock-advisor-running'] !== undefined).length, 1)
+  assert.ok(textOf(dock.tree).includes('Planning Advisor running in background'))
+  dock.unmount()
+
+  const diagAdvising = mount(PlanningDiagnosticsPanel, { ctx, sessionId: 's-adv', mission: advisingFace.getSnapshot(), t: tEn })
+  const cancelBtn = findAll(diagAdvising.tree, n => n.props?.['data-mission-advisor-cancel'] !== undefined)[0]
+  assert.ok(cancelBtn)
+  cancelBtn.props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.ok(ctx.executedCommands.some(c => c.line === '/mission advise cancel'))
+  diagAdvising.unmount()
+
+  // 2. ActiveAgentsStrip distinguishes planning_advisor vs legacy planning_critic
+  const strip = mount(ActiveAgentsStrip, {
+    sessionId: 's-adv',
+    mission: {
+      activeJobs: [
+        { runId: 'r-adv', childId: 'c-adv', name: 'advisor-1', role: 'planning_advisor', state: 'running', statusText: 'Reviewing' },
+        { runId: 'r-cri', childId: 'c-cri', name: 'critic-1', role: 'planning_critic', state: 'completed', statusText: 'Done' },
+      ],
+      recentJobs: [],
+    },
+    liveActivity: {
+      activeJobs: [
+        { runId: 'r-adv', childId: 'c-adv', name: 'advisor-1', role: 'planning_advisor', state: 'running', statusText: 'Reviewing' },
+        { runId: 'r-cri', childId: 'c-cri', name: 'critic-1', role: 'planning_critic', state: 'completed', statusText: 'Done' },
+      ],
+    },
+    open: true,
+    t: tEn,
+  })
+  const stripText = textOf(strip.tree)
+  assert.ok(stripText.includes('Planning Advisor'))
+  assert.ok(stripText.includes('Plan Critic'))
+  strip.unmount()
+
+  // 3. Settled Unified Advisory: 5 blocks + 4 lenses + Check #7 qualityWarnings + /mission advise trigger + FinalizedPlanView
+  const advisoryMission = {
+    id: 'm-adv-1',
+    title: 'Unified Advisory mission',
+    objective: 'Ship Unified Advisory UI',
+    phase: 'validating',
+    paused: false,
+    approved: true,
+    planVersion: 1,
+    planHash: 'hash-adv-1',
+    planningState: 'card_open',
+    inFlightAdvisor: false,
+    inFlightCritic: false,
+    deepPlanning: true,
+    maxWorkers: 2,
+    runningWorkers: 0,
+    runningValidators: 0,
+    stoppingUnconfirmed: 0,
+    roundsUsed: 0,
+    attemptsRun: 0,
+    maxValidationRounds: 3,
+    planningDiagnostics: {
+      gate: 'advisory',
+      qualityWarnings: ['Task t1 mixes 6 distinct file scopes; consider splitting into smaller milestones.'],
+    },
+    pendingReview: {
+      candidatePlanHash: 'hash-adv-1',
+      status: 'open',
+      advisory: {
+        verdict: 'APPROVE_WITH_NOTES',
+        stance: 'SUGGEST_IMPROVEMENTS',
+        confidence: 'high',
+        lensesApplied: ['technical', 'security', 'domain', 'delivery'],
+        summary: 'Strong modular boundary; tighten two edge cases.',
+        reportName: 'critic-r1-adv.md',
+      },
+    },
+    planningStats: {
+      advisoryRuns: 1,
+      advisoryLoopsUsed: 1,
+      advisoryElapsedMs: 12_000,
+      lastAdvisory: {
+        verdict: 'APPROVE_WITH_NOTES',
+        stance: 'SUGGEST_IMPROVEMENTS',
+        confidence: 'high',
+        lensesApplied: ['technical', 'security', 'domain', 'delivery'],
+        summary: 'Strong modular boundary; tighten two edge cases.',
+        reportName: 'critic-r1-adv.md',
+        strengths: ['Clean host-vs-UI ownership split'],
+        criticalFindings: [{ severity: 'P1', area: 'API', description: 'Validate null input' }],
+        gaps: [{ area: 'Tests', description: 'Missing negative test case', suggestedAddition: 'Add bounds check test' }],
+        risks: [{ risk: 'Timeout under load', mitigation: 'Increase soft wrap-up lead' }],
+        tradeoffs: [{ area: 'Bundle', currentPlan: 'Single bundle', alternative: 'Dynamic split', recommendation: 'Keep single bundle' }],
+        recommendations: ['Add Check #7 smoke coverage'],
+        recommendedResources: [{ name: 'vitest', purpose: 'Fast snapshot test runner' }],
+      },
+    },
+    tasks: [],
+  }
+
+  // Trigger /mission advise [lens] on pendingReview
+  const diagOpen = mount(PlanningDiagnosticsPanel, { ctx, sessionId: 's-adv', mission: advisoryMission, t: tEn })
+  const lensSelect = findAll(diagOpen.tree, n => n.props?.['data-mission-advise-lens'] !== undefined)[0]
+  const triggerBtn = findAll(diagOpen.tree, n => n.props?.['data-mission-advise-trigger'] !== undefined)[0]
+  assert.ok(lensSelect && triggerBtn)
+  lensSelect.props.onChange({ target: { value: 'security' } })
+  diagOpen.rerender()
+  findAll(diagOpen.tree, n => n.props?.['data-mission-advise-trigger'] !== undefined)[0].props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.ok(ctx.executedCommands.some(c => c.line === '/mission advise security'))
+  diagOpen.unmount()
+
+  // Approved FinalizedPlanView renders Check #7, all 4 lenses, all 5 advisory blocks, report button (EN & VI)
+  const pv = mount(FinalizedPlanView, {
+    ctx,
+    sessionId: 's-adv',
+    mission: advisoryMission,
+    onOpenArtifact: spec => { opened.push(spec) },
+    t: tEn,
+  })
+  assert.equal(findAll(pv.tree, n => n.props?.['data-mission-planning-quality-warnings'] === '1').length, 1)
+  assert.equal(findAll(pv.tree, n => n.props?.['data-mission-advisor-runs'] === '1').length, 1)
+  assert.equal(findAll(pv.tree, n => n.props?.['data-mission-advisor-loops'] === '1').length, 1)
+  assert.equal(findAll(pv.tree, n => n.props?.['data-mission-advisory-stance'] === 'SUGGEST_IMPROVEMENTS').length, 1)
+  assert.equal(findAll(pv.tree, n => n.props?.['data-mission-advisory-confidence'] === 'high').length, 1)
+  for (const lens of ['technical', 'security', 'domain', 'delivery']) {
+    assert.equal(findAll(pv.tree, n => n.props?.['data-mission-advisory-lens'] === lens).length, 1, `missing lens ${lens}`)
+  }
+  assert.equal(findAll(pv.tree, n => n.props?.['data-mission-advisory-strengths'] === '1').length, 1)
+  assert.equal(findAll(pv.tree, n => n.props?.['data-mission-advisory-gaps'] === '1').length, 1)
+  assert.equal(findAll(pv.tree, n => n.props?.['data-mission-advisory-risks'] === '1').length, 1)
+  assert.equal(findAll(pv.tree, n => n.props?.['data-mission-advisory-tradeoffs'] === '1').length, 1)
+  assert.equal(findAll(pv.tree, n => n.props?.['data-mission-advisory-recommendations'] === '1').length, 1)
+  assert.equal(findAll(pv.tree, n => n.props?.['data-mission-advisory-resources'] === '1').length, 1)
+
+  const reportBtn = findAll(pv.tree, n => n.props?.['data-mission-advisory-report'] === 'critic-r1-adv.md')[0]
+  assert.ok(reportBtn)
+  reportBtn.props.onClick()
+  assert.equal(opened.at(-1).name, 'critic-r1-adv.md')
+
+  const pvText = textOf(pv.tree)
+  assert.ok(pvText.includes('Architecture & Trade-offs'))
+  assert.ok(pvText.includes('Risk & Edge-cases'))
+  assert.ok(pvText.includes('Domain & UX'))
+  assert.ok(pvText.includes('Execution & Process'))
+  assert.ok(pvText.includes('Task t1 mixes 6 distinct file scopes'))
+
+  pv.rerender({ ctx, sessionId: 's-adv', mission: advisoryMission, t: tVi })
+  assert.ok(textOf(pv.tree).includes('Kiến trúc & Đánh đổi'))
+  pv.unmount()
+
+  // Planning-phase MissionBoardTab renders Unified Advisory stats cleanly
+  const mb = mount(MissionBoardTab, {
+    ctx,
+    sessionId: 's-adv',
+    missionFace: createObservable({ ...advisoryMission, phase: 'planning', approved: false }),
+  })
+  const mbText = textOf(mb.tree)
+  assert.ok(mbText.includes('1 advisor run(s)'))
+  assert.ok(mbText.includes('1 loop(s)'))
+  assert.ok(mbText.includes('Advisor: APPROVE_WITH_NOTES'))
+  mb.unmount()
+
+  // Legacy critiquing / lastCritic / advisoryCritic fallback still renders cleanly
+  const legacyDiag = mount(PlanningDiagnosticsPanel, {
+    ctx,
+    sessionId: 's-leg-adv',
+    mission: {
+      phase: 'planning',
+      approved: false,
+      planningState: 'critiquing',
+      planningStats: {
+        criticRuns: 1,
+        lastCritic: { verdict: 'REVISE', summary: 'Legacy critic note', criticalFindings: ['Gap in A1'] },
+      },
+    },
+    t: tEn,
+  })
+  assert.ok(textOf(legacyDiag.tree).includes('Gap in A1'))
+  assert.ok(textOf(legacyDiag.tree).includes('Advisor: REVISE'))
+  legacyDiag.unmount()
+})
+
+test('0.6.1 Settlement & Validation UI: tasks[].salvageable, hostGate (+ .log artifacts), P0/P1/P2 findings, blockerLedger & scopeDrift', async () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const {
+    MissionBoardTab,
+    MissionArtifactTab,
+    parseMissionArtifactAddress,
+    missionArtifactAddress,
+  } = mod.__internals
+
+  // 1. Artifact protocol supports host-gate-*.log/.md and critic/research reports, and MissionArtifactTab leaves .log raw
+  const logAddr = missionArtifactAddress('s-set', 'report', 'host-gate-abc123-1.log')
+  assert.deepEqual(plain(parseMissionArtifactAddress(logAddr)), {
+    sessionId: 's-set',
+    kind: 'report',
+    name: 'host-gate-abc123-1.log',
+  })
+  const ctx = createMockCtx({ localeActive: 'en' })
+  const logTab = mount(MissionArtifactTab, {
+    ctx,
+    sessionId: 's-set',
+    useTabInfo: () => ({ tab: { navigation: { address: logAddr }, actions: {} } }),
+    useResource: () => ({ status: 'live', value: { text: 'FAIL test/x.test.js\nExpected 1 to equal 2' } }),
+  })
+  assert.equal(findAll(logTab.tree, n => n.type === 'button' && textOf(n) === 'Rendered').length, 0, '.log artifact omits Markdown Rendered toggle')
+  assert.ok(textOf(logTab.tree).includes('FAIL test/x.test.js'))
+  logTab.unmount()
+
+  // 2. MissionBoardTab renders salvageable badges + TaskDetailDrawer + hostGate + P0/P1/P2 findings + blockerLedger + scopeDrift
+  const settlementMission = {
+    id: 'm-settle',
+    title: 'Settlement & Validation UX',
+    objective: 'Verify salvageable commits, host gate, findings, and blocker ledger',
+    phase: 'validating',
+    paused: false,
+    approved: true,
+    planVersion: 1,
+    maxWorkers: 2,
+    runningWorkers: 0,
+    runningValidators: 0,
+    stoppingUnconfirmed: 0,
+    roundsUsed: 2,
+    attemptsRun: 2,
+    maxValidationRounds: 4,
+    tasks: [
+      {
+        id: 't1',
+        subject: 'Clean timeout commit',
+        status: 'timeout',
+        mode: 'worktree',
+        salvageable: {
+          salvageable: true,
+          clean: true,
+          inScope: true,
+          dirtyCount: 0,
+          commits: ['deadbeef1234'],
+          hasCommits: true,
+          headSha: 'deadbeef1234',
+          changedFiles: ['src/worker.js'],
+        },
+      },
+      {
+        id: 't2',
+        subject: 'Partial dirty out-of-scope',
+        status: 'failed',
+        mode: 'worktree',
+        salvageable: {
+          salvageable: false,
+          clean: false,
+          inScope: false,
+          dirtyCount: 2,
+          commits: 1,
+          hasCommits: true,
+          headSha: 'cafebabe5678',
+          violatingPaths: ['etc/unplanned.js'],
+          changedFiles: ['etc/unplanned.js'],
+        },
+      },
+    ],
+    lastValidation: {
+      verdict: 'RETRY',
+      summary: 'Pre-validation gate & scrutiny checks raised blockers.',
+      blockers: ['Missing boundary assertion'],
+      notes: ['Check edge latency'],
+      hostGate: {
+        status: 'fail',
+        source: 'configured',
+        durationMs: 4200,
+        reportName: 'host-gate-abc123-1.log',
+        commands: [{ command: 'npm run lint', ok: true, exitCode: 0 }, { command: 'npm test', ok: false, exitCode: 1 }],
+        failedCommands: ['npm test'],
+        summary: '1 configured gate command failed',
+      },
+      findings: [
+        { id: 'F0', severity: 'P0_CONTRACT', assertionId: 'OBJ-1', fileLine: 'src/api.js:42', message: 'Null deref on empty body' },
+        { id: 'F1', severity: 'P1_REGRESSION', assertionId: 'OBJ-2', file: 'src/ui.js', line: 17, message: 'Button disabled state sticks' },
+        { id: 'F2', severity: 'P2_EDGE_NOTE', message: 'Consider caching parsed list' },
+      ],
+      blockerLedger: {
+        round: 2,
+        counts: { open: 1, resolved: 1, persistent: 1, newly_introduced: 0 },
+        unresolvedCount: 2,
+        entries: [
+          { id: 'B0', severity: 'P0_CONTRACT', status: 'persistent', assertionId: 'OBJ-1', message: 'Null deref still open' },
+          { id: 'B1', severity: 'P1_REGRESSION', status: 'resolved', assertionId: 'OBJ-2', message: 'Fixed stale label' },
+        ],
+      },
+      scopeDriftWarning: true,
+      scopeDriftReasons: ['Prior blocker B1 closed while new files outside milestone were modified'],
+    },
+  }
+
+  const board = mount(MissionBoardTab, { ctx, sessionId: 's-set', missionFace: createObservable(settlementMission) })
+
+  // Task card salvageable badges
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-task-salvageable'] === 'clean').length, 1)
+  assert.equal(findAll(board.tree, n => n.props?.['data-mission-task-salvageable'] === 'partial').length, 1)
+  const boardText = textOf(board.tree)
+  assert.ok(boardText.includes('Salvageable · 1 commit(s)'))
+  assert.ok(boardText.includes('Partial · 1 commit(s)'))
+
+  // hostGate section
+  const hgEl = findAll(board.tree, n => n.props?.['data-mission-validation-host-gate'] === 'fail')[0]
+  assert.ok(hgEl)
+  assert.ok(textOf(hgEl).includes('Host Pre-Validation Gate'))
+  assert.ok(textOf(hgEl).includes('FAIL'))
+  assert.ok(textOf(hgEl).includes('npm test'))
+  assert.ok(findAll(hgEl, n => n.props?.['data-mission-host-gate-log'] === 'host-gate-abc123-1.log').length === 1)
+
+  // Findings P0_CONTRACT, P1_REGRESSION, P2_EDGE_NOTE + legacy blockers/notes
+  const findingsEl = findAll(board.tree, n => n.props?.['data-mission-validation-findings'] === '3')[0]
+  assert.ok(findingsEl)
+  assert.equal(findAll(findingsEl, n => n.props?.['data-mission-finding-severity'] === 'P0_CONTRACT').length, 1)
+  assert.equal(findAll(findingsEl, n => n.props?.['data-mission-finding-severity'] === 'P1_REGRESSION').length, 1)
+  assert.equal(findAll(findingsEl, n => n.props?.['data-mission-finding-severity'] === 'P2_EDGE_NOTE').length, 1)
+  assert.ok(textOf(findingsEl).includes('src/api.js:42'))
+  assert.ok(textOf(findingsEl).includes('src/ui.js:17'))
+  assert.ok(boardText.includes('Missing boundary assertion'))
+  assert.ok(boardText.includes('Check edge latency'))
+
+  // Blocker ledger + Scope drift warning
+  const ledgerEl = findAll(board.tree, n => n.props?.['data-mission-validation-blocker-ledger'] === '2')[0]
+  assert.ok(ledgerEl)
+  assert.ok(textOf(ledgerEl).includes('1 resolved · 2 open'))
+  assert.equal(findAll(ledgerEl, n => n.props?.['data-mission-ledger-status'] === 'persistent').length, 1)
+  assert.equal(findAll(ledgerEl, n => n.props?.['data-mission-ledger-status'] === 'resolved').length, 1)
+  const driftEl = findAll(board.tree, n => n.props?.['data-mission-validation-scope-drift'] === 'true')[0]
+  assert.ok(driftEl)
+  assert.ok(textOf(driftEl).includes('Prior blocker B1 closed'))
+
+  // Open TaskDetailDrawer for t1 (clean salvageable) and t2 (partial + dirty + out-of-scope)
+  findAll(board.tree, n => n.props?.['data-mission-task-card'] === 't1')[0].props.onClick()
+  board.rerender()
+  const d1 = findAll(board.tree, n => n.props?.['data-mission-drawer-salvageable'] === 'clean')[0]
+  assert.ok(d1)
+  assert.ok(textOf(d1).includes('Clean & in-scope (salvageable)'))
+  assert.ok(textOf(d1).includes('src/worker.js'))
+
+  findAll(board.tree, n => n.props?.['data-mission-task-card'] === 't2')[0].props.onClick()
+  board.rerender()
+  const d2 = findAll(board.tree, n => n.props?.['data-mission-drawer-salvageable'] === 'partial')[0]
+  assert.ok(d2)
+  assert.ok(textOf(d2).includes('Partial commits (needs review)'))
+  assert.ok(textOf(d2).includes('2 uncommitted file(s)'))
+  assert.ok(textOf(d2).includes('Out-of-scope paths in timed-out diff'))
+  board.unmount()
 })

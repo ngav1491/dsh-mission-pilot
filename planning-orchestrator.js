@@ -1,16 +1,15 @@
-// planning-orchestrator.js — planning-phase coordination (v0.6.0 Phase 3 ·
-// ADR-0011, formerly inside controller.js).
+// planning-orchestrator.js — planning-phase coordination (v0.6.1 ·
+// ADR-0011 / ADR-0014, formerly inside controller.js).
 //
 // Owns: Leader Interviewer observation (pendingAskInFlight,
 // clarificationsAsked, timed-mode pending handling, `[user_clarifications]`
 // persistence to research.md), planning-stats accounting, stalled-turn
-// detection (Lead turn ends without proposing), Critic pre-execution
-// read-budget accounting helpers, and Post-Card Advisory Critic background
-// scheduling/cancellation (inFlightCritic registry). Durable planning state
-// transitions themselves live in plan-review.js `setPlanningState`
+// detection (Lead turn ends without proposing), Advisory/Critic pre-execution
+// read-budget accounting helpers, and Unified Advisory background
+// scheduling/cancellation (advisoryControllers / advisoryCriticControllers).
+// Durable planning state transitions live in plan-review.js `setPlanningState`
 // (ADR-0010); this module coordinates the controller-side observers that
-// feed it and the advisory registry that plan-review.js consumes via its
-// narrow port.
+// feed it and the advisory registry that plan-review/commands consume.
 import {
   PLAN_CRITIC_READ_BUDGET_TOOLS,
 } from './guard.js'
@@ -22,6 +21,18 @@ import {
   isPlainObject,
 } from './util.js'
 
+export const ADVISORY_JOB_ROLES = Object.freeze([
+  'planning_advisor',
+  'plan_advisor',
+  'advise',
+  'planning_critic',
+])
+const ADVISORY_JOB_ROLE_SET = new Set(ADVISORY_JOB_ROLES)
+
+export function isAdvisorJobRole(role) {
+  return typeof role === 'string' && ADVISORY_JOB_ROLE_SET.has(role)
+}
+
 /**
  * Create the planning orchestrator for one controller mount.
  *
@@ -29,8 +40,7 @@ import {
  * @param {object} deps.ports - controller-internal callback port
  *   ({ now, ctx, isClosed, getPlan, persist, isCurrentPlan, isMissionLead,
  *      findMissionChild, findPlanForTrackedChild, findAgentForPlan,
- *      artifactsFor, safeConfigSnapshot, cwdOf, resolveRootCwdForSession,
- *      runPlanCriticImpl, svcForCritic })
+ *      artifactsFor, safeConfigSnapshot, cwdOf, resolveRootCwdForSession })
  * @returns {object} planning orchestrator API (also the
  *   `planningOrchestrator` port threaded into plan-review/commands).
  */
@@ -51,7 +61,7 @@ export function createPlanningOrchestrator(deps) {
     cwdOf,
     resolveRootCwdForSession,
   } = ports
-  const advisoryCriticControllers = new Map() // sessionId -> { controller, candidatePlanHash, promise }
+  const advisoryCriticControllers = new Map() // sessionId -> { controller, signal, candidatePlanHash, promise }
 
   function extractToolResultText(result) {
     if (!result) return ''
@@ -213,12 +223,205 @@ export function createPlanningOrchestrator(deps) {
         clarificationsAsked: 0,
         criticRuns: 0,
         criticLoopsUsed: 0,
+        advisorRuns: 0,
+        advisorLoopsUsed: 0,
         planningBudgetMs: 0,
         researchElapsedMs: 0,
         criticElapsedMs: 0,
+        advisorElapsedMs: 0,
+      }
+    } else {
+      const s = plan.planningStats
+      if (!Number.isInteger(s.advisorRuns)) {
+        s.advisorRuns = Number.isInteger(s.criticRuns) ? s.criticRuns : 0
+      }
+      if (!Number.isInteger(s.advisorLoopsUsed)) {
+        s.advisorLoopsUsed = Number.isInteger(s.criticLoopsUsed) ? s.criticLoopsUsed : 0
+      }
+      if (!Number.isInteger(s.advisorElapsedMs)) {
+        s.advisorElapsedMs = Number.isInteger(s.criticElapsedMs) ? s.criticElapsedMs : 0
+      }
+      if (!s.lastAdvisory && isPlainObject(s.lastCritic)) {
+        s.lastAdvisory = s.lastCritic
+      }
+      if (!s.lastCritic && isPlainObject(s.lastAdvisory)) {
+        s.lastCritic = s.lastAdvisory
       }
     }
     return plan.planningStats
+  }
+
+  function boundStrings(arr, max, maxLen) {
+    if (!Array.isArray(arr)) return []
+    return arr
+      .filter(s => typeof s === 'string' && s.trim())
+      .map(s => clipText(s.trim(), maxLen))
+      .slice(0, max)
+  }
+
+  function boundObjects(arr, max) {
+    if (!Array.isArray(arr)) return []
+    return arr.filter(isPlainObject).slice(0, max)
+  }
+
+  function boundCriticalFindings(arr, max = 24) {
+    if (!Array.isArray(arr)) return []
+    return arr
+      .filter(isPlainObject)
+      .slice(0, max)
+      .map(item => ({
+        area: typeof item.area === 'string' && item.area.trim() ? item.area.trim().slice(0, 120) : 'general',
+        ...(typeof item.lens === 'string' && item.lens.trim() ? { lens: item.lens.trim().slice(0, 40) } : {}),
+        message: typeof item.message === 'string' ? item.message.trim().slice(0, 800) : '',
+        ...(typeof item.evidence === 'string' && item.evidence.trim() ? { evidence: item.evidence.trim().slice(0, 600) } : {}),
+      }))
+      .filter(item => item.message)
+  }
+
+  /**
+   * Persist an additive Unified Advisory outcome (`plan.advisory`,
+   * `plan.planningStats.lastAdvisory`, and `plan.pendingReview.advisory`) while
+   * keeping legacy `lastCritic` / `advisoryCritic` mirrors intact for
+   * backward compatibility (ADR-0014 §6).
+   */
+  function recordAdvisoryOutcome(agent, plan, rawOutcome, {
+    candidatePlanHash = null,
+    reportName = null,
+    elapsedMs = 0,
+    incrementLoop = false,
+    persistResult = true,
+  } = {}) {
+    if (!plan || typeof plan !== 'object' || !isPlainObject(rawOutcome)) return null
+    const validVerdicts = new Set(['APPROVE', 'APPROVE_WITH_NOTES', 'REVISE', 'ERROR', 'SKIPPED'])
+    const rawVerdict = typeof rawOutcome.verdict === 'string' ? rawOutcome.verdict.trim().toUpperCase() : 'ERROR'
+    const verdict = validVerdicts.has(rawVerdict) ? rawVerdict : 'ERROR'
+    const hash = typeof candidatePlanHash === 'string' && candidatePlanHash
+      ? candidatePlanHash
+      : (typeof rawOutcome.planHash === 'string' ? rawOutcome.planHash : null)
+    const cleanReportName = typeof reportName === 'string' && reportName.trim()
+      ? reportName.trim().slice(0, 160)
+      : (typeof rawOutcome.reportName === 'string' && rawOutcome.reportName.trim() ? rawOutcome.reportName.trim().slice(0, 160) : null)
+    const criticalFindings = boundCriticalFindings(rawOutcome.criticalFindings, 24)
+    const verifiedPaths = boundStrings(rawOutcome.verifiedPaths, 64, 260)
+    const warnings = boundStrings(rawOutcome.warnings, 24, 600)
+    const openQuestions = boundStrings(rawOutcome.openQuestions, 16, 500)
+    const lensesApplied = boundStrings(rawOutcome.lensesApplied, 4, 40)
+    const strengths = boundStrings(rawOutcome.strengths, 24, 600)
+    const gaps = boundObjects(rawOutcome.gaps ?? rawOutcome.gapsToAdd, 24)
+    const risks = boundObjects(rawOutcome.risks, 24)
+    const tradeoffs = boundObjects(rawOutcome.tradeoffs ?? rawOutcome.adjustmentsAndTradeoffs, 16)
+    const recommendations = boundObjects(rawOutcome.recommendations, 24)
+    const recommendedResources = boundObjects(rawOutcome.recommendedResources, 16)
+    const challengeQuestions = boundStrings(rawOutcome.challengeQuestions, 16, 500)
+    const issues = boundStrings(rawOutcome.issues, 32, 800)
+    const suggestions = boundStrings(rawOutcome.suggestions, 32, 800)
+    const atIso = typeof rawOutcome.at === 'string' && rawOutcome.at.trim()
+      ? rawOutcome.at.trim().slice(0, 64)
+      : new Date(now()).toISOString()
+
+    const legacyCritic = {
+      ok: rawOutcome.ok !== false && verdict !== 'ERROR',
+      verdict,
+      planHash: hash,
+      summary: typeof rawOutcome.summary === 'string' ? rawOutcome.summary.trim().slice(0, 2_000) : '',
+      verifiedPaths,
+      criticalFindings: criticalFindings.map(({ area, message, evidence }) => ({
+        area,
+        message,
+        ...(evidence !== undefined ? { evidence } : {}),
+      })),
+      warnings,
+      openQuestions,
+      childId: typeof rawOutcome.childId === 'string' && rawOutcome.childId.trim() ? rawOutcome.childId.trim().slice(0, 128) : null,
+      modelLabel: typeof rawOutcome.modelLabel === 'string' && rawOutcome.modelLabel.trim() ? rawOutcome.modelLabel.trim().slice(0, 160) : null,
+      error: typeof rawOutcome.error === 'string' && rawOutcome.error.trim() ? rawOutcome.error.trim().slice(0, 600) : null,
+      at: atIso,
+    }
+
+    const advisoryRecord = {
+      ...legacyCritic,
+      criticalFindings,
+      confidence: typeof rawOutcome.confidence === 'string' && rawOutcome.confidence.trim()
+        ? rawOutcome.confidence.trim().toLowerCase()
+        : (verdict === 'APPROVE' && criticalFindings.length === 0 ? 'high' : 'medium'),
+      stance: typeof rawOutcome.stance === 'string' && rawOutcome.stance.trim()
+        ? rawOutcome.stance.trim().toUpperCase()
+        : (verdict === 'REVISE' ? 'CAUTION' : (verdict === 'APPROVE' && warnings.length === 0 && recommendations.length === 0 ? 'ENDORSE' : 'SUGGEST_IMPROVEMENTS')),
+      lensesApplied,
+      strengths,
+      gaps,
+      gapsToAdd: gaps,
+      risks,
+      tradeoffs,
+      adjustmentsAndTradeoffs: tradeoffs,
+      recommendations,
+      recommendedResources,
+      challengeQuestions,
+      issues,
+      suggestions,
+      ...(cleanReportName ? { reportName: cleanReportName } : {}),
+    }
+
+    if (verdict === 'SKIPPED') return advisoryRecord
+
+    const stats = ensurePlanningStats(plan)
+    const nextRuns = Math.max(
+      Number.isInteger(stats.advisorRuns) ? stats.advisorRuns : 0,
+      Number.isInteger(stats.criticRuns) ? stats.criticRuns : 0,
+    ) + 1
+    stats.advisorRuns = nextRuns
+    stats.criticRuns = nextRuns
+    if (incrementLoop) {
+      const nextLoops = Math.max(
+        Number.isInteger(stats.advisorLoopsUsed) ? stats.advisorLoopsUsed : 0,
+        Number.isInteger(stats.criticLoopsUsed) ? stats.criticLoopsUsed : 0,
+      ) + 1
+      stats.advisorLoopsUsed = nextLoops
+      stats.criticLoopsUsed = nextLoops
+    }
+    if (Number.isFinite(elapsedMs) && elapsedMs > 0) {
+      const addMs = Math.round(elapsedMs)
+      stats.advisorElapsedMs = (Number.isInteger(stats.advisorElapsedMs) ? stats.advisorElapsedMs : 0) + addMs
+      stats.criticElapsedMs = (Number.isInteger(stats.criticElapsedMs) ? stats.criticElapsedMs : 0) + addMs
+    }
+    stats.lastAdvisory = advisoryRecord
+    stats.lastCritic = legacyCritic
+    plan.advisory = advisoryRecord
+
+    if (isPlainObject(plan.pendingReview)
+      && (!hash || !plan.pendingReview.candidatePlanHash || plan.pendingReview.candidatePlanHash === hash)) {
+      const pendingAdvisory = {
+        reportName: cleanReportName,
+        lensesApplied,
+        stance: advisoryRecord.stance,
+        confidence: advisoryRecord.confidence,
+        verdict,
+        summary: advisoryRecord.summary,
+        planHash: hash,
+        topFindings: criticalFindings.slice(0, 6),
+        topGaps: gaps.slice(0, 6),
+        topRisks: risks.slice(0, 6),
+        topTradeoffs: tradeoffs.slice(0, 6),
+        recommendations: recommendations.slice(0, 8),
+        strengths: strengths.slice(0, 6),
+        challengeQuestions: challengeQuestions.slice(0, 6),
+        recommendedResources: recommendedResources.slice(0, 8),
+        issues: issues.slice(0, 12),
+        suggestions: suggestions.slice(0, 12),
+        at: atIso,
+      }
+      plan.pendingReview = {
+        ...plan.pendingReview,
+        advisory: pendingAdvisory,
+        advisoryCritic: legacyCritic,
+        updatedAt: new Date(now()).toISOString(),
+      }
+    }
+
+    if (persistResult && (!agent || typeof isCurrentPlan !== 'function' || isCurrentPlan(agent, plan))) {
+      try { persist(agent, plan) } catch { /* best-effort */ }
+    }
+    return advisoryRecord
   }
 
   function recordPlanningResearch(agent, plan, { fullEntries = [], at = now() } = {}) {
@@ -287,14 +490,19 @@ export function createPlanningOrchestrator(deps) {
     const controller = reusable ? previous.controller : new AbortController()
     advisoryCriticControllers.set(sessionId, { controller, signal: controller.signal, candidatePlanHash: candidatePlanHash ?? null, promise })
     if (plan) {
+      const startedAt = now()
+      plan.inFlightAdvisor = true
+      plan.advisorStartedAt = startedAt
       plan.inFlightCritic = true
-      plan.criticStartedAt = now()
+      plan.criticStartedAt = startedAt
     }
     Promise.resolve(promise).finally(() => {
       const current = advisoryCriticControllers.get(sessionId)
       if (current && current.controller === controller) {
         advisoryCriticControllers.delete(sessionId)
         if (plan) {
+          plan.inFlightAdvisor = false
+          plan.advisorStartedAt = null
           plan.inFlightCritic = false
           plan.criticStartedAt = null
           try { persist(agent, plan) } catch { /* best-effort */ }
@@ -304,45 +512,61 @@ export function createPlanningOrchestrator(deps) {
     return controller.signal
   }
 
-  function hasInFlightCritic(agent) {
+  function hasInFlightAdvisor(agent) {
     const sessionId = agent?.session?.id
     if (!sessionId) return false
     const entry = advisoryCriticControllers.get(sessionId)
-    // Phantom entries (lazy controller created by runPlanCritic before an
-    // on-demand run registers a promise) are not an in-flight critic.
+    // Phantom entries (lazy controller created by runPlanAdvisor/runPlanCritic
+    // before an on-demand run registers a promise) are not an in-flight advisor.
     return Boolean(entry && entry.promise && !entry.controller?.signal?.aborted)
   }
 
-  function cancelInFlightCritic(agent, reason = 'cancelled') {
+  /**
+   * Cancel any in-flight Advisory / Plan Critic run.
+   *
+   * ADR-0014 invariant: ONLY explicit user cancellations (`reason === 'user'`)
+   * set `plan.planningBlockedReason = 'advisor_cancelled'`. Internal
+   * cancellations (`'repropose'`, `'superseded'`, `'approved'`, `'cleared'`,
+   * `'disposed'`, `'goal_edited'`, `'stale'`, `'cancelled'`) abort cleanly
+   * without tainting `plan.planningBlockedReason`.
+   */
+  function cancelInFlightAdvisor(agent, reason = 'cancelled') {
     const sessionId = agent?.session?.id
     if (!sessionId) return false
     const entry = advisoryCriticControllers.get(sessionId)
     const activeEntry = entry && !entry.controller?.signal?.aborted ? entry : null
     const plan = getPlan(agent)
-    if (!activeEntry && !plan?.inFlightCritic) {
+    const hasAdvisorJobs = [...(plan?.jobs ?? [])].some(job => isAdvisorJobRole(job?.role))
+    if (!activeEntry && !plan?.inFlightAdvisor && !plan?.inFlightCritic && !hasAdvisorJobs) {
       if (entry) advisoryCriticControllers.delete(sessionId)
       return false
     }
     if (entry) {
-      try { entry.controller.abort(new Error(`critic-cancelled:${reason}`)) } catch { try { entry.controller.abort() } catch { /* ignore */ } }
+      try { entry.controller.abort(new Error(`advisor-cancelled:${reason}`)) } catch { try { entry.controller.abort() } catch { /* ignore */ } }
       advisoryCriticControllers.delete(sessionId)
     }
     if (plan) {
+      plan.inFlightAdvisor = false
+      plan.advisorStartedAt = null
       plan.inFlightCritic = false
       plan.criticStartedAt = null
       for (const job of [...(plan.jobs ?? [])]) {
-        if (job?.role !== 'planning_critic') continue
-        try { job.ctrl?.abort?.(new Error(`critic-cancelled:${reason}`)) } catch { /* best-effort */ }
+        if (!isAdvisorJobRole(job?.role)) continue
+        try { job.ctrl?.abort?.(new Error(`advisor-cancelled:${reason}`)) } catch { /* best-effort */ }
       }
-      if (plan.phase === 'planning' && plan.planningState === 'critiquing') {
+      if (plan.phase === 'planning' && (plan.planningState === 'critiquing' || plan.planningState === 'advising')) {
         plan.planningState = 'drafting'
       }
-      if (plan.phase === 'planning' && typeof reason === 'string' && reason) {
-        plan.planningBlockedReason = plan.planningBlockedReason ?? 'critic_cancelled'
+      if (plan.phase === 'planning' && reason === 'user') {
+        plan.planningBlockedReason = plan.planningBlockedReason ?? 'advisor_cancelled'
       }
       try { persist(agent, plan) } catch { /* best-effort */ }
     }
     return true
+  }
+
+  function cancelInFlightCritic(agent, reason = 'cancelled') {
+    return cancelInFlightAdvisor(agent, reason)
   }
 
   // Stalled-turn detection (ADR-0010 F7/F9): Lead turn ended in planning
@@ -362,10 +586,11 @@ export function createPlanningOrchestrator(deps) {
   function noteLeadTurnEnded(agent) {
     const plan = agent ? getPlan(agent) : undefined
     if (!plan || plan.phase !== 'planning' || plan.approved || plan.paused) return
-    if (plan.inFlightReview || plan.inFlightCritic || plan.pendingAskInFlight) return
+    if (plan.inFlightReview || plan.inFlightCritic || plan.inFlightAdvisor || plan.pendingAskInFlight) return
     if (plan.planningState === 'card_open' || plan.planningState === 'resumable'
-      || plan.planningState === 'researching' || plan.planningState === 'critiquing') return
-    if ([...(plan.jobs ?? [])].some(job => job?.role === 'research' || job?.role === 'planning_critic')) return
+      || plan.planningState === 'researching' || plan.planningState === 'critiquing'
+      || plan.planningState === 'advising') return
+    if ([...(plan.jobs ?? [])].some(job => job?.role === 'research' || isAdvisorJobRole(job?.role))) return
     const stats = ensurePlanningStats(plan)
     const didPlanningWork = (stats.researchRuns ?? 0) > 0 || (stats.catalogSearches ?? 0) > 0
       || (stats.clarificationsAsked ?? 0) > 0 || plan.planningState === 'validating' || plan.planningState === 'drafting'
@@ -373,23 +598,24 @@ export function createPlanningOrchestrator(deps) {
     if (plan.planningState === 'stalled') return
     plan.planningState = 'stalled'
     plan.planningBlockedReason = 'lead_turn_ended_without_propose'
+    const lastVerdict = typeof stats.lastAdvisory?.verdict === 'string'
+      ? stats.lastAdvisory.verdict
+      : (typeof stats.lastCritic?.verdict === 'string' ? stats.lastCritic.verdict : null)
     plan.planningDiagnostics = {
       gate: 'turn_end',
       detail: 'Lead turn ended without mission_propose_plan',
       updatedAt: new Date(now()).toISOString(),
       elapsedMs: Math.max(0, now() - (Number.isInteger(stats.planningStartedAtMs) ? stats.planningStartedAtMs : now())),
-      lastCriticVerdict: typeof stats.lastCritic?.verdict === 'string' ? stats.lastCritic.verdict : null,
+      lastCriticVerdict: lastVerdict,
     }
     try { persist(agent, plan) } catch { /* best-effort */ }
   }
 
   /**
-   * Run the Adversarial Plan Critic with advisory-cancel signal linking.
-   * (Moved from controller.js `runPlanCritic`; the injected
-   * `planCritic` override / real `plan-critic.js` runner are supplied via
-   * `deps.runCritic` so tests that inject a fake critic keep working.)
+   * Run Unified Plan Advisor (with `advise` / `plan_advisor` as well as legacy
+   * `critic` fallback) with advisory-cancel signal linking.
    */
-  async function runPlanCritic(agent, candidatePlan, signal = undefined, opts = undefined) {
+  async function runPlanAdvisor(agent, candidatePlan, signal = undefined, opts = undefined) {
     const sessionId = agent?.session?.id
     let effectiveSignal = signal
     let createdOwn = false
@@ -403,7 +629,9 @@ export function createPlanningOrchestrator(deps) {
       advisoryCriticControllers.set(sessionId, { controller: ownController, candidatePlanHash: candidatePlan?.planHash ?? null, promise: null })
       effectiveSignal = signal ? AbortSignal.any([signal, ownController.signal]) : ownController.signal
     }
-    const runner = deps?.runCritic
+    const runner = (opts?.mode === 'critic' && typeof deps?.runCritic === 'function')
+      ? deps.runCritic
+      : (typeof deps?.runAdvisor === 'function' ? deps.runAdvisor : deps?.runCritic)
     try {
       if (typeof runner === 'function') {
         return await runner(agent, candidatePlan, effectiveSignal, opts)
@@ -411,11 +639,25 @@ export function createPlanningOrchestrator(deps) {
       return {
         ok: false,
         verdict: 'SKIPPED',
-        summary: 'Plan critic module is not available.',
+        summary: 'Plan advisor module is not available.',
+        confidence: 'low',
+        stance: 'SUGGEST_IMPROVEMENTS',
+        lensesApplied: [],
+        strengths: [],
+        gaps: [],
+        gapsToAdd: [],
+        risks: [],
+        tradeoffs: [],
+        adjustmentsAndTradeoffs: [],
+        recommendations: [],
+        recommendedResources: [],
+        challengeQuestions: [],
         verifiedPaths: [],
         criticalFindings: [],
         warnings: [],
         openQuestions: [],
+        issues: [],
+        suggestions: [],
         childId: null,
         modelLabel: null,
         error: null,
@@ -431,21 +673,33 @@ export function createPlanningOrchestrator(deps) {
     }
   }
 
+  async function runPlanCritic(agent, candidatePlan, signal = undefined, opts = undefined) {
+    return runPlanAdvisor(agent, candidatePlan, signal, opts)
+  }
+
   return {
     extractToolResultText,
     parseAskUserAnswers,
     isPendingAskResult,
     recordLeadClarificationResult,
     ensurePlanningStats,
+    recordAdvisoryOutcome,
     recordPlanningResearch,
     searchCatalog,
+    runPlanAdvisor,
     runPlanCritic,
+    trackAdvisoryJob: trackAdvisoryCritic,
     trackAdvisoryCritic,
-    hasInFlightCritic,
+    hasInFlightAdvisor,
+    hasInFlightCritic: hasInFlightAdvisor,
+    cancelInFlightAdvisor,
     cancelInFlightCritic,
     noteLeadPlanningActivity,
     noteLeadTurnEnded,
+    advisoryControllers: advisoryCriticControllers,
     advisoryCriticControllers,
+    ADVISORY_JOB_ROLES,
+    isAdvisorJobRole,
     PLAN_CRITIC_READ_BUDGET_TOOLS,
   }
 }

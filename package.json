@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-mission-pilot",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "private": true,
   "type": "module",
   "description": "WebUI Mission orchestration for DSH: /mission with interactive plan review card, parallel Workers (readonly or auto Git worktrees), per-milestone independent Validator gates, durable per-milestone validation budget, and per-role model routing.",
@@ -65,6 +65,7 @@
     "./package.json": "./package.json",
     "./activation-budget": "./activation-budget.js",
     "./host-adapter": "./host-adapter.js",
+    "./plan-advisor": "./plan-advisor.js",
     "./plan-critic": "./plan-critic.js",
     "./session-lifecycle": "./session-lifecycle.js",
     "./planning-orchestrator": "./planning-orchestrator.js",
@@ -96,6 +97,7 @@
     "worktree.js",
     "capabilities.js",
     "curator.js",
+    "plan-advisor.js",
     "plan-critic.js",
     "repo-mirror.js",
     "platform.js",

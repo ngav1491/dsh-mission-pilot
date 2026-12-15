@@ -870,3 +870,64 @@ test('E2E race guard: claimTerminalSettlement prevents timeout and escalation fr
     rmSync(base, { recursive: true, force: true })
   }
 })
+
+test('E2E ADR-0014: recordChildEscalation sets activeJob.pendingEscalation synchronously and survives pre-settlement disposeChildIsolation + rejection', async () => {
+  const { base, repoDir, stateDir } = makeGitRepo('mission-escalate-disposed-')
+  try {
+    const h = createFullWorkerHarness({ repoDir, stateDir })
+    try {
+      await h.control.handler({
+        agent: h.leadAgent,
+        rawInput: 'Test escalation surviving onAgentDisposed and promise rejection',
+        attachments: [],
+        signal: new AbortController().signal,
+      })
+      await h.control.proposePlan(h.leadAgent, {
+        title: 'Escalation durability test',
+        summary: 'Ensure disposeChildIsolation prior to result settlement cannot swallow blocked escalation.',
+        risks: [{ risk: 'Early dispose wipes escalation', mitigation: 'Split runtime disposal from settlement state + set activeJob.pendingEscalation' }],
+        assertions: [{ id: 'A1', description: 'Escalation handled', verify_hint: 'node -e "1"', verifier: 'both' }],
+        tasks: [
+          {
+            id: 't1',
+            subject: 'Update a',
+            description: 'Escalate for src/extra.js',
+            mode: 'worktree',
+            write_scopes: ['src/a.js'],
+            assertion_ids: ['A1'],
+          },
+        ],
+      }, { signal: new AbortController().signal, concludeTurn: () => {} })
+      const plan = h.control.getPlan(h.leadAgent)
+      await h.control.dispatchTasks(h.leadAgent, { taskIds: ['t1'] }, new AbortController().signal)
+      const job = [...plan.jobs][0]
+      const t1 = plan.tasks.find(t => t.id === 't1')
+
+      const childStub = { id: job.childId, name: job.name, session: { id: job.childId } }
+      h.control.recordChildEscalation(childStub, {
+        reasonCode: 'needs_scope',
+        summary: 'Worker concluded turn to expand write_scopes for src/extra.js',
+        requestedWriteScopes: ['src/extra.js'],
+      })
+      assert.equal(job.pendingEscalation?.reasonCode, 'needs_scope', 'activeJob.pendingEscalation must be populated synchronously')
+
+      // Simulate host firing agent/disposed -> onAgentDisposed -> disposeChildIsolation BEFORE result promise settles.
+      await h.control.onAgentDisposed(childStub)
+
+      // Even if child shutdown turns into an Error rejection, escalation MUST win over failure!
+      h.pendingActivations.get(job.childId).reject(new Error('Agent disposed during concludeTurn'))
+      await job.settled
+
+      assert.equal(t1.status, 'blocked')
+      assert.equal(t1.blockInfo?.reasonCode, 'needs_scope')
+      assert.deepEqual(t1.blockInfo?.requestedWriteScopes, ['src/extra.js'])
+      assert.equal(job.pendingEscalation, null, 'pendingEscalation must clear once settled')
+      const wakeText = h.followups.at(-1)?.content?.[0]?.text ?? ''
+      assert.match(wakeText, /BLOCKED — ESCALATED/)
+    } finally {
+      await h.control.dispose()
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})

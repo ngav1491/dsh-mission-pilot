@@ -153,6 +153,7 @@ test('T-10: real @deepseek-ai/cordis Context smoke test mounts mission-pilot, re
       assembly.tools.map(t => t.name).sort(),
       [
         'mission_add_fix_tasks',
+        'mission_advise_plan',
         'mission_catalog_search',
         'mission_complete',
         'mission_critic_plan',

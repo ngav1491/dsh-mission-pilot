@@ -38,6 +38,7 @@ test('P0-1: curator defines self-contained transient constants; research error p
     assert.ok(new RegExp(`const ${name} =`).test(src), `curator.js must define ${name} locally`)
   }
   assert.ok(!/from\s+['"]\.\/plan-critic\.js['"]/.test(src), 'curator.js must never import plan-critic.js (Option B)')
+  assert.ok(!/from\s+['"]\.\/plan-advisor\.js['"]/.test(src), 'curator.js must never import plan-advisor.js (Option B)')
   assert.ok(!/from\s+['"]\.\/host-adapter\.js['"]/.test(src), 'curator.js must never import host-adapter.js (Option B)')
 
   const { runPlanningResearch } = await import('../curator.js')

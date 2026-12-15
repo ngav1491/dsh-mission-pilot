@@ -8,7 +8,10 @@ import {
 } from './contract.js'
 import { MAX_RECENT_JOBS, MAX_TASK_RUN_HISTORY, MAX_VALIDATION_HISTORY } from './state.js'
 import { currentValidationBudgetTarget, validationBudgetState } from './contract.js'
+import { checkGoalResumeGuard } from './guard.js'
 import { clipText, createMissionMessage, isPlainObject } from './util.js'
+
+const ADVISOR_JOB_ROLES_PROJ = new Set(['planning_critic', 'planning_advisor', 'plan_advisor', 'advise'])
 
 export const MISSION_PROJECTION_KEY = 'mission'
 export const MISSION_RECORD_TYPE = 'plugin:mission-pilot/state'
@@ -47,7 +50,7 @@ export function jobCountsOf(plan) {
       runningValidators++
     } else if (job.role === 'research') {
       runningResearch++
-    } else if (job.role === 'planning_critic') {
+    } else if (ADVISOR_JOB_ROLES_PROJ.has(job.role)) {
       runningCritics++
     } else {
       runningWorkers++
@@ -216,6 +219,32 @@ function projectTask(task, nowMs) {
       : null,
     // Only surface usage the host actually reported; never fabricate numbers.
     usage: isPlainObject(task.usage) ? { ...task.usage } : null,
+    ...(isPlainObject(task.salvageable)
+      ? {
+        salvageable: {
+          ...(typeof task.salvageable.salvageable === 'boolean' ? { salvageable: task.salvageable.salvageable } : {}),
+          hasCommits: Boolean(task.salvageable.hasCommits),
+          ...(typeof task.salvageable.clean === 'boolean' ? { clean: task.salvageable.clean } : {}),
+          ...(Number.isInteger(task.salvageable.dirtyCount) && task.salvageable.dirtyCount >= 0 ? { dirtyCount: task.salvageable.dirtyCount } : {}),
+          ...(typeof task.salvageable.inScope === 'boolean' ? { inScope: task.salvageable.inScope } : {}),
+          ...(Array.isArray(task.salvageable.violatingPaths)
+            ? { violatingPaths: task.salvageable.violatingPaths.slice(0, 32).map(s => clipText(String(s ?? ''), 260)) }
+            : {}),
+          baseHead: typeof task.salvageable.baseHead === 'string' ? task.salvageable.baseHead : null,
+          headSha: typeof task.salvageable.headSha === 'string' ? task.salvageable.headSha : null,
+          branch: typeof task.salvageable.branch === 'string' ? task.salvageable.branch : null,
+          changedFiles: Array.isArray(task.salvageable.changedFiles)
+            ? task.salvageable.changedFiles.slice(0, 64).map(s => clipText(String(s ?? ''), 260))
+            : [],
+          ...(Array.isArray(task.salvageable.commits)
+            ? { commits: task.salvageable.commits.slice(0, 32).map(c => clipText(String(c ?? ''), 120)) }
+            : (Number.isInteger(task.salvageable.commits) && task.salvageable.commits >= 0
+              ? { commits: task.salvageable.commits }
+              : {})),
+          ...(typeof task.salvageable.at === 'number' && Number.isFinite(task.salvageable.at) ? { at: task.salvageable.at } : {}),
+        },
+      }
+      : {}),
   }
 }
 
@@ -270,6 +299,146 @@ function projectRecentJobs(plan) {
     }))
 }
 
+function projectAdvisoryRecord(rawEntry) {
+  if (!isPlainObject(rawEntry) || typeof rawEntry.verdict !== 'string') return null
+  return {
+    ok: rawEntry.ok !== false && rawEntry.verdict !== 'ERROR',
+    verdict: rawEntry.verdict,
+    planHash: typeof rawEntry.planHash === 'string' ? rawEntry.planHash : null,
+    summary: clipText(String(rawEntry.summary ?? ''), 1_000),
+    verifiedPaths: Array.isArray(rawEntry.verifiedPaths)
+      ? rawEntry.verifiedPaths.slice(0, 64).map(p => clipText(String(p ?? ''), 260))
+      : [],
+    criticalFindings: Array.isArray(rawEntry.criticalFindings)
+      ? rawEntry.criticalFindings.slice(0, 12).map(f => ({
+        area: clipText(String(f?.area ?? 'general'), 80),
+        message: clipText(String(f?.message ?? ''), 400),
+        ...(typeof f?.evidence === 'string' && f.evidence ? { evidence: clipText(f.evidence, 300) } : {}),
+      }))
+      : [],
+    warnings: Array.isArray(rawEntry.warnings)
+      ? rawEntry.warnings.slice(0, 12).map(w => clipText(String(w ?? ''), 400))
+      : [],
+    openQuestions: Array.isArray(rawEntry.openQuestions)
+      ? rawEntry.openQuestions.slice(0, 12).map(q => clipText(String(q ?? ''), 400))
+      : [],
+    ...(Array.isArray(rawEntry.lensesApplied)
+      ? { lensesApplied: rawEntry.lensesApplied.slice(0, 12).map(l => clipText(String(l ?? ''), 40)).filter(Boolean) }
+      : {}),
+    ...(typeof rawEntry.stance === 'string' && rawEntry.stance ? { stance: clipText(rawEntry.stance, 60) } : {}),
+    ...(typeof rawEntry.confidence === 'number' && Number.isFinite(rawEntry.confidence)
+      ? { confidence: rawEntry.confidence }
+      : (typeof rawEntry.confidence === 'string' && rawEntry.confidence ? { confidence: clipText(rawEntry.confidence, 24) } : {})),
+    ...(Array.isArray(rawEntry.strengths) ? { strengths: rawEntry.strengths.slice(0, 16).map(s => clipText(String(s ?? ''), 400)) } : {}),
+    ...(Array.isArray(rawEntry.gaps) ? { gaps: rawEntry.gaps.slice(0, 16).map(s => clipText(String(s ?? ''), 400)) } : {}),
+    ...(Array.isArray(rawEntry.gapsToAdd) ? { gapsToAdd: rawEntry.gapsToAdd.slice(0, 16).map(s => clipText(String(s ?? ''), 400)) } : {}),
+    ...(isPlainObject(rawEntry.adjustmentsAndTradeoffs)
+      ? { adjustmentsAndTradeoffs: { ...rawEntry.adjustmentsAndTradeoffs } }
+      : (Array.isArray(rawEntry.adjustmentsAndTradeoffs)
+        ? { adjustmentsAndTradeoffs: rawEntry.adjustmentsAndTradeoffs.slice(0, 16) }
+        : {})),
+    ...(Array.isArray(rawEntry.risks) ? { risks: rawEntry.risks.slice(0, 16) } : {}),
+    ...(Array.isArray(rawEntry.recommendations) ? { recommendations: rawEntry.recommendations.slice(0, 16) } : {}),
+    ...(Array.isArray(rawEntry.challengeQuestions) ? { challengeQuestions: rawEntry.challengeQuestions.slice(0, 16).map(s => clipText(String(s ?? ''), 400)) } : {}),
+    ...(Array.isArray(rawEntry.recommendedResources) ? { recommendedResources: rawEntry.recommendedResources.slice(0, 16) } : {}),
+    childId: typeof rawEntry.childId === 'string' ? rawEntry.childId : null,
+    modelLabel: typeof rawEntry.modelLabel === 'string' ? clipText(rawEntry.modelLabel, 120) : null,
+    error: typeof rawEntry.error === 'string' && rawEntry.error ? clipText(rawEntry.error, 400) : null,
+    at: typeof rawEntry.at === 'string' ? rawEntry.at : null,
+  }
+}
+
+function projectBlockerEntry(item) {
+  if (!isPlainObject(item)) return null
+  const id = typeof item.id === 'string' && item.id.trim() ? clipText(item.id.trim(), 64) : null
+  const rawAssertionId = item.assertionId ?? item.assertion_id
+  const assertionId = typeof rawAssertionId === 'string' && rawAssertionId.trim() ? clipText(rawAssertionId.trim(), 64) : null
+  const message = typeof item.message === 'string' ? clipText(item.message.trim(), 600) : ''
+  if (!id && !assertionId && !message) return null
+  return {
+    ...(id ? { id } : {}),
+    ...(assertionId ? { assertionId } : {}),
+    ...(typeof item.severity === 'string' && item.severity.trim() ? { severity: clipText(item.severity.trim(), 40) } : {}),
+    ...(typeof item.status === 'string' && item.status.trim() ? { status: clipText(item.status.trim(), 40) } : {}),
+    ...(typeof item.fingerprint === 'string' && item.fingerprint.trim() ? { fingerprint: clipText(item.fingerprint.trim(), 200) } : {}),
+    ...(Number.isInteger(item.firstRound) && item.firstRound >= 0 ? { firstRound: item.firstRound } : {}),
+    ...(Number.isInteger(item.lastRound) && item.lastRound >= 0 ? { lastRound: item.lastRound } : {}),
+    ...(Number.isInteger(item.firstSeenRound) && item.firstSeenRound >= 0 ? { firstSeenRound: item.firstSeenRound } : {}),
+    ...(Number.isInteger(item.lastSeenRound) && item.lastSeenRound >= 0 ? { lastSeenRound: item.lastSeenRound } : {}),
+    ...(Number.isInteger(item.resolvedInRound) && item.resolvedInRound >= 0 ? { resolvedInRound: item.resolvedInRound } : {}),
+    ...(Number.isInteger(item.round) && item.round >= 0 ? { round: item.round } : {}),
+    ...(typeof item.fileLine === 'string' && item.fileLine.trim() ? { fileLine: clipText(item.fileLine.trim(), 260) } : {}),
+    message,
+  }
+}
+
+function projectBlockerLedger(raw) {
+  if (Array.isArray(raw)) {
+    return raw.slice(0, 64).map(projectBlockerEntry).filter(Boolean)
+  }
+  if (!isPlainObject(raw)) return null
+  const entries = Array.isArray(raw.entries)
+    ? raw.entries.slice(0, 64).map(projectBlockerEntry).filter(Boolean)
+    : (Array.isArray(raw.items) ? raw.items.slice(0, 64).map(projectBlockerEntry).filter(Boolean) : [])
+  return {
+    entries,
+    ...(Number.isInteger(raw.round) && raw.round >= 0 ? { round: raw.round } : {}),
+    ...(typeof raw.milestoneId === 'string' && raw.milestoneId.trim() ? { milestoneId: clipText(raw.milestoneId.trim(), 64) } : {}),
+    ...(typeof raw.headSha === 'string' && raw.headSha.trim() ? { headSha: raw.headSha.trim().slice(0, 80) } : {}),
+    ...(typeof raw.prevHeadSha === 'string' && raw.prevHeadSha.trim() ? { prevHeadSha: raw.prevHeadSha.trim().slice(0, 80) } : {}),
+    ...(isPlainObject(raw.counts) ? { counts: { ...raw.counts } } : {}),
+    ...(typeof raw.scopeDriftWarning === 'boolean'
+      ? { scopeDriftWarning: raw.scopeDriftWarning }
+      : (typeof raw.scopeDriftWarning === 'string' && raw.scopeDriftWarning.trim()
+        ? { scopeDriftWarning: clipText(raw.scopeDriftWarning.trim(), 400) }
+        : {})),
+    ...(Array.isArray(raw.scopeDriftReasons)
+      ? { scopeDriftReasons: raw.scopeDriftReasons.slice(0, 16).map(s => clipText(String(s ?? ''), 400)) }
+      : {}),
+    ...(Array.isArray(raw.unrelatedBlockers)
+      ? { unrelatedBlockers: raw.unrelatedBlockers.slice(0, 16).map(s => clipText(String(s ?? ''), 400)) }
+      : {}),
+    ...(Number.isInteger(raw.resolvedCount) && raw.resolvedCount >= 0 ? { resolvedCount: raw.resolvedCount } : {}),
+    ...(Number.isInteger(raw.unresolvedCount) && raw.unresolvedCount >= 0 ? { unresolvedCount: raw.unresolvedCount } : {}),
+    ...(typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? { updatedAt: raw.updatedAt } : {}),
+  }
+}
+
+function projectHostGate(raw) {
+  if (!isPlainObject(raw)) return null
+  return {
+    status: typeof raw.status === 'string' ? raw.status : (raw.passed === false ? 'fail' : (raw.passed === true ? 'pass' : 'skipped')),
+    passed: typeof raw.passed === 'boolean' ? raw.passed : raw.status !== 'fail' && raw.status !== 'error',
+    ...(typeof raw.source === 'string' && raw.source ? { source: raw.source } : {}),
+    ranAt: raw.ranAt ?? null,
+    durationMs: typeof raw.durationMs === 'number' && Number.isFinite(raw.durationMs) ? raw.durationMs : null,
+    headSha: typeof raw.headSha === 'string' ? raw.headSha : null,
+    ...(typeof raw.runId === 'string' && raw.runId ? { runId: raw.runId } : {}),
+    commands: Array.isArray(raw.commands) ? raw.commands.slice(0, 16) : [],
+    failedCommands: Array.isArray(raw.failedCommands) ? raw.failedCommands.slice(0, 16).map(c => clipText(String(c ?? ''), 300)) : [],
+    reportName: reportBaseName(raw.reportName ?? raw.reportPath),
+    ...(typeof raw.reason === 'string' && raw.reason ? { reason: clipText(raw.reason, 400) } : {}),
+    summary: clipText(String(raw.summary ?? ''), 1_000),
+  }
+}
+
+function projectValidationFindings(raw) {
+  if (!Array.isArray(raw)) return null
+  return raw.slice(0, 32).filter(isPlainObject).map(item => ({
+    ...(typeof item.id === 'string' && item.id ? { id: clipText(item.id, 64) } : {}),
+    ...(typeof (item.assertionId ?? item.assertion_id) === 'string' && (item.assertionId ?? item.assertion_id)
+      ? { assertionId: clipText(item.assertionId ?? item.assertion_id, 64) }
+      : {}),
+    severity: typeof item.severity === 'string' ? item.severity : 'warning',
+    ...(typeof (item.fileLine ?? item.file_line) === 'string' && (item.fileLine ?? item.file_line)
+      ? { fileLine: clipText(item.fileLine ?? item.file_line, 260) }
+      : {}),
+    ...(typeof item.file === 'string' && item.file ? { file: clipText(item.file, 260) } : {}),
+    ...(Number.isInteger(item.line) ? { line: item.line } : {}),
+    message: clipText(String(item.message ?? item.summary ?? ''), 600),
+  }))
+}
+
 function projectPlanningStats(plan) {
   const raw = isPlainObject(plan?.planningStats) ? plan.planningStats : null
   const pendingAskInFlight = Boolean(plan?.pendingAskInFlight && plan?.phase === 'planning' && !plan?.approved)
@@ -296,34 +465,22 @@ function projectPlanningStats(plan) {
     : (typeof raw?.lastClarifications === 'string' && raw.lastClarifications.trim()
       ? { summary: clipText(raw.lastClarifications.trim(), 2_000), answeredCount: 0, skippedCount: 0, at: null }
       : null)
-  const lastCritic = isPlainObject(raw?.lastCritic) && typeof raw.lastCritic.verdict === 'string'
-    ? {
-      ok: raw.lastCritic.ok !== false && raw.lastCritic.verdict !== 'ERROR',
-      verdict: raw.lastCritic.verdict,
-      planHash: typeof raw.lastCritic.planHash === 'string' ? raw.lastCritic.planHash : null,
-      summary: clipText(String(raw.lastCritic.summary ?? ''), 1_000),
-      verifiedPaths: Array.isArray(raw.lastCritic.verifiedPaths)
-        ? raw.lastCritic.verifiedPaths.slice(0, 64).map(p => clipText(String(p ?? ''), 260))
-        : [],
-      criticalFindings: Array.isArray(raw.lastCritic.criticalFindings)
-        ? raw.lastCritic.criticalFindings.slice(0, 12).map(f => ({
-          area: clipText(String(f?.area ?? 'general'), 80),
-          message: clipText(String(f?.message ?? ''), 400),
-          ...(typeof f?.evidence === 'string' && f.evidence ? { evidence: clipText(f.evidence, 300) } : {}),
-        }))
-        : [],
-      warnings: Array.isArray(raw.lastCritic.warnings)
-        ? raw.lastCritic.warnings.slice(0, 12).map(w => clipText(String(w ?? ''), 400))
-        : [],
-      openQuestions: Array.isArray(raw.lastCritic.openQuestions)
-        ? raw.lastCritic.openQuestions.slice(0, 12).map(q => clipText(String(q ?? ''), 400))
-        : [],
-      childId: typeof raw.lastCritic.childId === 'string' ? raw.lastCritic.childId : null,
-      modelLabel: typeof raw.lastCritic.modelLabel === 'string' ? clipText(raw.lastCritic.modelLabel, 120) : null,
-      error: typeof raw.lastCritic.error === 'string' && raw.lastCritic.error ? clipText(raw.lastCritic.error, 400) : null,
-      at: typeof raw.lastCritic.at === 'string' ? raw.lastCritic.at : null,
-    }
-    : null
+  const lastAdvisory = projectAdvisoryRecord(raw?.lastAdvisory) ?? projectAdvisoryRecord(raw?.lastCritic)
+  const advisoryRuns = Number.isInteger(raw?.advisoryRuns) && raw.advisoryRuns >= 0
+    ? raw.advisoryRuns
+    : (Number.isInteger(raw?.advisorRuns) && raw.advisorRuns >= 0
+      ? raw.advisorRuns
+      : (Number.isInteger(raw?.criticRuns) && raw.criticRuns >= 0 ? raw.criticRuns : 0))
+  const advisoryLoopsUsed = Number.isInteger(raw?.advisoryLoopsUsed) && raw.advisoryLoopsUsed >= 0
+    ? raw.advisoryLoopsUsed
+    : (Number.isInteger(raw?.advisorLoopsUsed) && raw.advisorLoopsUsed >= 0
+      ? raw.advisorLoopsUsed
+      : (Number.isInteger(raw?.criticLoopsUsed) && raw.criticLoopsUsed >= 0 ? raw.criticLoopsUsed : 0))
+  const advisoryElapsedMs = Number.isInteger(raw?.advisoryElapsedMs) && raw.advisoryElapsedMs >= 0
+    ? raw.advisoryElapsedMs
+    : (Number.isInteger(raw?.advisorElapsedMs) && raw.advisorElapsedMs >= 0
+      ? raw.advisorElapsedMs
+      : (Number.isInteger(raw?.criticElapsedMs) && raw.criticElapsedMs >= 0 ? raw.criticElapsedMs : 0))
   return {
     researchRuns: Number.isInteger(raw?.researchRuns) && raw.researchRuns >= 0 ? raw.researchRuns : 0,
     catalogSearches: Number.isInteger(raw?.catalogSearches) && raw.catalogSearches >= 0 ? raw.catalogSearches : 0,
@@ -334,18 +491,22 @@ function projectPlanningStats(plan) {
     interviewNudged: Boolean(raw?.interviewNudged),
     pendingAskInFlight,
     lastClarifications: lastClar,
-    criticRuns: Number.isInteger(raw?.criticRuns) && raw.criticRuns >= 0 ? raw.criticRuns : 0,
-    criticLoopsUsed: Number.isInteger(raw?.criticLoopsUsed) && raw.criticLoopsUsed >= 0 ? raw.criticLoopsUsed : 0,
-    lastCritic,
+    criticRuns: advisoryRuns,
+    criticLoopsUsed: advisoryLoopsUsed,
+    lastCritic: lastAdvisory,
+    advisoryRuns,
+    advisoryLoopsUsed,
+    advisoryElapsedMs,
+    lastAdvisory,
     planningStartedAt: typeof raw?.planningStartedAt === 'string' ? raw.planningStartedAt : null,
     planningStartedAtMs: Number.isInteger(raw?.planningStartedAtMs) && raw.planningStartedAtMs >= 0 ? raw.planningStartedAtMs : null,
     planningBudgetMs: Number.isInteger(raw?.planningBudgetMs) && raw.planningBudgetMs >= 0 ? raw.planningBudgetMs : 0,
     researchElapsedMs: Number.isInteger(raw?.researchElapsedMs) && raw.researchElapsedMs >= 0 ? raw.researchElapsedMs : 0,
-    criticElapsedMs: Number.isInteger(raw?.criticElapsedMs) && raw.criticElapsedMs >= 0 ? raw.criticElapsedMs : 0,
+    criticElapsedMs: advisoryElapsedMs,
   }
 }
 
-const VALID_PLANNING_STATES_PROJ = new Set(['drafting', 'researching', 'validating', 'critiquing', 'card_open', 'resumable', 'stalled'])
+const VALID_PLANNING_STATES_PROJ = new Set(['drafting', 'researching', 'validating', 'advising', 'critiquing', 'card_open', 'resumable', 'stalled'])
 
 function projectPlanningState(plan) {
   if (plan?.phase !== 'planning') return null
@@ -355,14 +516,37 @@ function projectPlanningState(plan) {
 function projectPendingReview(plan) {
   const raw = isPlainObject(plan?.pendingReview) ? plan.pendingReview : null
   if (!raw || typeof raw.candidatePlanHash !== 'string' || !raw.candidatePlanHash) return null
-  const ac = isPlainObject(raw.advisoryCritic) && typeof raw.advisoryCritic.verdict === 'string'
+  const rawAdvisory = isPlainObject(raw.advisory) && typeof raw.advisory.verdict === 'string'
+    ? raw.advisory
+    : (isPlainObject(raw.advisoryCritic) && typeof raw.advisoryCritic.verdict === 'string' ? raw.advisoryCritic : null)
+  const ac = rawAdvisory
     ? {
-      verdict: raw.advisoryCritic.verdict,
-      planHash: typeof raw.advisoryCritic.planHash === 'string' ? raw.advisoryCritic.planHash : null,
-      summary: clipText(String(raw.advisoryCritic.summary ?? ''), 1_000),
-      criticalFindingsCount: Array.isArray(raw.advisoryCritic.criticalFindings) ? raw.advisoryCritic.criticalFindings.length : 0,
-      warningsCount: Array.isArray(raw.advisoryCritic.warnings) ? raw.advisoryCritic.warnings.length : 0,
-      at: typeof raw.advisoryCritic.at === 'string' ? raw.advisoryCritic.at : null,
+      verdict: rawAdvisory.verdict,
+      planHash: typeof rawAdvisory.planHash === 'string' ? rawAdvisory.planHash : null,
+      summary: clipText(String(rawAdvisory.summary ?? ''), 1_000),
+      criticalFindingsCount: Array.isArray(rawAdvisory.topFindings)
+        ? rawAdvisory.topFindings.length
+        : (Array.isArray(rawAdvisory.criticalFindings) ? rawAdvisory.criticalFindings.length : 0),
+      warningsCount: Array.isArray(rawAdvisory.warnings) ? rawAdvisory.warnings.length : 0,
+      ...(typeof rawAdvisory.reportName === 'string' && rawAdvisory.reportName ? { reportName: reportBaseName(rawAdvisory.reportName) } : {}),
+      ...(Array.isArray(rawAdvisory.lensesApplied)
+        ? { lensesApplied: rawAdvisory.lensesApplied.slice(0, 12).map(l => clipText(String(l ?? ''), 40)).filter(Boolean) }
+        : {}),
+      ...(typeof rawAdvisory.stance === 'string' && rawAdvisory.stance ? { stance: clipText(rawAdvisory.stance, 60) } : {}),
+      ...(typeof rawAdvisory.confidence === 'number' && Number.isFinite(rawAdvisory.confidence)
+        ? { confidence: rawAdvisory.confidence }
+        : (typeof rawAdvisory.confidence === 'string' && rawAdvisory.confidence ? { confidence: clipText(rawAdvisory.confidence, 24) } : {})),
+      ...(Array.isArray(rawAdvisory.topFindings) ? { topFindings: rawAdvisory.topFindings.slice(0, 6) } : {}),
+      ...(Array.isArray(rawAdvisory.topGaps) ? { topGaps: rawAdvisory.topGaps.slice(0, 6) } : {}),
+      ...(Array.isArray(rawAdvisory.topRisks) ? { topRisks: rawAdvisory.topRisks.slice(0, 6) } : {}),
+      ...(Array.isArray(rawAdvisory.topTradeoffs) ? { topTradeoffs: rawAdvisory.topTradeoffs.slice(0, 6) } : {}),
+      ...(Array.isArray(rawAdvisory.recommendations) ? { recommendations: rawAdvisory.recommendations.slice(0, 8) } : {}),
+      ...(Array.isArray(rawAdvisory.strengths) ? { strengths: rawAdvisory.strengths.slice(0, 6) } : {}),
+      ...(Array.isArray(rawAdvisory.challengeQuestions) ? { challengeQuestions: rawAdvisory.challengeQuestions.slice(0, 6) } : {}),
+      ...(Array.isArray(rawAdvisory.recommendedResources) ? { recommendedResources: rawAdvisory.recommendedResources.slice(0, 8) } : {}),
+      ...(Array.isArray(rawAdvisory.risks) ? { risksCount: rawAdvisory.risks.length } : (Array.isArray(rawAdvisory.topRisks) ? { risksCount: rawAdvisory.topRisks.length } : {})),
+      ...(Array.isArray(rawAdvisory.recommendations) ? { recommendationsCount: rawAdvisory.recommendations.length } : {}),
+      at: typeof rawAdvisory.at === 'string' ? rawAdvisory.at : null,
     }
     : null
   const rawProp = isPlainObject(raw.proposal) ? raw.proposal : null
@@ -373,15 +557,19 @@ function projectPendingReview(plan) {
       basePlanHash: typeof rawProp.basePlanHash === 'string' ? rawProp.basePlanHash : null,
     }
     : null
+  const bypassed = raw.advisorBypassedByLoopCap === true || raw.criticBypassedByLoopCap === true
+  const inFlightAdvisorNow = plan?.phase === 'planning' && Boolean(plan?.inFlightAdvisor || plan?.inFlightCritic)
   return {
     candidatePlanHash: raw.candidatePlanHash,
     ...(proposal ? { proposal } : {}),
     status: typeof raw.status === 'string' ? raw.status : 'resumable',
-    ...(raw.criticBypassedByLoopCap === true ? { criticBypassedByLoopCap: true } : {}),
+    ...(bypassed ? { criticBypassedByLoopCap: true, advisorBypassedByLoopCap: true } : {}),
     createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : null,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
     advisoryCritic: ac,
-    inFlightCritic: plan?.phase === 'planning' && Boolean(plan?.inFlightCritic),
+    advisory: ac,
+    inFlightCritic: inFlightAdvisorNow,
+    inFlightAdvisor: inFlightAdvisorNow,
   }
 }
 
@@ -394,6 +582,10 @@ function projectPlanningDiagnostics(plan) {
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
     elapsedMs: Number.isInteger(raw.elapsedMs) && raw.elapsedMs >= 0 ? raw.elapsedMs : 0,
     lastCriticVerdict: typeof raw.lastCriticVerdict === 'string' ? raw.lastCriticVerdict : null,
+    ...(typeof raw.lastAdvisorVerdict === 'string' && raw.lastAdvisorVerdict ? { lastAdvisorVerdict: raw.lastAdvisorVerdict } : {}),
+    ...(Array.isArray(raw.qualityWarnings)
+      ? { qualityWarnings: raw.qualityWarnings.slice(0, 12).map(w => clipText(String(w ?? ''), 400)) }
+      : {}),
   }
 }
 
@@ -490,6 +682,25 @@ export function buildMissionWireView(plan, {
         ...(typeof plan.lastValidation.sameModelAsWorker === 'boolean'
           ? { sameModelAsWorker: plan.lastValidation.sameModelAsWorker }
           : {}),
+        ...(projectHostGate(plan.lastValidation.hostGate)
+          ? { hostGate: projectHostGate(plan.lastValidation.hostGate) }
+          : {}),
+        ...(projectValidationFindings(plan.lastValidation.findings)
+          ? { findings: projectValidationFindings(plan.lastValidation.findings) }
+          : {}),
+        ...(projectBlockerLedger(plan.lastValidation.blockerLedger)
+          ? { blockerLedger: projectBlockerLedger(plan.lastValidation.blockerLedger) }
+          : {}),
+        ...(typeof plan.lastValidation.scopeDriftWarning === 'boolean'
+          ? { scopeDriftWarning: plan.lastValidation.scopeDriftWarning }
+          : (typeof plan.lastValidation.scopeDriftWarning === 'string' && plan.lastValidation.scopeDriftWarning.trim()
+            ? { scopeDriftWarning: clipText(plan.lastValidation.scopeDriftWarning.trim(), 400) }
+            : (Array.isArray(plan.lastValidation.scopeDriftWarning)
+              ? { scopeDriftWarning: plan.lastValidation.scopeDriftWarning.slice(0, 16).map(s => clipText(String(s ?? ''), 300)) }
+              : {}))),
+        ...(Array.isArray(plan.lastValidation.scopeDriftReasons)
+          ? { scopeDriftReasons: plan.lastValidation.scopeDriftReasons.slice(0, 16).map(s => clipText(String(s ?? ''), 300)) }
+          : {}),
         // Never fall back to snapshotPath: candidate snapshots are named
         // `<sessionKey>-candidate-…` and the artifact route rejects that prefix.
         reportName: reportBaseName(plan.lastValidation.reportName),
@@ -504,6 +715,7 @@ export function buildMissionWireView(plan, {
       const byId = new Map((plan.tasks ?? []).map(t => [t.id, t]))
       return (plan.tasks ?? []).filter(t => t.status === 'blocked' && !isTaskResolvedHelper(t, byId)).length
     })(),
+    ...(projectBlockerLedger(plan.blockerLedger) ? { blockerLedger: projectBlockerLedger(plan.blockerLedger) } : {}),
     integration: plan.integration
       ? {
         branch: plan.integration.branch ?? null,
@@ -643,7 +855,8 @@ export function buildMissionWireView(plan, {
     planningBlockedReason: plan.phase === 'planning' && typeof plan.planningBlockedReason === 'string' ? plan.planningBlockedReason : null,
     planningDiagnostics: projectPlanningDiagnostics(plan),
     pendingReview: projectPendingReview(plan),
-    inFlightCritic: Boolean(plan.inFlightCritic && plan.phase === 'planning'),
+    inFlightCritic: Boolean((plan.inFlightCritic || plan.inFlightAdvisor) && plan.phase === 'planning'),
+    inFlightAdvisor: Boolean((plan.inFlightAdvisor || plan.inFlightCritic) && plan.phase === 'planning'),
     planningStats: projectPlanningStats(plan),
     clarifications: isPlainObject(plan.clarifications)
       ? {
@@ -852,9 +1065,16 @@ export function createGoalSync({
       return
     }
     if (change.operation === 'resume') {
-      const changed = plan.paused || plan.blockedReason !== null
+      const resumeCheck = checkGoalResumeGuard({ plan, goal: change.goal, action: 'resume' })
+      const driftedOnBudget = Boolean(resumeCheck && resumeCheck.allowed === false && resumeCheck.code === 'MISSION_GOAL_BUDGET_BLOCKED')
+      const changed = plan.paused || plan.blockedReason !== null || (driftedOnBudget && plan.goalDriftWarning !== resumeCheck.reason)
       plan.paused = false
       plan.blockedReason = null
+      if (driftedOnBudget) {
+        plan.goalDriftWarning = resumeCheck.reason
+      } else if (plan.goalDriftWarning) {
+        plan.goalDriftWarning = null
+      }
       if (changed) persist(agent, plan)
       return
     }

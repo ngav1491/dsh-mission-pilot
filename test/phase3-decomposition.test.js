@@ -13,7 +13,7 @@ const read = rel => readFileSync(join(rootDir, rel), 'utf8')
 // ---------------------------------------------------------------------------
 const ORCHESTRATION_MODULES = [
   'controller', 'session-lifecycle', 'planning-orchestrator', 'watchdog',
-  'ports', 'plan-review', 'plan-critic', 'worker-runner', 'validation',
+  'ports', 'plan-review', 'plan-advisor', 'plan-critic', 'worker-runner', 'validation',
   'worktree', 'integration', 'projection', 'repo-mirror', 'host-adapter',
 ]
 
@@ -42,12 +42,12 @@ test('phase3 seam: capabilities.js and curator.js import zero orchestration modu
 
 test('phase3 modules: session-lifecycle, planning-orchestrator, watchdog, ports are registered in package.json', () => {
   const pkg = JSON.parse(read('package.json'))
-  for (const mod of ['session-lifecycle', 'planning-orchestrator', 'watchdog', 'ports']) {
+  for (const mod of ['session-lifecycle', 'planning-orchestrator', 'watchdog', 'ports', 'plan-advisor', 'plan-critic']) {
     assert.equal(pkg.exports[`./${mod}`], `./${mod}.js`, `package.json exports must register ./${mod}`)
     assert.ok(pkg.files.includes(`${mod}.js`), `package.json files must include ${mod}.js`)
     assert.ok(existsSync(join(rootDir, `${mod}.js`)), `${mod}.js must exist`)
   }
-  assert.equal(pkg.version, '0.6.0')
+  assert.equal(pkg.version, '0.6.1')
   assert.ok(!JSON.stringify(pkg.dsh?.client?.inject ?? []).includes('@deepseek-ai/dsh-client-ui-primitives'),
     'dsh.client.inject must never contain dsh-client-ui-primitives (Rule R7)')
 })

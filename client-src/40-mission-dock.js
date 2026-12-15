@@ -226,12 +226,13 @@
                 'data-mission-planning-blocked-reason': mission.planningBlockedReason || '',
               }, t(`dock.planningState.${mission.planningState}`))
               : null,
-            mission.inFlightCritic
+            (mission.inFlightAdvisor || mission.inFlightCritic)
               ? h('span', {
                 style: { ...S.pill, ...S.dockPill },
                 role: 'status',
+                'data-mission-dock-advisor-running': '',
                 'data-mission-dock-critic-running': '',
-              }, t('planning.criticRunning'))
+              }, t('planning.advisorRunning'))
               : null,
             h('span', { style: S.dockTitle, title: mission.objective || mission.title || '' }, titleText),
             mission.lastValidation?.verdict

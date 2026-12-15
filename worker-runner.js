@@ -9,8 +9,16 @@ import { MAX_DISPATCH_PROMPT_CHARS, makeSubagentName } from './dispatch.js'
 import * as artifactsMod from './artifacts.js'
 import { writeWorkerReport } from './artifacts.js'
 import { MAX_TASK_RUN_HISTORY } from './state.js'
-import { buildGitEnv, cleanupMissionWorktrees, inspectGitRepo, summarizeWorktreeState } from './worktree.js'
-import { INTEGRATION_TASK_STATUS, checkTaskScopeDiff } from './integration.js'
+import {
+  buildGitEnv,
+  cleanupMissionWorktrees,
+  ensureWorktreeNodeModules,
+  evaluateSalvageableWorktree,
+  inspectGitRepo,
+  summarizeWorktreeState,
+} from './worktree.js'
+import { INTEGRATION_TASK_STATUS, checkTaskScopeDiff, syncWorktreeWithIntegration } from './integration.js'
+import { canSteerChild, safeSteerChild } from './host-adapter.js'
 import * as contractMod from './contract.js'
 import {
   DEFAULT_MILESTONE_ID,
@@ -31,6 +39,7 @@ import { buildWorkerPrompt } from './plan-review.js'
 import { ensureLegacyMilestones } from './projection.js'
 import {
   clipText,
+  createMissionMessage,
   ignore,
   isPlainObject,
   isRouteSelectionFailure,
@@ -45,6 +54,180 @@ const execFileAsync = promisify(execFile)
 const MAX_WARM_DIFF_STAT_CHARS = 2_500
 const MAX_WARM_REPORT_EXCERPT_CHARS = 2_500
 const MAX_WARM_DIRTY_FILES = 30
+
+export const DEFAULT_WORKER_SOFT_WRAP_UP_LEAD_MS = 240_000
+export const MIN_WORKER_SOFT_WRAP_UP_LEAD_MS = 30_000
+export const MAX_WORKER_SOFT_WRAP_UP_LEAD_MS = 600_000
+export const MIN_WORKER_SOFT_WRAP_UP_TIMEOUT_MS = 300_000
+
+/**
+ * Normalize `workerSoftWrapUpLeadMs` from Advanced config / dispatch options.
+ * Returns `0` to disable soft wrap-up warnings, otherwise clamps to `[30_000, 600_000]` ms
+ * (defaulting to `240_000` ms = `T - 240s`).
+ */
+export function resolveWorkerSoftWrapUpLeadMs(input = undefined) {
+  const raw = isPlainObject(input) ? input.workerSoftWrapUpLeadMs : input
+  if (raw === 0 || raw === '0') return 0
+  const parsed = typeof raw === 'number'
+    ? raw
+    : (typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN)
+  if (!Number.isFinite(parsed)) return DEFAULT_WORKER_SOFT_WRAP_UP_LEAD_MS
+  if (parsed <= 0) return 0
+  return Math.max(
+    MIN_WORKER_SOFT_WRAP_UP_LEAD_MS,
+    Math.min(MAX_WORKER_SOFT_WRAP_UP_LEAD_MS, Math.round(parsed)),
+  )
+}
+
+/**
+ * Compute when the soft wrap-up notice should fire before `timeoutMs`.
+ * Returns `null` when `timeoutMs < 300_000` or `workerSoftWrapUpLeadMs === 0`.
+ */
+export function computeWorkerSoftWrapUpAtMs(timeoutMs, workerSoftWrapUpLeadMs = DEFAULT_WORKER_SOFT_WRAP_UP_LEAD_MS) {
+  const timeout = Number(timeoutMs)
+  const leadMs = resolveWorkerSoftWrapUpLeadMs(workerSoftWrapUpLeadMs)
+  if (!Number.isFinite(timeout) || timeout < MIN_WORKER_SOFT_WRAP_UP_TIMEOUT_MS || leadMs <= 0) {
+    return null
+  }
+  const softAtMs = Math.min(Math.floor(timeout * 0.8), Math.max(0, timeout - leadMs))
+  if (softAtMs <= 0 || softAtMs >= timeout) return null
+  return softAtMs
+}
+
+export function buildWorkerSoftWrapUpMessage({ taskId = null, workerName = null, remainingSec = 240 } = {}) {
+  const sec = Math.max(1, Math.round(Number(remainingSec) || 1))
+  const label = taskId ?? workerName ?? 'task'
+  return `[DSH Mission] Cảnh báo thời gian: bạn còn khoảng ${sec}s trước khi hết hạn cho task "${label}". `
+    + 'Hãy dừng mở rộng phạm vi, commit ngay các thay đổi sạch trong write_scopes (nếu là worktree), và xuất báo cáo ngắn gọn nêu rõ phần đã hoàn tất và phần còn lại.'
+}
+
+/**
+ * Deliver soft wrap-up guidance safely without ever calling `steer()`/`followup()`
+ * on `outputSchema` children (ADR-0008 zero-steer invariant). Structured children
+ * receive the guidance via `setChildWrapUpNotice` (`mission:wrapup-notice` context).
+ */
+export function deliverSoftWrapUpNotice({
+  job,
+  remainingSec,
+  childAgent = null,
+  createMessage = createMissionMessage,
+  setChildWrapUpNotice = null,
+  logger = null,
+} = {}) {
+  const text = buildWorkerSoftWrapUpMessage({
+    taskId: job?.taskId ?? null,
+    workerName: job?.name ?? null,
+    remainingSec,
+  })
+  if (!job || !job.childId) {
+    return { delivered: false, channel: 'none', steered: false, text }
+  }
+  const childDescriptor = {
+    ...job,
+    hasOutputSchema: job.hasOutputSchema === true || (job.outputSchema !== undefined && job.outputSchema !== null),
+  }
+  if (!canSteerChild(childDescriptor)) {
+    const noticed = typeof setChildWrapUpNotice === 'function'
+      ? Boolean(setChildWrapUpNotice(job.childId, text))
+      : false
+    return {
+      delivered: noticed,
+      channel: noticed ? 'wrapup-notice' : 'blocked-zero-steer',
+      steered: false,
+      text,
+    }
+  }
+  try {
+    const msg = createMessage(text, `Wrap-up warning (${Math.max(1, Math.round(Number(remainingSec) || 1))}s left)`)
+    const steered = safeSteerChild(childAgent, childDescriptor, msg)
+    if (steered) {
+      return { delivered: true, channel: 'steer', steered: true, text }
+    }
+    const noticed = typeof setChildWrapUpNotice === 'function'
+      ? Boolean(setChildWrapUpNotice(job.childId, text))
+      : false
+    if (!noticed) {
+      logger?.warn?.(`Mission: không thể gửi soft wrap-up steer tới @${job.name}`)
+    }
+    return {
+      delivered: noticed,
+      channel: noticed ? 'wrapup-notice-fallback' : 'steer-unavailable',
+      steered: false,
+      text,
+    }
+  } catch (error) {
+    logger?.warn?.(`Mission: không thể gửi soft wrap-up steer tới @${job.name}: ${error?.message || String(error)}`)
+    const noticed = typeof setChildWrapUpNotice === 'function'
+      ? Boolean(setChildWrapUpNotice(job.childId, text))
+      : false
+    return {
+      delivered: noticed,
+      channel: noticed ? 'wrapup-notice-fallback' : 'error',
+      steered: false,
+      text,
+    }
+  }
+}
+
+/**
+ * Evaluate whether a timed-out task worktree contains clean committed progress
+ * within `write_scopes` that can be salvaged without re-running from scratch.
+ * Never alters task status enums (callers keep `task.status = 'failed'`).
+ */
+export async function evaluateTimedOutWorkerSalvage({
+  task = null,
+  worktreeTop = null,
+  baseHead = null,
+  integrationHead = null,
+  checkScope = checkTaskScopeDiff,
+} = {}) {
+  if (typeof worktreeTop !== 'string' || !worktreeTop) return null
+  const worktreeState = await evaluateSalvageableWorktree(worktreeTop, baseHead, { integrationHead }).catch(() => null)
+  if (!worktreeState) return null
+  let inScope = null
+  let violatingPaths = []
+  const scopes = Array.isArray(task?.writeScopes) ? task.writeScopes : []
+  if (worktreeState.hasCommits && worktreeState.clean && scopes.length > 0 && worktreeState.headSha) {
+    const scopeRes = await checkScope(
+      worktreeTop,
+      worktreeState.baseHead ?? baseHead,
+      worktreeState.headSha,
+      scopes,
+      { integrationHead },
+    ).catch(() => null)
+    if (scopeRes?.enforced) {
+      inScope = Boolean(scopeRes.ok)
+      violatingPaths = Array.isArray(scopeRes.violatingPaths) ? [...scopeRes.violatingPaths] : []
+    }
+  } else if (worktreeState.hasCommits && worktreeState.clean) {
+    inScope = true
+  }
+  const salvageable = Boolean(worktreeState.hasCommits && worktreeState.clean && inScope !== false)
+  return {
+    salvageable,
+    hasCommits: worktreeState.hasCommits,
+    baseHead: worktreeState.baseHead,
+    headSha: worktreeState.headSha,
+    changedFiles: worktreeState.changedFiles,
+    commits: worktreeState.commits,
+    clean: worktreeState.clean,
+    dirtyCount: worktreeState.dirtyCount,
+    inScope,
+    violatingPaths,
+  }
+}
+
+function clearJobTimers(job) {
+  if (!job || typeof job !== 'object') return
+  if (job.timer) {
+    clearTimeout(job.timer)
+    job.timer = null
+  }
+  if (job.softTimer) {
+    clearTimeout(job.softTimer)
+    job.softTimer = null
+  }
+}
 
 function isTaskResolvedHelper(task, taskById) {
   if (typeof contractMod.isTaskResolved === 'function') {
@@ -587,6 +770,11 @@ export const WORKER_RUNNER_PORT_KEYS = Object.freeze([
   'registerPendingChildIsolation',
   'clearPendingChildIsolation',
   'disposeChildIsolation',
+  'disposeChildRuntime',
+  'clearChildSettlementState',
+  'setChildWrapUpNotice',
+  'clearChildWrapUpNotice',
+  'settleChildTerminal',
   'armJobDeadline',
   'finish',
   'enqueueLeadWake',
@@ -698,6 +886,11 @@ export function createWorkerRunner(svc) {
     registerPendingChildIsolation,
     clearPendingChildIsolation,
     disposeChildIsolation,
+    disposeChildRuntime,
+    clearChildSettlementState,
+    setChildWrapUpNotice,
+    clearChildWrapUpNotice,
+    settleChildTerminal,
     armJobDeadline,
     finish,
     enqueueLeadWake,
@@ -714,6 +907,14 @@ export function createWorkerRunner(svc) {
     confirmApprovedScopeExpansion,
   } = svc
 
+  const disposeRuntime = cid => {
+    if (typeof disposeChildRuntime === 'function') disposeChildRuntime(cid)
+    else disposeChildIsolation?.(cid)
+  }
+  const clearSettlement = cid => {
+    clearChildSettlementState?.(cid)
+  }
+
   async function dispatchTasks(
     agent,
     {
@@ -723,6 +924,7 @@ export function createWorkerRunner(svc) {
       resetWorktree = false,
       expandWriteScopes = null,
       inheritRetryContext = true,
+      syncIntegration = false,
     } = {},
     signal,
   ) {
@@ -966,6 +1168,7 @@ export function createWorkerRunner(svc) {
 
     let live
     let rootCwd
+    let softWrapUpLeadMs = DEFAULT_WORKER_SOFT_WRAP_UP_LEAD_MS
     try {
       const cfg = safeConfigSnapshot(agent)
       await ensureTeamsEnabled(agent, signal, { autoEnableTeams: cfg.autoEnableTeams })
@@ -974,6 +1177,9 @@ export function createWorkerRunner(svc) {
       }
       const effectiveCfg = typeof svc.effectiveConfigFor === 'function' ? svc.effectiveConfigFor(agent) : config
       live = await validateLiveConfig(ctx, effectiveCfg, agent, signal)
+      softWrapUpLeadMs = resolveWorkerSoftWrapUpLeadMs(
+        live?.workerSoftWrapUpLeadMs ?? cfg?.workerSoftWrapUpLeadMs ?? effectiveCfg?.workerSoftWrapUpLeadMs,
+      )
       if (!usable(agent, plan, signal) || plan.generation !== startGen) {
         throw new Error('Cổng nhận việc của Mission đã đóng hoặc thay đổi trong lúc kiểm tra cấu hình model.')
       }
@@ -1157,6 +1363,7 @@ export function createWorkerRunner(svc) {
         scopeViolation: task.scopeViolation ? { ...task.scopeViolation, violatingPaths: [...(task.scopeViolation.violatingPaths ?? [])] } : null,
         changedFiles: Array.isArray(task.changedFiles) ? [...task.changedFiles] : (task.changedFiles ?? null),
         blockInfo: task.blockInfo ? { ...task.blockInfo } : null,
+        salvageable: task.salvageable ? { ...task.salvageable } : (task.salvageable ?? null),
         writeScopes: Array.isArray(task.writeScopes) ? [...task.writeScopes] : [],
         scopeExpansions: Array.isArray(task.scopeExpansions) ? [...task.scopeExpansions] : [],
         approvedWriteScopes: Array.isArray(plan.approvedWriteScopes) ? [...plan.approvedWriteScopes] : null,
@@ -1182,6 +1389,7 @@ export function createWorkerRunner(svc) {
         task.scopeViolation = prevSnapshot.scopeViolation
         task.changedFiles = prevSnapshot.changedFiles
         task.blockInfo = prevSnapshot.blockInfo
+        task.salvageable = prevSnapshot.salvageable
         task.writeScopes = prevSnapshot.writeScopes
         task.scopeExpansions = prevSnapshot.scopeExpansions
         plan.approvedWriteScopes = Array.isArray(prevSnapshot.approvedWriteScopes)
@@ -1203,6 +1411,18 @@ export function createWorkerRunner(svc) {
         }
       }
 
+      const finalizeTerminalRuntime = (activeJob, sum, terminalState = 'settled') => {
+        const didFinish = finish(agent, plan, activeJob, sum, { terminalState })
+        clearJobTimers(activeJob)
+        activeJob.pendingEscalation = null
+        if (activeJob.state !== 'stopping-unconfirmed') {
+          clearSettlement(activeJob.childId)
+          disposeRuntime(activeJob.childId)
+          untrackChild(activeJob.runId)
+        }
+        return didFinish
+      }
+
       try {
         signal?.throwIfAborted()
         if (!usable(agent, plan, signal) || plan.generation !== startGen) {
@@ -1217,6 +1437,7 @@ export function createWorkerRunner(svc) {
           task.conflictFiles = []
           task.scopeViolation = null
           task.changedFiles = []
+          task.salvageable = null
           wtInfo = await ensureWorktree(rootCwd, {
             worktreeRoot: wtRoot,
             sessionId,
@@ -1250,6 +1471,21 @@ export function createWorkerRunner(svc) {
               await cleanupMissionWorktrees(rootCwd, { [task.id]: wtInfo }, { worktreeRoot: wtRoot }).catch(ignore)
             }
             throw new Error('Mission đã bị xóa hoặc tạm dừng ngay sau khi khóa worktree.')
+          }
+          if (wtInfo?.worktreeTop) {
+            if (syncIntegration && (plan.integration?.headSha || plan.integration?.branch)) {
+              const syncRes = await syncWorktreeWithIntegration({
+                repoRoot: rootCwd,
+                worktreePath: wtInfo.worktreeTop,
+                integrationBranch: plan.integration?.branch ?? null,
+                integrationHead: plan.integration?.headSha ?? null,
+              }).catch(() => null)
+              if (syncRes?.synced) {
+                wtInfo.syncedIntegration = true
+                if (syncRes.headSha) wtInfo.syncedHead = syncRes.headSha
+              }
+            }
+            await ensureWorktreeNodeModules(rootCwd, wtInfo.worktreeTop).catch(ignore)
           }
           targetCwd = wtInfo.cwd
           leaseKey = wtInfo.worktreeTop
@@ -1428,6 +1664,8 @@ export function createWorkerRunner(svc) {
           sessionId,
           startedAt: now(),
           deadlineMs: live.workerTimeoutMs,
+          softWrapUpLeadMs,
+          pendingEscalation: null,
           timer: null,
           softTimer: null,
           ctrl: new AbortController(),
@@ -1507,7 +1745,7 @@ export function createWorkerRunner(svc) {
                   if (!slept || startSignal.aborted || !usable(agent, plan, startSignal) || plan.generation !== startGen) {
                     throw new Error('Cổng Mission đã đóng hoặc tạm dừng trong lúc chờ thử lại Worker.')
                   }
-                  disposeChildIsolation?.(activeChildId)
+                  disposeRuntime(activeChildId)
                   registerPendingChildIsolation?.(activeChildId, buildWorkerIsolationProfile())
                   failoverState.triedKeys.delete(key)
                   continue
@@ -1523,7 +1761,7 @@ export function createWorkerRunner(svc) {
               candidate = nextPoolTier()
               if (candidate) {
                 consumeSlot(candidate)
-                disposeChildIsolation?.(activeChildId)
+                disposeRuntime(activeChildId)
                 registerPendingChildIsolation?.(activeChildId, buildWorkerIsolationProfile())
               }
             }
@@ -1536,7 +1774,10 @@ export function createWorkerRunner(svc) {
         }).catch(error => {
           for (const cid of allocatedIds) {
             clearPendingChildIsolation?.(cid)
-            if (cid !== job.childId || error) disposeChildIsolation?.(cid)
+            if (cid !== job.childId || error) {
+              clearSettlement(cid)
+              disposeRuntime(cid)
+            }
           }
           untrackChild(job.runId)
           throw error
@@ -1602,7 +1843,7 @@ export function createWorkerRunner(svc) {
           plan.validationCycle++
           bumpedCycle = true
         }
-        armJobDeadline(agent, plan, job, live.workerTimeoutMs, live.disposeGraceMs)
+        armJobDeadline(agent, plan, job, live.workerTimeoutMs, live.disposeGraceMs, { softWrapUpLeadMs })
         syncGoalDisarm?.(agent, plan)
         if (expandedForTask) {
           syncMissionArtifacts(agent, plan, 'plan')
@@ -1636,10 +1877,7 @@ export function createWorkerRunner(svc) {
           if (!nextTier) return false
 
           failedJob.terminalSettled = true
-          if (failedJob.timer) {
-            clearTimeout(failedJob.timer)
-            failedJob.timer = null
-          }
+          clearJobTimers(failedJob)
           failoverState.retries++
 
           const nextWorkerName = makeSubagentName('worker', task.id)
@@ -1671,6 +1909,8 @@ export function createWorkerRunner(svc) {
             sessionId,
             startedAt: now(),
             deadlineMs: live.workerTimeoutMs,
+            softWrapUpLeadMs,
+            pendingEscalation: null,
             timer: null,
             softTimer: null,
             ctrl: new AbortController(),
@@ -1684,6 +1924,9 @@ export function createWorkerRunner(svc) {
           plan.jobs.add(retryJob)
           if (leaseKey) leases.set(leaseKey, retryJob)
           finish(agent, plan, failedJob, failSum, { terminalState: 'settled' })
+          clearSettlement(failedJob.childId)
+          disposeRuntime(failedJob.childId)
+          untrackChild(failedJob.runId)
 
           ctx.logger?.warn?.(
             `Mission: Worker @${failedJob.name} (${task.id}) lỗi route/policy trên ${poolTierModel(failedJob.route)} sau kích hoạt; tự động chuyển sang ${poolTierModel(nextTier)} (@${nextWorkerName}).`,
@@ -1740,7 +1983,7 @@ export function createWorkerRunner(svc) {
                 markPoolTierDegraded(ctx, plan, candidate, error, now())
                 candidate = pickFailoverTier(retryJob, failoverState.triedKeys)
                 if (candidate) {
-                  disposeChildIsolation?.(activeRetryId)
+                  disposeRuntime(activeRetryId)
                   registerPendingChildIsolation?.(activeRetryId, buildWorkerIsolationProfile())
                 }
               }
@@ -1753,7 +1996,8 @@ export function createWorkerRunner(svc) {
           }).catch(error => {
             for (const cid of retryAllocatedIds) {
               clearPendingChildIsolation?.(cid)
-              disposeChildIsolation?.(cid)
+              clearSettlement(cid)
+              disposeRuntime(cid)
             }
             untrackChild(retryJob.runId)
             throw error
@@ -1788,7 +2032,7 @@ export function createWorkerRunner(svc) {
             task.attempts = (task.attempts ?? 0) + 1
             task.startedAt = now()
             task.finishedAt = null
-            armJobDeadline(agent, plan, retryJob, live.workerTimeoutMs, live.disposeGraceMs)
+            armJobDeadline(agent, plan, retryJob, live.workerTimeoutMs, live.disposeGraceMs, { softWrapUpLeadMs })
             syncGoalDisarm?.(agent, plan)
             persist(agent, plan)
 
@@ -1861,14 +2105,7 @@ export function createWorkerRunner(svc) {
           if (delayMs === null) return false
 
           failedJob.terminalSettled = true
-          if (failedJob.timer) {
-            clearTimeout(failedJob.timer)
-            failedJob.timer = null
-          }
-          if (failedJob.softTimer) {
-            clearTimeout(failedJob.softTimer)
-            failedJob.softTimer = null
-          }
+          clearJobTimers(failedJob)
           transientState.retries++
           transientState.lastError = transientErr.summary
 
@@ -1905,6 +2142,8 @@ export function createWorkerRunner(svc) {
             sessionId,
             startedAt: now(),
             deadlineMs: remainingMs ?? live.workerTimeoutMs,
+            softWrapUpLeadMs,
+            pendingEscalation: null,
             timer: null,
             softTimer: null,
             ctrl: new AbortController(),
@@ -1918,6 +2157,9 @@ export function createWorkerRunner(svc) {
           plan.jobs.add(retryJob)
           if (leaseKey) leases.set(leaseKey, retryJob)
           finish(agent, plan, failedJob, failSum, { terminalState: 'settled' })
+          clearSettlement(failedJob.childId)
+          disposeRuntime(failedJob.childId)
+          untrackChild(failedJob.runId)
           trackChild(retryJob)
           persist(agent, plan)
 
@@ -1944,6 +2186,9 @@ export function createWorkerRunner(svc) {
                 text: `Đã hủy thử lại Worker sau lỗi upstream tạm thời (${transientErr.summary}).`,
               }, { terminalState: 'stopped' })
             }
+            clearSettlement(retryJob.childId)
+            disposeRuntime(retryJob.childId)
+            untrackChild(retryJob.runId)
             return true
           }
 
@@ -1982,7 +2227,8 @@ export function createWorkerRunner(svc) {
           }).catch(error => {
             for (const cid of transientAllocatedIds) {
               clearPendingChildIsolation?.(cid)
-              disposeChildIsolation?.(cid)
+              clearSettlement(cid)
+              disposeRuntime(cid)
             }
             untrackChild(retryJob.runId)
             throw error
@@ -2020,7 +2266,7 @@ export function createWorkerRunner(svc) {
             const nextDeadlineMs = remainingWorkerDeadlineMs()
             const effectiveDeadline = nextDeadlineMs !== null ? Math.max(1_000, nextDeadlineMs) : live.workerTimeoutMs
             retryJob.deadlineMs = effectiveDeadline
-            armJobDeadline(agent, plan, retryJob, effectiveDeadline, live.disposeGraceMs)
+            armJobDeadline(agent, plan, retryJob, effectiveDeadline, live.disposeGraceMs, { softWrapUpLeadMs })
             syncGoalDisarm?.(agent, plan)
             persist(agent, plan)
 
@@ -2078,6 +2324,78 @@ export function createWorkerRunner(svc) {
           }
         }
 
+        const claimJobTerminal = targetJob => {
+          if (typeof svc.claimTerminalSettlement === 'function') {
+            return svc.claimTerminalSettlement(targetJob)
+          }
+          if (!targetJob || targetJob.finished || targetJob.terminalSettled) return false
+          targetJob.terminalSettled = true
+          return true
+        }
+
+        const consumeJobEscalation = targetJob => {
+          const esc = targetJob.pendingEscalation
+            ?? (svc.hasChildEscalation?.(targetJob.childId) ? svc.consumeChildEscalation?.(targetJob.childId) : null)
+            ?? null
+          if (esc) {
+            if (targetJob.pendingEscalation && svc.hasChildEscalation?.(targetJob.childId)) {
+              svc.consumeChildEscalation?.(targetJob.childId)
+            }
+            targetJob.pendingEscalation = null
+          }
+          return esc
+        }
+
+        const settleAsBlockedEscalation = async (activeJob, { res = null, outputText = '' } = {}) => {
+          const hasEsc = Boolean(activeJob.pendingEscalation) || Boolean(svc.hasChildEscalation?.(activeJob.childId))
+          if (!hasEsc) return { handled: false, settledAsBlocked: false }
+          const claimed = claimJobTerminal(activeJob)
+          if (!claimed) return { handled: true, handoffRetried: true, settledAsBlocked: false }
+          clearJobTimers(activeJob)
+          const escalation = consumeJobEscalation(activeJob)
+          if (!escalation) return { handled: false, settledAsBlocked: false }
+          task.finishedAt = now()
+          const reportedUsage = res?.usage ?? res?.tokenUsage ?? res?.result?.usage ?? null
+          if (isPlainObject(reportedUsage)) task.usage = { ...reportedUsage }
+          if (task.mode === 'worktree' && wtInfo?.worktreeTop) {
+            task.gitSummary = await summarizeWorktreeState(wtInfo.worktreeTop, wtInfo.baseHead).catch(() => null)
+          }
+          task.status = 'blocked'
+          task.blockInfo = { ...escalation }
+          task.lastSummary = escalation.summary
+          task.lastError = null
+          const blockedReport = buildBlockedWorkerReport({
+            task,
+            job: activeJob,
+            escalation,
+            gitSummary: task.gitSummary ?? null,
+            outputText,
+            at: task.finishedAt,
+          })
+          const reportPath = persistWorkerReport(task, blockedReport)
+          appendTaskRunHistory(task, activeJob, {
+            status: 'blocked',
+            finishedAt: task.finishedAt,
+            reportPath,
+          })
+          recordRecentJob?.(plan, activeJob, {
+            state: 'blocked',
+            finishedAt: task.finishedAt,
+            reportName: reportBaseName(reportPath),
+            error: null,
+          })
+          await syncTeamTaskOnFinish(agent, task, false).catch(ignore)
+          syncMissionArtifacts(agent, plan, 'plan')
+          return {
+            handled: true,
+            handoffRetried: false,
+            settledAsBlocked: true,
+            blockedEscalation: escalation,
+            reportPath,
+            sum: { reason: 'blocked', text: escalation.summary, fullText: blockedReport },
+          }
+        }
+
         const attachSettlement = (activeJob, activeActivation) => {
           activeJob.settled = activeActivation.result.then(
             async res => {
@@ -2090,64 +2408,22 @@ export function createWorkerRunner(svc) {
               let blockedEscalation = null
               try {
                 sum = summarize(res)
-                // Early `'blocked'` escalation path (ADR-0006): check BEFORE
-                // `okRun` / `checkTaskScopeDiff` / `noChanges` classification,
-                // claiming single-shot settlement synchronously against hard timeout.
-                if (svc.hasChildEscalation?.(activeJob.childId)) {
-                  const claimed = typeof svc.claimTerminalSettlement === 'function'
-                    ? svc.claimTerminalSettlement(activeJob)
-                    : (!activeJob.finished && !activeJob.terminalSettled && ((activeJob.terminalSettled = true), true))
-                  if (!claimed) {
-                    handoffRetried = true
-                    return
-                  }
-                  if (activeJob.timer) {
-                    clearTimeout(activeJob.timer)
-                    activeJob.timer = null
-                  }
-                  if (activeJob.softTimer) {
-                    clearTimeout(activeJob.softTimer)
-                    activeJob.softTimer = null
-                  }
-                  const escalation = svc.consumeChildEscalation?.(activeJob.childId)
-                  if (escalation) {
+                // Early `'blocked'` escalation path (ADR-0006 / ADR-0014): check synchronous
+                // `activeJob.pendingEscalation` + map BEFORE `okRun` / `checkTaskScopeDiff` /
+                // `noChanges` classification, claiming settlement against timeout.
+                const escOutcome = await settleAsBlockedEscalation(activeJob, {
+                  res,
+                  outputText: sum.fullText || sum.text || '',
+                })
+                if (escOutcome.handled) {
+                  handoffRetried = Boolean(escOutcome.handoffRetried)
+                  if (escOutcome.settledAsBlocked) {
                     settledAsBlocked = true
-                    blockedEscalation = escalation
-                    task.finishedAt = now()
-                    const reportedUsage = res?.usage ?? res?.tokenUsage ?? res?.result?.usage ?? null
-                    if (isPlainObject(reportedUsage)) task.usage = { ...reportedUsage }
-                    if (task.mode === 'worktree' && wtInfo?.worktreeTop) {
-                      task.gitSummary = await summarizeWorktreeState(wtInfo.worktreeTop, wtInfo.baseHead).catch(() => null)
-                    }
-                    task.status = 'blocked'
-                    task.blockInfo = { ...escalation }
-                    task.lastSummary = escalation.summary
-                    task.lastError = null
-                    const blockedReport = buildBlockedWorkerReport({
-                      task,
-                      job: activeJob,
-                      escalation,
-                      gitSummary: task.gitSummary ?? null,
-                      outputText: sum.fullText || sum.text || '',
-                      at: task.finishedAt,
-                    })
-                    reportPath = persistWorkerReport(task, blockedReport)
-                    appendTaskRunHistory(task, activeJob, {
-                      status: 'blocked',
-                      finishedAt: task.finishedAt,
-                      reportPath,
-                    })
-                    recordRecentJob?.(plan, activeJob, {
-                      state: 'blocked',
-                      finishedAt: task.finishedAt,
-                      reportName: reportBaseName(reportPath),
-                      error: null,
-                    })
-                    await syncTeamTaskOnFinish(agent, task, false).catch(ignore)
-                    syncMissionArtifacts(agent, plan, 'plan')
-                    sum = { reason: 'blocked', text: escalation.summary, fullText: blockedReport }
-                    return
+                    blockedEscalation = escOutcome.blockedEscalation
+                    reportPath = escOutcome.reportPath
+                    sum = escOutcome.sum
                   }
+                  return
                 }
                 const capturedChildError = svc.getTrackedChildError?.(activeJob.runId, activeJob.childId) ?? null
                 if (sum.reason === 'error') {
@@ -2206,13 +2482,14 @@ export function createWorkerRunner(svc) {
                 if (isPlainObject(reportedUsage)) task.usage = { ...reportedUsage }
                 if (task.mode === 'worktree' && wtInfo?.worktreeTop) {
                   task.gitSummary = await summarizeWorktreeState(wtInfo.worktreeTop, wtInfo.baseHead).catch(() => null)
-                  // P0-7: surface scope violations immediately (also re-checked at integration).
+                  // P0-7 / ADR-0014: 3-dot merge-base scope check against integrationHead when present.
                   if (okRun && task.gitSummary?.head && Array.isArray(task.writeScopes) && task.writeScopes.length > 0) {
                     const scopeCheck = await checkTaskScopeDiff(
                       wtInfo.worktreeTop,
                       task.gitSummary.baseHead ?? wtInfo.baseHead,
                       task.gitSummary.head,
                       task.writeScopes,
+                      { integrationHead: plan.integration?.headSha ?? null },
                     ).catch(() => null)
                     if (scopeCheck?.enforced && !scopeCheck.ok) {
                       task.integrationStatus = INTEGRATION_TASK_STATUS.outOfScope
@@ -2222,16 +2499,45 @@ export function createWorkerRunner(svc) {
                   if (okRun && !task.integrationStatus && task.gitSummary
                     && (task.gitSummary.commits?.length ?? 0) === 0
                     && (task.gitSummary.dirtyFiles?.length ?? 0) === 0) {
-                    task.integrationStatus = INTEGRATION_TASK_STATUS.noChanges
+                    const hasOutputSummary = sum.text.trim().length > 0 || sum.fullText.trim().length > 0
+                    const explicitlyExempt = task.allowNoChanges === true
+                    if (!hasOutputSummary && !explicitlyExempt) {
+                      okRun = false
+                      const emptyMsg = `Worker @${activeJob.name} hoàn thành với worktree rỗng (0 commit, 0 tệp thay đổi) và không có báo cáo đầu ra.`
+                      sum = { reason: 'empty_no_changes', text: emptyMsg, fullText: '' }
+                      task.integrationStatus = INTEGRATION_TASK_STATUS.noChanges
+                    } else {
+                      task.integrationStatus = INTEGRATION_TASK_STATUS.noChanges
+                    }
+                  }
+                  if (!okRun && (sum.reason === 'timeout' || activeJob.timedOut)) {
+                    const salvage = await evaluateTimedOutWorkerSalvage({
+                      task,
+                      worktreeTop: wtInfo.worktreeTop,
+                      baseHead: task.gitSummary?.baseHead ?? wtInfo.baseHead,
+                      integrationHead: plan.integration?.headSha ?? null,
+                    }).catch(() => null)
+                    if (salvage?.hasCommits) {
+                      task.salvageable = {
+                        hasCommits: salvage.hasCommits,
+                        baseHead: salvage.baseHead,
+                        headSha: salvage.headSha,
+                        changedFiles: salvage.changedFiles,
+                        commits: salvage.commits,
+                        clean: salvage.clean,
+                        dirtyCount: salvage.dirtyCount,
+                        inScope: salvage.inScope,
+                        violatingPaths: salvage.violatingPaths,
+                      }
+                    }
                   }
                 }
-                const claimedNormal = typeof svc.claimTerminalSettlement === 'function'
-                  ? svc.claimTerminalSettlement(activeJob)
-                  : (!activeJob.finished && !activeJob.terminalSettled && ((activeJob.terminalSettled = true), true))
+                const claimedNormal = claimJobTerminal(activeJob)
                 if (!claimedNormal) {
                   handoffRetried = true
                   return
                 }
+                clearJobTimers(activeJob)
                 task.status = okRun ? 'completed' : 'failed'
                 task.lastSummary = sum.text
                 task.lastError = okRun ? null : clipText(sum.text || `stopReason=${sum.reason}`, 400)
@@ -2264,7 +2570,7 @@ export function createWorkerRunner(svc) {
                 recordRecentJob?.(plan, activeJob, { state: 'failed', finishedAt: task.finishedAt, reportName: null, error: errText })
               } finally {
                 if (!handoffRetried) {
-                  const didFinish = finish(agent, plan, activeJob, sum, { terminalState: 'settled' })
+                  const didFinish = finalizeTerminalRuntime(activeJob, sum, 'settled')
                   if (activeJob.lockReleasePromise) {
                     await activeJob.lockReleasePromise.catch(ignore)
                   }
@@ -2276,6 +2582,7 @@ export function createWorkerRunner(svc) {
                       mode: task.mode,
                       ...(settledAsBlocked ? { status: 'blocked', escalation: blockedEscalation } : {}),
                       ...(reportPath ? { reportPath } : {}),
+                      ...(task.salvageable ? { salvageable: task.salvageable } : {}),
                       stopReason: sum.reason,
                       summary: sum.text,
                       model: poolTierModel(activeJob.route),
@@ -2295,7 +2602,23 @@ export function createWorkerRunner(svc) {
               const capturedChildError = svc.getTrackedChildError?.(activeJob.runId, activeJob.childId) ?? null
               let msg = extractErrorMessage(errReason) || extractErrorMessage(capturedChildError)
               let handoffRetried = false
+              let settledAsBlocked = false
+              let blockedEscalation = null
+              let reportPath = null
+              let sum = { reason: 'error', text: msg }
               try {
+                // Synchronous/pending escalation must win even if child shutdown caused rejection.
+                const escOutcome = await settleAsBlockedEscalation(activeJob)
+                if (escOutcome.handled) {
+                  handoffRetried = Boolean(escOutcome.handoffRetried)
+                  if (escOutcome.settledAsBlocked) {
+                    settledAsBlocked = true
+                    blockedEscalation = escOutcome.blockedEscalation
+                    reportPath = escOutcome.reportPath
+                    sum = escOutcome.sum
+                  }
+                  return
+                }
                 const transientErr = classifyTransientUpstreamError([errReason, capturedChildError])
                 if (transientErr) {
                   const retried = await attemptTransientWorkerRetry(
@@ -2310,6 +2633,7 @@ export function createWorkerRunner(svc) {
                   msg = transientState.retries > 0
                     ? `Lỗi upstream tạm thời sau ${transientState.retries}/${transientState.maxRetries} lần thử lại: ${transientErr.summary}`
                     : `Lỗi upstream tạm thời: ${transientErr.summary}`
+                  sum = { reason: 'error', text: msg }
                 } else {
                   const routeError = classifyPostActivationRouteFailure({ errReason, hasPool })
                   if (routeError) {
@@ -2325,21 +2649,53 @@ export function createWorkerRunner(svc) {
                     }
                   }
                 }
-                if (!activeJob.finished && !activeJob.terminalSettled) {
-                  task.status = 'failed'
-                  task.finishedAt = now()
-                  if (msg) task.lastSummary = msg
-                  task.lastError = clipText(msg || 'Worker thất bại', 400)
-                  appendTaskRunHistory(task, activeJob, { status: 'failed', finishedAt: task.finishedAt, reportPath: null })
-                  recordRecentJob?.(plan, activeJob, { state: 'failed', finishedAt: task.finishedAt, reportName: null, error: msg || 'error' })
-                  await syncTeamTaskOnFinish(agent, task, false)
-                  syncMissionArtifacts(agent, plan, 'plan')
+                if (!claimJobTerminal(activeJob)) {
+                  handoffRetried = true
+                  return
                 }
+                clearJobTimers(activeJob)
+                task.status = 'failed'
+                task.finishedAt = now()
+                if (msg) task.lastSummary = msg
+                task.lastError = clipText(msg || 'Worker thất bại', 400)
+                if (task.mode === 'worktree' && wtInfo?.worktreeTop) {
+                  task.gitSummary = await summarizeWorktreeState(wtInfo.worktreeTop, wtInfo.baseHead).catch(() => null)
+                  if (activeJob.timedOut || /timed?\s*out/i.test(msg || '')) {
+                    const salvage = await evaluateTimedOutWorkerSalvage({
+                      task,
+                      worktreeTop: wtInfo.worktreeTop,
+                      baseHead: task.gitSummary?.baseHead ?? wtInfo.baseHead,
+                      integrationHead: plan.integration?.headSha ?? null,
+                    }).catch(() => null)
+                    if (salvage?.hasCommits) {
+                      task.salvageable = {
+                        hasCommits: salvage.hasCommits,
+                        baseHead: salvage.baseHead,
+                        headSha: salvage.headSha,
+                        changedFiles: salvage.changedFiles,
+                        commits: salvage.commits,
+                        clean: salvage.clean,
+                        dirtyCount: salvage.dirtyCount,
+                        inScope: salvage.inScope,
+                        violatingPaths: salvage.violatingPaths,
+                      }
+                    }
+                  }
+                }
+                sum = { reason: 'error', text: msg }
+                appendTaskRunHistory(task, activeJob, { status: 'failed', finishedAt: task.finishedAt, reportPath: null })
+                recordRecentJob?.(plan, activeJob, { state: 'failed', finishedAt: task.finishedAt, reportName: null, error: msg || 'error' })
+                await syncTeamTaskOnFinish(agent, task, false)
+                syncMissionArtifacts(agent, plan, 'plan')
               } catch (handlerErr) {
+                if (activeJob.finished || (activeJob.terminalSettled && !settledAsBlocked)) {
+                  handoffRetried = true
+                  return
+                }
                 ctx.logger?.warn?.(`Mission: lỗi xử lý thất bại Worker @${activeJob.name}: ${handlerErr?.message || String(handlerErr)}`)
               } finally {
                 if (!handoffRetried) {
-                  const didFinish = finish(agent, plan, activeJob, { reason: 'error', text: msg }, { terminalState: 'settled' })
+                  const didFinish = finalizeTerminalRuntime(activeJob, sum, 'settled')
                   if (activeJob.lockReleasePromise) {
                     await activeJob.lockReleasePromise.catch(ignore)
                   }
@@ -2349,10 +2705,16 @@ export function createWorkerRunner(svc) {
                       name: activeJob.name,
                       taskId: task.id,
                       mode: task.mode,
-                      stopReason: 'error',
-                      summary: msg,
+                      ...(settledAsBlocked ? { status: 'blocked', escalation: blockedEscalation } : {}),
+                      ...(reportPath ? { reportPath } : {}),
+                      ...(task.salvageable ? { salvageable: task.salvageable } : {}),
+                      stopReason: sum.reason,
+                      summary: sum.text,
                       model: poolTierModel(activeJob.route),
-                    }, { immediate: plan.jobs.size === 0 })
+                      branch: task.gitSummary?.branch ?? task.branch ?? null,
+                      commits: task.gitSummary?.commits?.length ?? 0,
+                      dirtyCount: task.gitSummary?.dirtyFiles?.length ?? 0,
+                    }, { immediate: settledAsBlocked || plan.jobs.size === 0 })
                   }
                 }
               }
@@ -2377,7 +2739,12 @@ export function createWorkerRunner(svc) {
         rollbackTaskFields()
         if (job) {
           if (!job.finished) {
-            finish(agent, plan, job, { reason: 'error', text: error?.message ?? '' }, { terminalState: 'stopped' })
+            finalizeTerminalRuntime(job, { reason: 'error', text: error?.message ?? '' }, 'stopped')
+          } else if (job.state !== 'stopping-unconfirmed') {
+            clearJobTimers(job)
+            clearSettlement(job.childId)
+            disposeRuntime(job.childId)
+            untrackChild(job.runId)
           }
         } else if (lockAcquired && wtInfo?.worktreeTop) {
           await Promise.resolve(releaseLock(wtInfo.worktreeTop, { runId, worktreeRoot: wtRoot })).catch(ignore)

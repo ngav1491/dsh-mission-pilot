@@ -36,10 +36,73 @@
       })
     }
 
+    function readPairRoute(value) {
+      const canonical = readRoute(value, 'advisor')
+      if (canonical.provider || canonical.model || canonical.reasoningEffort) return canonical
+      return readRoute(value, 'planCritic')
+    }
+
+    function readPairInt(value, canonicalKey, legacyKey, fallback) {
+      const rawCanonical = value && typeof value === 'object' ? value[canonicalKey] : undefined
+      const hasCanonical = Number.isSafeInteger(rawCanonical)
+      const rawLegacy = legacyKey && value && typeof value === 'object' ? value[legacyKey] : undefined
+      const hasLegacy = Number.isSafeInteger(rawLegacy)
+      if (hasLegacy && rawLegacy !== fallback && (!hasCanonical || rawCanonical === fallback)) {
+        return rawLegacy
+      }
+      if (hasCanonical) return rawCanonical
+      if (hasLegacy) return rawLegacy
+      return fallback
+    }
+
+    function readPairEnum(value, canonicalKey, legacyKey, allowed, fallback) {
+      const rawCanonical = value && typeof value === 'object' ? value[canonicalKey] : undefined
+      const hasCanonical = typeof rawCanonical === 'string' && allowed.includes(rawCanonical)
+      const rawLegacy = legacyKey && value && typeof value === 'object' ? value[legacyKey] : undefined
+      const hasLegacy = typeof rawLegacy === 'string' && allowed.includes(rawLegacy)
+      if (hasLegacy && rawLegacy !== fallback && (!hasCanonical || rawCanonical === fallback)) {
+        return rawLegacy
+      }
+      if (hasCanonical) return rawCanonical
+      if (hasLegacy) return rawLegacy
+      return fallback
+    }
+
+    function normalizeAdvisorLensesValue(raw) {
+      if (raw === undefined || raw === null) return DEFAULTS.advisorLenses
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim()
+        if (!trimmed || trimmed.toLowerCase() === 'auto') return 'auto'
+        const parts = trimmed.split(/[\s,]+/).map(s => s.trim().toLowerCase()).filter(Boolean)
+        const dedup = [...new Set(parts)].filter(lens => ADVISOR_LENS_OPTIONS.includes(lens))
+        return dedup.length > 0 ? dedup : DEFAULTS.advisorLenses
+      }
+      if (Array.isArray(raw)) {
+        const dedup = []
+        const seen = new Set()
+        for (const item of raw) {
+          const lens = String(item ?? '').trim().toLowerCase()
+          if (!lens || seen.has(lens) || !ADVISOR_LENS_OPTIONS.includes(lens)) continue
+          seen.add(lens)
+          dedup.push(lens)
+        }
+        return dedup.length > 0 ? dedup : DEFAULTS.advisorLenses
+      }
+      return DEFAULTS.advisorLenses
+    }
+
+    function formatGateCommandsValue(value) {
+      const raw = value && typeof value === 'object' ? (value.gateCommands ?? value.gate_commands) : undefined
+      if (Array.isArray(raw)) {
+        return raw.map(item => String(item ?? '').trim()).filter(Boolean).join('\n')
+      }
+      return typeof raw === 'string' ? raw.trim() : ''
+    }
+
     function toDraft(value) {
       const draft = {}
       for (const role of ROLES) draft[role] = readRoute(value, role)
-      draft.planCritic = readRoute(value, 'planCritic')
+      draft.advisor = readPairRoute(value)
       draft.scrutinyValidator = readRoute(value, 'scrutinyValidator')
       draft.userTestingValidator = readRoute(value, 'userTestingValidator')
       draft.validatorMode = value && value.validatorMode === 'single' ? 'single' : 'dual'
@@ -47,6 +110,7 @@
       draft.workerPoolMode = value && value.workerPoolMode === 'priority' ? 'priority' : 'weighted'
       draft.maxWorkers = String(readInt(value, 'maxWorkers', DEFAULTS.maxWorkers))
       draft.workerTimeoutMs = String(readInt(value, 'workerTimeoutMs', DEFAULTS.workerTimeoutMs))
+      draft.workerSoftWrapUpLeadMs = String(readInt(value, 'workerSoftWrapUpLeadMs', DEFAULTS.workerSoftWrapUpLeadMs))
       draft.validatorTimeoutMs = String(readInt(value, 'validatorTimeoutMs', DEFAULTS.validatorTimeoutMs))
       draft.reviewTimeoutMs = String(readInt(value, 'reviewTimeoutMs', DEFAULTS.reviewTimeoutMs))
       draft.disposeGraceMs = String(readInt(value, 'disposeGraceMs', DEFAULTS.disposeGraceMs))
@@ -72,16 +136,16 @@
       draft.planningDepth = value && PLANNING_DEPTH_MODES.includes(value.planningDepth)
         ? value.planningDepth
         : DEFAULTS.planningDepth
-      draft.planCriticMode = value && PLAN_CRITIC_MODES.includes(value.planCriticMode)
-        ? value.planCriticMode
-        : DEFAULTS.planCriticMode
-      draft.maxPlanCriticRounds = String(readInt(value, 'maxPlanCriticRounds', DEFAULTS.maxPlanCriticRounds))
+      draft.advisorMode = readPairEnum(value, 'advisorMode', 'planCriticMode', ADVISOR_MODES, DEFAULTS.advisorMode)
+      draft.maxAdvisorRounds = String(readPairInt(value, 'maxAdvisorRounds', 'maxPlanCriticRounds', DEFAULTS.maxAdvisorRounds))
+      draft.advisorLenses = normalizeAdvisorLensesValue(value?.advisorLenses)
       draft.planningMcpGroups = Array.isArray(value?.planningMcpGroups)
         ? value.planningMcpGroups.map(item => String(item ?? '').trim()).filter(Boolean).join(', ')
         : (typeof value?.planningMcpGroups === 'string' ? value.planningMcpGroups.trim() : '')
+      draft.gateCommands = formatGateCommandsValue(value)
       draft.stallAutoAbortMs = String(readInt(value, 'stallAutoAbortMs', DEFAULTS.stallAutoAbortMs))
       for (const spec of GLOBAL_ADVANCED_INT_FIELDS) {
-        draft[spec.key] = String(readInt(value, spec.key, DEFAULTS[spec.key]))
+        draft[spec.key] = String(readPairInt(value, spec.key, spec.legacyKey, DEFAULTS[spec.key]))
       }
       return draft
     }
@@ -113,6 +177,123 @@
         out.push(normalized)
         if (out.length > MAX_PLANNING_MCP_GROUPS) {
           throw new Error(t('error.planningMcpGroups'))
+        }
+      }
+      return out
+    }
+
+    function parseAdvisorLensesDraft(raw, t = createLocalTranslator('en')) {
+      if (raw === undefined || raw === null) return DEFAULTS.advisorLenses
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim()
+        if (!trimmed || trimmed.toLowerCase() === 'auto') return 'auto'
+        const parts = trimmed.split(/[\s,]+/)
+        const out = []
+        const seen = new Set()
+        for (const part of parts) {
+          const lens = part.trim().toLowerCase()
+          if (!lens) continue
+          if (!ADVISOR_LENS_OPTIONS.includes(lens)) {
+            throw new Error(t('error.advisorLenses'))
+          }
+          if (seen.has(lens)) continue
+          seen.add(lens)
+          out.push(lens)
+        }
+        if (out.length === 0) throw new Error(t('error.advisorLenses'))
+        return out
+      }
+      if (Array.isArray(raw)) {
+        const out = []
+        const seen = new Set()
+        for (const item of raw) {
+          const lens = String(item ?? '').trim().toLowerCase()
+          if (!lens) continue
+          if (!ADVISOR_LENS_OPTIONS.includes(lens)) {
+            throw new Error(t('error.advisorLenses'))
+          }
+          if (seen.has(lens)) continue
+          seen.add(lens)
+          out.push(lens)
+        }
+        if (out.length === 0) throw new Error(t('error.advisorLenses'))
+        return out
+      }
+      throw new Error(t('error.advisorLenses'))
+    }
+
+    function splitUnquotedCommas(line) {
+      const parts = []
+      let current = ''
+      let quote = null
+      let escaped = false
+      for (let index = 0; index < line.length; index++) {
+        const ch = line[index]
+        if (escaped) {
+          current += ch
+          escaped = false
+          continue
+        }
+        if (ch === '\\') {
+          current += ch
+          escaped = true
+          continue
+        }
+        if (quote) {
+          if (ch === quote) quote = null
+          current += ch
+          continue
+        }
+        if (ch === '\'' || ch === '"') {
+          quote = ch
+          current += ch
+          continue
+        }
+        if (ch === ',') {
+          parts.push(current)
+          current = ''
+          continue
+        }
+        current += ch
+      }
+      parts.push(current)
+      return parts
+    }
+
+    function parseGateCommandsDraft(raw, t = createLocalTranslator('en')) {
+      if (raw === undefined || raw === null) return []
+      const candidates = []
+      if (Array.isArray(raw)) {
+        for (const item of raw) {
+          if (typeof item !== 'string' || /[\r\n\0]/.test(item)) {
+            throw new Error(t('error.gateCommands'))
+          }
+          const trimmed = item.trim()
+          if (trimmed) candidates.push(trimmed)
+        }
+      } else if (typeof raw === 'string') {
+        if (raw.includes('\0')) throw new Error(t('error.gateCommands'))
+        for (const line of raw.split(/\r?\n/)) {
+          if (!line.trim()) continue
+          for (const segment of splitUnquotedCommas(line)) {
+            const trimmed = segment.trim()
+            if (trimmed) candidates.push(trimmed)
+          }
+        }
+      } else {
+        throw new Error(t('error.gateCommands'))
+      }
+      const seen = new Set()
+      const out = []
+      for (const cmd of candidates) {
+        if (cmd.length > MAX_GATE_COMMAND_CHARS || /[\r\n\0]/.test(cmd)) {
+          throw new Error(t('error.gateCommands'))
+        }
+        if (seen.has(cmd)) continue
+        seen.add(cmd)
+        out.push(cmd)
+        if (out.length > MAX_GATE_COMMANDS) {
+          throw new Error(t('error.gateCommands'))
         }
       }
       return out
@@ -169,7 +350,7 @@
         const bad = check(role, route)
         if (bad) return t('error.unsupportedEffort', { role, effort: bad.effort, provider: bad.provider, model: bad.model })
       }
-      for (const role of ['planCritic', 'scrutinyValidator', 'userTestingValidator']) {
+      for (const role of ['advisor', 'planCritic', 'scrutinyValidator', 'userTestingValidator']) {
         const route = draft?.[role]
         if (!route) continue
         const bad = check(role, route)
@@ -312,17 +493,29 @@
           : { op: 'unset', path: [role, 'reasoningEffort'] })
       }
 
-      for (const role of ['planCritic', 'scrutinyValidator', 'userTestingValidator']) {
-        const route = draft[role] ?? { provider: '', model: '', reasoningEffort: '' }
+      for (const role of ['advisor', 'scrutinyValidator', 'userTestingValidator']) {
+        const ownRoute = draft[role]
+        const route = role === 'advisor'
+          && (!ownRoute || (!ownRoute.provider && !ownRoute.model && !ownRoute.reasoningEffort))
+          && draft.planCritic
+          && (draft.planCritic.provider || draft.planCritic.model || draft.planCritic.reasoningEffort)
+          ? draft.planCritic
+          : (ownRoute ?? { provider: '', model: '', reasoningEffort: '' })
         const provider = String(route.provider ?? '').trim()
         const model = String(route.model ?? '').trim()
         const effort = String(route.reasoningEffort ?? '').trim()
         if ((provider || model || effort) && (!provider || !model)) {
           throw new Error(t('error.routeIncomplete', { role }))
         }
-        if (baseDraft && sameRouteDraft(route, baseDraft[role])) continue
+        const baseRoute = role === 'advisor'
+          ? (baseDraft?.advisor ?? baseDraft?.planCritic)
+          : baseDraft?.[role]
+        if (baseDraft && sameRouteDraft(route, baseRoute)) continue
         if (!provider && !model && !effort) {
           ops.push({ op: 'unset', path: [role] })
+          if (role === 'advisor' && baseDraft) {
+            ops.push({ op: 'unset', path: ['planCritic'] })
+          }
           continue
         }
         ops.push({ op: 'set', path: [role, 'provider'], value: provider })
@@ -366,6 +559,20 @@
       }
       if (baseDraft ? String(draft.workerTimeoutMs) !== String(baseDraft.workerTimeoutMs) : workerTimeoutMs !== DEFAULTS.workerTimeoutMs) {
         ops.push({ op: 'set', path: ['workerTimeoutMs'], value: workerTimeoutMs })
+      }
+
+      const workerSoftWrapUpLeadMs = draft.workerSoftWrapUpLeadMs === undefined
+        ? DEFAULTS.workerSoftWrapUpLeadMs
+        : parseStrictInt(draft.workerSoftWrapUpLeadMs)
+      if (!Number.isSafeInteger(workerSoftWrapUpLeadMs)
+        || (workerSoftWrapUpLeadMs !== 0
+          && (workerSoftWrapUpLeadMs < MIN_WORKER_SOFT_WRAP_UP_LEAD_MS || workerSoftWrapUpLeadMs > MAX_WORKER_SOFT_WRAP_UP_LEAD_MS))) {
+        throw new Error(t('error.workerSoftWrapUpLeadMs'))
+      }
+      if (baseDraft
+        ? String(draft.workerSoftWrapUpLeadMs ?? DEFAULTS.workerSoftWrapUpLeadMs) !== String(baseDraft.workerSoftWrapUpLeadMs ?? DEFAULTS.workerSoftWrapUpLeadMs)
+        : workerSoftWrapUpLeadMs !== DEFAULTS.workerSoftWrapUpLeadMs) {
+        ops.push({ op: 'set', path: ['workerSoftWrapUpLeadMs'], value: workerSoftWrapUpLeadMs })
       }
 
       const validatorTimeoutMs = draft.validatorTimeoutMs === undefined
@@ -535,29 +742,50 @@
         ops.push({ op: 'set', path: ['planningDepth'], value: planningDepth })
       }
 
-      const planCriticMode = PLAN_CRITIC_MODES.includes(draft.planCriticMode)
-        ? draft.planCriticMode
-        : DEFAULTS.planCriticMode
-      if (!PLAN_CRITIC_MODES.includes(draft.planCriticMode ?? DEFAULTS.planCriticMode)) {
-        throw new Error(t('error.planCriticMode'))
+      const rawAdvisorMode = draft.advisorMode !== undefined ? draft.advisorMode : draft.planCriticMode
+      const advisorMode = rawAdvisorMode ?? DEFAULTS.advisorMode
+      if (!ADVISOR_MODES.includes(advisorMode)) {
+        throw new Error(t('error.advisorMode'))
       }
-      const basePlanCriticMode = baseDraft?.planCriticMode ?? DEFAULTS.planCriticMode
-      if (baseDraft ? planCriticMode !== basePlanCriticMode : planCriticMode !== DEFAULTS.planCriticMode) {
-        ops.push({ op: 'set', path: ['planCriticMode'], value: planCriticMode })
+      const baseRawAdvisorMode = baseDraft?.advisorMode !== undefined ? baseDraft.advisorMode : baseDraft?.planCriticMode
+      const baseAdvisorMode = ADVISOR_MODES.includes(baseRawAdvisorMode) ? baseRawAdvisorMode : DEFAULTS.advisorMode
+      if (baseDraft ? advisorMode !== baseAdvisorMode : advisorMode !== DEFAULTS.advisorMode) {
+        ops.push({ op: 'set', path: ['advisorMode'], value: advisorMode })
+        if (baseDraft && advisorMode === DEFAULTS.advisorMode) {
+          ops.push({ op: 'unset', path: ['planCriticMode'] })
+        }
       }
 
-      const maxPlanCriticRounds = draft.maxPlanCriticRounds === undefined
-        ? DEFAULTS.maxPlanCriticRounds
-        : parseStrictInt(draft.maxPlanCriticRounds)
-      if (!Number.isSafeInteger(maxPlanCriticRounds)
-        || maxPlanCriticRounds < MIN_PLAN_CRITIC_ROUNDS
-        || maxPlanCriticRounds > MAX_PLAN_CRITIC_ROUNDS) {
-        throw new Error(t('error.maxPlanCriticRounds'))
+      const rawMaxAdvisorRounds = draft.maxAdvisorRounds !== undefined ? draft.maxAdvisorRounds : draft.maxPlanCriticRounds
+      const maxAdvisorRounds = rawMaxAdvisorRounds === undefined
+        ? DEFAULTS.maxAdvisorRounds
+        : parseStrictInt(rawMaxAdvisorRounds)
+      if (!Number.isSafeInteger(maxAdvisorRounds)
+        || maxAdvisorRounds < MIN_ADVISOR_ROUNDS
+        || maxAdvisorRounds > MAX_ADVISOR_ROUNDS) {
+        throw new Error(t('error.maxAdvisorRounds'))
       }
+      const rawBaseMaxAdvisorRounds = baseDraft?.maxAdvisorRounds !== undefined ? baseDraft.maxAdvisorRounds : baseDraft?.maxPlanCriticRounds
       if (baseDraft
-        ? String(draft.maxPlanCriticRounds) !== String(baseDraft.maxPlanCriticRounds)
-        : maxPlanCriticRounds !== DEFAULTS.maxPlanCriticRounds) {
-        ops.push({ op: 'set', path: ['maxPlanCriticRounds'], value: maxPlanCriticRounds })
+        ? String(rawMaxAdvisorRounds ?? DEFAULTS.maxAdvisorRounds) !== String(rawBaseMaxAdvisorRounds ?? DEFAULTS.maxAdvisorRounds)
+        : maxAdvisorRounds !== DEFAULTS.maxAdvisorRounds) {
+        ops.push({ op: 'set', path: ['maxAdvisorRounds'], value: maxAdvisorRounds })
+        if (baseDraft && maxAdvisorRounds === DEFAULTS.maxAdvisorRounds) {
+          ops.push({ op: 'unset', path: ['maxPlanCriticRounds'] })
+        }
+      }
+
+      const advisorLenses = parseAdvisorLensesDraft(draft.advisorLenses, t)
+      let baseAdvisorLenses = DEFAULTS.advisorLenses
+      if (baseDraft) {
+        try {
+          baseAdvisorLenses = parseAdvisorLensesDraft(baseDraft.advisorLenses, t)
+        } catch {
+          baseAdvisorLenses = null
+        }
+      }
+      if (JSON.stringify(advisorLenses) !== JSON.stringify(baseAdvisorLenses)) {
+        ops.push({ op: 'set', path: ['advisorLenses'], value: advisorLenses })
       }
 
       const planningMcpGroups = parsePlanningMcpGroupsDraft(draft.planningMcpGroups, t)
@@ -571,6 +799,19 @@
       }
       if (JSON.stringify(planningMcpGroups) !== JSON.stringify(basePlanningMcpGroups)) {
         ops.push({ op: 'set', path: ['planningMcpGroups'], value: planningMcpGroups })
+      }
+
+      const gateCommands = parseGateCommandsDraft(draft.gateCommands, t)
+      let baseGateCommands = DEFAULTS.gateCommands
+      if (baseDraft) {
+        try {
+          baseGateCommands = parseGateCommandsDraft(baseDraft.gateCommands, t)
+        } catch {
+          baseGateCommands = null
+        }
+      }
+      if (JSON.stringify(gateCommands) !== JSON.stringify(baseGateCommands)) {
+        ops.push({ op: 'set', path: ['gateCommands'], value: gateCommands })
       }
 
       const stallAutoAbortMs = draft.stallAutoAbortMs === undefined
@@ -587,16 +828,25 @@
       }
 
       for (const spec of GLOBAL_ADVANCED_INT_FIELDS) {
-        const val = draft[spec.key] === undefined
+        const rawSpecVal = draft[spec.key] !== undefined
+          ? draft[spec.key]
+          : (spec.legacyKey ? draft[spec.legacyKey] : undefined)
+        const val = rawSpecVal === undefined
           ? DEFAULTS[spec.key]
-          : parseStrictInt(draft[spec.key])
+          : parseStrictInt(rawSpecVal)
         if (!Number.isSafeInteger(val) || val < spec.min || val > spec.max) {
           throw new Error(t(`error.${spec.key}`))
         }
+        const rawBaseSpecVal = baseDraft
+          ? (baseDraft[spec.key] !== undefined ? baseDraft[spec.key] : (spec.legacyKey ? baseDraft[spec.legacyKey] : undefined))
+          : undefined
         if (baseDraft
-          ? String(draft[spec.key]) !== String(baseDraft[spec.key])
+          ? String(rawSpecVal ?? DEFAULTS[spec.key]) !== String(rawBaseSpecVal ?? DEFAULTS[spec.key])
           : val !== DEFAULTS[spec.key]) {
           ops.push({ op: 'set', path: [spec.key], value: val })
+          if (baseDraft && spec.legacyKey && val === DEFAULTS[spec.key]) {
+            ops.push({ op: 'unset', path: [spec.legacyKey] })
+          }
         }
       }
 
@@ -608,7 +858,7 @@
     /**
      * Build minimal per-project overrides object relative to Global Default draft.
      * Reuses `operations()` so route, pool, range, and boolean validation stay single-sourced,
-     * while restricting output strictly to `PROJECT_OVERRIDE_KEYS` (23 allowed project fields).
+     * while restricting output strictly to `PROJECT_OVERRIDE_KEYS` (29 allowed project fields).
      */
     function buildWorkspaceOverrides(draft, globalDraft = null, t = createLocalTranslator('en')) {
       const reference = globalDraft ?? toDraft({})
@@ -618,7 +868,7 @@
       }
       const ops = operations(scopedDraft, reference, t)
       const overrides = {}
-      const roleKeys = new Set([...ROLES, 'planCritic', 'scrutinyValidator', 'userTestingValidator'])
+      const roleKeys = new Set([...ROLES, 'advisor', 'scrutinyValidator', 'userTestingValidator'])
       const touchedRoles = new Set()
       for (const op of ops) {
         if (!Array.isArray(op?.path) || op.path.length === 0) continue
@@ -801,13 +1051,15 @@
 
     /** Effective route of one role, following the documented inheritance chain. */
     function effectiveRoute(draft, role) {
-      const own = draft?.[role]
+      const own = role === 'advisor' || role === 'planCritic'
+        ? (hasConfiguredRoute(draft?.advisor) ? draft.advisor : draft?.planCritic)
+        : draft?.[role]
       if (hasConfiguredRoute(own)) return own
       if (role === 'lead') return null
       if (role === 'worker' || role === 'validator') {
         return hasConfiguredRoute(draft?.lead) ? draft.lead : null
       }
-      if (role === 'planCritic') {
+      if (role === 'advisor' || role === 'planCritic') {
         if (hasConfiguredRoute(draft?.scrutinyValidator)) return draft.scrutinyValidator
         if (hasConfiguredRoute(draft?.validator)) return draft.validator
         return hasConfiguredRoute(draft?.lead) ? draft.lead : null
@@ -956,6 +1208,24 @@
         hint ? h('span', { id: hintId, style: { ...S.note, gridColumn: '2' } }, hint) : null)
     }
 
+    function TextareaField({ id, label, hint, value, placeholder, rows = 3, disabled, onChange, gridStyle }) {
+      const hintId = hint ? `${id}-hint` : undefined
+      return h('div', { style: gridStyle || S.grid },
+        h('label', { htmlFor: id, style: S.label }, label),
+        h('textarea', {
+          id,
+          className: 'mp-control',
+          style: { ...S.input, minHeight: `${Math.max(2, rows) * 20}px`, resize: 'vertical', fontFamily: 'inherit' },
+          rows,
+          value,
+          placeholder,
+          disabled,
+          'aria-describedby': hintId,
+          onChange: event => onChange(event.target.value),
+        }),
+        hint ? h('span', { id: hintId, style: { ...S.note, gridColumn: '2' } }, hint) : null)
+    }
+
     function CheckboxField({ id, label, hint, checked, disabled, onChange, gridStyle }) {
       const hintId = hint ? `${id}-hint` : undefined
       return h('div', { style: gridStyle || S.grid },
@@ -980,12 +1250,14 @@
 
     function effectiveInheritedRouteText(role, draft, t) {
       if (role === 'lead') return null
-      const current = draft?.[role]
+      const current = role === 'advisor' || role === 'planCritic'
+        ? (hasConfiguredRoute(draft?.advisor) ? draft.advisor : draft?.planCritic)
+        : draft?.[role]
       if (current?.provider || current?.model || current?.reasoningEffort) return null
       let resolved = null
       if (role === 'worker' || role === 'validator') {
         resolved = formatRouteSummary(draft?.lead)
-      } else if (role === 'planCritic') {
+      } else if (role === 'advisor' || role === 'planCritic') {
         resolved = formatRouteSummary(draft?.scrutinyValidator)
           ?? formatRouteSummary(draft?.validator)
           ?? formatRouteSummary(draft?.lead)
@@ -1003,7 +1275,7 @@
     }
 
     function RoleSection({ role, draft, catalog, disabled, onProvider, onModel, onEffort, note, idPrefix = 'mp', gridStyle, t }) {
-      const route = draft[role]
+      const route = draft?.[role] ?? { provider: '', model: '', reasoningEffort: '' }
       const group = groupOf(catalog.groups, route.provider)
       const model = modelOf(group, route.model)
       const reasoning = model?.reasoning
@@ -1038,11 +1310,13 @@
         },
           h('option', { value: '' }, role === 'lead'
             ? t('field.provider.inheritSession')
-            : (role === 'planCritic'
-              ? t('field.provider.inheritPlanCritic')
-              : (role === 'scrutinyValidator' || role === 'userTestingValidator'
-                ? t('field.provider.inheritValidator')
-                : t('field.provider.inheritLead')))),
+            : (role === 'advisor'
+              ? t('field.provider.inheritAdvisor')
+              : (role === 'planCritic'
+                ? t('field.provider.inheritPlanCritic')
+                : (role === 'scrutinyValidator' || role === 'userTestingValidator'
+                  ? t('field.provider.inheritValidator')
+                  : t('field.provider.inheritLead'))))),
           ...providers.map(provider => h('option', { key: provider.id, value: provider.id }, provider.name || provider.id)),
           ...storedProviderUnlisted
             ? [h('option', { key: `missing-${route.provider}`, value: route.provider },

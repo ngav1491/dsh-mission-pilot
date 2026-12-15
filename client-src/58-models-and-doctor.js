@@ -786,12 +786,12 @@
           ? poolPreview(currentDraft, previewWorkers, t)
           : (formatRouteSummary(effectiveRoute(currentDraft, 'worker')) || t('role.inherit.session'))
         const validatorText = formatRouteSummary(effectiveRoute(currentDraft, 'validator')) || t('role.inherit.session')
-        const planCriticText = formatRouteSummary(effectiveRoute(currentDraft, 'planCritic')) || t('role.inherit.session')
+        const advisorText = formatRouteSummary(effectiveRoute(currentDraft, 'advisor')) || t('role.inherit.session')
         return h('div', { style: S.row, 'data-mission-models-effective-strip': '' },
           h('span', { style: S.pill }, `${t('planView.routingLead')}: ${leadText}`),
           h('span', { style: S.pill }, `${poolList.length > 0 ? t('planView.routingWorkerPool') : t('planView.routingWorker')}: ${workerText}`),
           h('span', { style: S.pill }, `${t('planView.routingValidator')}: ${validatorText} (${currentDraft.validatorMode})`),
-          h('span', { style: S.pill }, `${t('planView.routingPlanCritic')}: ${planCriticText}`))
+          h('span', { style: S.pill }, `${t('planView.routingAdvisor')}: ${advisorText}`))
       }
 
       const projectErrorText = ws.errorCode === 'mission-workspace-config/no-workspace'

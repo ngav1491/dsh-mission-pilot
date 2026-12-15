@@ -17,6 +17,16 @@ import { basename, dirname, join } from 'node:path'
 import { setTimeout as delayMs } from 'node:timers/promises'
 import { importHostModule } from './schema.js'
 import { atomicWriteSyncSafe, renameAsyncSafe } from './platform.js'
+import {
+  ADVISOR_LENSES,
+  ADVISOR_MODES,
+  DEFAULT_ADVISOR_LENSES,
+  DEFAULT_MAX_ADVISOR_ROUNDS,
+  MAX_ADVISOR_ROUNDS,
+  MIN_ADVISOR_ROUNDS,
+  readGateCommands,
+  sanitizeWorkerSoftWrapUpLeadMs,
+} from './models.js'
 
 export const SCHEMA_VERSION = 4
 export const DEFAULT_MAX_VALIDATION_ROUNDS = 3
@@ -35,6 +45,7 @@ export const VALID_PLANNING_STATES = Object.freeze([
   'researching',
   'validating',
   'critiquing',
+  'advising',
   'card_open',
   'resumable',
   'stalled',
@@ -51,6 +62,11 @@ export const VALID_PENDING_REVIEW_STATUSES = Object.freeze([
   'critic_loop_cap',
   'critic_revise',
   'critic_error',
+  'advising',
+  'advisor_ready',
+  'advisor_loop_cap',
+  'advisor_revise',
+  'advisor_error',
 ])
 
 const VALID_PHASE_SET = new Set(VALID_PHASES)
@@ -363,6 +379,84 @@ function normalizePlanVersionEntry(raw) {
   }
 }
 
+const ADVISOR_MODE_SET = new Set(ADVISOR_MODES)
+const STATE_ADVISOR_LENS_SET = new Set([
+  ...ADVISOR_LENSES,
+  'technical',
+  'domain',
+  'delivery',
+])
+const VALID_HOST_GATE_STATUSES = new Set(['pass', 'fail', 'skipped', 'error', 'none'])
+
+function sanitizeSnapshotGateCommands(raw) {
+  if (!Array.isArray(raw)) return null
+  const validEntries = []
+  for (const item of raw) {
+    try {
+      const parsed = readGateCommands([item])
+      if (parsed.length > 0) validEntries.push(parsed[0])
+    } catch {
+      /* Skip malformed persisted gate command entries instead of breaking reload. */
+    }
+  }
+  return validEntries
+}
+
+function sanitizeSnapshotAdvisorLenses(raw) {
+  if (raw === DEFAULT_ADVISOR_LENSES) return DEFAULT_ADVISOR_LENSES
+  if (!Array.isArray(raw)) return null
+  const out = []
+  const seen = new Set()
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const clean = item.trim().toLowerCase()
+    if (clean && ADVISOR_LENSES.includes(clean) && !seen.has(clean)) {
+      seen.add(clean)
+      out.push(clean)
+    }
+  }
+  return out
+}
+
+function normalizeSnapshotPlanSettings(source) {
+  if (!isPlainObject(source)) return {}
+  const out = {}
+  if (source.workerSoftWrapUpLeadMs !== undefined && source.workerSoftWrapUpLeadMs !== null) {
+    out.workerSoftWrapUpLeadMs = sanitizeWorkerSoftWrapUpLeadMs(source.workerSoftWrapUpLeadMs)
+  }
+  const rawGate = source.gateCommands !== undefined ? source.gateCommands : source.gate_commands
+  if (rawGate !== undefined && rawGate !== null) {
+    const cleanGate = sanitizeSnapshotGateCommands(rawGate)
+    if (cleanGate) out.gateCommands = cleanGate
+  }
+  const rawMode = source.advisorMode !== undefined ? source.advisorMode : source.planCriticMode
+  if (typeof rawMode === 'string' && ADVISOR_MODE_SET.has(rawMode.trim())) {
+    out.advisorMode = rawMode.trim()
+    out.planCriticMode = out.advisorMode
+  }
+  const rawRounds = source.maxAdvisorRounds !== undefined ? source.maxAdvisorRounds : source.maxPlanCriticRounds
+  if (rawRounds !== undefined && rawRounds !== null) {
+    const n = Number.isInteger(rawRounds) ? rawRounds : DEFAULT_MAX_ADVISOR_ROUNDS
+    out.maxAdvisorRounds = Math.min(MAX_ADVISOR_ROUNDS, Math.max(MIN_ADVISOR_ROUNDS, n))
+    out.maxPlanCriticRounds = out.maxAdvisorRounds
+  }
+  const rawTimeout = source.advisorTimeoutMs !== undefined ? source.advisorTimeoutMs : source.planCriticTimeoutMs
+  if (Number.isSafeInteger(rawTimeout) && rawTimeout >= 60_000 && rawTimeout <= 7_200_000) {
+    out.advisorTimeoutMs = rawTimeout
+    out.planCriticTimeoutMs = rawTimeout
+  }
+  if (source.advisorLenses !== undefined && source.advisorLenses !== null) {
+    const cleanLenses = sanitizeSnapshotAdvisorLenses(source.advisorLenses)
+    if (cleanLenses !== null) out.advisorLenses = cleanLenses
+  }
+  const rawAdvisorRoute = normalizeCompactRoute(source.advisor) ?? normalizeCompactRoute(source.planCritic)
+  if (rawAdvisorRoute) {
+    out.advisor = rawAdvisorRoute
+    out.planCritic = rawAdvisorRoute
+  }
+  return out
+}
+
 function normalizeApprovedRoutingSnapshot(raw) {
   if (!isPlainObject(raw)) return null
   const lead = normalizeCompactRoute(raw.lead)
@@ -373,8 +467,9 @@ function normalizeApprovedRoutingSnapshot(raw) {
   const maxValidationRounds = Number.isInteger(raw.maxValidationRounds) && raw.maxValidationRounds >= 1
     ? raw.maxValidationRounds
     : null
-  if (!lead && !validator && workerPool.length === 0) return null
-  return { lead, workerPool, validator, maxValidationRounds }
+  const settings = normalizeSnapshotPlanSettings(raw)
+  if (!lead && !validator && workerPool.length === 0 && Object.keys(settings).length === 0) return null
+  return { lead, workerPool, validator, maxValidationRounds, ...settings }
 }
 
 function normalizeRecentJobEntry(raw) {
@@ -695,6 +790,43 @@ function normalizeLastClarificationsState(raw) {
   }
 }
 
+function normalizeAdvisorAdjustments(raw) {
+  if (!Array.isArray(raw)) return null
+  const out = []
+  for (const item of raw.slice(0, 24)) {
+    if (typeof item === 'string' && item.trim()) {
+      out.push(item.trim().slice(0, 600))
+    } else if (isPlainObject(item)) {
+      const title = typeof item.title === 'string' ? item.title.trim().slice(0, 200) : ''
+      const tradeoff = typeof item.tradeoff === 'string' ? item.tradeoff.trim().slice(0, 600) : ''
+      const recommendation = typeof item.recommendation === 'string' ? item.recommendation.trim().slice(0, 600) : ''
+      if (title || tradeoff || recommendation) {
+        out.push({
+          ...(title ? { title } : {}),
+          ...(tradeoff ? { tradeoff } : {}),
+          ...(recommendation ? { recommendation } : {}),
+        })
+      }
+    }
+  }
+  return out
+}
+
+function normalizeAdvisorRisks(raw) {
+  if (!Array.isArray(raw)) return null
+  const out = []
+  for (const item of raw.slice(0, 24)) {
+    if (typeof item === 'string' && item.trim()) {
+      out.push(item.trim().slice(0, 600))
+    } else if (isPlainObject(item)) {
+      const risk = typeof item.risk === 'string' ? item.risk.trim().slice(0, 600) : ''
+      const mitigation = typeof item.mitigation === 'string' ? item.mitigation.trim().slice(0, 600) : ''
+      if (risk) out.push({ risk, ...(mitigation ? { mitigation } : {}) })
+    }
+  }
+  return out
+}
+
 function normalizeLastCriticState(raw) {
   if (!isPlainObject(raw)) return null
   const verdict = typeof raw.verdict === 'string' && VALID_CRITIC_VERDICTS.has(raw.verdict.trim())
@@ -712,7 +844,7 @@ function normalizeLastCriticState(raw) {
       }))
       .filter(item => item.message)
     : []
-  return {
+  const base = {
     ok: raw.ok !== false && verdict !== 'ERROR',
     verdict,
     planHash: typeof raw.planHash === 'string' && /^[a-f0-9]{64}$/u.test(raw.planHash) ? raw.planHash : null,
@@ -726,6 +858,47 @@ function normalizeLastCriticState(raw) {
     error: typeof raw.error === 'string' && raw.error.trim() ? raw.error.trim().slice(0, 600) : null,
     at: typeof raw.at === 'string' && raw.at.trim() ? raw.at.trim().slice(0, 64) : null,
   }
+  const lensesApplied = Array.isArray(raw.lensesApplied)
+    ? normalizeOptionalStringArray(raw.lensesApplied, 12)
+      .map(s => s.toLowerCase().slice(0, 40))
+      .filter(s => STATE_ADVISOR_LENS_SET.has(s))
+    : null
+  const stance = typeof raw.stance === 'string' && raw.stance.trim() ? raw.stance.trim().slice(0, 60) : null
+  const confidence = typeof raw.confidence === 'number' && Number.isFinite(raw.confidence)
+    ? Math.max(0, Math.min(1, raw.confidence))
+    : (typeof raw.confidence === 'string' && raw.confidence.trim() ? raw.confidence.trim().slice(0, 24) : null)
+  const strengths = Array.isArray(raw.strengths) ? normalizeOptionalStringArray(raw.strengths, 24).map(s => s.slice(0, 600)) : null
+  const gaps = Array.isArray(raw.gaps) ? normalizeOptionalStringArray(raw.gaps, 24).map(s => s.slice(0, 600)) : null
+  const gapsToAdd = Array.isArray(raw.gapsToAdd) ? normalizeOptionalStringArray(raw.gapsToAdd, 24).map(s => s.slice(0, 600)) : null
+  const adjustmentsAndTradeoffs = normalizeAdvisorAdjustments(raw.adjustmentsAndTradeoffs)
+  const advisorRisks = normalizeAdvisorRisks(raw.risks)
+  const recommendations = Array.isArray(raw.recommendations)
+    ? raw.recommendations.slice(0, 24).map(item => (typeof item === 'string' ? item.trim().slice(0, 600) : (isPlainObject(item) ? { ...item } : null))).filter(Boolean)
+    : null
+  const challengeQuestions = Array.isArray(raw.challengeQuestions)
+    ? normalizeOptionalStringArray(raw.challengeQuestions, 24).map(s => s.slice(0, 500))
+    : null
+  const recommendedResources = Array.isArray(raw.recommendedResources)
+    ? raw.recommendedResources.slice(0, 24).map(item => (typeof item === 'string' ? item.trim().slice(0, 400) : (isPlainObject(item) ? { ...item } : null))).filter(Boolean)
+    : null
+  return {
+    ...base,
+    ...(lensesApplied ? { lensesApplied } : {}),
+    ...(stance ? { stance } : {}),
+    ...(confidence !== null ? { confidence } : {}),
+    ...(strengths ? { strengths } : {}),
+    ...(gaps ? { gaps } : {}),
+    ...(gapsToAdd ? { gapsToAdd } : {}),
+    ...(adjustmentsAndTradeoffs ? { adjustmentsAndTradeoffs } : {}),
+    ...(advisorRisks ? { risks: advisorRisks } : {}),
+    ...(recommendations ? { recommendations } : {}),
+    ...(challengeQuestions ? { challengeQuestions } : {}),
+    ...(recommendedResources ? { recommendedResources } : {}),
+  }
+}
+
+export function normalizeLastAdvisoryState(raw) {
+  return normalizeLastCriticState(raw)
 }
 
 function normalizePlanningStatsState(raw) {
@@ -743,14 +916,20 @@ function normalizePlanningStatsState(raw) {
   const interviewDismissed = Boolean(raw.interviewDismissed)
   const interviewNudged = Boolean(raw.interviewNudged)
   const lastClarifications = normalizeLastClarificationsState(raw.lastClarifications)
-  const criticRuns = Number.isInteger(raw.criticRuns) && raw.criticRuns >= 0 ? raw.criticRuns : 0
-  const criticLoopsUsed = Number.isInteger(raw.criticLoopsUsed) && raw.criticLoopsUsed >= 0 ? raw.criticLoopsUsed : 0
-  const lastCritic = normalizeLastCriticState(raw.lastCritic)
+  const nonNegIntOrNull = v => (Number.isInteger(v) && v >= 0 ? v : null)
+  const advisoryRuns = nonNegIntOrNull(raw.advisoryRuns) ?? nonNegIntOrNull(raw.criticRuns) ?? 0
+  const criticRuns = advisoryRuns
+  const advisoryLoopsUsed = nonNegIntOrNull(raw.advisoryLoopsUsed) ?? nonNegIntOrNull(raw.criticLoopsUsed) ?? 0
+  const criticLoopsUsed = advisoryLoopsUsed
+  const lastAdvisory = normalizeLastCriticState(raw.lastAdvisory) ?? normalizeLastCriticState(raw.lastCritic)
   const posInt = v => (Number.isInteger(v) && v >= 0 ? v : 0)
+  const advisoryElapsedMs = nonNegIntOrNull(raw.advisoryElapsedMs) ?? nonNegIntOrNull(raw.criticElapsedMs) ?? 0
   const planningStartedAt = typeof raw.planningStartedAt === 'string' && raw.planningStartedAt.trim()
     ? raw.planningStartedAt.trim().slice(0, 64) : null
   const planningStartedAtMs = Number.isInteger(raw.planningStartedAtMs) && raw.planningStartedAtMs >= 0
     ? raw.planningStartedAtMs : null
+  const hasCanonicalAdvisory = raw.lastAdvisory !== undefined || raw.advisoryRuns !== undefined
+    || raw.advisoryLoopsUsed !== undefined || raw.advisoryElapsedMs !== undefined
   return {
     researchRuns,
     catalogSearches,
@@ -763,12 +942,13 @@ function normalizePlanningStatsState(raw) {
     ...(lastClarifications !== null ? { lastClarifications } : {}),
     criticRuns,
     criticLoopsUsed,
-    ...(lastCritic !== null ? { lastCritic } : {}),
+    ...(lastAdvisory !== null ? { lastCritic: lastAdvisory, lastAdvisory } : {}),
+    ...(hasCanonicalAdvisory ? { advisoryRuns, advisoryLoopsUsed, advisoryElapsedMs } : {}),
     ...(planningStartedAt ? { planningStartedAt } : {}),
     ...(planningStartedAtMs !== null ? { planningStartedAtMs } : {}),
     planningBudgetMs: posInt(raw.planningBudgetMs),
     researchElapsedMs: posInt(raw.researchElapsedMs),
-    criticElapsedMs: posInt(raw.criticElapsedMs),
+    criticElapsedMs: advisoryElapsedMs,
   }
 }
 
@@ -864,15 +1044,16 @@ function normalizePendingReviewState(raw) {
     ...(proposalClarifications ? { clarifications: proposalClarifications } : {}),
   }
   const status = VALID_PENDING_REVIEW_STATUSES.includes(raw.status) ? raw.status : 'resumable'
-  const advisoryCritic = normalizeLastCriticState(raw.advisoryCritic)
+  const advisory = normalizeLastCriticState(raw.advisory) ?? normalizeLastCriticState(raw.advisoryCritic)
+  const bypassed = raw.advisorBypassedByLoopCap === true || raw.criticBypassedByLoopCap === true
   return {
     candidatePlanHash,
     proposal: compactProposal,
     createdAt: typeof raw.createdAt === 'string' ? raw.createdAt.slice(0, 64) : null,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt.slice(0, 64) : null,
     status,
-    ...(raw.criticBypassedByLoopCap === true ? { criticBypassedByLoopCap: true } : {}),
-    ...(advisoryCritic !== null ? { advisoryCritic } : {}),
+    ...(bypassed ? { criticBypassedByLoopCap: true, advisorBypassedByLoopCap: true } : {}),
+    ...(advisory !== null ? { advisoryCritic: advisory, advisory } : {}),
   }
 }
 
@@ -904,6 +1085,177 @@ function normalizeAssertionEntry(raw) {
   }
 }
 
+function normalizeTaskSalvageableState(raw) {
+  if (!isPlainObject(raw)) return null
+  const changedFiles = normalizeOptionalStringArray(raw.changedFiles ?? raw.changed_files, 512).map(s => s.slice(0, 300))
+  let commits
+  if (Array.isArray(raw.commits)) {
+    commits = raw.commits
+      .filter(c => typeof c === 'string' && c.trim())
+      .map(c => c.trim().slice(0, 120))
+      .slice(0, 64)
+  } else if (Number.isInteger(raw.commits) && raw.commits >= 0) {
+    commits = raw.commits
+  }
+  const hasCommits = typeof raw.hasCommits === 'boolean'
+    ? raw.hasCommits
+    : (Array.isArray(commits) ? commits.length > 0 : (typeof commits === 'number' ? commits > 0 : false))
+  const violatingPaths = Array.isArray(raw.violatingPaths)
+    ? normalizeOptionalStringArray(raw.violatingPaths, 128).map(s => s.slice(0, 300))
+    : null
+  return {
+    ...(typeof raw.salvageable === 'boolean' ? { salvageable: raw.salvageable } : {}),
+    hasCommits,
+    ...(typeof raw.clean === 'boolean' ? { clean: raw.clean } : {}),
+    ...(Number.isInteger(raw.dirtyCount) && raw.dirtyCount >= 0 ? { dirtyCount: raw.dirtyCount } : {}),
+    ...(typeof raw.inScope === 'boolean' ? { inScope: raw.inScope } : {}),
+    ...(violatingPaths ? { violatingPaths } : {}),
+    baseHead: typeof raw.baseHead === 'string' && raw.baseHead.trim() ? raw.baseHead.trim().slice(0, 80) : null,
+    headSha: typeof raw.headSha === 'string' && raw.headSha.trim() ? raw.headSha.trim().slice(0, 80) : null,
+    branch: typeof raw.branch === 'string' && raw.branch.trim() ? raw.branch.trim().slice(0, 160) : null,
+    changedFiles,
+    ...(commits !== undefined ? { commits } : {}),
+    ...(typeof raw.at === 'number' && Number.isFinite(raw.at) ? { at: raw.at } : {}),
+  }
+}
+
+function normalizeHostGateState(raw) {
+  if (!isPlainObject(raw)) return null
+  const rawStatus = typeof raw.status === 'string' ? raw.status.trim().toLowerCase() : ''
+  const status = VALID_HOST_GATE_STATUSES.has(rawStatus)
+    ? rawStatus
+    : (raw.passed === false ? 'fail' : (raw.passed === true ? 'pass' : 'skipped'))
+  const passed = typeof raw.passed === 'boolean'
+    ? raw.passed
+    : (status === 'pass' || status === 'skipped' || status === 'none')
+  const commands = Array.isArray(raw.commands)
+    ? raw.commands.slice(0, 32).map(cmd => {
+      if (typeof cmd === 'string' && cmd.trim()) return cmd.trim().slice(0, 512)
+      if (!isPlainObject(cmd) || typeof cmd.command !== 'string' || !cmd.command.trim()) return null
+      return {
+        command: cmd.command.trim().slice(0, 512),
+        ...(typeof cmd.label === 'string' && cmd.label.trim() ? { label: cmd.label.trim().slice(0, 120) } : {}),
+        ...(typeof cmd.ok === 'boolean' ? { ok: cmd.ok } : {}),
+        ...(Number.isInteger(cmd.exitCode) ? { exitCode: cmd.exitCode } : {}),
+        ...(typeof cmd.durationMs === 'number' && Number.isFinite(cmd.durationMs) && cmd.durationMs >= 0 ? { durationMs: cmd.durationMs } : {}),
+        ...(typeof cmd.required === 'boolean' ? { required: cmd.required } : {}),
+        ...(typeof cmd.summary === 'string' && cmd.summary.trim() ? { summary: cmd.summary.trim().slice(0, 600) } : {}),
+      }
+    }).filter(Boolean)
+    : []
+  const failedCommands = normalizeOptionalStringArray(raw.failedCommands, 32).map(s => s.slice(0, 512))
+  const ranAt = typeof raw.ranAt === 'number' && Number.isFinite(raw.ranAt)
+    ? raw.ranAt
+    : (typeof raw.ranAt === 'string' && raw.ranAt.trim() ? raw.ranAt.trim().slice(0, 64) : null)
+  const durationMs = typeof raw.durationMs === 'number' && Number.isFinite(raw.durationMs) && raw.durationMs >= 0
+    ? raw.durationMs
+    : null
+  const source = typeof raw.source === 'string' && ['configured', 'auto-detected', 'none'].includes(raw.source.trim())
+    ? raw.source.trim()
+    : null
+  return {
+    status,
+    passed,
+    ...(source ? { source } : {}),
+    ranAt,
+    durationMs,
+    headSha: typeof raw.headSha === 'string' && raw.headSha.trim() ? raw.headSha.trim().slice(0, 80) : null,
+    ...(typeof raw.runId === 'string' && raw.runId.trim() ? { runId: raw.runId.trim().slice(0, 128) } : {}),
+    commands,
+    failedCommands,
+    reportName: typeof raw.reportName === 'string' && raw.reportName.trim() ? raw.reportName.trim().slice(0, 200) : null,
+    ...(typeof raw.reportPath === 'string' && raw.reportPath.trim() ? { reportPath: raw.reportPath.trim().slice(0, 400) } : {}),
+    ...(typeof raw.reason === 'string' && raw.reason.trim() ? { reason: raw.reason.trim().slice(0, 400) } : {}),
+    summary: typeof raw.summary === 'string' ? raw.summary.trim().slice(0, 2_000) : '',
+  }
+}
+
+function normalizeFindingsList(raw) {
+  if (!Array.isArray(raw)) return null
+  const out = []
+  for (const item of raw.slice(0, 64)) {
+    if (!isPlainObject(item)) continue
+    const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim().slice(0, 64) : null
+    const rawAssertionId = item.assertionId ?? item.assertion_id
+    const assertionId = typeof rawAssertionId === 'string' && rawAssertionId.trim() ? rawAssertionId.trim().slice(0, 64) : null
+    const message = typeof item.message === 'string' ? item.message.trim().slice(0, 1_000) : ''
+    if (!id && !message) continue
+    const severity = typeof item.severity === 'string' && item.severity.trim() ? item.severity.trim().slice(0, 40) : 'warning'
+    const rawFileLine = item.fileLine ?? item.file_line
+    const fileLine = typeof rawFileLine === 'string' && rawFileLine.trim() ? rawFileLine.trim().slice(0, 260) : null
+    out.push({
+      ...(id ? { id } : {}),
+      ...(assertionId ? { assertionId } : {}),
+      severity,
+      ...(fileLine ? { fileLine } : {}),
+      ...(typeof item.file === 'string' && item.file.trim() ? { file: item.file.trim().slice(0, 260) } : {}),
+      ...(Number.isInteger(item.line) && item.line >= 0 ? { line: item.line } : {}),
+      message,
+    })
+  }
+  return out
+}
+
+function normalizeBlockerEntry(item) {
+  if (!isPlainObject(item)) return null
+  const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim().slice(0, 64) : null
+  const rawAssertionId = item.assertionId ?? item.assertion_id
+  const assertionId = typeof rawAssertionId === 'string' && rawAssertionId.trim() ? rawAssertionId.trim().slice(0, 64) : null
+  const message = typeof item.message === 'string' ? item.message.trim().slice(0, 2_000) : ''
+  if (!id && !assertionId && !message) return null
+  return {
+    ...(id ? { id } : {}),
+    ...(assertionId ? { assertionId } : {}),
+    ...(typeof item.severity === 'string' && item.severity.trim() ? { severity: item.severity.trim().slice(0, 40) } : {}),
+    ...(typeof item.status === 'string' && item.status.trim() ? { status: item.status.trim().slice(0, 40) } : {}),
+    ...(typeof item.fingerprint === 'string' && item.fingerprint.trim() ? { fingerprint: item.fingerprint.trim().slice(0, 200) } : {}),
+    ...(Number.isInteger(item.firstRound) && item.firstRound >= 0 ? { firstRound: item.firstRound } : {}),
+    ...(Number.isInteger(item.lastRound) && item.lastRound >= 0 ? { lastRound: item.lastRound } : {}),
+    ...(Number.isInteger(item.firstSeenRound) && item.firstSeenRound >= 0 ? { firstSeenRound: item.firstSeenRound } : {}),
+    ...(Number.isInteger(item.lastSeenRound) && item.lastSeenRound >= 0 ? { lastSeenRound: item.lastSeenRound } : {}),
+    ...(Number.isInteger(item.resolvedInRound) && item.resolvedInRound >= 0 ? { resolvedInRound: item.resolvedInRound } : {}),
+    ...(Number.isInteger(item.round) && item.round >= 0 ? { round: item.round } : {}),
+    ...(typeof item.fileLine === 'string' && item.fileLine.trim() ? { fileLine: item.fileLine.trim().slice(0, 260) } : {}),
+    message,
+  }
+}
+
+function normalizeBlockerLedgerState(raw) {
+  if (Array.isArray(raw)) {
+    return raw.slice(0, 64).map(normalizeBlockerEntry).filter(Boolean)
+  }
+  if (!isPlainObject(raw)) return null
+  const entries = Array.isArray(raw.entries)
+    ? raw.entries.slice(0, 64).map(normalizeBlockerEntry).filter(Boolean)
+    : []
+  const items = Array.isArray(raw.items) && entries.length === 0
+    ? raw.items.slice(0, 64).map(normalizeBlockerEntry).filter(Boolean)
+    : null
+  const out = {
+    entries: items ?? entries,
+    ...(Number.isInteger(raw.round) && raw.round >= 0 ? { round: raw.round } : {}),
+    ...(typeof raw.milestoneId === 'string' && raw.milestoneId.trim() ? { milestoneId: raw.milestoneId.trim().slice(0, 64) } : {}),
+    ...(typeof raw.headSha === 'string' && raw.headSha.trim() ? { headSha: raw.headSha.trim().slice(0, 80) } : {}),
+    ...(typeof raw.prevHeadSha === 'string' && raw.prevHeadSha.trim() ? { prevHeadSha: raw.prevHeadSha.trim().slice(0, 80) } : {}),
+    ...(isPlainObject(raw.counts) ? { counts: { ...raw.counts } } : {}),
+    ...(typeof raw.scopeDriftWarning === 'boolean'
+      ? { scopeDriftWarning: raw.scopeDriftWarning }
+      : (typeof raw.scopeDriftWarning === 'string' && raw.scopeDriftWarning.trim()
+        ? { scopeDriftWarning: raw.scopeDriftWarning.trim().slice(0, 600) }
+        : {})),
+    ...(Array.isArray(raw.scopeDriftReasons)
+      ? { scopeDriftReasons: normalizeOptionalStringArray(raw.scopeDriftReasons, 24).map(s => s.slice(0, 400)) }
+      : {}),
+    ...(Array.isArray(raw.unrelatedBlockers)
+      ? { unrelatedBlockers: normalizeOptionalStringArray(raw.unrelatedBlockers, 24).map(s => s.slice(0, 400)) }
+      : {}),
+    ...(Number.isInteger(raw.resolvedCount) && raw.resolvedCount >= 0 ? { resolvedCount: raw.resolvedCount } : {}),
+    ...(Number.isInteger(raw.unresolvedCount) && raw.unresolvedCount >= 0 ? { unresolvedCount: raw.unresolvedCount } : {}),
+    ...(typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? { updatedAt: raw.updatedAt } : {}),
+  }
+  return out
+}
+
 function normalizeLastValidationState(raw) {
   if (!isPlainObject(raw)) return null
   const next = { ...raw }
@@ -919,6 +1271,39 @@ function normalizeLastValidationState(raw) {
     next.sameModelAsWorker = raw.sameModelAsWorker
   } else if (raw.sameModelAsWorker !== undefined) {
     delete next.sameModelAsWorker
+  }
+  if (raw.hostGate !== undefined) {
+    const cleanGate = normalizeHostGateState(raw.hostGate)
+    if (cleanGate) next.hostGate = cleanGate
+    else delete next.hostGate
+  }
+  if (raw.findings !== undefined) {
+    const cleanFindings = normalizeFindingsList(raw.findings)
+    if (cleanFindings) next.findings = cleanFindings
+    else delete next.findings
+  }
+  if (raw.blockerLedger !== undefined) {
+    const cleanLedger = normalizeBlockerLedgerState(raw.blockerLedger)
+    if (cleanLedger) next.blockerLedger = cleanLedger
+    else delete next.blockerLedger
+  }
+  if (raw.scopeDriftWarning !== undefined) {
+    if (typeof raw.scopeDriftWarning === 'boolean') {
+      next.scopeDriftWarning = raw.scopeDriftWarning
+    } else if (typeof raw.scopeDriftWarning === 'string' && raw.scopeDriftWarning.trim()) {
+      next.scopeDriftWarning = raw.scopeDriftWarning.trim().slice(0, 600)
+    } else if (Array.isArray(raw.scopeDriftWarning)) {
+      next.scopeDriftWarning = normalizeOptionalStringArray(raw.scopeDriftWarning, 16).map(s => s.slice(0, 400))
+    } else {
+      delete next.scopeDriftWarning
+    }
+  }
+  if (raw.scopeDriftReasons !== undefined) {
+    if (Array.isArray(raw.scopeDriftReasons)) {
+      next.scopeDriftReasons = normalizeOptionalStringArray(raw.scopeDriftReasons, 24).map(s => s.slice(0, 400))
+    } else {
+      delete next.scopeDriftReasons
+    }
   }
   return next
 }
@@ -1052,6 +1437,15 @@ function normalizeValidationHistoryEntry(raw) {
     assertionResults: Array.isArray(raw.assertionResults)
       ? raw.assertionResults.map(normalizeAssertionResultEntry).filter(Boolean)
       : [],
+    ...(raw.hostGate !== undefined && normalizeHostGateState(raw.hostGate)
+      ? { hostGate: normalizeHostGateState(raw.hostGate) }
+      : {}),
+    ...(raw.findings !== undefined && normalizeFindingsList(raw.findings)
+      ? { findings: normalizeFindingsList(raw.findings) }
+      : {}),
+    ...(raw.blockerLedger !== undefined && normalizeBlockerLedgerState(raw.blockerLedger)
+      ? { blockerLedger: normalizeBlockerLedgerState(raw.blockerLedger) }
+      : {}),
     at: Number.isFinite(raw.at) ? raw.at : null,
   }
 }
@@ -1077,6 +1471,15 @@ function normalizeValidatorSideState(raw) {
     assertionResults: Array.isArray(raw.assertionResults)
       ? raw.assertionResults.map(normalizeAssertionResultEntry).filter(Boolean)
       : [],
+    ...(raw.hostGate !== undefined && normalizeHostGateState(raw.hostGate)
+      ? { hostGate: normalizeHostGateState(raw.hostGate) }
+      : {}),
+    ...(raw.findings !== undefined && normalizeFindingsList(raw.findings)
+      ? { findings: normalizeFindingsList(raw.findings) }
+      : {}),
+    ...(raw.blockerLedger !== undefined && normalizeBlockerLedgerState(raw.blockerLedger)
+      ? { blockerLedger: normalizeBlockerLedgerState(raw.blockerLedger) }
+      : {}),
     at: Number.isFinite(raw.at) ? raw.at : null,
   }
 }
@@ -1186,6 +1589,9 @@ export function validateSnapshotTasks(rawTasks) {
       blockInfo: normalizeTaskBlockInfo(task.blockInfo),
       scopeExpansions: normalizeTaskScopeExpansions(task.scopeExpansions),
     }
+    const salvageable = normalizeTaskSalvageableState(task.salvageable)
+    if (salvageable) entry.salvageable = salvageable
+    else delete entry.salvageable
     byId.set(id, entry)
     normalized.push(entry)
   }
@@ -1425,6 +1831,7 @@ export function migrateSnapshot(raw, { now = Date.now } = {}) {
       ? current.approvedWriteScopes.filter(s => typeof s === 'string').slice(0, 512)
       : null,
     approvedRoutingSnapshot: normalizeApprovedRoutingSnapshot(current.approvedRoutingSnapshot),
+    ...normalizeSnapshotPlanSettings(current),
     validationMode: current.validationMode === 'single' ? 'single' : 'dual',
     pendingReapproval: Boolean(current.pendingReapproval),
     lastValidationDiagnostic: Boolean(current.lastValidationDiagnostic),
@@ -1455,6 +1862,9 @@ export function migrateSnapshot(raw, { now = Date.now } = {}) {
     ...(normalizePlanningStatsState(current.planningStats)
       ? { planningStats: normalizePlanningStatsState(current.planningStats) }
       : {}),
+    ...(normalizeLastCriticState(current.advisory)
+      ? { advisory: normalizeLastCriticState(current.advisory) }
+      : {}),
     planningState: normalizePlanningStateValue(current.planningState, current.phase),
     planningBlockedReason: current.phase === 'planning' ? normalizePlanningBlockedReason(current.planningBlockedReason) : null,
     ...(normalizePlanningDiagnostics(current.planningDiagnostics)
@@ -1477,6 +1887,9 @@ export function migrateSnapshot(raw, { now = Date.now } = {}) {
     validationInterrupted: Boolean(current.validationInterrupted),
     sealedWithWarning: Boolean(current.sealedWithWarning),
     lastValidation: normalizeLastValidationState(current.lastValidation),
+    ...(normalizeBlockerLedgerState(current.blockerLedger)
+      ? { blockerLedger: normalizeBlockerLedgerState(current.blockerLedger) }
+      : {}),
     tasks,
     worktrees,
     activeJobs,
@@ -1567,6 +1980,7 @@ export function serializePlan(plan, { now = Date.now } = {}) {
       ? plan.approvedWriteScopes.filter(s => typeof s === 'string').slice(0, 512)
       : null,
     approvedRoutingSnapshot: normalizeApprovedRoutingSnapshot(plan.approvedRoutingSnapshot),
+    ...normalizeSnapshotPlanSettings(plan),
     validationMode: plan.validationMode === 'single' ? 'single' : 'dual',
     pendingReapproval: Boolean(plan.pendingReapproval),
     lastValidationDiagnostic: Boolean(plan.lastValidationDiagnostic),
@@ -1597,6 +2011,9 @@ export function serializePlan(plan, { now = Date.now } = {}) {
     ...(normalizePlanningStatsState(plan.planningStats)
       ? { planningStats: normalizePlanningStatsState(plan.planningStats) }
       : {}),
+    ...(normalizeLastCriticState(plan.advisory)
+      ? { advisory: normalizeLastCriticState(plan.advisory) }
+      : {}),
     planningState: normalizePlanningStateValue(plan.planningState, plan.phase),
     planningBlockedReason: plan.phase === 'planning' ? normalizePlanningBlockedReason(plan.planningBlockedReason) : null,
     ...(normalizePlanningDiagnostics(plan.planningDiagnostics)
@@ -1622,11 +2039,15 @@ export function serializePlan(plan, { now = Date.now } = {}) {
     validationInterrupted: Boolean(plan.validationInterrupted),
     sealedWithWarning: Boolean(plan.sealedWithWarning),
     lastValidation: normalizeLastValidationState(plan.lastValidation),
+    ...(normalizeBlockerLedgerState(plan.blockerLedger)
+      ? { blockerLedger: normalizeBlockerLedgerState(plan.blockerLedger) }
+      : {}),
     tasks: Array.isArray(plan.tasks)
       ? plan.tasks.map(task => {
         const blockInfo = normalizeTaskBlockInfo(task?.blockInfo)
         const scopeExpansions = normalizeTaskScopeExpansions(task?.scopeExpansions)
-        return {
+        const salvageable = normalizeTaskSalvageableState(task?.salvageable)
+        const serializedTask = {
           ...task,
           blockedBy: Array.isArray(task?.blockedBy) ? [...task.blockedBy] : [],
           writeScopes: Array.isArray(task?.writeScopes) ? [...task.writeScopes] : [],
@@ -1636,6 +2057,9 @@ export function serializePlan(plan, { now = Date.now } = {}) {
           blockInfo,
           scopeExpansions,
         }
+        if (salvageable) serializedTask.salvageable = salvageable
+        else delete serializedTask.salvageable
+        return serializedTask
       })
       : [],
     worktrees: isPlainObject(plan.worktrees)
@@ -1681,6 +2105,7 @@ export function hydratePlan(snapshot, { now = Date.now } = {}) {
   const tasks = migrated.tasks.map(task => {
     const clonedBlockInfo = normalizeTaskBlockInfo(task.blockInfo)
     const clonedScopeExpansions = normalizeTaskScopeExpansions(task.scopeExpansions)
+    const clonedSalvageable = normalizeTaskSalvageableState(task.salvageable)
     const clonedRunHistory = Array.isArray(task.runHistory)
       ? task.runHistory.map(entry => ({ ...entry }))
       : []
@@ -1698,6 +2123,7 @@ export function hydratePlan(snapshot, { now = Date.now } = {}) {
         needsWorktreeCheck: Boolean(preservedWorktree || preservedBranch),
         blockInfo: clonedBlockInfo,
         scopeExpansions: clonedScopeExpansions,
+        ...(clonedSalvageable ? { salvageable: clonedSalvageable } : {}),
         runHistory: clonedRunHistory,
       }
     }
@@ -1705,6 +2131,7 @@ export function hydratePlan(snapshot, { now = Date.now } = {}) {
       ...task,
       blockInfo: clonedBlockInfo,
       scopeExpansions: clonedScopeExpansions,
+      ...(clonedSalvageable ? { salvageable: clonedSalvageable } : {}),
       runHistory: clonedRunHistory,
     }
   })
@@ -1735,8 +2162,17 @@ export function hydratePlan(snapshot, { now = Date.now } = {}) {
         lead: migrated.approvedRoutingSnapshot.lead ? { ...migrated.approvedRoutingSnapshot.lead } : null,
         validator: migrated.approvedRoutingSnapshot.validator ? { ...migrated.approvedRoutingSnapshot.validator } : null,
         workerPool: migrated.approvedRoutingSnapshot.workerPool.map(t => ({ ...t })),
+        ...(migrated.approvedRoutingSnapshot.advisor ? { advisor: { ...migrated.approvedRoutingSnapshot.advisor } } : {}),
+        ...(migrated.approvedRoutingSnapshot.planCritic ? { planCritic: { ...migrated.approvedRoutingSnapshot.planCritic } } : {}),
+        ...(Array.isArray(migrated.approvedRoutingSnapshot.advisorLenses)
+          ? { advisorLenses: [...migrated.approvedRoutingSnapshot.advisorLenses] }
+          : {}),
+        ...(Array.isArray(migrated.approvedRoutingSnapshot.gateCommands)
+          ? { gateCommands: migrated.approvedRoutingSnapshot.gateCommands.map(g => (typeof g === 'string' ? g : { ...g })) }
+          : {}),
       }
       : null,
+    ...normalizeSnapshotPlanSettings(migrated),
     validationMode: migrated.validationMode,
     pendingReapproval: migrated.pendingReapproval,
     lastValidationDiagnostic: migrated.lastValidationDiagnostic,
@@ -1785,11 +2221,14 @@ export function hydratePlan(snapshot, { now = Date.now } = {}) {
     ...(normalizePlanningStatsState(migrated.planningStats)
       ? { planningStats: normalizePlanningStatsState(migrated.planningStats) }
       : {}),
+    ...(normalizeLastCriticState(migrated.advisory)
+      ? { advisory: normalizeLastCriticState(migrated.advisory) }
+      : {}),
     planningState: (() => {
       const hydratedPlanningState = normalizePlanningStateValue(migrated.planningState, migrated.phase)
       if (migrated.phase !== 'planning') return null
       if (hydratedPlanningState === 'card_open') return 'resumable'
-      if (hydratedPlanningState === 'validating' || hydratedPlanningState === 'researching' || hydratedPlanningState === 'critiquing') {
+      if (hydratedPlanningState === 'validating' || hydratedPlanningState === 'researching' || hydratedPlanningState === 'critiquing' || hydratedPlanningState === 'advising') {
         return 'drafting'
       }
       return hydratedPlanningState
@@ -1800,8 +2239,11 @@ export function hydratePlan(snapshot, { now = Date.now } = {}) {
     ...(() => {
       const pr = normalizePendingReviewState(migrated.pendingReview)
       if (!pr) return {}
-      if (migrated.phase === 'planning' && (pr.status === 'card_open' || pr.status === 'critiquing')) {
-        return { pendingReview: { ...pr, status: pr.status === 'card_open' ? 'resumable' : 'critic_error' } }
+      if (migrated.phase === 'planning' && (pr.status === 'card_open' || pr.status === 'critiquing' || pr.status === 'advising')) {
+        const nextStatus = pr.status === 'card_open'
+          ? 'resumable'
+          : (pr.status === 'advising' ? 'advisor_error' : 'critic_error')
+        return { pendingReview: { ...pr, status: nextStatus } }
       }
       return { pendingReview: pr }
     })(),
@@ -1824,6 +2266,9 @@ export function hydratePlan(snapshot, { now = Date.now } = {}) {
     validationInterrupted,
     sealedWithWarning: migrated.sealedWithWarning,
     lastValidation: normalizeLastValidationState(migrated.lastValidation),
+    ...(normalizeBlockerLedgerState(migrated.blockerLedger)
+      ? { blockerLedger: normalizeBlockerLedgerState(migrated.blockerLedger) }
+      : {}),
     tasks,
     worktrees: Object.fromEntries(
       Object.entries(migrated.worktrees).map(([k, v]) => [k, isPlainObject(v) ? { ...v } : v]),

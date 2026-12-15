@@ -10,7 +10,7 @@
 //    worktree exactly at its previous HEAD and the Worker branch intact.
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { lstat, mkdir, readlink, realpath, rmdir, symlink, unlink } from 'node:fs/promises'
+import { lstat, mkdir, realpath, rmdir } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -19,9 +19,11 @@ import {
   canonicalDirectory,
   checkGitVersion,
   classifyIgnoredPaths,
+  ensureWorktreeNodeModules,
   inspectGitRepo,
   isPathInside,
   releaseWorktreeLock,
+  removeWorktreeNodeModules,
   summarizeWorktreeState,
   validateWorktree,
 } from './worktree.js'
@@ -29,8 +31,6 @@ import {
   execFilePlatformOptions,
   gitPlatformArgs,
   resolveGitBinary,
-  samePathCrossPlatform,
-  stripWinExtendedPrefix,
 } from './platform.js'
 
 const run = promisify(execFile)
@@ -319,39 +319,101 @@ function parseNameStatusRecords(raw) {
   return entries
 }
 
-async function collectTaskDiffPaths(cwd, baseSha, headSha) {
-  const paths = new Set()
-  if (!isValidGitSha(baseSha) || !isValidGitSha(headSha)) return paths
+async function resolveScopeDiffBase(cwd, baseSha, headSha, integrationHead) {
+  const cleanBase = isValidGitSha(baseSha) ? baseSha.trim() : null
+  const cleanHead = isValidGitSha(headSha) ? headSha.trim() : null
+  const cleanInt = isValidGitSha(integrationHead) ? integrationHead.trim() : null
+  if (!cleanHead) return { mode: 'none', effectiveBase: cleanBase, mergeBases: [] }
+  if (!cleanInt) return { mode: 'range', effectiveBase: cleanBase, mergeBases: cleanBase ? [cleanBase] : [] }
+  if (cleanInt === cleanHead) {
+    return { mode: 'empty', effectiveBase: cleanHead, mergeBases: [cleanHead] }
+  }
+  const mb = await runGit(cwd, ['merge-base', '--all', cleanInt, cleanHead], { allowFailure: true })
+  const bases = mb.ok
+    ? [...new Set(mb.stdout.split(/\r?\n/).map(s => s.trim()).filter(isValidGitSha))]
+    : []
+  if (bases.length === 1) {
+    const candidate = bases[0]
+    if (!cleanBase || candidate === cleanInt || candidate === cleanBase || await isAncestor(cwd, cleanBase, candidate)) {
+      return { mode: 'range', effectiveBase: candidate, mergeBases: bases }
+    }
+    return { mode: 'range', effectiveBase: cleanBase, mergeBases: bases }
+  }
+  if (bases.length > 1) {
+    // Criss-cross merge: inspect task commits exclusive of integrationHead and
+    // combined conflict-resolution edits on merge commits.
+    return { mode: 'criss-cross', effectiveBase: cleanInt, mergeBases: bases }
+  }
+  return { mode: 'range', effectiveBase: cleanBase ?? cleanInt, mergeBases: [] }
+}
 
-  // Enforce write_scopes against the net range diff (what actually merges into
-  // the integration branch), so a retry that cleanly reverts an out-of-scope
-  // edit does not require destructive history rewrites.
-  const range = await runGit(cwd, ['diff', '--name-status', '-M', '-C', '-z', `${baseSha.trim()}..${headSha.trim()}`], { allowFailure: true })
+async function collectTaskDiffPaths(cwd, baseSha, headSha, options = {}) {
+  const paths = new Set()
+  const cleanHead = isValidGitSha(headSha) ? headSha.trim() : null
+  if (!cleanHead) return { paths, effectiveBase: isValidGitSha(baseSha) ? baseSha.trim() : null }
+
+  const resolution = await resolveScopeDiffBase(cwd, baseSha, cleanHead, options?.integrationHead ?? null)
+  if (resolution.mode === 'empty') {
+    return { paths, effectiveBase: resolution.effectiveBase }
+  }
+  if (resolution.mode === 'criss-cross') {
+    const intSha = resolution.effectiveBase
+    const nonMergeRevs = await runGit(cwd, ['rev-list', '--no-merges', `${intSha}..${cleanHead}`], { allowFailure: true })
+    if (nonMergeRevs.ok) {
+      for (const sha of nonMergeRevs.stdout.split(/\r?\n/).map(s => s.trim()).filter(isValidGitSha)) {
+        const dt = await runGit(cwd, ['diff-tree', '--no-commit-id', '--name-status', '-r', '-M', '-C', '-z', '--root', sha], { allowFailure: true })
+        if (dt.ok) {
+          for (const entry of parseNameStatusRecords(dt.stdout)) paths.add(entry.path)
+        }
+      }
+    }
+    const mergeRevs = await runGit(cwd, ['rev-list', '--merges', `${intSha}..${cleanHead}`], { allowFailure: true })
+    if (mergeRevs.ok) {
+      for (const sha of mergeRevs.stdout.split(/\r?\n/).map(s => s.trim()).filter(isValidGitSha)) {
+        const cc = await runGit(cwd, ['diff-tree', '--cc', '--no-commit-id', '--name-only', '-r', '-z', sha], { allowFailure: true })
+        if (cc.ok) {
+          for (const p of parseConflictFiles(cc.stdout)) paths.add(p)
+        }
+      }
+    }
+    return { paths, effectiveBase: resolution.effectiveBase }
+  }
+
+  if (!isValidGitSha(resolution.effectiveBase)) {
+    return { paths, effectiveBase: null }
+  }
+
+  // Enforce write_scopes against the net range diff from effectiveBase (3-dot
+  // merge-base when integrationHead is present, else baseSha) so sibling commits
+  // already on integrationHead are never blamed on this task and reverted
+  // out-of-scope edits pass without destructive history rewrites.
+  const range = await runGit(cwd, ['diff', '--name-status', '-M', '-C', '-z', `${resolution.effectiveBase}..${cleanHead}`], { allowFailure: true })
   if (range.ok) {
     for (const entry of parseNameStatusRecords(range.stdout)) paths.add(entry.path)
   }
-  return paths
+  return { paths, effectiveBase: resolution.effectiveBase }
 }
 
 /**
  * Host-side post-task diff verification: checks every added/modified/deleted/
- * renamed/copied path across every task commit (and the full range) against the
- * task's declared `write_scopes`.
+ * renamed/copied path across every task commit (using 3-dot `merge-base` against
+ * `integrationHead` when provided) against the task's declared `write_scopes`.
  *
- * @returns {Promise<{ enforced: boolean, ok: boolean, checkedPaths: string[], violatingPaths: string[] }>}
+ * @returns {Promise<{ enforced: boolean, ok: boolean, checkedPaths: string[], violatingPaths: string[], effectiveBase?: string | null, reason?: string }>}
  */
-export async function checkTaskScopeDiff(worktreePath, baseSha, headSha, writeScopes) {
+export async function checkTaskScopeDiff(worktreePath, baseSha, headSha, writeScopes, options = {}) {
   const scopes = normalizeWriteScopes(writeScopes)
   if (scopes.length === 0) {
     return { enforced: false, ok: true, checkedPaths: [], violatingPaths: [] }
   }
-  if (!isValidGitSha(baseSha) || !isValidGitSha(headSha)) {
+  const hasBaseOrInt = isValidGitSha(baseSha) || isValidGitSha(options?.integrationHead)
+  if (!hasBaseOrInt || !isValidGitSha(headSha)) {
     return { enforced: true, ok: true, checkedPaths: [], violatingPaths: [], reason: 'invalid-sha' }
   }
-  const paths = await collectTaskDiffPaths(worktreePath, baseSha, headSha)
+  const { paths, effectiveBase } = await collectTaskDiffPaths(worktreePath, baseSha, headSha, options)
   const checkedPaths = [...paths].sort()
   const violatingPaths = checkedPaths.filter(filePath => !scopes.some(scope => scopeContainsPath(scope, filePath)))
-  return { enforced: true, ok: violatingPaths.length === 0, checkedPaths, violatingPaths }
+  return { enforced: true, ok: violatingPaths.length === 0, checkedPaths, violatingPaths, effectiveBase }
 }
 
 // ---------------------------------------------------------------------------
@@ -459,65 +521,91 @@ export async function ensureIntegrationWorktree(rootCwd, { worktreeRoot, session
 /**
  * Safely link `<integrationWorktree>/node_modules -> <repoRoot>/node_modules`
  * ONLY when `node_modules` exists in `repoRoot`, is gitignored (never tracked),
- * and is absent from the read-only integration worktree. Never call this for
- * writable task worktrees (a Worker running `pnpm install` through a symlink
- * would mutate the Lead checkout).
+ * and is absent from the integration worktree.
  */
-export async function ensureIntegrationNodeModules(repoRoot, integrationWorktree, { platform = process.platform, symlinkFn = symlink } = {}) {
-  if (!repoRoot || !integrationWorktree) return { linked: false, reason: 'missing-path' }
-  const source = join(repoRoot, 'node_modules')
-  const target = join(integrationWorktree, 'node_modules')
-  if (!existsSync(source)) return { linked: false, reason: 'no-source' }
-  try {
-    await lstat(target)
-    return { linked: false, reason: 'already-present' }
-  } catch (error) {
-    if (error?.code !== 'ENOENT') return { linked: false, reason: 'stat-error' }
-  }
-  const ignored = await runGit(repoRoot, ['check-ignore', '-q', 'node_modules'], { allowFailure: true })
-  if (!ignored.ok) return { linked: false, reason: 'not-gitignored' }
-  try {
-    const realSource = await realpath(source)
-    // Use unprivileged `'junction'` on Windows so non-Admin users without Developer Mode succeed.
-    const linkType = platform === 'win32' ? 'junction' : 'dir'
-    await symlinkFn(realSource, target, linkType)
-    return { linked: true, target, source: realSource, type: linkType }
-  } catch {
-    return { linked: false, reason: 'symlink-failed' }
-  }
+export async function ensureIntegrationNodeModules(repoRoot, integrationWorktree, options = {}) {
+  return ensureWorktreeNodeModules(repoRoot, integrationWorktree, {
+    requireLockfileMatch: false,
+    ...options,
+  })
 }
+
+export { ensureWorktreeNodeModules, removeWorktreeNodeModules }
 
 /**
  * Remove a host-created `<integrationWorktree>/node_modules` symlink/junction
  * before checking cleanliness or removing the worktree. Never touches real directories.
  */
-export async function removeIntegrationNodeModules(repoRoot, integrationWorktree, { platform = process.platform } = {}) {
-  if (!integrationWorktree) return false
-  const target = join(integrationWorktree, 'node_modules')
-  try {
-    const info = await lstat(target)
-    if (!info.isSymbolicLink()) return false
-    if (repoRoot) {
-      const rawLinkDest = await readlink(target)
-      const cleanDest = stripWinExtendedPrefix(rawLinkDest)
-      const rawExpected = join(repoRoot, 'node_modules')
-      const expected = await realpath(rawExpected).catch(() => rawExpected)
-      const matches = samePathCrossPlatform(cleanDest, expected, platform)
-        || samePathCrossPlatform(cleanDest, rawExpected, platform)
-      if (!matches) return false
-    }
-    try {
-      await unlink(target)
-    } catch (unlinkErr) {
-      if (platform === 'win32' && (unlinkErr?.code === 'EPERM' || unlinkErr?.code === 'EISDIR')) {
-        await rmdir(target)
-      } else {
-        throw unlinkErr
-      }
-    }
-    return true
-  } catch {
-    return false
+export async function removeIntegrationNodeModules(repoRoot, integrationWorktree, options = {}) {
+  return removeWorktreeNodeModules(repoRoot, integrationWorktree, options)
+}
+
+/**
+ * Host-managed clean sync of a task worktree with `integrationHead` / `integrationBranch`.
+ * Only runs when the task worktree has zero dirty files; auto-aborts cleanly on
+ * conflict so neither the task branch nor integration branch is left dirty.
+ */
+export async function syncWorktreeWithIntegration({
+  repoRoot,
+  worktreePath,
+  integrationBranch = null,
+  integrationHead = null,
+  mergeTimeoutMs = DEFAULT_MERGE_TIMEOUT_MS,
+} = {}) {
+  if (!worktreePath) {
+    return { ok: false, synced: false, reason: 'missing-worktree', headSha: null }
+  }
+  const status = await runGit(worktreePath, ['status', '--porcelain'], { allowFailure: true })
+  if (!status.ok) {
+    return { ok: false, synced: false, reason: 'status-failed', headSha: null }
+  }
+  const currentHead = await resolveGitHead(worktreePath)
+  if (status.stdout.trim()) {
+    return { ok: false, synced: false, reason: 'dirty-worktree', headSha: currentHead }
+  }
+  if (!isValidGitSha(currentHead)) {
+    return { ok: false, synced: false, reason: 'no-worktree-head', headSha: null }
+  }
+
+  let targetHead = isValidGitSha(integrationHead) ? integrationHead.trim() : null
+  if (!targetHead && integrationBranch) {
+    targetHead = await resolveGitRev(worktreePath, integrationBranch)
+  }
+  if (!isValidGitSha(targetHead)) {
+    return { ok: true, synced: false, reason: 'no-integration-head', headSha: currentHead }
+  }
+  if (currentHead === targetHead || await isAncestor(worktreePath, targetHead, currentHead)) {
+    return { ok: true, synced: false, alreadyCurrent: true, headSha: currentHead }
+  }
+
+  const fastForward = await isAncestor(worktreePath, currentHead, targetHead)
+  const mergeArgs = fastForward
+    ? ['merge', '--ff-only', targetHead]
+    : ['merge', '--no-ff', '--no-edit', targetHead]
+  const args = await withIdentityFallback(repoRoot || worktreePath, mergeArgs)
+  const merged = await runGit(worktreePath, args, {
+    timeout: mergeTimeoutMs,
+    allowFailure: true,
+  })
+  if (merged.ok) {
+    const headSha = await resolveGitHead(worktreePath)
+    return { ok: true, synced: true, fastForward, previousHead: currentHead, headSha }
+  }
+
+  const conflicted = await runGit(worktreePath, ['diff', '--name-only', '--diff-filter=U', '-z'], { allowFailure: true })
+  const conflictFiles = parseConflictFiles(conflicted.stdout)
+  const abort = await runGit(worktreePath, ['merge', '--abort'], { allowFailure: true })
+  if (!abort.ok) {
+    await runGit(worktreePath, ['reset', '--hard', currentHead], { allowFailure: true })
+  }
+  const afterHead = await resolveGitHead(worktreePath) ?? currentHead
+  return {
+    ok: false,
+    synced: false,
+    reason: conflictFiles.length > 0 || /conflict/iu.test(merged.stderr || merged.stdout || '') ? 'conflict' : 'merge-failed',
+    conflictFiles,
+    headSha: afterHead,
+    error: merged.stderr || merged.stdout || 'sync failed',
   }
 }
 

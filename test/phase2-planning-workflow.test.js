@@ -139,7 +139,7 @@ async function startPlanning(control, leadAgent, rawInput = 'Phase 2 test missio
 // 1. Advisory non-blocking + cancel
 // ---------------------------------------------------------------------------
 
-test('phase2 advisory: card opens immediately, critic settles in background, cancel aborts', async () => {
+test('phase2 advisory: pre-card 1-pass advisory eliminates post-card fire-and-abort and cancel aborts cleanly', async () => {
   const { repoDir, stateDir } = makeGitRepo('mp-p2-advisory-')
   let criticResolver = null
   let criticSignalSeen = null
@@ -156,29 +156,41 @@ test('phase2 advisory: card opens immediately, critic settles in background, can
     })
     try {
       const plan = await startPlanning(h.control, h.leadAgent)
+      // Pre-card advisory must run mission_advise_plan / criticPlan before opening card.
+      await assert.rejects(
+        () => h.control.proposePlan(h.leadAgent, validPayload(), { signal: new AbortController().signal }),
+        /mission_advise_plan/i,
+      )
+      assert.equal(h.askCalls.length, 0)
+
+      const started = await h.control.advisePlan(h.leadAgent, validPayload(), { signal: new AbortController().signal })
+      assert.equal(started.status, 'critic_started')
+      assert.equal(started.ready_to_propose, false)
+      assert.equal(started.started?.mode, 'advisory')
+      assert.equal(criticCalls.length, 1, 'pre-card advisory must start in background')
+      assert.equal(plan.inFlightAdvisor, true)
+
+      // Resolve pre-card advisory pass (even REVISE is non-blocking 1-pass) -> proposePlan opens card with zero post-card runs.
+      criticResolver?.(approveVerdict({ verdict: 'REVISE', summary: 'Non-blocking pre-card note.' }))
+      await waitFor(() => !h.control.hasInFlightAdvisor(h.leadAgent))
+      assert.equal(criticSignalSeen?.aborted, false)
+
       const res = await h.control.proposePlan(h.leadAgent, validPayload(), { signal: new AbortController().signal })
-      assert.equal(res.approved, true, 'advisory approval must not wait for critic')
+      assert.equal(res.approved, true, 'pre-card advisory opens card cleanly once settled')
       assert.equal(h.askCalls.length, 1, 'Review Card must open')
-      assert.equal(criticCalls.length, 1, 'advisory critic must fire in background')
+      assert.equal(criticCalls.length, 1, 'must NOT fire post-card critic after approval')
       assert.equal(typeof plan.pendingReview?.candidatePlanHash, 'string')
       assert.equal(plan.pendingReview.status, 'approved')
       assert.equal(plan.planningState, null, 'approved plan clears planningState')
-      // Approval cancels the background critic (ADR-0010): signal aborted,
-      // registry entry cleared, so it can never attach a stale verdict.
-      assert.equal(criticSignalSeen?.aborted, true, 'approve must abort the in-flight advisory critic')
       assert.equal(h.control.hasInFlightCritic(h.leadAgent), false)
-      assert.equal(h.control.cancelInFlightCritic(h.leadAgent, 'user'), false, 'already cancelled on approve')
-      // Resolve dangling injected critic so no unhandled work leaks.
-      criticResolver?.(approveVerdict())
-      await waitFor(() => !h.control.hasInFlightCritic(h.leadAgent))
+      assert.equal(h.control.cancelInFlightCritic(h.leadAgent, 'user'), false, 'no dangling advisor after approve')
     } finally { await h.control.dispose() }
   } finally { rmSync(join(repoDir, '..'), { recursive: true, force: true }) }
 })
 
-test('phase2 advisory: cancelInFlightCritic aborts the running critic and clears flags', async () => {
+test('phase2 advisory: cancelInFlightAdvisor / cancelInFlightCritic aborts the running advisor and clears flags', async () => {
   const { repoDir, stateDir } = makeGitRepo('mp-p2-cancel-')
   let criticSignalSeen = null
-  let askResolve = null
   try {
     const h = createHarness({
       repoDir, stateDir,
@@ -187,31 +199,29 @@ test('phase2 advisory: cancelInFlightCritic aborts the running critic and clears
         criticSignalSeen = signal
         return new Promise(() => {})
       },
-      onAsk: () => new Promise(resolve => { askResolve = resolve }),
     })
     try {
       const plan = await startPlanning(h.control, h.leadAgent)
-      const proposePromise = h.control.proposePlan(h.leadAgent, validPayload(), { signal: new AbortController().signal })
-      assert.equal(await waitFor(() => h.askCalls.length === 1 && h.control.hasInFlightCritic(h.leadAgent)), true, 'card open + critic in flight')
-      assert.equal(plan.planningState, 'card_open')
-      assert.equal(plan.pendingReview?.status, 'card_open')
-      assert.equal(plan.inFlightReview, true)
+      const started = await h.control.advisePlan(h.leadAgent, validPayload(), { signal: new AbortController().signal })
+      assert.equal(started.status, 'critic_started')
+      assert.equal(await waitFor(() => h.control.hasInFlightAdvisor(h.leadAgent)), true, 'advisor in flight')
+      assert.equal(plan.planningState, 'critiquing')
+      assert.equal(plan.pendingReview?.status, 'critiquing')
       assert.equal(plan.inFlightCritic, true)
-      const cancelled = h.control.cancelInFlightCritic(h.leadAgent, 'user')
+      assert.equal(plan.inFlightAdvisor, true)
+      const cancelled = h.control.cancelInFlightAdvisor(h.leadAgent, 'user')
       assert.equal(cancelled, true)
-      assert.equal(criticSignalSeen?.aborted, true, 'cancel must abort the critic signal')
+      assert.equal(criticSignalSeen?.aborted, true, 'cancel must abort the advisor signal')
       assert.equal(plan.inFlightCritic, false)
-      assert.equal(h.control.hasInFlightCritic(h.leadAgent), false)
-      askResolve({ answers: [{ id: REVIEW_QUESTION_ID, selected: [REVISE_LABEL], custom: 'tune it' }] })
-      const res = await proposePromise
-      assert.equal(res.status, 'revise')
-      assert.equal(plan.planningState, 'resumable')
-      assert.equal(plan.pendingReview?.status, 'resumable')
+      assert.equal(plan.inFlightAdvisor, false)
+      assert.equal(h.control.hasInFlightAdvisor(h.leadAgent), false)
+      assert.equal(plan.planningState, 'drafting')
+      assert.equal(plan.planningBlockedReason, 'advisor_cancelled')
     } finally { await h.control.dispose() }
   } finally { rmSync(join(repoDir, '..'), { recursive: true, force: true }) }
 })
 
-test('phase2 advisory: settled critic attaches to pendingReview, lastCritic and planningStats', async () => {
+test('phase2 advisory: settled pre-card advisory attaches to pendingReview, lastAdvisory/lastCritic and planningStats, and opens card', async () => {
   const { repoDir, stateDir } = makeGitRepo('mp-p2-attach-')
   try {
     const h = createHarness({
@@ -222,13 +232,19 @@ test('phase2 advisory: settled critic attaches to pendingReview, lastCritic and 
     })
     try {
       const plan = await startPlanning(h.control, h.leadAgent)
-      const res = await h.control.proposePlan(h.leadAgent, validPayload(), { signal: new AbortController().signal })
-      assert.equal(res.status, 'revise')
-      assert.equal(await waitFor(() => plan.pendingReview?.advisoryCritic?.verdict === 'APPROVE'), true, 'advisory verdict must attach to pendingReview')
+      const started = await h.control.advisePlan(h.leadAgent, validPayload(), { signal: new AbortController().signal })
+      assert.equal(started.status, 'critic_started')
+      assert.equal(await waitFor(() => plan.pendingReview?.advisory?.verdict === 'APPROVE'), true, 'advisory verdict must attach to pendingReview')
+      assert.equal(plan.pendingReview?.advisoryCritic?.verdict, 'APPROVE')
+      assert.equal(plan.planningStats.lastAdvisory?.verdict, 'APPROVE')
       assert.equal(plan.planningStats.lastCritic?.verdict, 'APPROVE')
       assert.equal(plan.planningStats.lastCritic?.planHash, plan.pendingReview.candidatePlanHash)
       assert.ok(plan.planningStats.criticRuns >= 1)
+      assert.ok(plan.planningStats.advisorRuns >= 1)
       assert.equal(typeof plan.planningStats.criticElapsedMs, 'number')
+      const res = await h.control.proposePlan(h.leadAgent, validPayload(), { signal: new AbortController().signal })
+      assert.equal(res.status, 'revise')
+      assert.equal(h.askCalls.length, 1)
     } finally { await h.control.dispose() }
   } finally { rmSync(join(repoDir, '..'), { recursive: true, force: true }) }
 })
@@ -266,13 +282,15 @@ test('phase2 modes: off never runs, on_demand is command-only, blocking returns 
       assert.equal(res.status, 'revise')
       assert.equal(demandCalls, 0, 'on_demand must not auto-run at propose')
       assert.ok(plan.pendingReview?.candidatePlanHash)
-      // Command path runs it once and attaches the verdict.
+      // Command path launches asynchronously and settles verdict cleanly onto pendingReview.
       const out = await hDemand.control.handler({ agent: hDemand.leadAgent, rawInput: 'critic', attachments: [], signal: new AbortController().signal })
-      assert.equal(demandCalls, 1, '/mission critic must run the critic on demand')
-      assert.match(String(out?.text ?? ''), /APPROVE/)
-      assert.equal(plan.pendingReview.advisoryCritic?.verdict, 'APPROVE')
-      // Second call reuses the settled verdict (no extra run).
-      await hDemand.control.handler({ agent: hDemand.leadAgent, rawInput: 'critic', attachments: [], signal: new AbortController().signal })
+      assert.equal(out.kind, 'success')
+      assert.match(String(out?.text ?? ''), /Đã khởi chạy Planning Advisory/)
+      assert.equal(await waitFor(() => plan.pendingReview.advisoryCritic?.verdict === 'APPROVE'), true)
+      assert.equal(demandCalls, 1, '/mission critic must run the advisor on demand')
+      // Second call reuses the settled verdict synchronously (no extra run).
+      const cachedOut = await hDemand.control.handler({ agent: hDemand.leadAgent, rawInput: 'advise', attachments: [], signal: new AbortController().signal })
+      assert.match(String(cachedOut?.text ?? ''), /APPROVE/)
       assert.equal(demandCalls, 1)
     } finally { await hDemand.control.dispose() }
 
@@ -370,34 +388,40 @@ test('phase2 unified budget: plan-critic retries and failover share one deadline
 // 3. Extraction / Option-B seam
 // ---------------------------------------------------------------------------
 
-test('phase2 extraction: plan-critic.js owns critic logic; curator.js stays lean and seam-clean', () => {
+test('phase2 extraction: plan-advisor.js owns advisory logic, plan-critic.js shims cleanly; curator.js stays lean and seam-clean', () => {
+  const advisorSrc = readFileSync(new URL('../plan-advisor.js', import.meta.url), 'utf8')
   const criticSrc = readFileSync(new URL('../plan-critic.js', import.meta.url), 'utf8')
   const curatorSrc = readFileSync(new URL('../curator.js', import.meta.url), 'utf8')
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  // Critic logic lives in plan-critic.js only. (Generic budget helpers are
-  // intentionally duplicated in curator.js for its research path, which may
-  // not import plan-critic.js — the Option-B seam.)
-  for (const token of ['PLAN_CRITIC_TIMEOUT_MS', 'PLAN_CRITIC_VERDICTS', 'PLAN_CRITIC_OUTPUT_SCHEMA', 'buildPlanCriticPrompt', 'parsePlanCriticOutput', 'runPlanCritic']) {
-    assert.ok(criticSrc.includes(token), `plan-critic.js must own ${token}`)
+  // Advisory logic lives in plan-advisor.js (re-exported via plan-critic.js shim).
+  for (const token of ['ADVISORY_OUTPUT_SCHEMA', 'PLAN_ADVISOR_TIMEOUT_MS', 'buildPlanAdvisorPrompt', 'parsePlanAdvisorOutput', 'runPlanAdvisor']) {
+    assert.ok(advisorSrc.includes(token), `plan-advisor.js must own ${token}`)
     assert.equal(curatorSrc.includes(`function ${token}`) || curatorSrc.includes(`const ${token} =`) || curatorSrc.includes(`export const ${token}`), false, `curator.js must not re-define ${token}`)
   }
-  assert.ok(criticSrc.includes('awaitCriticWithBudget'), 'plan-critic.js must own awaitCriticWithBudget')
-  assert.equal(criticSrc.includes('export async function runPlanCritic'), true)
-  assert.equal(criticSrc.includes('export function buildPlanCriticPrompt'), true)
-  // Curator never imports plan-critic or host-adapter (Option-B seam).
+  for (const token of ['PLAN_CRITIC_TIMEOUT_MS', 'PLAN_CRITIC_VERDICTS', 'PLAN_CRITIC_OUTPUT_SCHEMA', 'buildPlanCriticPrompt', 'parsePlanCriticOutput', 'runPlanCritic']) {
+    assert.ok(criticSrc.includes(token), `plan-critic.js shim must expose ${token}`)
+    assert.equal(curatorSrc.includes(`function ${token}`) || curatorSrc.includes(`const ${token} =`) || curatorSrc.includes(`export const ${token}`), false, `curator.js must not re-define ${token}`)
+  }
+  assert.ok(advisorSrc.includes('awaitAdvisorWithBudget'), 'plan-advisor.js must own awaitAdvisorWithBudget')
+  assert.equal(advisorSrc.includes('export async function runPlanAdvisor'), true)
+  assert.equal(advisorSrc.includes('export function buildPlanAdvisorPrompt'), true)
+  // Curator never imports plan-advisor, plan-critic, or host-adapter (Option-B seam).
+  assert.doesNotMatch(curatorSrc, /from\s+['"]\.\/plan-advisor\.js['"]/)
   assert.doesNotMatch(curatorSrc, /from\s+['"]\.\/plan-critic\.js['"]/)
   assert.doesNotMatch(curatorSrc, /from\s+['"]\.\/host-adapter\.js['"]/)
   assert.doesNotMatch(curatorSrc, /from\s+['"]\.\/(controller|plan-review|projection)\.js['"]/)
   // Curator keeps research ownership.
   assert.equal(curatorSrc.includes('export async function runPlanningResearch'), true)
   assert.ok(curatorSrc.length < 60_000, `curator.js must stay lean (was ${curatorSrc.length} bytes)`)
-  // plan-critic is Mission-side, so host-adapter import is allowed and expected.
-  assert.match(criticSrc, /from\s+['"]\.\/host-adapter\.js['"]/)
+  // plan-advisor is Mission-side, so host-adapter import is allowed and expected.
+  assert.match(advisorSrc, /from\s+['"]\.\/host-adapter\.js['"]/)
   // Package surface.
+  assert.equal(pkg.exports['./plan-advisor'], './plan-advisor.js')
   assert.equal(pkg.exports['./plan-critic'], './plan-critic.js')
+  assert.ok(pkg.files.includes('plan-advisor.js'))
   assert.ok(pkg.files.includes('plan-critic.js'))
   // Honest wrap-up framing: passive hint, real enforcement elsewhere.
-  assert.match(criticSrc, /mission:wrapup-notice/)
+  assert.match(advisorSrc, /mission:wrapup-notice/)
 })
 
 // ---------------------------------------------------------------------------

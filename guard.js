@@ -251,8 +251,126 @@ function hasAnySpillOption({ spillRoot, spillRoots, spillSessionIds, allowDshSpi
  * via native realpath canonicalization.
  * @returns {string|undefined} denial reason
  */
+const NODE_MODULES_SEG_RE = /(?:^|[\\/])node_modules(?:$|[\\/])/iu
+const DSH_DEP_PKG_RE = /(?:^|[\\/])node_modules[\\/]@deepseek-ai(?:$|[\\/])/iu
+
+export function hasNodeModulesSegment(targetPath) {
+  return typeof targetPath === 'string' && NODE_MODULES_SEG_RE.test(targetPath)
+}
+
+export function isApprovedDshDepRoot(rootPath) {
+  return typeof rootPath === 'string' && DSH_DEP_PKG_RE.test(rootPath)
+}
+
+function resolveAllowedNmList(entries, baseRoots, { realpathFn = null, platform = process.platform } = {}) {
+  const out = []
+  if (!Array.isArray(entries)) return out
+  const bases = Array.isArray(baseRoots) && baseRoots.length > 0 ? baseRoots : [process.cwd()]
+  for (const rawEntry of entries) {
+    if (typeof rawEntry !== 'string' || !rawEntry.trim()) continue
+    const clean = rawEntry.trim()
+    if (isAbsoluteCrossPlatform(clean, platform)) {
+      out.push(...uniqueResolvedRoots([clean], { realpathFn, platform }))
+    } else {
+      for (const b of bases) {
+        out.push(...uniqueResolvedRoots([resolveGuardTargetPath(clean, b, platform)], { realpathFn, platform }))
+      }
+    }
+  }
+  return [...new Set(out)]
+}
+
+function isApprovedNodeModulesTarget(target, {
+  allowedNodeModulesPaths = [],
+  approvedDepRoots = [],
+  baseRoot = null,
+  platform = process.platform,
+} = {}) {
+  if (isApprovedDshDepRoot(target)) return true
+  const pathOpts = { platform }
+  const anchor = typeof baseRoot === 'string' && baseRoot ? baseRoot : target
+  for (const rawAllowed of [...(Array.isArray(allowedNodeModulesPaths) ? allowedNodeModulesPaths : []), ...(Array.isArray(approvedDepRoots) ? approvedDepRoots : [])]) {
+    if (typeof rawAllowed !== 'string' || !rawAllowed.trim()) continue
+    const clean = isAbsoluteCrossPlatform(rawAllowed.trim(), platform)
+      ? rawAllowed.trim()
+      : resolveGuardTargetPath(rawAllowed.trim(), anchor, platform)
+    if (isPathInside(target, clean, pathOpts)) {
+      return true
+    }
+  }
+  return false
+}
+
+function checkNodeModulesPatternArg(toolName, args, {
+  allowedNodeModulesPaths = [],
+  allowNodeModulesReads = false,
+} = {}) {
+  if (allowNodeModulesReads) return undefined
+  if (toolName !== 'glob' && toolName !== 'grep' && toolName !== 'mission_fs_inspect') return undefined
+  if (!args || typeof args !== 'object') return undefined
+  const allowedList = Array.isArray(allowedNodeModulesPaths) ? allowedNodeModulesPaths : []
+  for (const key of ['pattern', 'include']) {
+    const raw = args[key]
+    if (typeof raw !== 'string') continue
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed.startsWith('!')) continue
+    if (!NODE_MODULES_SEG_RE.test(trimmed)) continue
+    if (isApprovedDshDepRoot(trimmed)) continue
+    const explicitlyAllowed = allowedList.some(entry => typeof entry === 'string' && entry.trim() && trimmed.includes(entry.trim()))
+    if (!explicitlyAllowed) {
+      return `Mission từ chối "${toolName}": không được thăm dò bên trong node_modules/ qua "${key}" khi không có trong danh sách đường dẫn được duyệt của kế hoạch.`
+    }
+  }
+  return undefined
+}
+
+/**
+ * Standalone guard blocking exploratory `node_modules/` reads across Scrutiny
+ * and Worker read tools unless targeting approved DSH host dependency roots or
+ * paths explicitly declared in `allowedNodeModulesPaths`.
+ * @returns {{reason: string, info: {name: string, code: string}}|undefined}
+ */
+export function checkNodeModulesRead(toolName, args, {
+  allowedRoots = [],
+  allowedNodeModulesPaths = [],
+  approvedDepRoots = [],
+  allowNodeModulesReads = false,
+  platform = process.platform,
+} = {}) {
+  if (allowNodeModulesReads) return undefined
+  const patternReason = checkNodeModulesPatternArg(toolName, args, { allowedNodeModulesPaths, allowNodeModulesReads })
+  if (patternReason) {
+    return denial(patternReason, 'MissionNodeModulesReadError', 'MISSION_NODE_MODULES_READ_DENIED')
+  }
+  const keys = READONLY_PATH_ARGS[toolName]
+  if (!keys || !args || typeof args !== 'object') return undefined
+  const baseRoot = Array.isArray(allowedRoots) && typeof allowedRoots[0] === 'string' && allowedRoots[0].trim()
+    ? allowedRoots[0].trim()
+    : process.cwd()
+  const resolvedAllowed = resolveAllowedNmList(allowedNodeModulesPaths, [baseRoot], { platform })
+  const resolvedApprovedDeps = uniqueResolvedRoots(Array.isArray(approvedDepRoots) ? approvedDepRoots : [], { platform })
+  for (const key of keys) {
+    const rawVal = args[key]
+    if (typeof rawVal !== 'string' || !rawVal.trim()) continue
+    const target = resolveGuardTargetPath(rawVal, baseRoot, platform)
+    if (!hasNodeModulesSegment(target) && !hasNodeModulesSegment(rawVal)) continue
+    if (isApprovedNodeModulesTarget(target, { allowedNodeModulesPaths: resolvedAllowed, approvedDepRoots: resolvedApprovedDeps, baseRoot, platform })) continue
+    return denial(
+      `Mission từ chối "${toolName}": không được đọc thăm dò bên trong node_modules/ ("${rawVal}") nếu đường dẫn không nằm trong danh sách phụ thuộc được duyệt.`,
+      'MissionNodeModulesReadError',
+      'MISSION_NODE_MODULES_READ_DENIED',
+    )
+  }
+  return undefined
+}
+
 export function checkReadonlyPathArgs(toolName, args, allowedRoots, {
   readonlyDepRoots = [],
+  allowedNodeModulesPaths = [],
+  approvedDepRoots = [],
+  restrictNodeModules = false,
+  blockWorkspaceNodeModules = true,
+  allowNodeModulesReads = false,
   spillRoot = null,
   spillRoots = [],
   spillSessionIds = null,
@@ -262,17 +380,36 @@ export function checkReadonlyPathArgs(toolName, args, allowedRoots, {
   realpathFn = null,
   lstatFn = null,
 } = {}) {
+  const nmPatternReason = checkNodeModulesPatternArg(toolName, args, { allowedNodeModulesPaths, allowNodeModulesReads })
+  if (nmPatternReason) return nmPatternReason
   const keys = toolName === 'working_directory' ? ['cd'] : READONLY_PATH_ARGS[toolName]
   if (!keys || !args || typeof args !== 'object') return undefined
   const pathOpts = { platform }
   const roots = uniqueResolvedRoots(Array.isArray(allowedRoots) ? allowedRoots : [], { realpathFn, platform })
   const depRoots = uniqueResolvedRoots(Array.isArray(readonlyDepRoots) ? readonlyDepRoots : [], { realpathFn, platform })
+  const resolvedApprovedDeps = uniqueResolvedRoots(Array.isArray(approvedDepRoots) ? approvedDepRoots : [], { realpathFn, platform })
+  const resolvedAllowedNm = resolveAllowedNmList(allowedNodeModulesPaths, roots, { realpathFn, platform })
   const allRoots = [...new Set([...roots, ...depRoots])]
   if (roots.length === 0) return `Mission từ chối "${toolName}": không xác định được thư mục được phép của tác vụ chỉ đọc.`
   const spillEnabled = isSpillReadEligible(toolName, args)
     && hasAnySpillOption({ spillRoot, spillRoots, spillSessionIds, allowDshSpillRead })
   const canInspectReal = typeof realpathFn === 'function' || platform === process.platform
   const doLstat = typeof lstatFn === 'function' ? lstatFn : (platform === process.platform ? lstatSync : null)
+
+  const checkNmAccess = (candidatePath, { isWorkspace }) => {
+    if (allowNodeModulesReads || !hasNodeModulesSegment(candidatePath)) return undefined
+    if (isApprovedNodeModulesTarget(candidatePath, {
+      allowedNodeModulesPaths: resolvedAllowedNm,
+      approvedDepRoots: resolvedApprovedDeps,
+      platform,
+    })) {
+      return undefined
+    }
+    if (isWorkspace ? blockWorkspaceNodeModules : restrictNodeModules) {
+      return `Mission từ chối "${toolName}": không được đọc thăm dò bên trong node_modules/ ("${candidatePath}"). Chỉ đọc mã nguồn dự án hoặc đường dẫn phụ thuộc được duyệt.`
+    }
+    return undefined
+  }
 
   for (const key of keys) {
     const value = args[key]
@@ -328,6 +465,8 @@ export function checkReadonlyPathArgs(toolName, args, allowedRoots, {
     if (inDepRoot && hasSensitiveComponent(target)) {
       return `Mission từ chối "${toolName}": đường dẫn "${value}" trỏ tới tệp nhạy cảm trong thư mục phụ thuộc.`
     }
+    const nmDirectReason = checkNmAccess(target, { isWorkspace: inWorkspaceRoot })
+    if (nmDirectReason) return nmDirectReason
     if (!canInspectReal) continue
     try {
       let real = null
@@ -353,6 +492,8 @@ export function checkReadonlyPathArgs(toolName, args, allowedRoots, {
         if (realInDep && hasSensitiveComponent(real)) {
           return `Mission từ chối "${toolName}": đường dẫn "${value}" trỏ tới tệp nhạy cảm qua symlink.`
         }
+        const nmRealReason = checkNmAccess(real, { isWorkspace: realInWorkspace })
+        if (nmRealReason) return nmRealReason
         if (allRoots.length === 0) {
           return `Mission từ chối "${toolName}": không xác định được thư mục được phép của tác vụ chỉ đọc.`
         }
@@ -407,6 +548,70 @@ export function checkPlanCriticReadBudget(toolName, readCallsCount = 0, maxReadC
   return undefined
 }
 
+/** Tools counted against the Scrutiny Validator Zero-Inbox read-call budget. */
+export const SCRUTINY_READ_BUDGET_TOOLS = PLAN_CRITIC_READ_BUDGET_TOOLS
+export const DEFAULT_SCRUTINY_SOFT_READ_LIMIT = 50
+export const DEFAULT_SCRUTINY_HARD_READ_LIMIT = 85
+
+/**
+ * Compute Scrutiny Validator soft warning & hard read ceilings (Zero-Inbox read budget).
+ */
+export function computeScrutinyReadBudget({
+  changedFilesCount = 0,
+  softLimit = DEFAULT_SCRUTINY_SOFT_READ_LIMIT,
+  hardLimit = DEFAULT_SCRUTINY_HARD_READ_LIMIT,
+} = {}) {
+  const safeSoft = Number.isSafeInteger(softLimit) && softLimit > 0 ? softLimit : DEFAULT_SCRUTINY_SOFT_READ_LIMIT
+  const safeHardBase = Number.isSafeInteger(hardLimit) && hardLimit > 0 ? hardLimit : DEFAULT_SCRUTINY_HARD_READ_LIMIT
+  const changed = Number.isFinite(changedFilesCount) && changedFilesCount > 0 ? Math.trunc(changedFilesCount) : 0
+  const effectiveHard = Math.max(safeSoft, safeHardBase)
+  return {
+    softLimit: Math.min(safeSoft, effectiveHard),
+    hardLimit: effectiveHard,
+    changedFilesCount: changed,
+  }
+}
+
+export function getScrutinyReadBudgetStatus(readCallsCount = 0, opts = {}) {
+  const { softLimit, hardLimit } = computeScrutinyReadBudget(opts)
+  const used = Number.isFinite(readCallsCount) && readCallsCount >= 0 ? Math.trunc(readCallsCount) : 0
+  return {
+    used,
+    softLimit,
+    hardLimit,
+    softExceeded: used >= softLimit,
+    hardExceeded: used >= hardLimit,
+    remaining: Math.max(0, hardLimit - used),
+  }
+}
+
+/**
+ * Enforce the Zero-Inbox read-call ceiling on `validator_scrutiny` while ALWAYS
+ * permitting `structured_output`, `todo_write`, and `working_directory`.
+ * @returns {{reason: string, info: {name: string, code: string}}|undefined}
+ */
+export function checkScrutinyReadBudget(
+  toolName,
+  readCallsCount = 0,
+  maxReadCallsOrOpts = DEFAULT_SCRUTINY_HARD_READ_LIMIT,
+) {
+  if (!SCRUTINY_READ_BUDGET_TOOLS.has(toolName)) return undefined
+  const rawMax = typeof maxReadCallsOrOpts === 'object' && maxReadCallsOrOpts !== null
+    ? (maxReadCallsOrOpts.hardLimit ?? maxReadCallsOrOpts.maxReadCalls)
+    : maxReadCallsOrOpts
+  const limit = Number.isSafeInteger(rawMax) && rawMax > 0 ? rawMax : DEFAULT_SCRUTINY_HARD_READ_LIMIT
+  const used = Number.isFinite(readCallsCount) && readCallsCount >= 0 ? readCallsCount : 0
+  if (used >= limit) {
+    return denial(
+      `Scrutiny Validator đã đạt giới hạn đọc kiểm tra (${limit} lượt, Zero-Inbox enforcement). `
+      + 'Hãy DỪNG đọc thêm tệp và gọi ngay `structured_output` dựa trên git diff và các assertion đã kiểm chứng.',
+      'MissionScrutinyReadBudgetError',
+      'MISSION_SCRUTINY_READ_BUDGET_EXCEEDED',
+    )
+  }
+  return undefined
+}
+
 /**
  * Policy for read-only Workers and read-only Validators: strict allowlist,
  * default-deny for unknown/MCP/delegation/shell/mutation tools.
@@ -416,6 +621,11 @@ export function checkPlanCriticReadBudget(toolName, readCallsCount = 0, maxReadC
 export function checkReadonlyTool(toolName, args, {
   allowedRoots = [],
   readonlyDepRoots = [],
+  allowedNodeModulesPaths = [],
+  approvedDepRoots = [],
+  restrictNodeModules = false,
+  blockWorkspaceNodeModules = true,
+  allowNodeModulesReads = false,
   extraAllowedTools = null,
   spillRoot = null,
   spillRoots = [],
@@ -453,6 +663,11 @@ export function checkReadonlyTool(toolName, args, {
   }
   const pathReason = checkReadonlyPathArgs(toolName, args, allowedRoots, {
     readonlyDepRoots,
+    allowedNodeModulesPaths,
+    approvedDepRoots,
+    restrictNodeModules,
+    blockWorkspaceNodeModules,
+    allowNodeModulesReads,
     spillRoot,
     spillRoots,
     spillSessionIds,
@@ -466,6 +681,26 @@ export function checkReadonlyTool(toolName, args, {
     return denial(pathReason, 'MissionReadonlyPathGuardError', 'MISSION_READONLY_PATH_DENIED')
   }
   return undefined
+}
+
+/**
+ * Combined Scrutiny Validator guard: enforces Zero-Inbox read budget AND
+ * blocks exploratory `node_modules/` reads (except DSH host package roots and
+ * explicitly approved `allowedNodeModulesPaths`), while keeping `structured_output`,
+ * `todo_write`, and `working_directory` unblocked.
+ */
+export function checkScrutinyTool(toolName, args, opts = {}) {
+  const budgetDenial = checkScrutinyReadBudget(
+    toolName,
+    opts?.readCallsCount ?? 0,
+    opts?.maxReadCalls ?? DEFAULT_SCRUTINY_HARD_READ_LIMIT,
+  )
+  if (budgetDenial) return budgetDenial
+  return checkReadonlyTool(toolName, args, {
+    ...opts,
+    restrictNodeModules: opts?.restrictNodeModules ?? true,
+    blockWorkspaceNodeModules: opts?.blockWorkspaceNodeModules ?? true,
+  })
 }
 
 /**
@@ -1790,6 +2025,335 @@ export function checkEscalationCapabilities({ requestedToolGroups = [], requeste
   return { ok: denied.length === 0, denied }
 }
 
+const SPLIT_BRAIN_MUTATING_GIT_SUBCOMMANDS = Object.freeze(new Set([
+  'merge',
+  'commit',
+  'checkout',
+  'switch',
+  'reset',
+  'rebase',
+  'cherry-pick',
+  'revert',
+  'am',
+  'apply',
+  'pull',
+  'push',
+  'restore',
+  'clean',
+]))
+const GIT_GLOBAL_FLAG_WITH_ARG = new Set(['-c', '-C', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--super-prefix', '--config-env'])
+const ENV_ASSIGN_TOKEN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/u
+
+function splitShellClauseWords(command, { isPwsh = false } = {}) {
+  const clauses = []
+  let current = []
+  let i = 0
+  const n = command.length
+  const pushClause = () => {
+    if (current.length > 0) {
+      clauses.push(current)
+      current = []
+    }
+  }
+  while (i < n) {
+    const ch = command[i]
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      i++
+      continue
+    }
+    if (ch === '\n' || ch === ';' || ch === '(' || ch === ')') {
+      pushClause()
+      i++
+      continue
+    }
+    if ((ch === '|' || ch === '&')) {
+      pushClause()
+      i += command[i + 1] === ch ? 2 : 1
+      continue
+    }
+    if (ch === '<' || ch === '>') {
+      i += command[i + 1] === ch ? 2 : 1
+      continue
+    }
+    const start = i
+    let quote = null
+    while (i < n) {
+      const c = command[i]
+      if (quote === "'") {
+        if (isPwsh && c === "'" && command[i + 1] === "'") { i += 2; continue }
+        if (c === "'") quote = null
+        i++
+      } else if (quote === '"') {
+        if (isPwsh && c === '`' && i + 1 < n) { i += 2; continue }
+        if (!isPwsh && c === '\\' && i + 1 < n) { i += 2; continue }
+        if (c === '"') quote = null
+        i++
+      } else if (c === "'" || c === '"') {
+        quote = c
+        i++
+      } else if (isPwsh && c === '`' && i + 1 < n) {
+        i += 2
+      } else if (!isPwsh && c === '\\' && i + 1 < n) {
+        i += 2
+      } else if (/[\s;|&<>()]/.test(c)) {
+        break
+      } else {
+        i++
+      }
+    }
+    if (i > start) current.push(command.slice(start, i))
+  }
+  pushClause()
+  return clauses
+}
+
+function findPrimaryCheckoutGitMutation(command, depth = 0, { isPwsh = false } = {}) {
+  if (typeof command !== 'string' || !command.trim() || depth > 4) return null
+  for (const rawClause of splitShellClauseWords(command, { isPwsh })) {
+    const words = rawClause.map(w => unquoteShellWord(w, { isPwsh }))
+    let idx = 0
+    while (idx < words.length && ENV_ASSIGN_TOKEN_RE.test(words[idx])) idx++
+    if (idx >= words.length) continue
+    const head = cmdBasename(words[idx], { isPwsh })
+    if (head === 'sudo' || head === 'env' || head === 'command') {
+      idx++
+      while (idx < words.length && (words[idx].startsWith('-') || ENV_ASSIGN_TOKEN_RE.test(words[idx]))) idx++
+    }
+    if (idx >= words.length || cmdBasename(words[idx], { isPwsh }) !== 'git') continue
+    let j = idx + 1
+    while (j < words.length) {
+      const tok = words[j]
+      if (!tok.startsWith('-')) break
+      const eq = tok.indexOf('=')
+      if (eq === -1 && GIT_GLOBAL_FLAG_WITH_ARG.has(tok)) {
+        j += 2
+      } else {
+        j += 1
+      }
+    }
+    if (j >= words.length) continue
+    const sub = words[j].toLowerCase()
+    if (SPLIT_BRAIN_MUTATING_GIT_SUBCOMMANDS.has(sub)) {
+      return `git ${sub}`
+    }
+    if (sub === 'branch' && words.slice(j + 1).some(arg => /^-(?:[dDmMcCf]|-delete|-move|-copy|-force)\b/u.test(arg))) {
+      return 'git branch (mutating)'
+    }
+    if (sub === 'stash' && words.slice(j + 1).some(arg => /^(?:push|pop|apply|drop|clear|save)$/iu.test(arg))) {
+      return 'git stash'
+    }
+    if (sub === 'worktree' && words.slice(j + 1).some(arg => /^(?:remove|prune|repair)$/iu.test(arg))) {
+      return 'git worktree (mutating)'
+    }
+  }
+  for (const nested of extractSubshells(command, { isPwsh })) {
+    const hit = findPrimaryCheckoutGitMutation(nested, depth + 1, { isPwsh })
+    if (hit) return hit
+  }
+  return null
+}
+
+function resolveSplitBrainTargetSet(entries, baseDir, platform) {
+  const out = new Set()
+  if (!entries) return out
+  for (const item of entries) {
+    if (typeof item !== 'string' || !item.trim()) continue
+    out.add(normalizePathCrossPlatform(resolveGuardTargetPath(item.trim(), baseDir, platform), platform))
+  }
+  return out
+}
+
+/**
+ * Split-Brain Lead Execution Guard (ADR-0014 §4):
+ * When `phase === 'executing'` and `integrationBranch` (`plan.integration.branch`) is active
+ * in a Git repository, prevents Lead from directly editing tracked repository files or running
+ * mutating `git merge|commit|checkout|reset|...` on the primary checkout, while permitting
+ * untracked Mission report files and non-Git workspaces.
+ *
+ * @returns {{ allowed: true } | { allowed: false, code: string, reason: string }}
+ */
+export function checkSplitBrainLeadTool(toolName, input, opts = {}) {
+  if (typeof toolName !== 'string' || !toolName) return { allowed: true }
+  const phase = opts?.phase ?? opts?.plan?.phase ?? null
+  const integrationBranch = opts?.integrationBranch ?? opts?.plan?.integration?.branch ?? null
+  if (phase !== 'executing' || typeof integrationBranch !== 'string' || !integrationBranch.trim()) {
+    return { allowed: true }
+  }
+  if (opts?.isGitRepo === false) {
+    return { allowed: true }
+  }
+
+  const effectivePlatform = opts?.platform ?? process.platform
+  const baseCwd = typeof opts?.cwd === 'string' && opts.cwd.trim()
+    ? opts.cwd.trim()
+    : (typeof opts?.repoRoot === 'string' && opts.repoRoot.trim() ? opts.repoRoot.trim() : process.cwd())
+  const repoRoot = typeof opts?.repoRoot === 'string' && opts.repoRoot.trim()
+    ? resolveGuardTargetPath(opts.repoRoot.trim(), baseCwd, effectivePlatform)
+    : resolveGuardTargetPath('.', baseCwd, effectivePlatform)
+
+  if (LEAD_FILE_MUTATING_TOOLS.has(toolName)) {
+    const paths = collectMutatingPaths(toolName, input)
+    const allowedUntracked = resolveSplitBrainTargetSet(
+      opts?.allowedUntrackedPaths ?? opts?.untrackedPaths,
+      repoRoot,
+      effectivePlatform,
+    )
+    const hasTrackedSet = opts?.trackedFiles !== undefined && opts?.trackedFiles !== null
+    const trackedSet = hasTrackedSet
+      ? resolveSplitBrainTargetSet(opts.trackedFiles, repoRoot, effectivePlatform)
+      : null
+
+    for (const rawPath of paths) {
+      const target = resolveGuardTargetPath(rawPath, baseCwd, effectivePlatform)
+      if (!isPathInside(target, repoRoot, { platform: effectivePlatform })) continue
+      const normTarget = normalizePathCrossPlatform(target, effectivePlatform)
+      if (allowedUntracked.has(normTarget)) continue
+      if (typeof opts?.isTrackedFile === 'function') {
+        if (!opts.isTrackedFile(target)) continue
+      } else if (trackedSet) {
+        if (!trackedSet.has(normTarget) && !/(?:^|[\\/])\.git(?:[\\/]|$)/u.test(target)) continue
+      }
+      return {
+        allowed: false,
+        code: 'MISSION_LEAD_SPLIT_BRAIN_DENIED',
+        reason: `Mission từ chối "${toolName}" ("${rawPath}"): trong khi phase="executing" trên nhánh tích hợp "${integrationBranch}", Lead không được sửa tệp theo dõi trong repository chính; hãy giao qua \`mission_dispatch\` hoặc \`mission_add_fix_tasks\`.`,
+      }
+    }
+    return { allowed: true }
+  }
+
+  if (LEAD_SHELL_TOOLS.has(toolName)) {
+    const command = shellCommandOf(input)
+    if (!command) return { allowed: true }
+    const isPwsh = toolName.startsWith('pwsh') || effectivePlatform === 'win32'
+    const gitHit = findPrimaryCheckoutGitMutation(command, 0, { isPwsh })
+    if (gitHit) {
+      return {
+        allowed: false,
+        code: 'MISSION_LEAD_SPLIT_BRAIN_DENIED',
+        reason: `Mission từ chối "${toolName}": không được chạy \`${gitHit}\` trực tiếp trên checkout chính trong khi Mission đang thực thi trên nhánh tích hợp "${integrationBranch}". Hãy để Mission Pilot điều phối merge/integration.`,
+      }
+    }
+  }
+
+  return { allowed: true }
+}
+
+/**
+ * Guard against concurrent or stale duplicate Lead orchestration turns.
+ * Pure check usable by controller/hook seams without mutating DSH internals.
+ * @returns {{ allowed: true } | { allowed: false, code: string, reason: string }}
+ */
+export function checkLeadTurnOwnership({
+  plan = null,
+  turnToken = null,
+  activeTurnToken = null,
+  ownerSessionId = null,
+  callerSessionId = null,
+  expectedRevision = null,
+  now = Date.now(),
+  leaseTtlMs = 0,
+} = {}) {
+  const effectiveOwner = ownerSessionId ?? plan?.ownerSessionId ?? null
+  if (effectiveOwner && callerSessionId && effectiveOwner !== callerSessionId) {
+    return {
+      allowed: false,
+      code: 'MISSION_LEAD_SESSION_MISMATCH',
+      reason: `Lượt điều phối Lead từ phiên "${callerSessionId}" không khớp chủ sở hữu hiện tại "${effectiveOwner}".`,
+    }
+  }
+  const effectiveActiveToken = activeTurnToken ?? plan?.activeLeadTurn?.token ?? null
+  const activeStartedAt = plan?.activeLeadTurn?.startedAt
+  const activeExpired = leaseTtlMs > 0
+    && Number.isFinite(activeStartedAt)
+    && now - activeStartedAt > leaseTtlMs
+  if (effectiveActiveToken && !activeExpired) {
+    if (!turnToken) {
+      return {
+        allowed: false,
+        code: 'MISSION_LEAD_CONCURRENT_TURN',
+        reason: 'Đã có một lượt điều phối Lead khác đang chạy đồng thời trên Mission này; từ chối thực thi song song (split-brain).',
+      }
+    }
+    if (effectiveActiveToken !== turnToken) {
+      return {
+        allowed: false,
+        code: 'MISSION_LEAD_STALE_TURN',
+        reason: `Turn token "${turnToken}" đã cũ hoặc bị thay thế bởi lượt đang hoạt động "${effectiveActiveToken}".`,
+      }
+    }
+  }
+  if (Number.isInteger(expectedRevision) && Number.isInteger(plan?.revision) && expectedRevision !== plan.revision) {
+    return {
+      allowed: false,
+      code: 'MISSION_PLAN_STALE_REVISION',
+      reason: `Kế hoạch đã chuyển sang revision ${plan.revision} (expected ${expectedRevision}); hủy thao tác trên snapshot cũ.`,
+    }
+  }
+  return { allowed: true }
+}
+
+/**
+ * Guard against Goal-loop drift and invalid Goal resume after validation budget
+ * exhaustion or terminal Mission state (ADR-0014 §4).
+ * @returns {{ allowed: boolean, blockGoal: boolean, code?: string, reason?: string }}
+ */
+export function checkGoalLoopDrift({
+  plan = null,
+  goal = null,
+  round = null,
+  maxRounds = null,
+  previousRound = null,
+  action = null,
+} = {}) {
+  const blockedCode = plan?.blockedReason?.code ?? null
+  if (blockedCode === 'validation-budget-exhausted' || plan?.phase === 'blocked' || plan?.validationBudget?.exhausted === true) {
+    return {
+      allowed: false,
+      blockGoal: true,
+      code: 'MISSION_GOAL_BUDGET_BLOCKED',
+      reason: 'Mission đã cạn ngân sách kiểm định (validation-budget-exhausted / blocked). Hãy dừng vòng lặp Goal và hướng dẫn người dùng chốt qua `mission_complete` hoặc `/mission`.',
+    }
+  }
+  if (plan?.phase === 'completed' || plan?.phase === 'aborted' || plan?.phase === 'failed') {
+    return {
+      allowed: false,
+      blockGoal: true,
+      code: 'MISSION_GOAL_TERMINAL_PHASE',
+      reason: `Mission đã ở trạng thái kết thúc ("${plan.phase}"); không tiếp tục vòng lặp Goal (${action ?? 'resume'}).`,
+    }
+  }
+  if (goal?.id && plan?.goalId && goal.id !== plan.goalId) {
+    return {
+      allowed: false,
+      blockGoal: true,
+      code: 'MISSION_GOAL_MISMATCH',
+      reason: `Goal ID "${goal.id}" không khớp Goal do Mission sở hữu ("${plan.goalId}").`,
+    }
+  }
+  if (Number.isInteger(round) && Number.isInteger(previousRound) && round < previousRound) {
+    return {
+      allowed: false,
+      blockGoal: true,
+      code: 'MISSION_GOAL_LOOP_DRIFT',
+      reason: `Phát hiện trôi/lùi vòng Goal (round ${round} < previous ${previousRound}); chặn lượt lặp cũ.`,
+    }
+  }
+  if (Number.isInteger(round) && Number.isInteger(maxRounds) && maxRounds > 0 && round >= maxRounds) {
+    return {
+      allowed: false,
+      blockGoal: true,
+      code: 'MISSION_GOAL_LOOP_DRIFT',
+      reason: `Vòng Goal đã chạm trần (${round}/${maxRounds}); dừng tự động lặp lại.`,
+    }
+  }
+  return { allowed: true, blockGoal: false }
+}
+
+export function checkGoalResumeGuard(opts = {}) {
+  return checkGoalLoopDrift(opts)
+}
+
 /**
  * Policy for the Mission Lead session (P1.6):
  *  - Denies manual `team_task_create` / `team_task_update` so Shared Tasks
@@ -1800,6 +2364,8 @@ export function checkEscalationCapabilities({ requestedToolGroups = [], requeste
  *    runtime storage (`<dshHome>/storages/mission-pilot`, `opts.storageDir`),
  *    installed DSH bundles/plugins under `dshHome`, or `dsh-web.service`
  *    (`MISSION_RUNTIME_PROTECTED`).
+ *  - Enforces ADR-0014 Split-Brain Lead guard when `phase === 'executing'`
+ *    with an active `integrationBranch`.
  *  - Allows normal repository edits outside `dshHome` (even when the workspace
  *    is named `dsh-mission-pilot`) and allows read-only tools.
  *
@@ -1832,7 +2398,10 @@ export function checkMissionLeadTool(toolName, input, opts = {}) {
     }
   }
 
-  return checkRuntimeProtectedTool(toolName, input, opts)
+  const runtimeCheck = checkRuntimeProtectedTool(toolName, input, opts)
+  if (!runtimeCheck.allowed) return runtimeCheck
+
+  return checkSplitBrainLeadTool(toolName, input, opts)
 }
 
 // ---------------------------------------------------------------------------

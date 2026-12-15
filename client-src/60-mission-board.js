@@ -255,9 +255,13 @@
       const blockedTasksCount = missionBlockedTasksCount(mission)
       const awaitingClarification = isAwaitingClarification(mission, liveActivity)
       const boardPlanningStats = mission.planningStats && typeof mission.planningStats === 'object' ? mission.planningStats : null
-      const boardLastCritic = boardPlanningStats?.lastCritic && typeof boardPlanningStats.lastCritic === 'object'
-        ? boardPlanningStats.lastCritic
-        : null
+      const boardAdvisory = resolveAdvisoryView(mission)
+      const boardAdvisoryRuns = Number.isInteger(boardPlanningStats?.advisoryRuns)
+        ? boardPlanningStats.advisoryRuns
+        : Number(boardPlanningStats?.criticRuns ?? 0)
+      const boardAdvisoryLoops = Number.isInteger(boardPlanningStats?.advisoryLoopsUsed)
+        ? boardPlanningStats.advisoryLoopsUsed
+        : 0
       const boardClarificationStatus = typeof mission.clarifications?.status === 'string' && mission.clarifications.status.trim()
         ? mission.clarifications.status.trim()
         : (typeof boardPlanningStats?.lastClarifications?.status === 'string' && boardPlanningStats.lastClarifications.status.trim()
@@ -308,6 +312,83 @@
         ? mission.lastValidation.adversarialChecks.map(item => String(item ?? '').trim()).filter(Boolean)
         : []
       const sameModelWarn = sameModelWarningBadge(mission.lastValidation?.sameModelAsWorker, t)
+      const hostGate = mission.lastValidation?.hostGate && typeof mission.lastValidation.hostGate === 'object'
+        ? mission.lastValidation.hostGate
+        : null
+      const validationFindings = Array.isArray(mission.lastValidation?.findings)
+        ? mission.lastValidation.findings.filter(item => item && typeof item === 'object')
+        : []
+      const ledgerInfo = (() => {
+        const raw = mission.lastValidation?.blockerLedger ?? mission.blockerLedger
+        if (!raw) return null
+        if (Array.isArray(raw)) {
+          const entries = raw.filter(item => item && typeof item === 'object')
+          if (entries.length === 0) return null
+          const resolved = entries.filter(item => item.status === 'resolved').length
+          return {
+            round: null,
+            entries,
+            resolved,
+            unresolved: entries.length - resolved,
+            scopeDriftWarning: false,
+            scopeDriftReasons: [],
+          }
+        }
+        if (typeof raw !== 'object') return null
+        const entries = Array.isArray(raw.entries) ? raw.entries.filter(item => item && typeof item === 'object') : []
+        const counts = raw.counts && typeof raw.counts === 'object' ? raw.counts : null
+        const resolved = Number.isSafeInteger(counts?.resolved)
+          ? counts.resolved
+          : entries.filter(item => item.status === 'resolved').length
+        const unresolved = Number.isSafeInteger(raw.unresolvedCount)
+          ? raw.unresolvedCount
+          : (counts
+            ? (Number(counts.open ?? 0) + Number(counts.persistent ?? 0) + Number(counts.newly_introduced ?? 0))
+            : entries.filter(item => item.status !== 'resolved').length)
+        if (entries.length === 0 && resolved === 0 && unresolved === 0 && !raw.scopeDriftWarning) return null
+        return {
+          round: Number.isSafeInteger(raw.round) ? raw.round : null,
+          entries,
+          resolved,
+          unresolved,
+          scopeDriftWarning: Boolean(raw.scopeDriftWarning),
+          scopeDriftReasons: Array.isArray(raw.scopeDriftReasons) ? raw.scopeDriftReasons.map(r => String(r ?? '').trim()).filter(Boolean) : [],
+        }
+      })()
+      const scopeDriftWarning = Boolean(mission.lastValidation?.scopeDriftWarning || ledgerInfo?.scopeDriftWarning)
+      const scopeDriftReasons = (() => {
+        const direct = Array.isArray(mission.lastValidation?.scopeDriftReasons)
+          ? mission.lastValidation.scopeDriftReasons.map(r => String(r ?? '').trim()).filter(Boolean)
+          : []
+        if (direct.length > 0) return direct
+        return ledgerInfo?.scopeDriftReasons ?? []
+      })()
+      const renderBlockerLedger = keyPrefix => (ledgerInfo
+        ? h('div', {
+          style: { display: 'flex', flexDirection: 'column', gap: '4px' },
+          'data-mission-validation-blocker-ledger': String(ledgerInfo.entries.length),
+        },
+          h('div', { style: S.row },
+            h('span', { style: { ...S.label, fontWeight: 600 } },
+              t('board.validationBlockerLedger', { count: ledgerInfo.entries.length })),
+            h('span', { style: S.pill },
+              t('board.ledgerCounts', { resolved: ledgerInfo.resolved, unresolved: ledgerInfo.unresolved }))),
+          ...ledgerInfo.entries.map((entry, idx) => {
+            const st = String(entry.status || 'open')
+            const stText = Object.prototype.hasOwnProperty.call(DICT_EN, `board.ledgerStatus.${st}`)
+              ? t(`board.ledgerStatus.${st}`)
+              : st
+            return h('div', {
+              key: `${keyPrefix}-${entry.id || idx}`,
+              style: { display: 'flex', alignItems: 'flex-start', gap: '6px', flexWrap: 'wrap' },
+            },
+              h('span', { style: ledgerStatusStyle(st), 'data-mission-ledger-status': st }, stText),
+              entry.severity ? h('span', { style: findingSeverityStyle(String(entry.severity)) }, String(entry.severity)) : null,
+              entry.assertionId ? h('span', { style: S.pill }, String(entry.assertionId)) : null,
+              h('span', { style: { ...S.note, overflowWrap: 'anywhere' } },
+                String(entry.message || entry.fingerprint || entry.id || '')))
+          }))
+        : null)
       const integrationBranch = typeof mission.integration?.branch === 'string' && mission.integration.branch.trim()
         ? mission.integration.branch.trim()
         : null
@@ -334,6 +415,7 @@
 
       const renderTaskCard = task => {
         const integration = taskIntegrationBadge(task, t)
+        const salvageInfo = taskSalvageInfo(task, t)
         const commit = shortCommit(task.integratedHead || task.gitSummary?.head)
         const secondary = taskSecondaryText(task, t)
         const tokenText = formatCompactTokens(sumTokenUsage(task.usage))
@@ -399,6 +481,13 @@
             task.workerName ? h('span', { style: S.pill }, `@${task.workerName}`) : null,
             task.branch ? h('span', { style: S.pill }, task.branch) : null,
             integration ? h('span', { style: integration.style, title: integration.title || '' }, integration.label) : null,
+            salvageInfo
+              ? h('span', {
+                style: salvageInfo.isCleanSalvage ? { ...S.pill, ...S.pillSuccess } : { ...S.pill, ...S.pillWarn },
+                'data-mission-task-salvageable': salvageInfo.isCleanSalvage ? 'clean' : 'partial',
+                title: salvageInfo.changedFiles.length > 0 ? salvageInfo.changedFiles.join(', ') : salvageInfo.label,
+              }, salvageInfo.label)
+              : null,
             commit ? h('span', { style: S.pill, title: task.integratedHead || task.gitSummary?.head || '' }, t('board.commit', { sha: commit })) : null,
             h(ElapsedTime, { task, active: runningActive, style: S.pill }),
             tokenText ? h('span', { style: S.pill }, tokenText) : null,
@@ -597,23 +686,42 @@
                     ? t(`planView.interviewStatus.${boardClarificationStatus}`)
                     : boardClarificationStatus)
                 : null,
-              Number(boardPlanningStats?.criticRuns ?? 0) > 0
-                ? h('span', { style: S.pill }, t('planView.criticRuns', { count: boardPlanningStats.criticRuns }))
+              boardAdvisoryRuns > 0
+                ? h('span', {
+                  style: S.pill,
+                  'data-mission-advisor-runs': String(boardAdvisoryRuns),
+                  'data-mission-critic-runs': String(boardAdvisoryRuns),
+                }, t('planView.advisorRuns', { count: boardAdvisoryRuns }))
                 : null,
-              boardLastCritic?.verdict
-                ? h('span', { style: criticVerdictStyle(boardLastCritic.verdict) }, t('planView.criticBadge', { verdict: String(boardLastCritic.verdict) }))
-                : (Number(boardPlanningStats?.criticRuns ?? 0) === 0
-                  ? h('span', { style: S.pill }, t('planView.criticStandby'))
+              boardAdvisoryLoops > 0
+                ? h('span', {
+                  style: S.pill,
+                  'data-mission-advisor-loops': String(boardAdvisoryLoops),
+                }, t('planView.advisorLoops', { count: boardAdvisoryLoops }))
+                : null,
+              boardAdvisory?.verdict
+                ? h('span', {
+                  style: advisorVerdictStyle(boardAdvisory.verdict),
+                  'data-mission-advisory-verdict': String(boardAdvisory.verdict),
+                }, t('planView.advisorBadge', { verdict: String(boardAdvisory.verdict) }))
+                : (boardAdvisoryRuns === 0
+                  ? h('span', { style: S.pill }, t('planView.advisorStandby'))
                   : null),
-              Array.isArray(boardLastCritic?.criticalFindings) && boardLastCritic.criticalFindings.length > 0
-                ? h('span', { style: { ...S.pill, ...S.pillError } }, t('planView.criticFindings', { count: boardLastCritic.criticalFindings.length }))
+              boardAdvisory && boardAdvisory.criticalFindings.length > 0
+                ? h('span', { style: { ...S.pill, ...S.pillError } }, t('planView.advisorFindings', { count: boardAdvisory.criticalFindings.length }))
                 : null,
-              Array.isArray(boardLastCritic?.warnings) && boardLastCritic.warnings.length > 0
-                ? h('span', { style: { ...S.pill, ...S.pillWarn } }, t('planView.criticWarnings', { count: boardLastCritic.warnings.length }))
+              boardAdvisory && boardAdvisory.warnings.length > 0
+                ? h('span', { style: { ...S.pill, ...S.pillWarn } }, t('planView.advisorWarnings', { count: boardAdvisory.warnings.length }))
                 : null)
             : null,
           showBoardPlanningSummary
-            ? h(PlanningDiagnosticsPanel, { ctx, sessionId, mission, t })
+            ? h(PlanningDiagnosticsPanel, {
+              ctx,
+              sessionId,
+              mission,
+              onOpenArtifact: spec => handleOpenArtifact(spec.kind, spec.name, tabInfo),
+              t,
+            })
             : null,
           awaitingClarification
             ? h('p', { style: S.warnNotice, role: 'status', 'data-mission-board-clarification-banner': '' }, t('board.awaitingClarificationBanner'))
@@ -1055,6 +1163,99 @@
                       mission.lastValidation.summary
                         ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, mission.lastValidation.summary)
                         : null,
+                      hostGate
+                        ? h('div', {
+                          style: { display: 'flex', flexDirection: 'column', gap: '4px', padding: '6px 8px', borderRadius: '6px', background: 'var(--dsw-alias-bg-layer-2)' },
+                          'data-mission-validation-host-gate': String(hostGate.status || ''),
+                        },
+                          h('div', { style: S.row },
+                            h('span', { style: { ...S.label, fontWeight: 600 } }, t('board.hostGateHeading')),
+                            hostGate.status
+                              ? h('span', {
+                                style: hostGate.status === 'pass'
+                                  ? { ...S.pill, ...S.pillSuccess }
+                                  : (hostGate.status === 'fail' || hostGate.status === 'error'
+                                    ? { ...S.pill, ...S.pillError }
+                                    : S.pill),
+                              }, Object.prototype.hasOwnProperty.call(DICT_EN, `board.hostGateStatus.${hostGate.status}`)
+                                ? t(`board.hostGateStatus.${hostGate.status}`)
+                                : String(hostGate.status).toUpperCase())
+                              : null,
+                            hostGate.source ? h('span', { style: S.pill }, String(hostGate.source)) : null,
+                            Number.isFinite(hostGate.durationMs)
+                              ? h('span', { style: S.pill }, formatWireDuration(hostGate.durationMs))
+                              : null,
+                            hostGate.reportName
+                              ? h('button', {
+                                type: 'button',
+                                className: 'mp-control',
+                                style: S.buttonCompact,
+                                disabled: typeof onOpenArtifact !== 'function' && !sessionId,
+                                'data-mission-host-gate-log': hostGate.reportName,
+                                onClick: () => { handleOpenArtifact('report', hostGate.reportName, tabInfo) },
+                              }, t('board.hostGateOpenLog'))
+                              : null),
+                          hostGate.summary
+                            ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, String(hostGate.summary))
+                            : null,
+                          Array.isArray(hostGate.failedCommands) && hostGate.failedCommands.length > 0
+                            ? h('div', { style: S.row },
+                              h('span', { style: S.error }, `${t('board.hostGateFailedCommands')}:`),
+                              ...hostGate.failedCommands.map((cmd, idx) => h('code', {
+                                key: `hg-fail-${idx}`,
+                                style: { ...S.codeChip, borderColor: 'var(--dsw-alias-state-error-primary)' },
+                              }, String(cmd))))
+                            : null,
+                          Array.isArray(hostGate.commands) && hostGate.commands.length > 0
+                            ? h('div', { style: S.row },
+                              h('span', { style: S.note }, `${t('board.hostGateCommands')}:`),
+                              ...hostGate.commands.map((cmd, idx) => {
+                                const cmdLabel = typeof cmd === 'string'
+                                  ? cmd
+                                  : `${cmd?.command || ''}${Number.isInteger(cmd?.exitCode) ? ` (exit ${cmd.exitCode})` : ''}`
+                                return cmdLabel
+                                  ? h('code', { key: `hg-cmd-${idx}`, style: S.codeChip }, cmdLabel)
+                                  : null
+                              }))
+                            : null)
+                        : null,
+                      scopeDriftWarning
+                        ? h('div', {
+                          role: 'alert',
+                          style: { ...S.warnNotice, padding: '6px 8px', fontSize: '11px', display: 'flex', flexDirection: 'column', gap: '2px' },
+                          'data-mission-validation-scope-drift': 'true',
+                        },
+                          h('span', null, `⚠ ${t('board.validationScopeDrift')}`),
+                          ...scopeDriftReasons.map((reason, idx) => h('span', {
+                            key: `sdr-${idx}`,
+                            style: { ...S.note, overflowWrap: 'anywhere' },
+                          }, `• ${reason}`)))
+                        : null,
+                      validationFindings.length > 0
+                        ? h('div', {
+                          style: { display: 'flex', flexDirection: 'column', gap: '4px' },
+                          'data-mission-validation-findings': String(validationFindings.length),
+                        },
+                          h('span', { style: { ...S.label, fontWeight: 600 } }, t('board.validationFindings', { count: validationFindings.length })),
+                          ...validationFindings.map((finding, idx) => {
+                            const sev = String(finding.severity || 'P2_EDGE_NOTE')
+                            const sevText = Object.prototype.hasOwnProperty.call(DICT_EN, `board.findingSeverity.${sev}`)
+                              ? t(`board.findingSeverity.${sev}`)
+                              : sev
+                            const fileLoc = finding.fileLine
+                              || (finding.file ? (finding.line ? `${finding.file}:${finding.line}` : String(finding.file)) : '')
+                            const msg = finding.message || finding.summary || finding.detail || ''
+                            return h('div', {
+                              key: `vf-${finding.id || idx}`,
+                              style: { display: 'flex', alignItems: 'flex-start', gap: '6px', flexWrap: 'wrap' },
+                            },
+                              h('span', { style: findingSeverityStyle(sev), 'data-mission-finding-severity': sev }, sevText),
+                              finding.assertionId ? h('span', { style: S.pill }, String(finding.assertionId)) : null,
+                              fileLoc ? h('code', { style: S.codeChip }, String(fileLoc)) : null,
+                              msg ? h('span', { style: { ...S.note, overflowWrap: 'anywhere' } }, String(msg)) : null)
+                          }))
+                        : null,
+                      renderBlockerLedger('bl'),
                       blockers.length > 0
                         ? h('ul', {
                           style: { listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: '3px' },
@@ -1096,7 +1297,7 @@
                               style: { ...S.note, overflowWrap: 'anywhere', wordBreak: 'break-word' },
                             }, `• ${item}`))))
                         : null)
-                    : h('p', { style: S.note }, t('board.noValidation'))),
+                    : (renderBlockerLedger('bl-top') || h('p', { style: S.note }, t('board.noValidation')))),
                 h(BoardSection, {
                   id: 'validationHistory',
                   sessionId,

@@ -1345,12 +1345,13 @@ test('mission_planning_research fails over across Worker Pool to Lead route, bou
       }, new AbortController().signal)
       assert.equal(res.ok, true)
       assert.equal(res.status, 'started')
-      for (let i = 0; i < 100 && (failoverPlan.jobs.size > 0 || failoverPlan.planningState === 'researching'); i++) {
+      const hasLeadFollowup = () => h.followups.some(f =>
+        String(f?.content?.[0]?.text ?? '').includes(`${leadRoute.provider}/${leadRoute.model}`))
+      for (let i = 0; i < 400 && (failoverPlan.jobs.size > 0 || failoverPlan.planningState === 'researching' || !hasLeadFollowup()); i++) {
         await new Promise(r => setTimeout(r, 10))
       }
-      await new Promise(r => setTimeout(r, 15))
       assert.equal(failoverPlan.recentJobs[0].state, 'completed')
-      assert.ok(h.followups.some(f => String(f?.content?.[0]?.text ?? '').includes(`${leadRoute.provider}/${leadRoute.model}`)))
+      assert.ok(hasLeadFollowup())
       assert.ok(triedModels.includes(workerRouteA.model))
       assert.ok(triedModels.includes(workerRouteB.model))
       assert.ok(triedModels.includes(leadRoute.model))
@@ -1361,10 +1362,9 @@ test('mission_planning_research fails over across Worker Pool to Lead route, bou
       }, new AbortController().signal)
       assert.equal(timed.ok, true)
       assert.equal(timed.status, 'started')
-      for (let i = 0; i < 100 && (failoverPlan.jobs.size > 0 || failoverPlan.planningState === 'researching'); i++) {
+      for (let i = 0; i < 400 && (failoverPlan.jobs.size > 0 || failoverPlan.planningState === 'researching' || failoverPlan.recentJobs.length < 2); i++) {
         await new Promise(r => setTimeout(r, 10))
       }
-      await new Promise(r => setTimeout(r, 15))
       assert.equal(failoverPlan.recentJobs[failoverPlan.recentJobs.length - 1].state, 'timeout')
 
       // Approve plan, then test `set_persona_slug` via `mission_grant_capabilities`.

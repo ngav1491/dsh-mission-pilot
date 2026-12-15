@@ -183,7 +183,12 @@
         if (job.validatorKind === 'user_testing' || job.validatorKind === 'userTesting') return t('agents.role.userTesting')
         return t('agents.role.validator')
       }
-      if (job?.role === 'planning_critic') return t('agents.role.planningCritic')
+      if (job?.role === 'planning_advisor' || job?.role === 'plan_advisor' || job?.role === 'advise') {
+        return t('agents.role.planningAdvisor')
+      }
+      if (job?.role === 'planning_critic') {
+        return job.kind === 'advisor' ? t('agents.role.planningAdvisor') : t('agents.role.planningCritic')
+      }
       if (job?.role === 'research') {
         if (job.researchRole === 'codebase_scout') return t('agents.role.codebaseScout')
         if (job.researchRole === 'capability_curator') return t('agents.role.capabilityCurator')
@@ -337,9 +342,128 @@
       return `${lines.join('\n').trim()}\n`
     }
 
-    function PlanningDiagnosticsPanel({ ctx, sessionId, mission, copyFeedback: propCopyFeedback = null, flashCopy: propFlashCopy = null, t: propT }) {
+    function formatAdvisoryItemText(item, t) {
+      if (typeof item === 'string') return item
+      if (!item || typeof item !== 'object') return ''
+      const primary = item.title || item.area || item.risk || item.name || item.tool || item.action || item.recommendation || item.summary || item.detail || item.description
+      const body = item.description && item.description !== primary
+        ? item.description
+        : (item.detail && item.detail !== primary ? item.detail : (item.summary && item.summary !== primary ? item.summary : ''))
+      const parts = []
+      if (primary && body) parts.push(`${primary}: ${body}`)
+      else if (primary) parts.push(String(primary))
+      else if (body) parts.push(String(body))
+      if (item.suggestedAddition) parts.push(`${t('advisory.additionLabel')}: ${item.suggestedAddition}`)
+      if (item.currentPlan || item.current) parts.push(`${t('advisory.currentPlanLabel')}: ${item.currentPlan || item.current}`)
+      if (item.alternative) parts.push(`${t('advisory.alternativeLabel')}: ${item.alternative}`)
+      if (item.pros) parts.push(`${t('advisory.prosLabel')}: ${Array.isArray(item.pros) ? item.pros.join('; ') : item.pros}`)
+      if (item.cons) parts.push(`${t('advisory.consLabel')}: ${Array.isArray(item.cons) ? item.cons.join('; ') : item.cons}`)
+      if (item.mitigation) parts.push(`${t('advisory.mitigationLabel')}: ${item.mitigation}`)
+      if (item.recommendation && item.recommendation !== primary) parts.push(`${t('advisory.recommendationLabel')}: ${item.recommendation}`)
+      if (item.impact) parts.push(`${t('advisory.impactLabel')}: ${item.impact}`)
+      if (item.rationale) parts.push(String(item.rationale))
+      if (item.purpose) parts.push(String(item.purpose))
+      if (item.note) parts.push(String(item.note))
+      if (item.url) parts.push(String(item.url))
+      return parts.filter(Boolean).join(' · ')
+    }
+
+    function AdvisoryBlocksView({ advisory, sessionId, ctx, onOpenArtifact, t }) {
+      if (!advisory || typeof advisory !== 'object') return null
+      const blocks = [
+        { key: 'strengths', attr: 'data-mission-advisory-strengths', heading: t('advisory.strengthsHeading', { count: advisory.strengths.length }), items: advisory.strengths },
+        { key: 'criticalFindings', attr: 'data-mission-advisory-critical', heading: t('advisory.criticalFindingsHeading', { count: advisory.criticalFindings.length }), items: advisory.criticalFindings },
+        { key: 'gaps', attr: 'data-mission-advisory-gaps', heading: t('advisory.gapsHeading', { count: advisory.gaps.length }), items: advisory.gaps },
+        { key: 'risks', attr: 'data-mission-advisory-risks', heading: t('advisory.risksHeading', { count: advisory.risks.length }), items: advisory.risks },
+        { key: 'challengeQuestions', attr: 'data-mission-advisory-questions', heading: t('advisory.challengeQuestionsHeading', { count: advisory.challengeQuestions.length }), items: advisory.challengeQuestions },
+        { key: 'openQuestions', attr: 'data-mission-advisory-open-questions', heading: t('advisory.openQuestionsHeading', { count: advisory.openQuestions.length }), items: advisory.openQuestions },
+        { key: 'tradeoffs', attr: 'data-mission-advisory-tradeoffs', heading: t('advisory.tradeoffsHeading', { count: advisory.tradeoffs.length }), items: advisory.tradeoffs },
+        { key: 'recommendations', attr: 'data-mission-advisory-recommendations', heading: t('advisory.recommendationsHeading', { count: advisory.recommendations.length }), items: advisory.recommendations },
+        { key: 'recommendedResources', attr: 'data-mission-advisory-resources', heading: t('advisory.resourcesHeading', { count: advisory.recommendedResources.length }), items: advisory.recommendedResources },
+      ].filter(block => Array.isArray(block.items) && block.items.length > 0)
+
+      const hasMeta = Boolean(advisory.verdict || advisory.stance || advisory.confidence || advisory.lensesApplied.length > 0 || advisory.summary || advisory.reportName)
+      if (!hasMeta && blocks.length === 0) return null
+
+      const confidenceKey = advisory.confidence ? `advisory.confidence.${String(advisory.confidence).toLowerCase()}` : null
+      const confidenceText = confidenceKey && Object.prototype.hasOwnProperty.call(DICT_EN, confidenceKey)
+        ? t(confidenceKey)
+        : (advisory.confidence ? String(advisory.confidence) : null)
+
+      const openReport = () => {
+        if (!advisory.reportName) return
+        if (typeof onOpenArtifact === 'function') {
+          onOpenArtifact({ sessionId, kind: 'report', name: advisory.reportName })
+        } else if (ctx && sessionId) {
+          void openMissionArtifact(ctx, { sessionId, kind: 'report', name: advisory.reportName })
+        }
+      }
+
+      return h('div', {
+        style: { display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '4px' },
+        'data-mission-advisory-blocks': '',
+      },
+      hasMeta
+        ? h('div', { style: S.row },
+          advisory.stance
+            ? h('span', {
+              style: advisoryStanceStyle(String(advisory.stance).toUpperCase()),
+              'data-mission-advisory-stance': String(advisory.stance),
+            }, t('advisory.stance', { stance: String(advisory.stance) }))
+            : null,
+          confidenceText
+            ? h('span', {
+              style: S.pill,
+              'data-mission-advisory-confidence': String(advisory.confidence),
+            }, t('advisory.confidence', { level: confidenceText }))
+            : null,
+          ...advisory.lensesApplied.map((lens, idx) => h('span', {
+            key: `adv-lens-${idx}`,
+            style: { ...S.pill, ...S.pillActive },
+            'data-mission-advisory-lens': String(lens),
+          }, advisoryLensLabel(lens, t))),
+          advisory.reportName
+            ? h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.buttonCompact,
+              'data-mission-advisory-report': advisory.reportName,
+              onClick: openReport,
+            }, t('advisory.openReport'))
+            : null)
+        : null,
+      advisory.summary
+        ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' }, 'data-mission-advisory-summary': '' }, String(advisory.summary))
+        : null,
+      ...blocks.map(block => h('div', {
+        key: block.key,
+        style: { display: 'flex', flexDirection: 'column', gap: '2px' },
+        [block.attr]: String(block.items.length),
+      },
+        h('span', { style: { ...S.label, fontWeight: 600 } }, block.heading),
+        ...block.items.map((item, idx) => {
+          const text = formatAdvisoryItemText(item, t)
+          return text
+            ? h('span', { key: `${block.key}-${idx}`, style: { ...S.note, overflowWrap: 'anywhere' } }, `• ${text}`)
+            : null
+        }))))
+    }
+
+    function PlanningDiagnosticsPanel({
+      ctx,
+      sessionId,
+      mission,
+      copyFeedback: propCopyFeedback = null,
+      flashCopy: propFlashCopy = null,
+      onOpenArtifact = null,
+      onRunCommand = null,
+      showAdvisoryDetails = true,
+      t: propT,
+    }) {
       const t = useMissionT(ctx, propT)
       const [localCopyFeedback, setLocalCopyFeedback] = React.useState(null)
+      const [adviseLens, setAdviseLens] = React.useState('auto')
+      const [adviseBusy, setAdviseBusy] = React.useState(false)
       const mountedRef = React.useRef(true)
       const copyTimerRef = React.useRef(null)
 
@@ -379,28 +503,54 @@
       const elapsedMs = Number.isInteger(diagnostics?.elapsedMs) && diagnostics.elapsedMs >= 0
         ? diagnostics.elapsedMs
         : (Number.isInteger(stats?.researchElapsedMs) ? stats.researchElapsedMs : null)
-      const running = Boolean(mission?.inFlightCritic || mission?.pendingReview?.inFlightCritic)
-      const advisoryCritic = mission?.pendingReview?.advisoryCritic && typeof mission.pendingReview.advisoryCritic === 'object'
-        ? mission.pendingReview.advisoryCritic : null
+      const running = Boolean(
+        mission?.inFlightAdvisor
+        || mission?.inFlightCritic
+        || mission?.pendingReview?.inFlightAdvisor
+        || mission?.pendingReview?.inFlightCritic,
+      )
+      const advisoryView = resolveAdvisoryView(mission)
+      const qualityWarnings = Array.isArray(diagnostics?.qualityWarnings)
+        ? diagnostics.qualityWarnings.filter(Boolean)
+        : (Array.isArray(stats?.qualityWarnings) ? stats.qualityWarnings.filter(Boolean) : [])
+      const canTriggerAdvise = Boolean(mission?.pendingReview && !running)
       const showBanner = Boolean(pState === 'stalled' || pState === 'resumable' || blockedReason)
       const hasBudgetChip = budgetMs !== null && elapsedMs !== null
-      const hasAdvisoryChip = Boolean(advisoryCritic?.verdict)
-      const hasBottomRow = running || hasBudgetChip || hasAdvisoryChip
+      const hasAdvisoryChip = Boolean(advisoryView?.verdict)
+      const hasBottomRow = running || hasBudgetChip || hasAdvisoryChip || canTriggerAdvise
       const hasStandaloneGate = !showBanner && Boolean(diagnostics?.gate)
-      if (!showBanner && !hasBottomRow && !hasStandaloneGate) return null
+      const hasQualityWarnings = qualityWarnings.length > 0
+      const hasAdvisoryBlocks = showAdvisoryDetails && Boolean(advisoryView)
+      if (!showBanner && !hasBottomRow && !hasStandaloneGate && !hasQualityWarnings && !hasAdvisoryBlocks) return null
 
       const reasonKey = blockedReason ? `planning.blockedReason.${blockedReason}` : null
       const reasonText = reasonKey && Object.prototype.hasOwnProperty.call(DICT_EN, reasonKey)
         ? t(reasonKey)
         : (blockedReason ? t('planning.blockedReason.unknown', { reason: blockedReason }) : null)
+      const dispatchCommand = cmd => {
+        if (typeof onRunCommand === 'function') return Promise.resolve(onRunCommand(cmd))
+        return executeMissionCommand(ctx, sessionId, cmd)
+      }
       const handleResumeCopy = () => {
         const prompt = `${t('planning.resumePrompt', { title: mission?.title || mission?.objective || '' })} ${t('planning.resumeHint')}`.trim()
         void copyToClipboard(prompt).then(ok => { if (ok) notifyCopy('resume', true) })
       }
-      const handleCancelCritic = () => {
-        void executeMissionCommand(ctx, sessionId, '/mission critic cancel')
-          .then(res => { if (res && res.ok !== false) notifyCopy('critic-cancel', true) })
+      const handleCancelAdvisor = () => {
+        const cancelCmd = mission?.inFlightAdvisor === undefined && mission?.inFlightCritic
+          ? '/mission critic cancel'
+          : '/mission advise cancel'
+        void dispatchCommand(cancelCmd)
+          .then(res => { if (!res || res.ok !== false) notifyCopy('advisor-cancel', true) })
           .catch(() => {})
+      }
+      const handleTriggerAdvise = () => {
+        if (adviseBusy) return
+        setAdviseBusy(true)
+        const cmd = adviseLens === 'auto' ? '/mission advise' : `/mission advise ${adviseLens}`
+        void dispatchCommand(cmd)
+          .then(res => { if (!res || res.ok !== false) notifyCopy('advise-run', true) })
+          .catch(() => {})
+          .finally(() => { if (mountedRef.current) setAdviseBusy(false) })
       }
 
       return h('section', {
@@ -432,30 +582,73 @@
           t('planning.diagnosticsGate', { gate: String(diagnostics.gate) })
           + (diagnostics.detail ? ` — ${diagnostics.detail}` : ''))
         : null,
+      hasQualityWarnings
+        ? h('div', {
+          style: { display: 'flex', flexDirection: 'column', gap: '2px' },
+          'data-mission-planning-quality-warnings': String(qualityWarnings.length),
+        },
+          h('span', { style: { ...S.pill, ...S.pillWarn, alignSelf: 'flex-start' } },
+            t('planning.qualityWarningsHeading', { count: qualityWarnings.length })),
+          ...qualityWarnings.map((warning, idx) => h('span', {
+            key: `qw-${idx}`,
+            style: { ...S.note, overflowWrap: 'anywhere' },
+          }, `• ${String(warning)}`)))
+        : null,
       hasBottomRow
         ? h('div', { style: S.row },
           running
-            ? h('span', { style: S.pill, 'data-mission-critic-running-banner': '' }, t('planning.criticRunning'))
+            ? h('span', {
+              style: S.pill,
+              'data-mission-advisor-running-banner': '',
+              'data-mission-critic-running-banner': '',
+            }, t('planning.advisorRunning'))
             : null,
           running
             ? h('button', {
               type: 'button',
               className: 'mp-control',
               style: S.buttonCompact,
+              'data-mission-advisor-cancel': '',
               'data-mission-critic-cancel': '',
-              onClick: handleCancelCritic,
-            }, activeCopyFeedback === 'critic-cancel' ? t('planning.cancelCriticDone') : t('planning.cancelCritic'))
+              onClick: handleCancelAdvisor,
+            }, activeCopyFeedback === 'advisor-cancel' ? t('planning.cancelAdvisorDone') : t('planning.cancelAdvisor'))
+            : null,
+          canTriggerAdvise
+            ? h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+              h('select', {
+                className: 'mp-control',
+                style: { ...S.select, width: 'auto', fontSize: '11px', padding: '2px 6px' },
+                value: adviseLens,
+                disabled: adviseBusy,
+                'aria-label': t('planning.adviseLensLabel'),
+                'data-mission-advise-lens': '',
+                onChange: event => setAdviseLens(event.target.value),
+              },
+                h('option', { value: 'auto' }, `${t('planning.adviseLensLabel')}: ${t('planning.adviseLensAuto')}`),
+                ...ADVISORY_OUTPUT_LENS_IDS.map(lens => h('option', { key: lens, value: lens }, advisoryLensLabel(lens, t)))),
+              h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: S.buttonCompact,
+                disabled: adviseBusy,
+                'data-mission-advise-trigger': '',
+                onClick: handleTriggerAdvise,
+              }, activeCopyFeedback === 'advise-run' ? t('planning.runAdviseDone') : t('planning.runAdvise')))
             : null,
           hasAdvisoryChip
             ? h('span', {
-              style: criticVerdictStyle(String(advisoryCritic.verdict)),
-              'data-mission-advisory-critic': String(advisoryCritic.verdict),
-            }, t('planning.advisoryCritic', { verdict: String(advisoryCritic.verdict) }))
+              style: advisorVerdictStyle(String(advisoryView.verdict)),
+              'data-mission-advisory-verdict': String(advisoryView.verdict),
+              'data-mission-advisory-critic': String(advisoryView.verdict),
+            }, t('planning.advisoryVerdict', { verdict: String(advisoryView.verdict) }))
             : null,
           hasBudgetChip
             ? h('span', { style: S.pill, 'data-mission-planning-budget': '' },
               t('planning.budget', { elapsed: formatWireDuration(elapsedMs), budget: formatWireDuration(budgetMs) }))
             : null)
+        : null,
+      showAdvisoryDetails && advisoryView
+        ? h(AdvisoryBlocksView, { advisory: advisoryView, sessionId, ctx, onOpenArtifact, t })
         : null)
     }
 
@@ -547,18 +740,20 @@
         }
       }
 
-      const renderPlanningDiagnostics = () => h(PlanningDiagnosticsPanel, {
+      const renderPlanningDiagnostics = (showAdvisoryDetails = true) => h(PlanningDiagnosticsPanel, {
         ctx,
         sessionId,
         mission,
         copyFeedback,
         flashCopy,
+        onOpenArtifact,
+        showAdvisoryDetails,
         t,
       })
 
       if (!mission?.approved && !(Number(mission?.planVersion ?? 0) > 0)) {
         return h('div', { style: S.boardInner, 'data-mission-plan-view': 'empty' },
-          renderPlanningDiagnostics(),
+          renderPlanningDiagnostics(true),
           h('p', { style: S.note }, t('planView.noPlanYet')))
       }
 
@@ -584,7 +779,7 @@
         : []
       const planningStats = mission.planningStats && typeof mission.planningStats === 'object' ? mission.planningStats : null
       const clarifications = mission.clarifications && typeof mission.clarifications === 'object' ? mission.clarifications : null
-      const lastCritic = planningStats?.lastCritic && typeof planningStats.lastCritic === 'object' ? planningStats.lastCritic : null
+      const advisoryView = resolveAdvisoryView(mission)
       const clarificationsAsked = Number.isInteger(planningStats?.clarificationsAsked) && planningStats.clarificationsAsked > 0
         ? planningStats.clarificationsAsked
         : 0
@@ -599,23 +794,31 @@
       const clarificationAssumptions = Array.isArray(clarifications?.assumptions) && clarifications.assumptions.length > 0
         ? clarifications.assumptions.filter(Boolean)
         : (Array.isArray(planningStats?.lastClarifications?.assumptions) ? planningStats.lastClarifications.assumptions.filter(Boolean) : [])
-      const criticRuns = Number.isInteger(planningStats?.criticRuns) && planningStats.criticRuns > 0 ? planningStats.criticRuns : 0
-      const criticFindingsCount = Array.isArray(lastCritic?.criticalFindings) ? lastCritic.criticalFindings.length : 0
-      const criticWarningsCount = Array.isArray(lastCritic?.warnings) ? lastCritic.warnings.length : 0
+      const advisoryRuns = Number.isInteger(planningStats?.advisoryRuns) && planningStats.advisoryRuns > 0
+        ? planningStats.advisoryRuns
+        : (Number.isInteger(planningStats?.criticRuns) && planningStats.criticRuns > 0 ? planningStats.criticRuns : 0)
+      const advisoryLoopsUsed = Number.isInteger(planningStats?.advisoryLoopsUsed) && planningStats.advisoryLoopsUsed > 0
+        ? planningStats.advisoryLoopsUsed
+        : 0
+      const advisoryFindingsCount = advisoryView ? advisoryView.criticalFindings.length : 0
+      const advisoryWarningsCount = advisoryView ? advisoryView.warnings.length : 0
       const planningState = typeof mission.planningState === 'string' && mission.planningState ? mission.planningState : null
-      const advisoryCritic = mission.pendingReview?.advisoryCritic && typeof mission.pendingReview.advisoryCritic === 'object'
-        ? mission.pendingReview.advisoryCritic : null
-      const criticRunning = Boolean(mission.inFlightCritic || mission.pendingReview?.inFlightCritic)
+      const advisorRunning = Boolean(
+        mission.inFlightAdvisor
+        || mission.inFlightCritic
+        || mission.pendingReview?.inFlightAdvisor
+        || mission.pendingReview?.inFlightCritic,
+      )
       const showPlanningGovernance = Boolean(
         planningState
-        || advisoryCritic?.verdict
-        || criticRunning
+        || advisoryView
+        || advisorRunning
         || mission.deepPlanning
         || clarificationsAsked > 0
         || clarificationStatus
         || planningStats?.interviewDismissed
-        || criticRuns > 0
-        || lastCritic?.verdict
+        || advisoryRuns > 0
+        || advisoryLoopsUsed > 0
         || clarificationDecisions.length > 0
         || clarificationAssumptions.length > 0,
       )
@@ -783,7 +986,7 @@
               mission.summary
                 ? renderMarkdownBlock({ text: mission.summary, raw: false, t })
                 : h('p', { style: S.note }, t('planView.noStrategy'))),
-            renderPlanningDiagnostics(),
+            renderPlanningDiagnostics(false),
             showPlanningGovernance
               ? h('section', { style: S.section, 'data-mission-plan-governance': '' },
                 h('p', { style: S.title }, t('planView.planningGovernanceHeading')),
@@ -795,16 +998,16 @@
                     ? h('span', {
                       style: planningState === 'stalled' ? { ...S.pill, ...S.pillWarn } : { ...S.pill, ...S.pillActive },
                       'data-mission-planning-state': String(planningState),
-                    }, t(`planning.state.${planningState}`))
+                    }, Object.prototype.hasOwnProperty.call(DICT_EN, `planning.state.${planningState}`)
+                      ? t(`planning.state.${planningState}`)
+                      : String(planningState))
                     : null,
-                  criticRunning
-                    ? h('span', { style: S.pill, 'data-mission-critic-running': '' }, t('planning.criticRunning'))
-                    : null,
-                  advisoryCritic?.verdict
+                  advisorRunning
                     ? h('span', {
-                      style: criticVerdictStyle(String(advisoryCritic.verdict)),
-                      'data-mission-advisory-critic': String(advisoryCritic.verdict),
-                    }, t('planning.advisoryCritic', { verdict: String(advisoryCritic.verdict) }))
+                      style: S.pill,
+                      'data-mission-advisor-running': '',
+                      'data-mission-critic-running': '',
+                    }, t('planning.advisorRunning'))
                     : null,
                   clarificationsAsked > 0
                     ? h('span', {
@@ -821,32 +1024,42 @@
                   planningStats?.interviewDismissed
                     ? h('span', { style: { ...S.pill, ...S.pillWarn }, 'data-mission-interview-dismissed': '' }, t('planView.interviewDismissed'))
                     : null,
-                  criticRuns > 0
+                  advisoryRuns > 0
                     ? h('span', {
                       style: S.pill,
-                      'data-mission-critic-runs': String(criticRuns),
-                    }, t('planView.criticRuns', { count: criticRuns }))
+                      'data-mission-advisor-runs': String(advisoryRuns),
+                      'data-mission-critic-runs': String(advisoryRuns),
+                    }, t('planView.advisorRuns', { count: advisoryRuns }))
                     : null,
-                  lastCritic?.verdict
+                  advisoryLoopsUsed > 0
                     ? h('span', {
-                      style: criticVerdictStyle(lastCritic.verdict),
-                      'data-mission-critic-verdict': String(lastCritic.verdict),
-                    }, t('planView.criticBadge', { verdict: String(lastCritic.verdict) }))
+                      style: S.pill,
+                      'data-mission-advisor-loops': String(advisoryLoopsUsed),
+                    }, t('planView.advisorLoops', { count: advisoryLoopsUsed }))
                     : null,
-                  criticFindingsCount > 0
+                  advisoryView?.verdict
+                    ? h('span', {
+                      style: advisorVerdictStyle(advisoryView.verdict),
+                      'data-mission-advisory-verdict': String(advisoryView.verdict),
+                      'data-mission-critic-verdict': String(advisoryView.verdict),
+                    }, t('planView.advisorBadge', { verdict: String(advisoryView.verdict) }))
+                    : null,
+                  advisoryFindingsCount > 0
                     ? h('span', {
                       style: { ...S.pill, ...S.pillError },
-                      'data-mission-critic-findings': String(criticFindingsCount),
-                    }, t('planView.criticFindings', { count: criticFindingsCount }))
+                      'data-mission-advisor-findings': String(advisoryFindingsCount),
+                      'data-mission-critic-findings': String(advisoryFindingsCount),
+                    }, t('planView.advisorFindings', { count: advisoryFindingsCount }))
                     : null,
-                  criticWarningsCount > 0
+                  advisoryWarningsCount > 0
                     ? h('span', {
                       style: { ...S.pill, ...S.pillWarn },
-                      'data-mission-critic-warnings': String(criticWarningsCount),
-                    }, t('planView.criticWarnings', { count: criticWarningsCount }))
+                      'data-mission-advisor-warnings': String(advisoryWarningsCount),
+                      'data-mission-critic-warnings': String(advisoryWarningsCount),
+                    }, t('planView.advisorWarnings', { count: advisoryWarningsCount }))
                     : null),
-                lastCritic?.summary
-                  ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, String(lastCritic.summary))
+                advisoryView
+                  ? h(AdvisoryBlocksView, { advisory: advisoryView, sessionId, ctx, onOpenArtifact, t })
                   : null,
                 clarificationDecisions.length > 0
                   ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
@@ -1416,6 +1629,7 @@
       const commitSha = shortCommit(task.integratedHead || task.gitSummary?.head)
       const baseSha = shortCommit(task.gitSummary?.baseHead)
       const integration = taskIntegrationBadge(task, t)
+      const salvageInfo = taskSalvageInfo(task, t)
 
       const milestoneValidationReport = (() => {
         const hist = Array.isArray(mission?.validationHistory) ? mission.validationHistory : []
@@ -1425,6 +1639,7 @@
 
       const hasDiagnostics = Boolean(
         integration
+        || salvageInfo
         || task.branch
         || commitSha
         || conflictFiles.length > 0
@@ -1724,6 +1939,31 @@
                   ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
                     h('span', { style: S.label }, t('drawer.scopeViolations')),
                     h('div', { style: S.row }, ...violatingPaths.map((file, idx) => h('code', { key: `vp-${idx}`, style: { ...S.codeChip, borderColor: 'var(--dsw-alias-state-error-primary)' } }, file))))
+                  : null,
+                salvageInfo
+                  ? h('div', {
+                    style: { display: 'flex', flexDirection: 'column', gap: '4px' },
+                    'data-mission-drawer-salvageable': salvageInfo.isCleanSalvage ? 'clean' : 'partial',
+                  },
+                    h('span', { style: S.label }, t('drawer.salvageableHeading')),
+                    h('div', { style: S.row },
+                      h('span', {
+                        style: salvageInfo.isCleanSalvage ? { ...S.pill, ...S.pillSuccess } : { ...S.pill, ...S.pillWarn },
+                      }, salvageInfo.isCleanSalvage ? t('drawer.salvageableReady') : t('drawer.salvageablePartial')),
+                      salvageInfo.headSha
+                        ? h('code', { style: S.codeChip }, `${t('drawer.gitCommit')}: ${shortCommit(salvageInfo.headSha)}`)
+                        : null,
+                      !salvageInfo.clean && salvageInfo.dirtyCount > 0
+                        ? h('span', { style: { ...S.pill, ...S.pillWarn } }, t('drawer.salvageableDirty', { count: salvageInfo.dirtyCount }))
+                        : null,
+                      !salvageInfo.inScope
+                        ? h('span', { style: { ...S.pill, ...S.pillError } }, t('drawer.salvageableOutOfScope'))
+                        : null),
+                    salvageInfo.changedFiles.length > 0
+                      ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+                        h('span', { style: S.note }, t('drawer.salvageableChangedFiles')),
+                        h('div', { style: S.row }, ...salvageInfo.changedFiles.map((file, idx) => h('code', { key: `sf-${idx}`, style: S.codeChip }, String(file)))))
+                      : null)
                   : null)
               : null,
             h('section', { style: S.section },

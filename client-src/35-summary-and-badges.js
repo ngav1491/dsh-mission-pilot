@@ -360,11 +360,139 @@
       }
     }
 
-    function criticVerdictStyle(verdict) {
+    function advisorVerdictStyle(verdict) {
       if (verdict === 'APPROVE' || verdict === 'APPROVE_WITH_NOTES') return { ...S.pill, ...S.pillSuccess }
       if (verdict === 'REVISE') return { ...S.pill, ...S.pillWarn }
       if (verdict === 'ERROR') return { ...S.pill, ...S.pillError }
       return S.pill
+    }
+
+    function criticVerdictStyle(verdict) {
+      return advisorVerdictStyle(verdict)
+    }
+
+    function advisoryStanceStyle(stance) {
+      if (stance === 'ENDORSE') return { ...S.pill, ...S.pillSuccess }
+      if (stance === 'SUGGEST_IMPROVEMENTS') return { ...S.pill, ...S.pillWarn }
+      if (stance === 'CAUTION') return { ...S.pill, ...S.pillError }
+      return S.pill
+    }
+
+    function advisoryLensLabel(lens, t) {
+      const key = typeof lens === 'string' ? lens.trim().toLowerCase() : ''
+      if (ADVISORY_OUTPUT_LENS_IDS.includes(key)) {
+        return typeof t === 'function' ? t(`advisory.lens.${key}`) : key
+      }
+      return String(lens ?? '')
+    }
+
+    function findingSeverityStyle(severity) {
+      if (severity === 'P0_CONTRACT' || severity === 'blocker' || severity === 'error') {
+        return { ...S.pill, ...S.pillError }
+      }
+      if (severity === 'P1_REGRESSION' || severity === 'warning' || severity === 'warn') {
+        return { ...S.pill, ...S.pillWarn }
+      }
+      return S.pill
+    }
+
+    function ledgerStatusStyle(status) {
+      if (status === 'resolved') return { ...S.pill, ...S.pillSuccess }
+      if (status === 'persistent' || status === 'newly_introduced') return { ...S.pill, ...S.pillWarn }
+      if (status === 'open') return { ...S.pill, ...S.pillError }
+      return S.pill
+    }
+
+    function taskSalvageInfo(task, t) {
+      const raw = task?.salvageable
+      if (!raw) return null
+      if (raw === true) {
+        return {
+          salvageable: true,
+          clean: true,
+          inScope: true,
+          dirtyCount: 0,
+          commits: 1,
+          hasCommits: true,
+          violatingPaths: [],
+          changedFiles: [],
+          headSha: null,
+          label: typeof t === 'function' ? t('board.taskSalvageable', { commits: 1 }) : 'Salvageable · 1 commit(s)',
+        }
+      }
+      if (typeof raw !== 'object') return null
+      const commitCount = Array.isArray(raw.commits)
+        ? raw.commits.length
+        : (Number.isSafeInteger(raw.commits) && raw.commits >= 0
+          ? raw.commits
+          : (raw.hasCommits ? 1 : 0))
+      const hasCommits = Boolean(raw.hasCommits || commitCount > 0 || raw.headSha)
+      if (!raw.salvageable && !hasCommits) return null
+      const isCleanSalvage = Boolean(raw.salvageable && (raw.clean !== false) && (raw.inScope !== false))
+      const labelKey = isCleanSalvage ? 'board.taskSalvageable' : 'board.taskPartialCommits'
+      return {
+        salvageable: Boolean(raw.salvageable),
+        isCleanSalvage,
+        clean: raw.clean !== false,
+        inScope: raw.inScope !== false,
+        dirtyCount: Number.isSafeInteger(raw.dirtyCount) ? raw.dirtyCount : 0,
+        commits: commitCount,
+        hasCommits,
+        violatingPaths: Array.isArray(raw.violatingPaths) ? raw.violatingPaths : [],
+        changedFiles: Array.isArray(raw.changedFiles) ? raw.changedFiles : [],
+        headSha: typeof raw.headSha === 'string' && raw.headSha ? raw.headSha : null,
+        label: typeof t === 'function' ? t(labelKey, { commits: commitCount }) : `${isCleanSalvage ? 'Salvageable' : 'Partial'} · ${commitCount} commit(s)`,
+      }
+    }
+
+    function resolveAdvisoryView(mission) {
+      if (!mission || typeof mission !== 'object') return null
+      const prAdv = mission.pendingReview?.advisory && typeof mission.pendingReview.advisory === 'object'
+        ? mission.pendingReview.advisory
+        : null
+      const prCrit = mission.pendingReview?.advisoryCritic && typeof mission.pendingReview.advisoryCritic === 'object'
+        ? mission.pendingReview.advisoryCritic
+        : null
+      const statsAdv = mission.planningStats?.lastAdvisory && typeof mission.planningStats.lastAdvisory === 'object'
+        ? mission.planningStats.lastAdvisory
+        : null
+      const statsCrit = mission.planningStats?.lastCritic && typeof mission.planningStats.lastCritic === 'object'
+        ? mission.planningStats.lastCritic
+        : null
+      const topAdv = mission.advisory && typeof mission.advisory === 'object'
+        ? mission.advisory
+        : null
+      const primary = prAdv ?? statsAdv ?? topAdv ?? prCrit ?? statsCrit
+      if (!primary) return null
+      const detailed = statsAdv ?? topAdv ?? prAdv ?? statsCrit ?? prCrit
+      const pickArr = (...lists) => {
+        for (const list of lists) {
+          if (Array.isArray(list) && list.length > 0) return list
+        }
+        return []
+      }
+      return {
+        verdict: primary.verdict ?? detailed?.verdict ?? null,
+        summary: typeof primary.summary === 'string' && primary.summary ? primary.summary : (detailed?.summary ?? ''),
+        confidence: primary.confidence ?? detailed?.confidence ?? null,
+        stance: primary.stance ?? detailed?.stance ?? null,
+        lensesApplied: pickArr(primary.lensesApplied, detailed?.lensesApplied),
+        strengths: pickArr(primary.strengths, detailed?.strengths),
+        criticalFindings: pickArr(primary.criticalFindings, detailed?.criticalFindings, primary.topFindings, detailed?.topFindings),
+        gaps: pickArr(primary.gaps, detailed?.gaps, primary.gapsToAdd, detailed?.gapsToAdd, primary.topGaps, detailed?.topGaps),
+        risks: pickArr(primary.risks, detailed?.risks, primary.topRisks, detailed?.topRisks),
+        challengeQuestions: pickArr(primary.challengeQuestions, detailed?.challengeQuestions),
+        openQuestions: pickArr(primary.openQuestions, detailed?.openQuestions),
+        warnings: pickArr(primary.warnings, detailed?.warnings),
+        tradeoffs: pickArr(primary.tradeoffs, detailed?.tradeoffs, primary.adjustmentsAndTradeoffs, detailed?.adjustmentsAndTradeoffs, primary.topTradeoffs, detailed?.topTradeoffs),
+        recommendations: pickArr(primary.recommendations, detailed?.recommendations),
+        recommendedResources: pickArr(primary.recommendedResources, detailed?.recommendedResources),
+        verifiedPaths: pickArr(primary.verifiedPaths, detailed?.verifiedPaths),
+        reportName: primary.reportName ?? detailed?.reportName ?? null,
+        mode: primary.mode ?? detailed?.mode ?? null,
+        round: Number.isSafeInteger(primary.round) ? primary.round : (Number.isSafeInteger(detailed?.round) ? detailed.round : null),
+        status: primary.status ?? detailed?.status ?? null,
+      }
     }
 
     function missionBlockedTasksCount(mission) {
@@ -553,7 +681,7 @@
         const name = rawName !== undefined ? decodeURIComponent(rawName) : null
         if (!sessionId) return null
         if (kind === 'report') {
-          if (!name || name.includes('..') || !/^(?:candidate|validator|worker)-[A-Za-z0-9._-]{1,160}\.md$/.test(name)) {
+          if (!name || name.includes('..') || !/^(?:(?:candidate|validator|worker|critic|research)-[A-Za-z0-9._-]{1,160}\.md|host-gate-[A-Za-z0-9._-]{1,160}\.(?:log|md))$/.test(name)) {
             return null
           }
         }

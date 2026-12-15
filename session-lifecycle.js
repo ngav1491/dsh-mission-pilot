@@ -310,11 +310,9 @@ export function createSessionLifecycle(deps) {
     pendingChildIsolations.delete(childId)
   }
 
-  function disposeChildIsolation(childId) {
+  function disposeChildRuntime(childId) {
     if (typeof childId !== 'string' || !childId) return
     pendingChildIsolations.delete(childId)
-    pendingChildEscalations.delete(childId)
-    recentChildErrorsByChildId.delete(childId)
     childWrapUpNotices.delete(childId)
     liveChildAgentsById.delete(childId)
     const dispose = childIsolationDisposers.get(childId)
@@ -322,6 +320,31 @@ export function createSessionLifecycle(deps) {
       childIsolationDisposers.delete(childId)
       try { dispose() } catch { /* ignore late disposal */ }
     }
+  }
+
+  function clearChildSettlementState(childId) {
+    if (typeof childId !== 'string' || !childId) return
+    pendingChildEscalations.delete(childId)
+    recentChildErrorsByChildId.delete(childId)
+  }
+
+  // Backward-compatible runtime disposal alias: must NEVER erase pending
+  // settlement state (`pendingChildEscalations` / `recentChildErrorsByChildId`)
+  // so `onAgentDisposed` firing before microtask settlement never swallows escalations.
+  function disposeChildIsolation(childId) {
+    disposeChildRuntime(childId)
+  }
+
+  function setChildWrapUpNotice(childId, text) {
+    if (typeof childId !== 'string' || !childId) return false
+    if (typeof text !== 'string' || !text.trim()) return false
+    childWrapUpNotices.set(childId, text)
+    return true
+  }
+
+  function clearChildWrapUpNotice(childId) {
+    if (typeof childId !== 'string' || !childId) return false
+    return childWrapUpNotices.delete(childId)
   }
 
   function recoverResumedChildProfile(childAgent, childId, _payload) {
@@ -798,6 +821,12 @@ export function createSessionLifecycle(deps) {
         || existing?.hasOutputSchema === true,
       ),
     })
+    if (existing?.childId && resolvedChildId && existing.childId !== resolvedChildId) {
+      const stillReferenced = [...missionChildren.values()].some(e => e.runId !== job.runId && e.childId === existing.childId)
+      if (!stillReferenced) {
+        disposeChildRuntime(existing.childId)
+      }
+    }
     // Bind the activation-budget token carried on the activation (if any) so
     // terminal paths release exactly one slot per runId. Re-tracking with a
     // fresh activation (worker/validator childId refresh) rebinds cleanly.
@@ -819,7 +848,11 @@ export function createSessionLifecycle(deps) {
     missionChildren.delete(runId)
     if (existing?.childId) {
       const stillReferenced = [...missionChildren.values()].some(e => e.childId === existing.childId)
-      if (!stillReferenced) liveChildAgentsById.delete(existing.childId)
+      if (!stillReferenced) {
+        liveChildAgentsById.delete(existing.childId)
+        childWrapUpNotices.delete(existing.childId)
+        pendingChildIsolations.delete(existing.childId)
+      }
     }
     if (missionChildren.size === 0) {
       stopStallWatchdog()
@@ -878,9 +911,11 @@ export function createSessionLifecycle(deps) {
     }
     const ownerPlan = findPlanForTrackedChild(tracked)
     const activeJob = ownerPlan
-      ? [...(ownerPlan.jobs ?? [])].find(j => j.runId === tracked.runId || (tracked.childId && j.childId === tracked.childId))
+      ? ([...(ownerPlan.jobs ?? [])].find(j => j.runId === tracked.runId)
+        ?? [...(ownerPlan.jobs ?? [])].find(j => tracked.childId && j.childId === tracked.childId)
+        ?? null)
       : null
-    if (activeJob && (activeJob.finished || activeJob.terminalSettled)) {
+    if (activeJob && (activeJob.finished || activeJob.terminalSettled || activeJob.timedOut || activeJob.stalledAborted)) {
       throw new Error('Tác vụ Worker đã kết thúc; không thể gửi escalation nữa.')
     }
 
@@ -944,6 +979,9 @@ export function createSessionLifecycle(deps) {
       at: new Date(now()).toISOString(),
     }
     pendingChildEscalations.set(childId, escalation)
+    if (activeJob) {
+      activeJob.pendingEscalation = escalation
+    }
     return {
       ok: true,
       childId,
@@ -1001,13 +1039,23 @@ export function createSessionLifecycle(deps) {
     if (token) {
       activationBudgetTokensByRunId.delete(runId)
       activationBudget.release(token)
-      return
     }
-    for (const [pendingToken, pendingRunId] of stoppingBudgetReleases) {
+    for (const [pendingToken, pendingRunId] of [...stoppingBudgetReleases.entries()]) {
       if (pendingRunId === runId) {
         stoppingBudgetReleases.delete(pendingToken)
         activationBudget.release(pendingToken)
       }
+    }
+  }
+
+  function settleChildTerminal({ childId = null, runId = null, preserveEscalation = false } = {}) {
+    if (runId) {
+      releaseActivationBudgetTokenNow(runId)
+      untrackMissionChild(runId)
+    }
+    if (childId) {
+      disposeChildRuntime(childId)
+      if (!preserveEscalation) clearChildSettlementState(childId)
     }
   }
 
@@ -1239,8 +1287,14 @@ export function createSessionLifecycle(deps) {
           lines.push(`  ⚠️ OUT_OF_SCOPE: task sửa tệp ngoài write_scopes — ${ev.violatingPaths?.join(', ') || 'không rõ tệp'}. Hãy sửa/re-run trong phạm vi hoặc re-plan; task này bị giữ ngoài integration và chặn validation.`)
         } else if (ev.integrationStatus === INTEGRATION_TASK_STATUS.conflict) {
           lines.push(`  ⚠️ INTEGRATION CONFLICT: ${ev.conflictFiles?.join(', ') || 'không rõ tệp'}. Nhánh Worker vẫn được giữ nguyên; hãy xử lý rồi chạy mission_integrate.`)
-        } else if (ev.taskId && ev.stopReason === 'completed' && isWorktreeTask) {
+        } else if (ev.stopReason === 'empty_no_changes') {
+          lines.push('  ⚠️ EMPTY NO-CHANGES: Worker hoàn thành nhưng worktree rỗng (0 commit, 0 tệp thay đổi) và không có báo cáo đầu ra; task được đánh dấu failed thay vì completed.')
+        } else if (ev.taskId && ev.stopReason === 'completed' && isWorktreeTask && ev.integrationStatus !== INTEGRATION_TASK_STATUS.noChanges) {
           lines.push('  → Hãy gọi `mission_integrate` để gộp task này vào integration branch trước khi kiểm định.')
+        }
+        if (ev.salvageable?.hasCommits) {
+          const scopeNote = ev.salvageable.inScope === false ? ' (ngoài write_scopes — cần rà soát)' : ''
+          lines.push(`  💾 TIMEOUT SALVAGE (${ev.salvageable.commits?.length ?? 0} commit sạch @ ${ev.salvageable.headSha?.slice(0, 8) ?? 'HEAD'})${scopeNote}: có thể xác minh nhanh và tích hợp thay vì chạy lại từ đầu.`)
         }
         if (ev.reportPath) {
           lines.push(`  Báo cáo đầy đủ: ${ev.reportPath}`)
@@ -1360,13 +1414,16 @@ export function createSessionLifecycle(deps) {
     const liftIsolationAndClear = () => {
       for (const agent of [...leadIsolationDisposers.keys()]) disposeLeadIsolation(agent)
       leadIsolationSignatures.clear()
-      for (const childId of [...childIsolationDisposers.keys()]) disposeChildIsolation(childId)
+      const allRuntimeChildIds = new Set([...childIsolationDisposers.keys(), ...pendingChildIsolations.keys()])
+      for (const childId of allRuntimeChildIds) disposeChildRuntime(childId)
       pendingChildIsolations.clear()
       childWrapUpNotices.clear()
       liveChildAgentsById.clear()
       pendingChildEscalations.clear()
       missionChildren.clear()
+      for (const token of activationBudgetTokensByRunId.values()) activationBudget.release(token)
       activationBudgetTokensByRunId.clear()
+      for (const token of stoppingBudgetReleases.keys()) activationBudget.release(token)
       stoppingBudgetReleases.clear()
       missionSessionSpillIds.clear()
       recentChildErrorsByChildId.clear()
@@ -1440,7 +1497,12 @@ export function createSessionLifecycle(deps) {
     applyLeadIsolation,
     registerPendingChildIsolation,
     clearPendingChildIsolation,
+    disposeChildRuntime,
+    clearChildSettlementState,
     disposeChildIsolation,
+    setChildWrapUpNotice,
+    clearChildWrapUpNotice,
+    settleChildTerminal,
     recoverResumedChildProfile,
     withPlanLock,
     ensureRuntimeFields,

@@ -4,7 +4,7 @@
 // Write tasks (`mode: 'worktree'`) automatically get an isolated linked Git worktree.
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { lstat, mkdir, readFile, realpath, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readFile, readlink, realpath, rmdir, stat, symlink, unlink, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -16,6 +16,7 @@ import {
   normalizePathCrossPlatform,
   resolveGitBinary,
   samePathCrossPlatform,
+  stripWinExtendedPrefix,
 } from './platform.js'
 
 const run = promisify(execFile)
@@ -1003,6 +1004,192 @@ export async function summarizeWorktreeState(worktreeTop, baseHead) {
   }
 }
 
+const WORKTREE_NODE_MODULES_LOCKFILES = Object.freeze([
+  'pnpm-lock.yaml',
+  'package-lock.json',
+  'npm-shrinkwrap.json',
+  'yarn.lock',
+  'bun.lock',
+  'bun.lockb',
+  'package.json',
+])
+
+async function hashOptionalFile(filePath) {
+  try {
+    const data = await readFile(filePath)
+    return createHash('sha256').update(data).digest('hex')
+  } catch {
+    return null
+  }
+}
+
+async function worktreeLockfilesMatch(repoRoot, worktreePath) {
+  for (const filename of WORKTREE_NODE_MODULES_LOCKFILES) {
+    const [repoHash, wtHash] = await Promise.all([
+      hashOptionalFile(join(repoRoot, filename)),
+      hashOptionalFile(join(worktreePath, filename)),
+    ])
+    if (repoHash !== wtHash) {
+      return { ok: false, mismatchFile: filename }
+    }
+  }
+  return { ok: true, mismatchFile: null }
+}
+
+/**
+ * Safely link `<worktreePath>/node_modules -> <repoRoot>/node_modules`
+ * ONLY when `node_modules` exists in `repoRoot`, is gitignored (never tracked),
+ * is absent from `worktreePath`, and (by default) package/lockfile hashes match
+ * `repoRoot` so isolated tasks with modified dependencies never mutate or misuse
+ * the Lead checkout dependencies.
+ */
+export async function ensureWorktreeNodeModules(repoRoot, worktreePath, options = {}) {
+  const {
+    platform = process.platform,
+    symlinkFn = symlink,
+    requireLockfileMatch = true,
+  } = options ?? {}
+  if (!repoRoot || !worktreePath) return { linked: false, reason: 'missing-path' }
+  const source = join(repoRoot, 'node_modules')
+  const target = join(worktreePath, 'node_modules')
+  if (!existsSync(source)) return { linked: false, reason: 'no-source' }
+  try {
+    await lstat(target)
+    return { linked: false, reason: 'already-present' }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') return { linked: false, reason: 'stat-error' }
+  }
+  try {
+    await gitRaw(repoRoot, ['check-ignore', '-q', 'node_modules'])
+  } catch {
+    return { linked: false, reason: 'not-gitignored' }
+  }
+  if (requireLockfileMatch) {
+    const lockCheck = await worktreeLockfilesMatch(repoRoot, worktreePath)
+    if (!lockCheck.ok) {
+      return { linked: false, reason: 'lockfile-mismatch', mismatchFile: lockCheck.mismatchFile }
+    }
+  }
+  try {
+    const realSource = await realpath(source)
+    // Use unprivileged `'junction'` on Windows so non-Admin users without Developer Mode succeed.
+    const linkType = platform === 'win32' ? 'junction' : 'dir'
+    await symlinkFn(realSource, target, linkType)
+    await ensureSymlinkedNodeModulesGitExcluded(worktreePath).catch(ignoreError)
+    return { linked: true, target, source: realSource, type: linkType }
+  } catch {
+    return { linked: false, reason: 'symlink-failed' }
+  }
+}
+
+async function ensureSymlinkedNodeModulesGitExcluded(worktreePath) {
+  // Repos whose `.gitignore` writes `node_modules/` (trailing slash) ignore real
+  // directories in `repoRoot` (`git check-ignore` passes) while leaving a symlink
+  // `node_modules` (`S_IFLNK`) untracked (`?? node_modules`) in worktrees. Record
+  // `/node_modules` in the shared private `.git/info/exclude` when needed so
+  // `git status`, `git add .`, and cleanliness checks stay untouched.
+  const wtStatus = await gitRaw(worktreePath, ['status', '--porcelain=v1', '--untracked-files=all', '--', 'node_modules']).catch(() => '')
+  if (!wtStatus.split(/\r?\n/).some(line => line.trim() === '?? node_modules')) return
+  const commonDir = await gitRaw(worktreePath, ['rev-parse', '--path-format=absolute', '--git-common-dir']).catch(() => '')
+  const trimmedDir = commonDir.trim()
+  if (!trimmedDir) return
+  const infoDir = join(trimmedDir, 'info')
+  const excludeFile = join(infoDir, 'exclude')
+  await mkdir(infoDir, { recursive: true })
+  const current = await readFile(excludeFile, 'utf8').catch(() => '')
+  const lines = current.split(/\r?\n/).map(line => line.trim())
+  if (lines.includes('/node_modules') || lines.includes('node_modules')) return
+  const prefix = current.length > 0 && !current.endsWith('\n') ? '\n' : ''
+  await writeFile(excludeFile, `${current}${prefix}/node_modules\n`, 'utf8')
+}
+
+/**
+ * Remove a host-created `<worktreePath>/node_modules` symlink/junction safely
+ * without modifying real `node_modules` directories or `<repoRoot>/node_modules`.
+ */
+export async function removeWorktreeNodeModules(repoRoot, worktreePath, options = {}) {
+  const { platform = process.platform } = options ?? {}
+  if (!worktreePath) return false
+  const target = join(worktreePath, 'node_modules')
+  try {
+    const info = await lstat(target)
+    if (!info.isSymbolicLink()) return false
+    if (repoRoot) {
+      const rawLinkDest = await readlink(target)
+      const cleanDest = stripWinExtendedPrefix(rawLinkDest)
+      const rawExpected = join(repoRoot, 'node_modules')
+      const expected = await realpath(rawExpected).catch(() => rawExpected)
+      const matches = samePathCrossPlatform(cleanDest, expected, platform)
+        || samePathCrossPlatform(cleanDest, rawExpected, platform)
+      if (!matches) return false
+    }
+    try {
+      await unlink(target)
+    } catch (unlinkErr) {
+      if (platform === 'win32' && (unlinkErr?.code === 'EPERM' || unlinkErr?.code === 'EISDIR')) {
+        await rmdir(target)
+      } else {
+        throw unlinkErr
+      }
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Inspect a timed-out task worktree to determine whether it has clean committed
+ * work ahead of `baseHead` (or `merge-base(integrationHead, HEAD)` when present)
+ * that can be salvaged without re-running from scratch.
+ * @param {string} worktreePath
+ * @param {string | null} baseHead
+ * @param {{ integrationHead?: string | null }} [options]
+ */
+export async function evaluateSalvageableWorktree(worktreePath, baseHead, options = {}) {
+  if (typeof worktreePath !== 'string' || !worktreePath) return null
+  const state = await summarizeWorktreeState(worktreePath, baseHead)
+  if (!state) return null
+
+  let effectiveBase = isValidGitSha(baseHead) ? baseHead.trim() : null
+  const intHead = isValidGitSha(options?.integrationHead) ? options.integrationHead.trim() : null
+  if (intHead && isValidGitSha(state.head)) {
+    const mb = await gitRaw(worktreePath, ['merge-base', intHead, state.head]).catch(() => null)
+    if (isValidGitSha(mb)) effectiveBase = mb.trim()
+  }
+
+  let commits = state.commits ?? []
+  if (effectiveBase && isValidGitSha(state.head)) {
+    if (effectiveBase === state.head) {
+      commits = []
+    } else if (effectiveBase !== baseHead) {
+      const logRaw = await gitRaw(worktreePath, ['log', '--oneline', `${effectiveBase}..${state.head}`]).catch(() => '')
+      commits = logRaw.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+    }
+  }
+
+  const hasCommits = commits.length > 0
+  let changedFiles = []
+  if (hasCommits && effectiveBase && isValidGitSha(state.head)) {
+    const diffRaw = await gitRaw(worktreePath, ['diff', '--name-only', '-z', `${effectiveBase}..${state.head}`]).catch(() => '')
+    changedFiles = [...new Set(String(diffRaw).split('\0').filter(Boolean))].sort()
+  }
+
+  const dirtyCount = state.dirtyFiles?.length ?? 0
+  const clean = dirtyCount === 0 && isValidGitSha(state.head)
+  return {
+    salvageable: Boolean(hasCommits && clean),
+    hasCommits,
+    baseHead: effectiveBase,
+    headSha: state.head,
+    branch: state.branch,
+    commits,
+    changedFiles,
+    clean,
+    dirtyCount,
+  }
+}
+
 async function isHeadMergedIntoLead(repoTopLevel, stateHead, leadHead) {
   if (!isValidGitSha(stateHead) || !isValidGitSha(leadHead)) return false
   if (stateHead === leadHead) return true
@@ -1346,6 +1533,7 @@ export async function cleanupMissionWorktrees(rootCwd, worktrees = {}, options =
     }
 
     try {
+      await removeWorktreeNodeModules(repo.topLevel, wtReal).catch(ignoreError)
       await gitRaw(repo.topLevel, ['worktree', 'remove', wtReal])
       if (state.branch && state.branch.startsWith('mission/')) {
         await gitRaw(repo.topLevel, ['branch', '-d', state.branch]).catch(ignoreError)

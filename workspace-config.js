@@ -9,7 +9,7 @@
 // - Writes are atomic via `atomicWriteSyncSafe` (`0o600` file, `0o700` dir).
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
-import { inspectConfig, normalizeConfig } from './models.js'
+import { inspectConfig, normalizeConfig, normalizeGateCommands } from './models.js'
 import { atomicWriteSyncSafe, isAbsoluteCrossPlatform, normalizePathCrossPlatform } from './platform.js'
 import { isPlainObject } from './util.js'
 
@@ -23,10 +23,12 @@ export const ALLOWED_WORKSPACE_OVERRIDE_KEYS = Object.freeze([
   'workerPoolMode',
   'validator',
   'validatorMode',
+  'advisor',
   'planCritic',
   'scrutinyValidator',
   'userTestingValidator',
   'maxWorkers',
+  'workerSoftWrapUpLeadMs',
   'maxValidationRounds',
   'validationBudgetScope',
   'enforceSessionModelPolicy',
@@ -37,13 +39,22 @@ export const ALLOWED_WORKSPACE_OVERRIDE_KEYS = Object.freeze([
   'repoMirrorMaxKeep',
   'fsInspectFallback',
   'planningDepth',
+  'advisorMode',
   'planCriticMode',
+  'maxAdvisorRounds',
   'maxPlanCriticRounds',
+  'advisorLenses',
   'planningMcpGroups',
+  'gateCommands',
 ])
 
 const ALLOWED_OVERRIDE_SET = new Set(ALLOWED_WORKSPACE_OVERRIDE_KEYS)
-const ROUTE_KEYS = new Set(['lead', 'worker', 'validator', 'planCritic', 'scrutinyValidator', 'userTestingValidator'])
+const ROUTE_KEYS = new Set(['lead', 'worker', 'validator', 'advisor', 'planCritic', 'scrutinyValidator', 'userTestingValidator'])
+const OVERRIDE_PAIRED_ALIASES = [
+  ['advisor', 'planCritic'],
+  ['advisorMode', 'planCriticMode'],
+  ['maxAdvisorRounds', 'maxPlanCriticRounds'],
+]
 const DIR_MODE = 0o700
 const FILE_MODE = 0o600
 
@@ -98,8 +109,16 @@ export function validateWorkspaceOverrides(rawOverrides) {
   }
   const candidate = {}
   const presentKeys = []
-  for (const [key, value] of Object.entries(rawOverrides)) {
+  for (const [rawKey, value] of Object.entries(rawOverrides)) {
     if (value === undefined) continue
+    if (rawKey === 'gate_commands') {
+      candidate.gate_commands = value
+      if (!Object.hasOwn(rawOverrides, 'gateCommands') || rawOverrides.gateCommands === undefined) {
+        if (!presentKeys.includes('gateCommands')) presentKeys.push('gateCommands')
+      }
+      continue
+    }
+    const key = rawKey
     if (!ALLOWED_OVERRIDE_SET.has(key)) {
       throw new Error(`Workspace override field "${key}" is not allowed`)
     }
@@ -126,6 +145,10 @@ export function validateWorkspaceOverrides(rawOverrides) {
       validated[key] = inspected.workerPool.map(tier => ({ ...tier }))
     } else if (key === 'planningMcpGroups') {
       validated[key] = [...inspected.planningMcpGroups]
+    } else if (key === 'advisorLenses') {
+      validated[key] = Array.isArray(inspected.advisorLenses) ? [...inspected.advisorLenses] : inspected.advisorLenses
+    } else if (key === 'gateCommands') {
+      validated[key] = inspected.gateCommands.map(item => (typeof item === 'string' ? item : { ...item }))
     } else {
       validated[key] = inspected[key]
     }
@@ -146,7 +169,80 @@ export function mergeWorkspaceConfig(globalConfig = {}, overrides = null) {
   for (const [key, value] of Object.entries(cleanOverrides)) {
     merged[key] = value
   }
+  // Keep canonical/legacy advisor <-> planCritic overrides synchronized when
+  // a workspace overrides only one member of the pair.
+  for (const [canonicalKey, legacyKey] of OVERRIDE_PAIRED_ALIASES) {
+    const hasCanonical = Object.hasOwn(cleanOverrides, canonicalKey)
+    const hasLegacy = Object.hasOwn(cleanOverrides, legacyKey)
+    if (hasCanonical && !hasLegacy) {
+      merged[legacyKey] = ROUTE_KEYS.has(canonicalKey)
+        ? { ...cleanOverrides[canonicalKey] }
+        : cleanOverrides[canonicalKey]
+    } else if (hasLegacy && !hasCanonical) {
+      merged[canonicalKey] = ROUTE_KEYS.has(legacyKey)
+        ? { ...cleanOverrides[legacyKey] }
+        : cleanOverrides[legacyKey]
+    }
+  }
   return inspectConfig(merged)
+}
+
+/**
+ * Detect default Host Pre-Validation Gate commands from a workspace root
+ * without running any shell commands. Returns normalized gate entries.
+ */
+export function detectWorkspaceGateCommands(workspaceRoot) {
+  const canonical = canonicalizeWorkspaceRoot(workspaceRoot)
+  if (!canonical) return []
+  const commands = []
+  const pkgPath = join(canonical, 'package.json')
+  if (existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'))
+      const scripts = isPlainObject(pkg?.scripts) ? pkg.scripts : null
+      if (scripts) {
+        if (typeof scripts.typecheck === 'string' && scripts.typecheck.trim()) {
+          commands.push({ command: 'npm run typecheck', label: 'typecheck' })
+        }
+        if (typeof scripts.test === 'string' && scripts.test.trim() && !/no test specified/i.test(scripts.test)) {
+          commands.push({ command: 'npm test', label: 'test' })
+        }
+      }
+    } catch {
+      /* Ignore unreadable/malformed package.json during optional gate auto-detect. */
+    }
+  }
+  if (existsSync(join(canonical, 'Cargo.toml'))) {
+    commands.push({ command: 'cargo test', label: 'cargo test' })
+  }
+  if (existsSync(join(canonical, 'go.mod'))) {
+    commands.push({ command: 'go test ./...', label: 'go test' })
+  }
+  if (existsSync(join(canonical, 'pyproject.toml')) || existsSync(join(canonical, 'pytest.ini'))) {
+    commands.push({ command: 'pytest', label: 'pytest' })
+  }
+  return normalizeGateCommands(commands)
+}
+
+/**
+ * Resolve effective Host Pre-Validation Gate commands from merged config
+ * (`gateCommands` / `gate_commands`), falling back optionally to workspace
+ * auto-detection when `gateCommands` is empty.
+ */
+export function resolveWorkspaceGateCommands(config = {}, workspaceRoot = null, { autoDetect = true } = {}) {
+  const raw = config?.gateCommands !== undefined ? config.gateCommands : config?.gate_commands
+  const configured = normalizeGateCommands(raw)
+  if (configured.length > 0) {
+    return { source: 'configured', commands: configured }
+  }
+  if (!autoDetect || !workspaceRoot) {
+    return { source: 'none', commands: [] }
+  }
+  const detected = detectWorkspaceGateCommands(workspaceRoot)
+  return {
+    source: detected.length > 0 ? 'auto-detected' : 'none',
+    commands: detected,
+  }
 }
 
 function emptyStoreDoc() {

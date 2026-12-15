@@ -280,7 +280,7 @@
               }))
             : null),
         h(RoleSection, {
-          role: 'planCritic',
+          role: 'advisor',
           draft,
           catalog,
           disabled: readonly,
@@ -289,7 +289,7 @@
           onEffort,
           idPrefix,
           gridStyle,
-          note: effectiveInheritedRouteText('planCritic', draft, t),
+          note: effectiveInheritedRouteText('advisor', draft, t),
           t,
         }),
         h('section', { style: S.section, key: 'workerPool' },
@@ -506,6 +506,18 @@
               ? h('p', { style: { ...S.title, marginTop: '6px' } }, t('advanced.group.scaleAndLimits'))
               : null,
             renderGlobalIntGroup('scale'),
+            h(NumberField, {
+              id: `${idPrefix}-worker-soft-wrap-up-lead-ms`,
+              label: t('advanced.workerSoftWrapUpLeadMs.label'),
+              hint: t('advanced.workerSoftWrapUpLeadMs.hint'),
+              value: draft.workerSoftWrapUpLeadMs,
+              min: 0,
+              max: MAX_WORKER_SOFT_WRAP_UP_LEAD_MS,
+              step: 1000,
+              disabled: readonly,
+              gridStyle,
+              onChange: value => onStageEdit(current => ({ ...current, workerSoftWrapUpLeadMs: value })),
+            }),
             h(Choice, {
               id: `${idPrefix}-tool-isolation`,
               label: t('advanced.toolIsolation.label'),
@@ -587,30 +599,87 @@
               h('option', { value: 'auto' }, t('advanced.planningDepth.auto')),
               h('option', { value: 'deep' }, t('advanced.planningDepth.deep'))),
             h(Choice, {
-              id: `${idPrefix}-plan-critic-mode`,
-              label: t('advanced.planCriticMode.label'),
-              hint: t('advanced.planCriticMode.hint'),
-              value: draft.planCriticMode,
+              id: `${idPrefix}-advisor-mode`,
+              label: t('advanced.advisorMode.label'),
+              hint: t('advanced.advisorMode.hint'),
+              value: draft.advisorMode,
               disabled: readonly,
               gridStyle,
-              onChange: value => onStageEdit(current => ({ ...current, planCriticMode: value })),
+              onChange: value => onStageEdit(current => ({ ...current, advisorMode: value })),
             },
-              h('option', { value: 'blocking' }, t('advanced.planCriticMode.blocking')),
-              h('option', { value: 'advisory' }, t('advanced.planCriticMode.advisory')),
-              h('option', { value: 'on_demand' }, t('advanced.planCriticMode.on_demand')),
-              h('option', { value: 'off' }, t('advanced.planCriticMode.off'))),
+              h('option', { value: 'blocking' }, t('advanced.advisorMode.blocking')),
+              h('option', { value: 'advisory' }, t('advanced.advisorMode.advisory')),
+              h('option', { value: 'on_demand' }, t('advanced.advisorMode.on_demand')),
+              h('option', { value: 'off' }, t('advanced.advisorMode.off'))),
             h(NumberField, {
-              id: `${idPrefix}-max-plan-critic-rounds`,
-              label: t('advanced.maxPlanCriticRounds.label'),
-              hint: t('advanced.maxPlanCriticRounds.hint'),
-              value: draft.maxPlanCriticRounds,
-              min: MIN_PLAN_CRITIC_ROUNDS,
-              max: MAX_PLAN_CRITIC_ROUNDS,
+              id: `${idPrefix}-max-advisor-rounds`,
+              label: t('advanced.maxAdvisorRounds.label'),
+              hint: t('advanced.maxAdvisorRounds.hint'),
+              value: draft.maxAdvisorRounds,
+              min: MIN_ADVISOR_ROUNDS,
+              max: MAX_ADVISOR_ROUNDS,
               step: 1,
               disabled: readonly,
               gridStyle,
-              onChange: value => onStageEdit(current => ({ ...current, maxPlanCriticRounds: value })),
+              onChange: value => onStageEdit(current => ({ ...current, maxAdvisorRounds: value })),
             }),
+            h(Choice, {
+              id: `${idPrefix}-advisor-lenses`,
+              label: t('advanced.advisorLenses.label'),
+              hint: t('advanced.advisorLenses.hint'),
+              value: Array.isArray(draft.advisorLenses) ? 'custom' : 'auto',
+              disabled: readonly,
+              gridStyle,
+              onChange: value => onStageEdit(current => ({
+                ...current,
+                advisorLenses: value === 'custom'
+                  ? (Array.isArray(current.advisorLenses) && current.advisorLenses.length > 0
+                    ? current.advisorLenses
+                    : ['architecture', 'security'])
+                  : 'auto',
+              })),
+            },
+              h('option', { value: 'auto' }, t('advanced.advisorLenses.auto')),
+              h('option', { value: 'custom' }, t('advanced.advisorLenses.custom'))),
+            Array.isArray(draft.advisorLenses)
+              ? h('div', { style: gridStyle || S.grid },
+                h('span', { style: S.label }, ''),
+                h('div', {
+                  role: 'group',
+                  'aria-label': t('advanced.advisorLenses.label'),
+                  style: { gridColumn: '2', display: 'flex', flexWrap: 'wrap', gap: '8px 14px' },
+                },
+                  ...ADVISOR_LENS_OPTIONS.map(lens => h('label', {
+                    key: lens,
+                    htmlFor: `${idPrefix}-advisor-lens-${lens}`,
+                    style: {
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '5px',
+                      fontSize: '12px',
+                      color: 'var(--dsw-alias-label-secondary)',
+                      cursor: readonly ? 'default' : 'pointer',
+                    },
+                  },
+                    h('input', {
+                      id: `${idPrefix}-advisor-lens-${lens}`,
+                      type: 'checkbox',
+                      className: 'mp-control',
+                      checked: draft.advisorLenses.includes(lens),
+                      disabled: readonly,
+                      onChange: event => {
+                        const checked = Boolean(event.target.checked)
+                        onStageEdit(current => {
+                          const prev = Array.isArray(current.advisorLenses) ? current.advisorLenses : []
+                          const next = checked
+                            ? [...prev.filter(item => item !== lens), lens]
+                            : prev.filter(item => item !== lens)
+                          return { ...current, advisorLenses: next }
+                        })
+                      },
+                    }),
+                    h('span', null, t(`advanced.advisorLenses.${lens}`))))))
+              : null,
             h(TextField, {
               id: `${idPrefix}-planning-mcp-groups`,
               label: t('advanced.planningMcpGroups.label'),
@@ -620,6 +689,17 @@
               disabled: readonly,
               gridStyle,
               onChange: value => onStageEdit(current => ({ ...current, planningMcpGroups: value })),
+            }),
+            h(TextareaField, {
+              id: `${idPrefix}-gate-commands`,
+              label: t('advanced.gateCommands.label'),
+              hint: t('advanced.gateCommands.hint'),
+              value: draft.gateCommands,
+              placeholder: t('advanced.gateCommands.placeholder'),
+              rows: 3,
+              disabled: readonly,
+              gridStyle,
+              onChange: value => onStageEdit(current => ({ ...current, gateCommands: value })),
             })) : null))
     }
 
