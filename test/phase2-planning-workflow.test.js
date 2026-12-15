@@ -276,7 +276,7 @@ test('phase2 modes: off never runs, on_demand is command-only, blocking returns 
       assert.equal(demandCalls, 1)
     } finally { await hDemand.control.dispose() }
 
-    // blocking: REVISE comes back before any card
+    // blocking: mission_critic_plan runs async REVISE; proposePlan returns revise before card
     let blockCalls = 0
     const hBlock = createHarness({
       repoDir, stateDir: join(stateDir, 'block'), config: { planCriticMode: 'blocking', maxPlanCriticRounds: 1 },
@@ -289,27 +289,35 @@ test('phase2 modes: off never runs, on_demand is command-only, blocking returns 
       },
     })
     try {
-      await startPlanning(hBlock.control, hBlock.leadAgent)
+      const pBlock = await startPlanning(hBlock.control, hBlock.leadAgent)
+      const startedCritic = await hBlock.control.criticPlan(hBlock.leadAgent, validPayload(), { signal: new AbortController().signal })
+      assert.equal(startedCritic.status, 'critic_started')
+      assert.equal(startedCritic.ready_to_propose, false)
+      for (let i = 0; i < 100 && (pBlock.jobs.size > 0 || pBlock.inFlightCritic); i++) {
+        await new Promise(r => setTimeout(r, 10))
+      }
+      assert.equal(blockCalls, 1)
+      assert.equal(pBlock.planningStats.lastCritic.verdict, 'REVISE')
       const res = await hBlock.control.proposePlan(hBlock.leadAgent, validPayload(), { signal: new AbortController().signal })
       assert.equal(res.status, 'revise')
-      assert.equal(blockCalls, 1)
       assert.equal(hBlock.askCalls.length, 0, 'blocking REVISE must return before the card opens')
     } finally { await hBlock.control.dispose() }
   } finally { rmSync(join(repoDir, '..'), { recursive: true, force: true }) }
 })
 
 test('phase2 modes: effectiveBlockingCriticRounds + readPlanCriticMode semantics', () => {
-  assert.equal(DEFAULT_PLAN_CRITIC_MODE, 'advisory')
-  assert.deepEqual([...PLAN_CRITIC_MODES], ['advisory', 'on_demand', 'off', 'blocking'])
-  assert.equal(readPlanCriticMode(undefined), 'advisory')
-  assert.equal(readPlanCriticMode(''), 'advisory')
+  assert.equal(DEFAULT_PLAN_CRITIC_MODE, 'blocking')
+  assert.deepEqual([...PLAN_CRITIC_MODES], ['blocking', 'advisory', 'on_demand', 'off'])
+  assert.equal(readPlanCriticMode(undefined), 'blocking')
+  assert.equal(readPlanCriticMode(''), 'blocking')
+  assert.equal(readPlanCriticMode('advisory'), 'advisory')
   assert.equal(readPlanCriticMode('blocking'), 'blocking')
   assert.throws(() => readPlanCriticMode('sometimes'), /planCriticMode must be one of/)
   assert.equal(effectiveBlockingCriticRounds({ planCriticMode: 'advisory', maxPlanCriticRounds: 3 }), 0)
   assert.equal(effectiveBlockingCriticRounds({ planCriticMode: 'off', maxPlanCriticRounds: 3 }), 0)
-  assert.equal(effectiveBlockingCriticRounds({ planCriticMode: 'blocking', maxPlanCriticRounds: 0 }), 1, 'blocking defaults to 1 round')
+  assert.equal(effectiveBlockingCriticRounds({ planCriticMode: 'blocking', maxPlanCriticRounds: 0 }), 0, 'explicit 0 disables blocking Critic')
   assert.equal(effectiveBlockingCriticRounds({ planCriticMode: 'blocking', maxPlanCriticRounds: 2 }), 2)
-  assert.equal(effectiveBlockingCriticRounds({ planCriticMode: 'blocking' }), 1)
+  assert.equal(effectiveBlockingCriticRounds({ planCriticMode: 'blocking' }), 2, 'blocking defaults to 2 rounds')
 })
 
 test('phase2 unified budget: plan-critic retries and failover share one deadline', async () => {
@@ -440,7 +448,7 @@ test('phase2 dry_run: invalid returns all errors with zero LLM/card; valid retur
       assert.equal(invalid.status, 'invalid')
       assert.equal(invalid.valid, false)
       assert.ok(Array.isArray(invalid.errors) && invalid.errors.length >= 2, 'dry-run invalid must list all errors at once')
-      assert.equal(invalid.candidatePlanHash, null)
+      assert.equal(invalid.candidatePlanHash, undefined)
       // Normal (non-dry) propose throws with ALL errors in one message.
       await assert.rejects(
         h.control.proposePlan(h.leadAgent, {
@@ -628,9 +636,13 @@ test('phase2 research: unified deadline bounds failover+retries; budget fields r
       const timed = await h.control.runPlanningResearch(h.leadAgent, {
         agents: [{ role: 'codebase_scout', focus: 'Slow scan' }],
       }, new AbortController().signal)
+      assert.equal(timed.ok, true)
+      assert.equal(timed.status, 'started')
+      for (let i = 0; i < 200 && (plan.jobs.size > 0 || plan.planningState === 'researching'); i++) {
+        await new Promise(r => setTimeout(r, 15))
+      }
       const elapsed = Date.now() - started
-      assert.equal(timed.ok, false)
-      assert.equal(timed.results[0].status, 'timed_out')
+      assert.equal(plan.recentJobs[plan.recentJobs.length - 1].state, 'timeout')
       assert.ok(elapsed < 3000, `research unified deadline must bound the run (elapsed=${elapsed}ms)`)
       assert.ok(Number.isInteger(plan.planningStats.planningBudgetMs) && plan.planningStats.planningBudgetMs > 0, 'deep planning budget must be visible in planningStats')
       assert.ok(Number.isInteger(plan.planningStats.planningStartedAtMs))
@@ -640,7 +652,11 @@ test('phase2 research: unified deadline bounds failover+retries; budget fields r
         agents: [{ role: 'codebase_scout', focus: 'Fast scan' }],
       }, new AbortController().signal)
       assert.equal(okRes.ok, true)
-      assert.equal(okRes.results[0].status, 'completed')
+      assert.equal(okRes.status, 'started')
+      for (let i = 0; i < 100 && (plan.jobs.size > 0 || plan.planningState === 'researching'); i++) {
+        await new Promise(r => setTimeout(r, 10))
+      }
+      assert.equal(plan.recentJobs[plan.recentJobs.length - 1].state, 'completed')
       assert.ok(plan.planningStats.researchRuns >= 1)
       assert.ok(typeof plan.planningStats.researchElapsedMs === 'number' && plan.planningStats.researchElapsedMs >= 0)
     } finally { await h.control.dispose() }
@@ -653,10 +669,10 @@ test('phase2 research policy: light-auto vs full-deep defaults are surfaced dist
   const policyDeep = buildMissionPolicy({ phase: 'planning', planningDepth: 'deep' })
   const policyAuto = buildMissionPolicy({ phase: 'planning', planningDepth: 'auto' })
   assert.match(policyDeep, /DEEP PLANNING/)
-  assert.match(policyDeep, /BẮT BUỘC chạy `mission_planning_research`/)
+  assert.match(policyDeep, /Chế độ \*\*DEEP PLANNING\*\*[\s\S]*BẮT BUỘC gọi `mission_planning_research`/)
   assert.match(policyDeep, /Adversarial Plan Critic/)
   assert.match(policyAuto, /AUTO PLANNING/)
-  assert.doesNotMatch(policyAuto, /BẮT BUỘC chạy `mission_planning_research`/)
+  assert.doesNotMatch(policyAuto, /Chế độ \*\*DEEP PLANNING\*\*[\s\S]*BẮT BUỘC gọi `mission_planning_research`/)
   assert.match(policyAuto, /0 research không bị chặn|không bị chặn/)
   assert.equal(typeof runPlanningResearch, 'function', 'curator research entry stays exported')
 })

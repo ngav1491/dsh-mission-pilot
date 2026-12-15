@@ -136,6 +136,7 @@ export const MNEMON_CORE_TOOLS = Object.freeze([
 ])
 
 export const MISSION_LEAD_PLANNING_TOOLS = Object.freeze([
+  'mission_critic_plan',
   'mission_propose_plan',
   'mission_planning_research',
   'mission_catalog_search',
@@ -146,6 +147,7 @@ export const MISSION_LEAD_PLANNING_TOOLS = Object.freeze([
 ])
 
 export const MISSION_LEAD_TOOLS = Object.freeze([
+  'mission_critic_plan',
   'mission_propose_plan',
   'mission_dispatch',
   'mission_integrate',
@@ -205,7 +207,7 @@ export function isSensitiveTool(toolName) {
 export function isWriteOrMutatingTool(toolName) {
   if (typeof toolName !== 'string' || !toolName) return false
   if (CORE_READ_SET.has(toolName) || WEB_SET.has(toolName) || MNEMON_READ_SET.has(toolName)) return false
-  if (toolName === 'mission_catalog_search' || toolName === 'mission_inspect_artifact' || toolName === 'structured_output' || toolName === 'mission_worker_escalate') {
+  if (toolName === 'mission_catalog_search' || toolName === 'mission_inspect_artifact' || toolName === 'structured_output' || toolName === 'mission_worker_escalate' || toolName === 'mission_critic_plan' || toolName === 'todo_write') {
     return false
   }
   if (READONLY_DENIED_TOOLS.has(toolName) || CORE_DEV_SET.has(toolName)) return true
@@ -226,6 +228,7 @@ export function classifyToolGroup(toolName) {
   if (MNEMON_CORE_SET.has(toolName)) return 'mnemon-core'
   if (/^mnemon_/iu.test(toolName)) return 'mnemon-extra'
   if (toolName === 'skill') return 'skills'
+  if (toolName === 'todo_write') return 'todo'
   if (UNDO_TOOL_RE.test(toolName)) return 'undo'
   if (/^(?:summon_expert|get_expert|list_expert|propose_custom_expert|propose_expert_team|open_custom_expert_editor|open_expert_team_editor|agency_)/iu.test(toolName)) {
     return 'agency'
@@ -469,7 +472,7 @@ function normalizeAgencyExperts(rawCatalog) {
  * Reads global tool definitions (no agent scope) so even a restricted Lead can
  * discover hidden capabilities accurately.
  */
-export async function discoverCapabilitiesCatalog(ctx, cwd = undefined, signal = undefined, { scope = undefined } = {}) {
+export async function discoverCapabilitiesCatalog(ctx, cwd = undefined, signal = undefined, { scope = undefined, includeSkills = true, includeExperts = true } = {}) {
   const { hasTools, defs } = collectGlobalToolDefinitions(ctx, scope)
   const toolsByName = new Map()
   const primaryGroupMap = new Map()
@@ -532,7 +535,7 @@ export async function discoverCapabilitiesCatalog(ctx, cwd = undefined, signal =
   // Skills service (optional).
   const skillsService = ctx?.get?.('skills')
   let skills = []
-  if (skillsService && typeof skillsService.list === 'function') {
+  if (includeSkills && skillsService && typeof skillsService.list === 'function') {
     try {
       const listed = await skillsService.list({
         ...(cwd ? { cwd } : {}),
@@ -554,7 +557,7 @@ export async function discoverCapabilitiesCatalog(ctx, cwd = undefined, signal =
   // Agency Agents Library service (optional).
   const agencyLib = ctx?.get?.('agencyAgentsLibrary')
   let experts = []
-  if (agencyLib && typeof agencyLib.catalog === 'function') {
+  if (includeExperts && agencyLib && typeof agencyLib.catalog === 'function') {
     try {
       const raw = await agencyLib.catalog()
       experts = normalizeAgencyExperts(raw)
@@ -795,6 +798,7 @@ export function buildRoleAllowlist(role, {
 
   const finalize = (list, { hideGitWhenNotReady = false, allowWorkerEscalate = false } = {}) => {
     const out = new Set(list)
+    out.add('todo_write')
     if (hideGitWhenNotReady && isGitReady === false) {
       out.delete('mission_git_inspect')
     }
@@ -1169,6 +1173,49 @@ function resolveRestrictableNames(agent, fallbackCtx) {
   return null
 }
 
+const FILE_READ_TOOL_RE = /^(?:read|read_file|view_file|glob|grep|list_dir|search_files|find_by_name|grep_search|mission_fs_inspect)$/i
+const GENERIC_SAFE_FILE_READ_RE = /(?:^|_)(?:read|view|list|find|search|glob|grep|inspect)(?:_|$)/i
+
+/**
+ * Compute the effective post-intersection tool allowlist that `tools.restrict`
+ * will receive (intersected with live `restrictableNames` plus the
+ * anti-blindness safe-read fallback). Exported so Lead isolation signature
+ * guards detect late-mounting static-group tools (e.g., `web_search`,
+ * `mnemon_recall`) instead of caching a stale pre-intersection allowlist.
+ */
+export function computeEffectiveAllowTools(agent, allowTools = [], { ctx = null, logger = null } = {}) {
+  const allowToolSet = new Set(
+    (Array.isArray(allowTools) ? allowTools : [])
+      .filter(name => typeof name === 'string' && name && name !== 'run_code' && !isHardDeniedTool(name)),
+  )
+  const restrictable = resolveRestrictableNames(agent, ctx)
+  let intersected = restrictable instanceof Set
+    ? [...allowToolSet].filter(name => restrictable.has(name) && name !== 'run_code')
+    : [...allowToolSet]
+  // Anti-blindness safety guard: if `allowToolSet` expected file-reading tools
+  // but host tool names didn't intersect with any file-reading tool, preserve
+  // safe read/inspect tools (including `mission_fs_inspect`) so the agent is
+  // never blinded to zero file tools.
+  if (restrictable instanceof Set) {
+    const wantedFileRead = [...allowToolSet].some(name => FILE_READ_TOOL_RE.test(name))
+    const gotFileRead = intersected.some(name => FILE_READ_TOOL_RE.test(name))
+    if (wantedFileRead && !gotFileRead) {
+      const fallbackSafeReads = [...restrictable].filter(name =>
+        name !== 'run_code'
+        && !isHardDeniedTool(name)
+        && !isWriteOrMutatingTool(name)
+        && (FILE_READ_TOOL_RE.test(name) || GENERIC_SAFE_FILE_READ_RE.test(name)))
+      if (fallbackSafeReads.length > 0) {
+        logger?.warn?.(
+          `Mission capabilities: tools.restrict() giao xuống 0 công cụ đọc tệp; giữ lại ${fallbackSafeReads.length} công cụ đọc an toàn (${fallbackSafeReads.join(', ')}) để không làm mù agent.`,
+        )
+        intersected = [...new Set([...intersected, ...fallbackSafeReads])].sort()
+      }
+    }
+  }
+  return [...intersected].sort()
+}
+
 /**
  * Apply scoped tool restriction, system-prompt section filtering, optional
  * runtime-context suppression, approved skill injection, and Agency persona
@@ -1187,7 +1234,11 @@ export async function applyAgentIsolation(agent, profile = {}, { ctx = null, cwd
   }
 
   const agentCtx = agent?.ctx
-  if (!agent || !agentCtx) return dispose
+  if (!agent || !agentCtx) {
+    dispose.restrictApplied = false
+    dispose.effectiveAllowTools = []
+    return dispose
+  }
 
   const mode = profile.toolIsolation ?? 'strict'
   const isolateTools = mode !== 'off' && Array.isArray(profile.allowTools)
@@ -1195,46 +1246,28 @@ export async function applyAgentIsolation(agent, profile = {}, { ctx = null, cwd
     (Array.isArray(profile.allowTools) ? profile.allowTools : [])
       .filter(name => typeof name === 'string' && name && name !== 'run_code' && !isHardDeniedTool(name)),
   )
+  let restrictApplied = !isolateTools
+  let effectiveAllowTools = [...allowToolSet].sort()
 
   // 1. Tool visibility restriction (intersected with live `restrictableNames`).
   if (isolateTools) {
+    effectiveAllowTools = computeEffectiveAllowTools(agent, profile.allowTools, { ctx, logger })
     const toolsService = safeGetService(agentCtx, 'tools')
     if (toolsService && typeof toolsService.restrict === 'function') {
-      const restrictable = resolveRestrictableNames(agent, ctx)
-      let intersected = restrictable instanceof Set
-        ? [...allowToolSet].filter(name => restrictable.has(name) && name !== 'run_code')
-        : [...allowToolSet]
-      // Anti-blindness safety guard: if `allowToolSet` expected file-reading tools
-      // but host tool names didn't intersect with any file-reading tool, preserve
-      // safe read/inspect tools (including `mission_fs_inspect`) so the agent is
-      // never blinded to zero file tools.
-      const FILE_READ_TOOL_RE = /^(?:read|read_file|view_file|glob|grep|list_dir|search_files|find_by_name|grep_search|mission_fs_inspect)$/i
-      const GENERIC_SAFE_FILE_READ_RE = /(?:^|_)(?:read|view|list|find|search|glob|grep|inspect)(?:_|$)/i
-      if (restrictable instanceof Set) {
-        const wantedFileRead = [...allowToolSet].some(name => FILE_READ_TOOL_RE.test(name))
-        const gotFileRead = intersected.some(name => FILE_READ_TOOL_RE.test(name))
-        if (wantedFileRead && !gotFileRead) {
-          const fallbackSafeReads = [...restrictable].filter(name =>
-            name !== 'run_code'
-            && !isHardDeniedTool(name)
-            && !isWriteOrMutatingTool(name)
-            && (FILE_READ_TOOL_RE.test(name) || GENERIC_SAFE_FILE_READ_RE.test(name)))
-          if (fallbackSafeReads.length > 0) {
-            logger?.warn?.(
-              `Mission capabilities: tools.restrict() giao xuống 0 công cụ đọc tệp; giữ lại ${fallbackSafeReads.length} công cụ đọc an toàn (${fallbackSafeReads.join(', ')}) để không làm mù agent.`,
-            )
-            intersected = [...new Set([...intersected, ...fallbackSafeReads])].sort()
-          }
-        }
-      }
       try {
-        const undoRestrict = toolsService.restrict({ allow: intersected })
+        const undoRestrict = toolsService.restrict({ allow: effectiveAllowTools })
         if (typeof undoRestrict === 'function') disposers.push(undoRestrict)
+        restrictApplied = true
       } catch (error) {
+        restrictApplied = false
         logger?.warn?.(`Mission capabilities: tools.restrict() thất bại: ${error?.message || String(error)}`)
       }
+    } else {
+      restrictApplied = true
     }
   }
+  dispose.restrictApplied = restrictApplied
+  dispose.effectiveAllowTools = effectiveAllowTools
 
   // 2. Scoped `system-prompt/assemble` waterfall filter.
   const filterPromptSections = mode !== 'off' && profile.filterPromptSections !== false

@@ -247,6 +247,8 @@
       const runningWorkers = Number(mission.runningWorkers ?? 0)
       const maxWorkers = Number(mission.maxWorkers ?? DEFAULTS.maxWorkers)
       const runningValidators = Number(mission.runningValidators ?? 0)
+      const runningResearch = Number(mission.runningResearch ?? 0)
+      const runningCritics = Number(mission.runningCritics ?? 0)
       const val = validationMeta(mission, t)
       const keptCount = Number(mission.keptWorktreesCount ?? 0)
       const stalledCount = missionStalledCount(liveActivity)
@@ -535,6 +537,12 @@
             runningValidators > 0
               ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('dock.validators', { running: runningValidators }))
               : null,
+            runningResearch > 0
+              ? h('span', { style: { ...S.pill, ...S.pillActive }, 'data-mission-board-research': String(runningResearch) }, t('dock.research', { running: runningResearch }))
+              : null,
+            runningCritics > 0
+              ? h('span', { style: { ...S.pill, ...S.pillActive }, 'data-mission-board-critics': String(runningCritics) }, t('dock.critics', { running: runningCritics }))
+              : null,
             stalledCount > 0
               ? h('span', {
                 style: { ...S.pill, ...S.pillError },
@@ -603,6 +611,9 @@
               Array.isArray(boardLastCritic?.warnings) && boardLastCritic.warnings.length > 0
                 ? h('span', { style: { ...S.pill, ...S.pillWarn } }, t('planView.criticWarnings', { count: boardLastCritic.warnings.length }))
                 : null)
+            : null,
+          showBoardPlanningSummary
+            ? h(PlanningDiagnosticsPanel, { ctx, sessionId, mission, t })
             : null,
           awaitingClarification
             ? h('p', { style: S.warnNotice, role: 'status', 'data-mission-board-clarification-banner': '' }, t('board.awaitingClarificationBanner'))

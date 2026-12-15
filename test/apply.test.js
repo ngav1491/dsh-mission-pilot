@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 process.env.DSH_INSTALL_DIR ||= '/usr/lib/node_modules/@deepseek-ai/dsh'
 const { apply, MISSION_PROJECTION_KEY } = await import('../index.js')
 const {
+  MISSION_CRITIC_PLAN,
   MISSION_PROPOSE_PLAN,
   MISSION_DISPATCH,
   MISSION_INTEGRATE,
@@ -163,6 +164,7 @@ test('apply registers /mission, orchestration tools, guard, projection, policy o
     ['connection', 'sessions', 'sessionProjections'],
   ])
   assert.deepEqual(h.tools.map(t => t.def.name), [
+    MISSION_CRITIC_PLAN,
     MISSION_PROPOSE_PLAN,
     MISSION_DISPATCH,
     MISSION_INTEGRATE,
@@ -215,7 +217,7 @@ test('Cordis ctx.inject defers optional settings and sessionProjections without 
   apply(h.ctx, config)
 
   assert.equal(h.commands.length, 1)
-  assert.equal(h.tools.length, 13)
+  assert.equal(h.tools.length, 14)
   assert.equal(h.configured.length, 0)
   assert.equal(h.projections.length, 0)
 

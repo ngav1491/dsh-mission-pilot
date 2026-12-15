@@ -19,6 +19,7 @@ import {
   safeRootOf,
   safeSteerChild,
   subscribeToolsChange,
+  unwrapVolatileValue,
   wrapForeignSafeGuard,
 } from './host-adapter.js'
 import {
@@ -58,10 +59,13 @@ import {
   DEFAULT_MILESTONE_ID,
   appendFixTasks,
   assertionSummary,
+  collectApprovedWriteScopes,
   currentValidationBudgetTarget,
   ensureValidationBudget,
   evaluateFinalAcceptance,
   clearValidationBudgetBlocked,
+  findScopesOutsideApproved,
+  sanitizeWriteScopes,
   setValidationBudgetCeiling,
   isMilestoneDispatchable,
   isMilestoneRecordUnlocked,
@@ -110,7 +114,16 @@ import {
   ensureLegacyMilestones,
   jobCountsOf,
 } from './projection.js'
-import { DEFAULT_REVIEW_TIMEOUT_MS, buildEscalationMarkdown, createPlanReview, PLAN_REVIEW_PORT_KEYS } from './plan-review.js'
+import {
+  DEFAULT_REVIEW_TIMEOUT_MS,
+  SCOPE_EXPANSION_CONFIRM_LABEL,
+  SCOPE_EXPANSION_DENY_LABEL,
+  SCOPE_EXPANSION_QUESTION_ID,
+  buildEscalationMarkdown,
+  createPlanReview,
+  PLAN_REVIEW_PORT_KEYS,
+  resolvePlanCriticMode,
+} from './plan-review.js'
 import {
   cancellableSleep,
   classifyTransientUpstreamError,
@@ -134,6 +147,7 @@ import {
   summarize as requireSummarize,
 } from './util.js'
 import {
+  DEFAULT_ACTIVATION_WAIT_TIMEOUT_MS,
   DEFAULT_MAX_ASSERTIONS,
   DEFAULT_MAX_DISPATCH_PROMPT_CHARS,
   DEFAULT_MAX_MILESTONES,
@@ -581,7 +595,8 @@ export function createController(
                 for (const entry of missionChildren.values()) {
                   if (entry.childId === prevChildId) entry.childId = newChildId
                 }
-                const spillSet = spec?.sessionId ? missionSessionSpillIds.get(spec.sessionId) : null
+                const sid = spec?.sessionId ?? invocation?.agent?.session?.id ?? null
+                const spillSet = sid ? missionSessionSpillIds.get(sid) : null
                 if (spillSet instanceof Set && prevChildId) spillSet.delete(prevChildId)
                 if (spillSet instanceof Set && newChildId) spillSet.add(newChildId)
               }
@@ -590,9 +605,10 @@ export function createController(
           },
         }
       : spec
+    const activationWaitMs = safeConfigSnapshot(invocation?.agent)?.activationWaitTimeoutMs ?? ACTIVATION_WAIT_TIMEOUT_MS
     const budget = (rotationAwareSpec && typeof rotationAwareSpec === 'object' && rotationAwareSpec.activationBudget)
       ? rotationAwareSpec
-      : { ...(rotationAwareSpec ?? {}), activationBudget, activationWaitTimeoutMs: ACTIVATION_WAIT_TIMEOUT_MS }
+      : { ...(rotationAwareSpec ?? {}), activationBudget, activationWaitTimeoutMs: activationWaitMs }
     try {
       return await dispatch(ctxArg, invocation, budget)
     } catch (error) {
@@ -663,6 +679,7 @@ export function createController(
         planningMcpGroups: [],
         planCriticTimeoutMs: DEFAULT_PLAN_CRITIC_TIMEOUT_MS,
         planningResearchTimeoutMs: DEFAULT_PLANNING_RESEARCH_TIMEOUT_MS,
+        activationWaitTimeoutMs: DEFAULT_ACTIVATION_WAIT_TIMEOUT_MS,
         stallAutoAbortMs: 0,
         stallThresholdIdleMs: DEFAULT_STALL_THRESHOLD_IDLE_MS,
         stallThresholdShellMs: DEFAULT_STALL_THRESHOLD_SHELL_MS,
@@ -713,7 +730,7 @@ export function createController(
     const snapVal = globalConfigSnapshot()?.stallAutoAbortMs
     if (Number.isSafeInteger(snapVal) && snapVal >= 60_000) return snapVal
     if (snapVal === 0) return 0
-    const rawVal = config?.stallAutoAbortMs
+    const rawVal = unwrapVolatileValue(config?.stallAutoAbortMs)
     if (Number.isSafeInteger(rawVal) && rawVal >= 60_000) return rawVal
     return 0
   }
@@ -864,7 +881,7 @@ export function createController(
           ? 'validator'
           : profile.role === 'planning_critic'
             ? 'planning_critic'
-            : profile.role === 'research'
+            : (profile.role === 'research' || profile.role?.startsWith?.('research_'))
               ? 'research'
               : 'worker'
         trackMissionChild({
@@ -875,7 +892,7 @@ export function createController(
             : null,
           name: childAgent?.name ?? null,
           role: resumedRole,
-          mode: resumedTask?.mode ?? (profile.role === 'worker_readonly' ? 'readonly' : null),
+          mode: resumedTask?.mode ?? ((profile.role === 'worker_readonly' || resumedRole === 'validator' || resumedRole === 'planning_critic' || resumedRole === 'research') ? 'readonly' : null),
           validatorKind: profile.role === 'validator_user_testing' ? 'user_testing' : profile.role === 'validator_scrutiny' ? 'scrutiny' : null,
           taskId: resumedTask?.id ?? null,
           milestoneId: resumedTask?.milestoneId ?? null,
@@ -1083,6 +1100,7 @@ export function createController(
       addId(plan.lastValidation?.childIds?.userTesting)
       addId(plan.scrutinyValidation?.childId)
       addId(plan.userTestingValidation?.childId)
+      addId(plan.planningStats?.lastCritic?.childId)
       for (const hist of plan.validationHistory ?? []) {
         addId(hist?.childId)
         addId(hist?.childIds?.scrutiny)
@@ -1205,6 +1223,13 @@ export function createController(
       if (leadCheck && leadCheck.allowed === undefined && leadCheck.reason) {
         return finishLeadDenial(leadCheck)
       }
+      const planningJobs = [...(plan?.jobs ?? [])]
+      const hasResearchInFlight = planningJobs.some(j => j?.role === 'research') || plan?.planningState === 'researching'
+      const hasBlockingCriticInFlight = (
+        Boolean(plan?.inFlightCritic)
+        || plan?.planningState === 'critiquing'
+        || planningJobs.some(j => j?.role === 'planning_critic')
+      ) && resolvePlanCriticMode(safeConfigSnapshot(exec.agent)) === 'blocking'
       const planningDenial = checkPlanningTool(exec.name, {
         approved: Boolean(plan?.approved),
         phase: plan?.phase ?? 'planning',
@@ -1212,11 +1237,12 @@ export function createController(
         fsInspectActive: isFsInspectActiveFor(exec.agent),
         // Separated locks (Phase 0): the review lock blocks concurrent
         // `ask_user_question` only while the human Review Card is actually
-        // open (`inFlightReview`); Critic execution (`inFlightCritic`) never
-        // sets it, so stale recovery for the machine phase stays bounded by
-        // the Critic budget instead of `reviewTimeoutMs + 60s` (~31 min).
+        // open (`inFlightReview`); Critic execution (`inFlightCritic`) only
+        // blocks follow-up questions in `blocking` pre-card mode — background
+        // advisory Critics must never lock Lead out of clarifying revisions.
         inFlightReview: Boolean(plan?.inFlightReview),
-        inFlightCritic: Boolean(plan?.inFlightCritic),
+        inFlightCritic: hasBlockingCriticInFlight,
+        inFlightResearch: hasResearchInFlight,
         args: toolArgs,
       })
       if (planningDenial) return finishLeadDenial(planningDenial)
@@ -1260,31 +1286,28 @@ export function createController(
         fsInspectActive: childFsInspectActive,
       })
     } else if (tracked.isReadonly) {
-      // Fail closed for a tracked read-only child: enforce Plan Critic hard
-      // read-call budget first, then strict readonly allowlist + containment.
-      // Pre-execution accounting (Phase 0): increment BEFORE the tool runs so
-      // a parallel read batch in one turn cannot slip past the hard cap;
-      // `onToolResult` no longer increments (avoiding double-count).
-      if (tracked.role === 'planning_critic' && PLAN_CRITIC_READ_BUDGET_TOOLS.has(exec.name)) {
-        tracked.criticReadCalls = (tracked.criticReadCalls ?? 0) + 1
-        if (tracked.criticReadCalls >= CRITIC_SOFT_READ_LIMIT && tracked.childId && !childWrapUpNotices.has(tracked.childId)) {
+      // Fail closed for a tracked read-only child: validate readonly allowlist
+      // + containment first so denied calls never burn the Plan Critic read
+      // budget, then enforce pre-execution read-call budget before allowing.
+      denialObj = checkReadonlyTool(exec.name, toolArgs, {
+        allowedRoots: tracked.allowedRoots,
+        readonlyDepRoots: tracked.readonlyDepRoots,
+        extraAllowedTools: tracked.extraAllowedTools,
+        ...spillContext,
+        isGitReady: tracked.isGitReady,
+        fsInspectActive: childFsInspectActive,
+      })
+      if (!denialObj && tracked.role === 'planning_critic' && PLAN_CRITIC_READ_BUDGET_TOOLS.has(exec.name)) {
+        const nextCount = (tracked.criticReadCalls ?? 0) + 1
+        if (nextCount >= CRITIC_SOFT_READ_LIMIT && tracked.childId && !childWrapUpNotices.has(tracked.childId)) {
           setChildWrapUpNotice(
             tracked.childId,
-            `[DSH Mission] Bạn đã dùng ${tracked.criticReadCalls}/${CRITIC_HARD_READ_LIMIT} lượt đọc kiểm tra. `
+            `[DSH Mission] Bạn đã dùng ${nextCount}/${CRITIC_HARD_READ_LIMIT} lượt đọc kiểm tra. `
             + 'Hãy DỪNG mở rộng khảo sát và gọi ngay `structured_output` dựa trên các bằng chứng đã xác minh.',
           )
         }
-        denialObj = checkPlanCriticReadBudget(exec.name, tracked.criticReadCalls, CRITIC_HARD_READ_LIMIT)
-      }
-      if (!denialObj) {
-        denialObj = checkReadonlyTool(exec.name, toolArgs, {
-          allowedRoots: tracked.allowedRoots,
-          readonlyDepRoots: tracked.readonlyDepRoots,
-          extraAllowedTools: tracked.extraAllowedTools,
-          ...spillContext,
-          isGitReady: tracked.isGitReady,
-          fsInspectActive: childFsInspectActive,
-        })
+        denialObj = checkPlanCriticReadBudget(exec.name, nextCount, CRITIC_HARD_READ_LIMIT)
+        if (!denialObj) tracked.criticReadCalls = nextCount
       }
     } else {
       // Writable worktree worker: allow normal coding tools inside its own
@@ -2050,6 +2073,8 @@ export function createController(
     stopJob: (...args) => stopJob(...args),
     ignore,
     getGoalMaxRounds: () => globalConfigSnapshot()?.missionGoalMaxRounds,
+    cancelInFlightCritic: (...args) => cancelInFlightCritic(...args),
+    applyLeadIsolation: (...args) => applyLeadIsolation(...args),
   })
   const {
     syncGoalStart,
@@ -2217,7 +2242,7 @@ export function createController(
         if (disposed.outcome === 'stopping-unconfirmed' || disposed.timedOut) {
           job.state = 'stopping-unconfirmed'
           releaseActivationBudgetToken(job.runId, { stopping: true })
-          if (job.childId) {
+          if (disposed.error && job.childId) {
             try { ctx.get('subagents')?.interrupt?.(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
           }
           ctx.logger?.warn?.(`Mission: activation.dispose() của @${job.name} vượt quá ${graceMs}ms (${reason}); đánh dấu stopping-unconfirmed.`)
@@ -2427,26 +2452,27 @@ export function createController(
           try { job.onTimeout() } catch (error) {
             ctx.logger?.warn?.(`Mission: lỗi xử lý timeout Validator: ${error?.message || String(error)}`)
           }
-        }
-        if (job.role === 'validator' && plan.jobs.size === 0) {
-          const maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
-          if (isValidationBudgetExhausted(plan, { defaultMax: maxRounds })) {
-            onBudgetExhausted(agent, plan, timeoutMsg)
+        } else {
+          if (job.role === 'validator' && plan.jobs.size === 0) {
+            const maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
+            if (isValidationBudgetExhausted(plan, { defaultMax: maxRounds })) {
+              onBudgetExhausted(agent, plan, timeoutMsg)
+            }
           }
+          enqueueLeadWake(agent, plan, {
+            role: job.role,
+            name: job.name,
+            taskId: job.taskId,
+            mode: job.mode,
+            branch: wakeBranch,
+            commits: wakeCommits,
+            dirtyCount: wakeDirtyCount,
+            ...(wakeReportPath ? { reportPath: wakeReportPath } : {}),
+            stopReason: 'timeout',
+            verdict: job.role === 'validator' ? 'ERROR' : null,
+            summary: wakeSummary,
+          }, { immediate: job.role === 'validator' || plan.jobs.size === 0 })
         }
-        enqueueLeadWake(agent, plan, {
-          role: job.role,
-          name: job.name,
-          taskId: job.taskId,
-          mode: job.mode,
-          branch: wakeBranch,
-          commits: wakeCommits,
-          dirtyCount: wakeDirtyCount,
-          ...(wakeReportPath ? { reportPath: wakeReportPath } : {}),
-          stopReason: 'timeout',
-          verdict: job.role === 'validator' ? 'ERROR' : null,
-          summary: wakeSummary,
-        }, { immediate: job.role === 'validator' || plan.jobs.size === 0 })
       })
     }, timeoutMs)
     job.timer.unref?.()
@@ -2455,6 +2481,7 @@ export function createController(
   function forget(agent, { deletePersisted = false, skipStopWait = false } = {}) {
     const plan = plans.get(agent)
     const sessionId = agent?.session?.id
+    try { cancelInFlightCritic(agent, 'cleared') } catch { /* best-effort */ }
     disposeLeadIsolation(agent)
     clearPendingWake(agent)
     purgeQueuedMissionWakes(agent, plan)
@@ -2531,6 +2558,7 @@ export function createController(
 
   function onAgentDisposed(agent) {
     const sessionId = agent?.session?.id
+    try { cancelInFlightCritic(agent, 'disposed') } catch { /* best-effort */ }
     disposeChildIsolation(agent?.id ?? sessionId)
     const res = forget(agent, { deletePersisted: false })
     setDenialStreak(agent, null)
@@ -3259,65 +3287,181 @@ export function createController(
     )
   }
 
-  async function addFixTasks(agent, { tasks } = {}) {
+  function validateFixTasksToolGroups(plan, tasks, fixCfg) {
+    const approvedMissionGroups = new Set([
+      ...(Array.isArray(plan.capabilities?.toolGroups) ? plan.capabilities.toolGroups : []),
+      ...(Array.isArray(plan.capabilityGrants)
+        ? plan.capabilityGrants.filter(g => g?.target === 'all_workers').flatMap(g => g.addedToolGroups ?? [])
+        : []),
+    ])
+    for (const rawItem of Array.isArray(tasks) ? tasks : []) {
+      if (!rawItem || typeof rawItem !== 'object') continue
+      const rawGroups = Array.isArray(rawItem.tool_groups ?? rawItem.toolGroups)
+        ? (rawItem.tool_groups ?? rawItem.toolGroups).map(g => String(g ?? '').trim()).filter(Boolean)
+        : []
+      if (rawGroups.length === 0) continue
+      const deniedHard = rawGroups.filter(isHardDeniedGroup)
+      if (deniedHard.length > 0) {
+        throw new Error(
+          `Fix task "${rawItem.id ?? '?'}" yêu cầu nhóm tool thuộc Hard-Denylist: ${deniedHard.join(', ')}.`,
+        )
+      }
+      const inferredMode = rawItem.mode
+        || (Array.isArray(rawItem.write_scopes) && rawItem.write_scopes.length > 0 ? 'worktree' : 'readonly')
+      if (inferredMode === 'readonly' && rawGroups.includes('core-dev')) {
+        throw new Error(
+          `Fix task readonly "${rawItem.id ?? '?'}" không được khai báo tool_groups "core-dev".`,
+        )
+      }
+      const unapprovedSensitive = rawGroups.filter(g => isSensitiveGroup(g) && !approvedMissionGroups.has(g))
+      if (unapprovedSensitive.length > 0 && fixCfg.leadAutoApproveSensitive !== true) {
+        throw new Error(
+          `Fix task "${rawItem.id ?? '?'}" yêu cầu nhóm nhạy cảm chưa được duyệt (${unapprovedSensitive.join(', ')}) khi leadAutoApproveSensitive=false. `
+          + 'Hãy tạo fix task trước rồi gọi `mission_grant_capabilities` để xin xác nhận người dùng.',
+        )
+      }
+    }
+  }
+
+  async function confirmApprovedScopeExpansion(agent, plan, {
+    source = 'expand_scopes',
+    taskIds = [],
+    requestedScopes = [],
+    approvedScopes = null,
+    reason = '',
+    signal = undefined,
+  } = {}) {
+    const baseline = Array.isArray(approvedScopes)
+      ? sanitizeWriteScopes(approvedScopes)
+      : collectApprovedWriteScopes(plan)
+    const outsideScopes = findScopesOutsideApproved(requestedScopes, baseline)
+    if (outsideScopes.length === 0) {
+      return { approved: true, outsideScopes: [], mergedScopes: baseline }
+    }
+    const interaction = ctx.get('userQuestions')
+    if (typeof interaction?.ask !== 'function') {
+      throw new Error(
+        `Yêu cầu mở rộng write_scopes ra ngoài phạm vi plan đã duyệt (${outsideScopes.join(', ')}) `
+        + 'nhưng dịch vụ xác nhận người dùng (userQuestions) không khả dụng.',
+      )
+    }
+    const idSummary = taskIds.length > 0 ? taskIds.map(id => `\`${id}\``).join(', ') : '(chưa rõ task)'
+    const questionText = source === 'fix_task'
+      ? `Fix task (${idSummary}) yêu cầu sửa tệp ngoài phạm vi plan đã duyệt. Anh có đồng ý mở rộng write_scopes không?`
+      : `Task ${idSummary} xin mở rộng write_scopes ra ngoài phạm vi plan đã duyệt. Anh có đồng ý cấp thêm phạm vi này không?`
+    const detailText = [
+      `Phạm vi mới đề nghị: ${outsideScopes.map(s => `\`${s}\``).join(', ')}`,
+      `Phạm vi đã duyệt hiện tại: ${baseline.length > 0 ? baseline.map(s => `\`${s}\``).join(', ') : '(không có — chỉ readonly)'}`,
+      `Lý do: ${clipText(String(reason ?? '').trim() || 'Mở rộng phạm vi để hoàn tất sửa lỗi theo hiện trạng repo.', 400)}`,
+    ].join('\n')
+
+    let answer
+    plan.grantPromptInFlight = true
+    try {
+      answer = await interaction.ask({
+        questions: [{
+          id: SCOPE_EXPANSION_QUESTION_ID,
+          header: 'Xác nhận mở rộng phạm vi file (Mức A)',
+          question: questionText,
+          detail: detailText,
+          options: [
+            { label: SCOPE_EXPANSION_CONFIRM_LABEL, description: 'Bổ sung phạm vi trên vào danh sách write_scopes được phép và tiếp tục.' },
+            { label: SCOPE_EXPANSION_DENY_LABEL, description: 'Từ chối mở rộng, giữ nguyên phạm vi plan đã duyệt.' },
+          ],
+        }],
+        agent,
+        signal,
+      })
+    } catch (cause) {
+      const code = cause && typeof cause === 'object' ? cause.code : undefined
+      if (code === 'ASK_TIMED_OUT') {
+        return {
+          approved: false,
+          reasonCode: 'timed_out',
+          outsideScopes,
+          message: 'Yêu cầu xác nhận mở rộng write_scopes đã hết thời gian chờ; giữ nguyên phạm vi plan đã duyệt.',
+        }
+      }
+      if (code === 'ASK_CANCELLED') {
+        return {
+          approved: false,
+          reasonCode: 'denied',
+          outsideScopes,
+          message: 'Người dùng đã đóng thẻ xác nhận mở rộng write_scopes; giữ nguyên phạm vi plan đã duyệt.',
+        }
+      }
+      throw cause
+    } finally {
+      plan.grantPromptInFlight = false
+    }
+
+    const item = answer?.answers?.find(entry => entry?.id === SCOPE_EXPANSION_QUESTION_ID)
+    const approved = item?.selected?.length === 1 && item.selected[0] === SCOPE_EXPANSION_CONFIRM_LABEL && item.custom === undefined
+    if (!approved) {
+      return {
+        approved: false,
+        reasonCode: 'denied',
+        outsideScopes,
+        message: 'Người dùng từ chối mở rộng write_scopes ra ngoài phạm vi plan đã duyệt.',
+      }
+    }
+    return {
+      approved: true,
+      outsideScopes,
+      mergedScopes: sanitizeWriteScopes([...baseline, ...outsideScopes]),
+    }
+  }
+
+  async function addFixTasks(agent, { tasks } = {}, signal = undefined) {
     if (!rootIsLive(agent)) throw new Error('Chỉ phiên Lead gốc mới được thêm fix task Mission.')
     const sessionId = agent.session.id
     let plan
     let startGen
     let added = []
-    await withPlanLock(sessionId, async () => {
-      plan = getPlan(agent)
-      ensureLegacyMilestones(plan)
-      if (!plan || !plan.approved) throw new Error('Kế hoạch Mission chưa được duyệt.')
-      if (plan.phase === 'completed') throw new Error('Mission này đã đóng.')
-      if (plan.paused) throw new Error('Mission đang tạm dừng (/mission pause).')
-      if (plan.completing) throw new Error('Mission đang trong quá trình đóng (seal).')
-      const unconfirmedErr = stoppingUnconfirmedError(plan, 'thêm fix task')
+    let pendingScopeConfirm = null
+    const assertFixAddReady = currentPlan => {
+      ensureLegacyMilestones(currentPlan)
+      if (!currentPlan || !currentPlan.approved) throw new Error('Kế hoạch Mission chưa được duyệt.')
+      if (currentPlan.phase === 'completed') throw new Error('Mission này đã đóng.')
+      if (currentPlan.paused) throw new Error('Mission đang tạm dừng (/mission pause).')
+      if (currentPlan.completing) throw new Error('Mission đang trong quá trình đóng (seal).')
+      const unconfirmedErr = stoppingUnconfirmedError(currentPlan, 'thêm fix task')
       if (unconfirmedErr) throw unconfirmedErr
-      if (plan.jobs.size > 0 || plan.dispatchingTasks.size > 0 || plan.validatingStarting) {
+      if (currentPlan.jobs.size > 0 || currentPlan.dispatchingTasks.size > 0 || currentPlan.validatingStarting) {
         throw new Error('Vẫn còn Worker/Validator đang chạy; hãy đợi hoàn tất rồi mới thêm fix task.')
       }
+    }
+    await withPlanLock(sessionId, async () => {
+      plan = getPlan(agent)
+      assertFixAddReady(plan)
       startGen = plan.generation
-      // Validate fix-task `tool_groups` BEFORE mutating plan.tasks: block
-      // Hard-Denylist, `core-dev` on readonly tasks, and unapproved Sensitive Groups.
       const fixCfg = safeConfigSnapshot(agent)
-      const approvedMissionGroups = new Set([
-        ...(Array.isArray(plan.capabilities?.toolGroups) ? plan.capabilities.toolGroups : []),
-        ...(Array.isArray(plan.capabilityGrants)
-          ? plan.capabilityGrants.filter(g => g?.target === 'all_workers').flatMap(g => g.addedToolGroups ?? [])
-          : []),
-      ])
-      for (const rawItem of Array.isArray(tasks) ? tasks : []) {
-        if (!rawItem || typeof rawItem !== 'object') continue
-        const rawGroups = Array.isArray(rawItem.tool_groups ?? rawItem.toolGroups)
-          ? (rawItem.tool_groups ?? rawItem.toolGroups).map(g => String(g ?? '').trim()).filter(Boolean)
-          : []
-        if (rawGroups.length === 0) continue
-        const deniedHard = rawGroups.filter(isHardDeniedGroup)
-        if (deniedHard.length > 0) {
-          throw new Error(
-            `Fix task "${rawItem.id ?? '?'}" yêu cầu nhóm tool thuộc Hard-Denylist: ${deniedHard.join(', ')}.`,
-          )
-        }
-        const inferredMode = rawItem.mode
-          || (Array.isArray(rawItem.write_scopes) && rawItem.write_scopes.length > 0 ? 'worktree' : 'readonly')
-        if (inferredMode === 'readonly' && rawGroups.includes('core-dev')) {
-          throw new Error(
-            `Fix task readonly "${rawItem.id ?? '?'}" không được khai báo tool_groups "core-dev".`,
-          )
-        }
-        const unapprovedSensitive = rawGroups.filter(g => isSensitiveGroup(g) && !approvedMissionGroups.has(g))
-        if (unapprovedSensitive.length > 0 && fixCfg.leadAutoApproveSensitive !== true) {
-          throw new Error(
-            `Fix task "${rawItem.id ?? '?'}" yêu cầu nhóm nhạy cảm chưa được duyệt (${unapprovedSensitive.join(', ')}) khi leadAutoApproveSensitive=false. `
-            + 'Hãy tạo fix task trước rồi gọi `mission_grant_capabilities` để xin xác nhận người dùng.',
-          )
-        }
+      validateFixTasksToolGroups(plan, tasks, fixCfg)
+      const maxTotalTasks = Math.max(32, (fixCfg.maxMissionTasks ?? DEFAULT_MAX_MISSION_TASKS) * 2)
+      const dryRunPlan = {
+        ...plan,
+        tasks: (plan.tasks ?? []).map(t => ({ ...t })),
+        milestoneValidations: isPlainObject(plan.milestoneValidations) ? { ...plan.milestoneValidations } : {},
+        history: [],
       }
-      added = appendFixTasks(plan, tasks, {
-        at: now(),
-        maxTotalTasks: Math.max(32, (fixCfg.maxMissionTasks ?? DEFAULT_MAX_MISSION_TASKS) * 2),
-      })
+      const previewAdded = appendFixTasks(dryRunPlan, tasks, { at: now(), maxTotalTasks })
+      const requestedWorktreeScopes = previewAdded
+        .filter(t => t.mode === 'worktree')
+        .flatMap(t => (Array.isArray(t.writeScopes) ? t.writeScopes : []))
+      const approvedBaseline = collectApprovedWriteScopes(plan)
+      const outsideScopes = findScopesOutsideApproved(requestedWorktreeScopes, approvedBaseline)
+      if (outsideScopes.length > 0) {
+        pendingScopeConfirm = {
+          outsideScopes,
+          approvedBaseline,
+          taskIds: previewAdded.map(t => t.id),
+          reason: previewAdded
+            .map(t => `[${t.id}] ${t.subject}`)
+            .join('; '),
+        }
+        return
+      }
+      added = appendFixTasks(plan, tasks, { at: now(), maxTotalTasks })
       for (const t of added) {
         if (t.personaSlug && !t.personaName) {
           const expert = await lookupAgencyExpert(ctx, t.personaSlug).catch(() => null)
@@ -3332,24 +3476,70 @@ export function createController(
         artifacts.ensure()
         plan.artifactsDir = artifacts.dir
         artifacts.syncPlan(plan)
-        artifacts.writePlanVersionSnapshot?.(plan, {
-          version: plan.planVersion,
-          routingSnapshot: plan.approvedRoutingSnapshot,
-        })
       }
-      if (!Array.isArray(plan.planVersions)) plan.planVersions = []
-      const versionEntry = {
-        version: plan.planVersion,
-        planHash: plan.planHash,
-        approvedAt: plan.approvedAt,
-        artifactName: `plan-v${plan.planVersion}.md`,
-      }
-      plan.planVersions = [
-        ...plan.planVersions.filter(entry => entry?.version !== versionEntry.version),
-        versionEntry,
-      ].slice(-MAX_PLAN_VERSIONS)
+      // ADR-0012 Tầng 2 (Mức A): keep approved plan-v<N>.md snapshots and
+      // plan.planVersions strictly immutable after user approval.
       await persist(agent, plan)
     })
+
+    if (pendingScopeConfirm) {
+      if (!rootIsLive(agent) || !isCurrentPlan(agent, plan) || plan.generation !== startGen) {
+        throw new Error('Phiên Mission đã thay đổi; hủy thêm fix task.')
+      }
+      const confirm = await confirmApprovedScopeExpansion(agent, plan, {
+        source: 'fix_task',
+        taskIds: pendingScopeConfirm.taskIds,
+        requestedScopes: pendingScopeConfirm.outsideScopes,
+        approvedScopes: pendingScopeConfirm.approvedBaseline,
+        reason: pendingScopeConfirm.reason,
+        signal,
+      })
+      if (!confirm.approved) {
+        throw new Error(confirm.message || 'Người dùng từ chối mở rộng write_scopes cho fix task.')
+      }
+      await withPlanLock(sessionId, async () => {
+        if (!rootIsLive(agent) || !isCurrentPlan(agent, plan) || plan.generation !== startGen) {
+          throw new Error('Phiên Mission đã thay đổi trong lúc chờ xác nhận mở rộng write_scopes.')
+        }
+        plan = getPlan(agent)
+        assertFixAddReady(plan)
+        const fixCfg = safeConfigSnapshot(agent)
+        validateFixTasksToolGroups(plan, tasks, fixCfg)
+        const maxTotalTasks = Math.max(32, (fixCfg.maxMissionTasks ?? DEFAULT_MAX_MISSION_TASKS) * 2)
+        added = appendFixTasks(plan, tasks, { at: now(), maxTotalTasks })
+        plan.approvedWriteScopes = sanitizeWriteScopes([
+          ...collectApprovedWriteScopes(plan),
+          ...pendingScopeConfirm.outsideScopes,
+        ])
+        if (!Array.isArray(plan.history)) plan.history = []
+        plan.history.push({
+          name: 'lead',
+          role: 'lead',
+          kind: 'scope_expansion_approved',
+          reason: pendingScopeConfirm.reason,
+          outsideScopes: [...pendingScopeConfirm.outsideScopes],
+          taskIds: added.map(t => t.id),
+          at: now(),
+        })
+        if (plan.history.length > MAX_HISTORY_ENTRIES) plan.history = plan.history.slice(-MAX_HISTORY_ENTRIES)
+        for (const t of added) {
+          if (t.personaSlug && !t.personaName) {
+            const expert = await lookupAgencyExpert(ctx, t.personaSlug).catch(() => null)
+            if (expert) {
+              t.personaName = expert.nameEn || expert.name || t.personaSlug
+              t.personaEmoji = expert.emoji || '🧩'
+            }
+          }
+        }
+        const artifacts = artifactsFor(sessionId)
+        if (artifacts) {
+          artifacts.ensure()
+          plan.artifactsDir = artifacts.dir
+          artifacts.syncPlan(plan)
+        }
+        await persist(agent, plan)
+      })
+    }
     // Best-effort Agent Teams Shared Task Board sync for newly appended fix tasks.
     try {
       const teams = await ensureTeamsEnabled(agent, undefined, { autoEnableTeams: safeConfigSnapshot(agent).autoEnableTeams })
@@ -3869,7 +4059,6 @@ export function createController(
     }
     ensureRuntimeFields(plan, sessionId)
     plans.set(agent, plan)
-    publishProjection(agent, plan)
     persist(agent, plan)
     return plan
   }
@@ -4417,8 +4606,10 @@ export function createController(
           }
         }
         profile = workspaceConfigStore.setProfile(workspaceRoot, body.overrides)
+        void refreshCatalogOnToolsChange()
       } else if (action === 'reset') {
         profile = workspaceConfigStore.resetProfile(workspaceRoot)
+        void refreshCatalogOnToolsChange()
       } else {
         profile = workspaceConfigStore.getProfile(workspaceRoot)
       }
@@ -4500,7 +4691,20 @@ export function createController(
         throw new Error('kind="validator_report" yêu cầu name bắt đầu bằng "validator-" hoặc "candidate-" (ví dụ "validator-r1-a1.md").')
       }
       resolvedKind = 'report'
+    } else if (kind === 'critic_report') {
+      if (!resolvedName || !resolvedName.startsWith('critic-')) {
+        throw new Error('kind="critic_report" yêu cầu name bắt đầu bằng "critic-" (ví dụ "critic-r1-abc123.md").')
+      }
+      resolvedKind = 'report'
+    } else if (kind === 'research_report') {
+      if (!resolvedName || !resolvedName.startsWith('research-')) {
+        throw new Error('kind="research_report" yêu cầu name bắt đầu bằng "research-" (ví dụ "research-r1-codebase_scout-abc123.md").')
+      }
+      resolvedKind = 'report'
     } else if (kind === 'plan_version') {
+      if (!resolvedName && Array.isArray(plan?.planVersions) && plan.planVersions.length > 0) {
+        resolvedName = plan.planVersions[plan.planVersions.length - 1]?.artifactName || undefined
+      }
       if (!resolvedName && Number.isInteger(plan?.planVersion) && plan.planVersion >= 1) {
         resolvedName = `plan-v${plan.planVersion}.md`
       }
@@ -4510,7 +4714,7 @@ export function createController(
     } else if (kind === 'plan' || kind === 'contract' || kind === 'tasks' || kind === 'knowledge' || kind === 'research') {
       resolvedName = undefined
     } else {
-      throw new Error(`Loại artifact "${kind}" không hợp lệ; hỗ trợ: plan, plan_version, contract, tasks, knowledge, research, worker_report, validator_report.`)
+      throw new Error(`Loại artifact "${kind}" không hợp lệ; hỗ trợ: plan, plan_version, contract, tasks, knowledge, research, research_report, critic_report, worker_report, validator_report.`)
     }
 
     const res = readArtifact(store.stateDir, {
@@ -4799,7 +5003,8 @@ export function createController(
     })
 
     if (isLeadTarget) {
-      await applyLeadIsolation(agent, plan, 'lead_executing')
+      // force: a capability grant intentionally mutates the lead allowlist.
+      await applyLeadIsolation(agent, plan, 'lead_executing', { force: true })
     }
     await Promise.resolve(syncRepoMirrorForPlan(agent, plan)).catch(() => {})
 
@@ -4834,22 +5039,22 @@ export function createController(
   // unknown-tool on the next `tools.restrict`. Debounced + error-contained
   // by `subscribeToolsChange` (`host-adapter.js`); torn down on dispose().
   let toolsChangeUnsubscribe = null
-  let toolsChangeRefreshInFlight = false
+  // NOTE: no in-flight drop guard here — `subscribeToolsChange` now
+  // coalesces concurrent events into one trailing run, and
+  // `applyLeadIsolation` skips unchanged signatures, so repeated calls are
+  // bounded and cheap. Dropping calls here would silently lose the
+  // trailing refresh when a real MCP connect lands mid-refresh.
   async function refreshCatalogOnToolsChange() {
-    if (closed || toolsChangeRefreshInFlight) return
-    toolsChangeRefreshInFlight = true
+    if (closed) return
     try {
       for (const [agent, plan] of [...plans.entries()]) {
         if (closed || !rootIsLive(agent)) continue
         if (!plan || plan.phase === 'completed') continue
-        const role = plan.phase === 'planning' ? 'lead_planning' : 'lead_executing'
-        await applyLeadIsolation(agent, plan, role).catch(() => {})
+        await applyLeadIsolation(agent, plan, 'auto').catch(() => {})
         if (closed) break
       }
     } catch (error) {
       ctx.logger?.warn?.(`Mission: tools/change catalog refresh lỗi: ${error?.message || String(error)}`)
-    } finally {
-      toolsChangeRefreshInFlight = false
     }
   }
   try {
@@ -4980,6 +5185,7 @@ export function createController(
     resolveCurrentMissionHead,
     integrateTaskSet,
     forget,
+    confirmApprovedScopeExpansion,
     bumpSessionGeneration,
     adoptPlan,
     isClosed: () => closed,
@@ -4991,16 +5197,13 @@ export function createController(
   const workerRunnerPort = buildWorkerRunnerPort(host)
   const validatorRunnerPort = buildValidatorRunnerPort(host)
   const commandsPort = buildCommandsPort(host)
-  // Legacy alias kept ONLY inside this factory for the few direct
-  // `svc.*` reads that remain in controller-owned code paths (curator /
-  // plan-critic dispatch). Consumers never receive this object.
-  const svc = host
 
   const planReview = createPlanReview(planReviewPort)
   const workerRunner = createWorkerRunner(workerRunnerPort)
   const validatorRunner = createValidatorRunner(validatorRunnerPort)
   const commands = createCommands(commandsPort)
 
+  const criticPlan = planReview.criticPlan
   const proposePlan = planReview.proposePlan
   const dispatchTasks = workerRunner.dispatchTasks
   const runValidator = validatorRunner.runValidator
@@ -5028,6 +5231,7 @@ export function createController(
     markGuardInstalled,
     isGuardInstalled,
     renderPromptContext,
+    criticPlan,
     proposePlan,
     dispatchTasks,
     integrateTasks,

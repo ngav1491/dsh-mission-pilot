@@ -1640,6 +1640,8 @@ export function createValidatorRunner(svc) {
           filterPromptSections: true,
         })
         // Guard & isolation profile must be live before the child loop can run any tool.
+        const allocatedIds = new Set([reservedChildId])
+        let activeChildId = reservedChildId
         registerPendingChildIsolation?.(reservedChildId, buildValidatorIsolationProfile())
         trackChild(job)
         job.start = Promise.resolve().then(async () => {
@@ -1659,10 +1661,17 @@ export function createValidatorRunner(svc) {
                 cwd: kindCwd,
                 delivery: 'caller',
                 outputSchema: VALIDATOR_OUTPUT_SCHEMA,
-                childId: reservedChildId,
+                childId: activeChildId,
                 autoEnableTeams: live.autoEnableTeams,
                 maxPromptChars: live.maxDispatchPromptChars,
                 signal: startSignal,
+                onAttemptChildId: newId => {
+                  if (newId) {
+                    allocatedIds.add(newId)
+                    activeChildId = newId
+                    job.childId = newId
+                  }
+                },
               })
             } catch (error) {
               if (startSignal.aborted) throw error
@@ -1686,8 +1695,8 @@ export function createValidatorRunner(svc) {
                   if (!slept || startSignal.aborted || !usable(agent, plan, startSignal) || plan.generation !== startGen) {
                     throw new Error('Mission đã đóng hoặc tạm dừng trong lúc chờ thử lại Validator.')
                   }
-                  disposeChildIsolation?.(reservedChildId)
-                  registerPendingChildIsolation?.(reservedChildId, buildValidatorIsolationProfile())
+                  disposeChildIsolation?.(activeChildId)
+                  registerPendingChildIsolation?.(activeChildId, buildValidatorIsolationProfile())
                   continue
                 }
               }
@@ -1695,7 +1704,10 @@ export function createValidatorRunner(svc) {
             }
           }
         }).catch(error => {
-          clearPendingChildIsolation?.(reservedChildId)
+          for (const cid of allocatedIds) {
+            clearPendingChildIsolation?.(cid)
+            disposeChildIsolation?.(cid)
+          }
           untrackChild(job.runId)
           throw error
         })
@@ -1705,7 +1717,7 @@ export function createValidatorRunner(svc) {
           throw new Error('Dịch vụ subagent trả về Validator activation không hợp lệ.')
         }
         job.activation = activation
-        job.childId = activation.childId ?? reservedChildId
+        job.childId = activation.childId ?? activeChildId
         job.name = activation.name || name
         // Refresh the guard entry with the provider-assigned child id, if any.
         untrackChild(job.runId)

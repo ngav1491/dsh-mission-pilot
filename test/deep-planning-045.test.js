@@ -268,7 +268,7 @@ test('Pillar 3: upgraded buildResearchPrompt, research.md persistence & containm
     const h = createPlanningHarness({
       repoDir,
       stateDir,
-      config: { planningDepth: 'deep' },
+      config: { planningDepth: 'deep', planCriticMode: 'off' },
       researchOutput: () => longScoutReport,
     })
     try {
@@ -295,14 +295,24 @@ test('Pillar 3: upgraded buildResearchPrompt, research.md persistence & containm
       await h.control.searchCatalog(h.leadAgent, { type: 'tool_group' })
       assert.equal(plan.planningStats.catalogSearches, 1)
 
-      // Parallel planning research persists full output into research.md under $DSH_HOME
+      // Parallel async planning research persists full output into research.md + research-*.md under $DSH_HOME
       const res = await h.control.runPlanningResearch(h.leadAgent, {
         agents: [{ role: 'codebase_scout', focus: 'Map auth entry points & callers' }],
       }, new AbortController().signal)
       assert.equal(res.ok, true)
-      assert.equal(res.research_artifact, ARTIFACT_FILES.research)
-      assert.equal(res.results[0].summary.length, MAX_RESEARCH_SUMMARY_CHARS)
-      assert.ok(res.message.includes('research.md'))
+      assert.equal(res.status, 'started')
+      assert.equal(res.started.length, 1)
+      for (let i = 0; i < 100 && (plan.jobs.size > 0 || plan.planningState === 'researching'); i++) {
+        await new Promise(r => setTimeout(r, 10))
+      }
+      await new Promise(r => setTimeout(r, 15))
+      assert.equal(plan.planningState, 'drafting')
+      assert.equal(plan.planningStats.researchArtifact, ARTIFACT_FILES.research)
+      assert.equal(plan.recentJobs.length, 1)
+      assert.equal(plan.recentJobs[0].role, 'research')
+      assert.equal(plan.recentJobs[0].researchRole, 'codebase_scout')
+      assert.ok(plan.recentJobs[0].reportName?.startsWith('research-'))
+      assert.ok(h.followups.some(f => String(f?.content?.[0]?.text ?? '').includes('research.md')))
 
       // Zero `<repo>/.mission/` writes during planning (ADR-0003)!
       assert.equal(existsSync(join(repoDir, '.mission')), false)
@@ -411,7 +421,7 @@ test('Pillar 4: Calibrated Plan Quality Gate (deep + standard multi-worktree rej
     const h = createPlanningHarness({
       repoDir,
       stateDir,
-      config: { planningDepth: 'deep' },
+      config: { planningDepth: 'deep', planCriticMode: 'off' },
       onAsk: async () => {
         if (askMode === 'revise') {
           return { answers: [{ id: REVIEW_QUESTION_ID, selected: [REVISE_LABEL], custom: 'Split auth validation into separate helper' }] }

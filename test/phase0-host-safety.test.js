@@ -210,9 +210,10 @@ test('Phase 0: volatile unwrap parity — effectiveConfigFor readers see unwrapp
 
   // Raw (non-volatile) plain objects keep working through the same reader.
   assert.equal(normalizeConfig({ maxWorkers: 3 }).maxWorkers, 3)
-  // Phase 0 default: unset maxPlanCriticRounds resolves to 0 (disabled).
-  assert.equal(normalizeConfig({}).maxPlanCriticRounds, 0)
-  assert.equal(normalizeConfig(Config({})).maxPlanCriticRounds, 0)
+  // ADR-0012 default: unset maxPlanCriticRounds resolves to 2 (blocking default).
+  assert.equal(normalizeConfig({}).maxPlanCriticRounds, 2)
+  assert.equal(normalizeConfig(Config({})).maxPlanCriticRounds, 2)
+  assert.equal(normalizeConfig({}).planCriticMode, 'blocking')
 })
 
 test('Phase 0: HMR-overlap duplicate tool registration is skipped gracefully', () => {

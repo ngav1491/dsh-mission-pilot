@@ -130,11 +130,6 @@ export function createWatchdog(deps) {
     return true
   }
 
-  // Throw-proof `rootOf` (F-05/F-12, ADR-0009): the real host throws
-  // UNAUTHORIZED for foreign/unattached agents; `isLiveRoot` in
-  // `host-adapter.js` treats a throw as "not the live root", never a crash
-  // for every session sharing this global guard.
-
   function resetChildStallState(entry, { preserveRepeatErrors = false } = {}) {
     if (!entry) return
     if (
@@ -178,7 +173,7 @@ export function createWatchdog(deps) {
       : null
     const effectiveState = liveJob?.state ?? entry.state ?? 'running'
     if (effectiveState !== 'running') return true
-    if (liveJob && (liveJob.finished || liveJob.terminalSettled || liveJob.stopping !== null || liveJob.timedOut)) {
+    if (liveJob && (liveJob.finished || liveJob.terminalSettled || Boolean(liveJob.stopping) || liveJob.timedOut)) {
       return true
     }
     if (ownerPlan && (
@@ -497,6 +492,7 @@ export function createWatchdog(deps) {
         nextState === 'stalled'
         && autoAbortMs > 0
         && !entry.stallAborting
+        && !isPlanningChild
         && (liveJob || (entry.role !== 'research' && entry.role !== 'planning_critic'))
         && (idleMs >= autoAbortMs || nextReason === 'repeat_tool_errors')
       ) {
@@ -671,7 +667,7 @@ export function createWatchdog(deps) {
           }
 
           const fusedSignal = AbortSignal.any(
-            [reqPayload?.signal, live?.job?.ctrl?.signal, retryCtrl.signal, disposeCtrl.signal].filter(Boolean),
+            [reqPayload?.signal, live?.job?.ctrl?.signal, retryCtrl.signal, disposeCtrl?.signal].filter(Boolean),
           )
           let slept = false
           try {
@@ -703,14 +699,7 @@ export function createWatchdog(deps) {
     }
   }
 
-  /**
-   * Recover isolation for a resumed Mission child (F-05): a child reopened
-   * from the subagent chat (`source === 'resume'` or a historical Mission
-   * child with no pending isolation entry) must never run unrestricted.
-   * Rebuilds the profile from the persisted plan/task role and re-applies
-   * `tools.restrict` fail-closedRef.value for worker/validator/research/critic roles.
-   * Returns true when a resumed profile was recovered and is being applied.
-   */
+  /** Build the RAM-only Tier-2 telemetry snapshot for `/api/mission-pilot/live-activity`. */
   function getLiveActivity(sessionId) {
     const sid = typeof sessionId === 'string' ? sessionId : ''
     let livePlan = null
@@ -743,6 +732,7 @@ export function createWatchdog(deps) {
         childId: liveJob?.childId ?? entry.childId ?? null,
         name: liveJob?.name ?? entry.name ?? null,
         role: liveJob?.role ?? entry.role ?? 'worker',
+        researchRole: liveJob?.researchRole ?? entry.researchRole ?? null,
         validatorKind: liveJob?.validatorKind ?? entry.validatorKind ?? null,
         taskId: liveJob?.taskId ?? entry.taskId ?? null,
         milestoneId: liveJob?.milestoneId ?? entry.milestoneId ?? null,

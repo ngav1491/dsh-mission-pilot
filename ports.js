@@ -22,7 +22,9 @@ export const CURATOR_PORT_KEYS = Object.freeze([
   'registerPendingChildIsolation', 'clearPendingChildIsolation',
   'disposeChildIsolation', 'dispatch', 'planningResearchTimeoutMs',
   'getTrackedChildError', 'transientRetryOptions', 'effectiveConfigFor',
-  'isFsInspectActiveFor', 'recordPlanningResearch', 'ctx',
+  'isFsInspectActiveFor', 'recordPlanningResearch', 'persist',
+  'syncGoalDisarm', 'recordRecentJob', 'enqueueLeadWake', 'artifactsFor',
+  'isCurrentPlan', 'ctx',
 ])
 
 export const CRITIC_PORT_KEYS = Object.freeze([

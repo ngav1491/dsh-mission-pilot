@@ -492,17 +492,17 @@ test('evaluatePlanQuality & proposePlan enforce 1-time non-deadlocking interview
       // Simulate research already completed so ONLY interviewNudge fires
       plan.planningStats = { researchRuns: 1, catalogSearches: 0, researchArtifact: 'research.md', qualityRetries: 0 }
 
-      // Call 1: rejected once by interviewNudge (before opening Review Card)
+      // Call 1: rejected once by interviewNudge (even via mission_critic_plan)
       await assert.rejects(
-        () => h.control.proposePlan(h.leadAgent, deepSample, { signal: new AbortController().signal }),
+        () => h.control.criticPlan(h.leadAgent, deepSample, { signal: new AbortController().signal }),
         /ask_user_question[\s\S]*clarifications/i,
       )
       assert.equal(h.askCalls.length, 0)
       assert.equal(plan.planningStats.interviewNudged, true)
       assert.equal(plan.inFlightReview, false)
 
-      // Call 2: succeeds with clarifications rendered inside PlanReviewPanel & persisted on approval!
-      const approved = await h.control.proposePlan(h.leadAgent, {
+      // Call 2: mission_critic_plan starts async Critic -> settles APPROVE -> proposePlan opens Review Card!
+      const startedCritic = await h.control.criticPlan(h.leadAgent, {
         ...deepSample,
         clarifications: {
           status: 'locked_spec',
@@ -510,6 +510,11 @@ test('evaluatePlanQuality & proposePlan enforce 1-time non-deadlocking interview
           assumptions: ['Timeout remains 30s'],
         },
       }, { signal: new AbortController().signal })
+      assert.equal(startedCritic.status, 'critic_started')
+      for (let i = 0; i < 100 && (plan.jobs.size > 0 || plan.inFlightCritic); i++) {
+        await new Promise(r => setTimeout(r, 10))
+      }
+      const approved = await h.control.proposePlan(h.leadAgent, { use_verified_draft: true }, { signal: new AbortController().signal })
       assert.equal(approved.approved, true)
       assert.equal(h.askCalls.length, 1)
       const cardDetail = h.askCalls[0].questions[0].detail
@@ -680,8 +685,8 @@ test('timed-mode ask_user_question { pending: true } does not increment clarific
   }
 })
 
-test('plan-review.js Plan Critic loop: deep-only gating, configurable REVISE cap (default 1, test with 1), planHash cache, fail-open on error, research.md persistence, and inFlightReview cleanup', async () => {
-  assert.equal(MAX_CRITIC_LOOPS, 0) // v0.6.0 Phase 0 default; Critic tests opt in with maxPlanCriticRounds: 1
+test('plan-review.js Plan Critic loop: deep-only gating, configurable REVISE cap (default 2, test with 1), planHash cache, fail-closed on error, research.md persistence, and inFlightReview cleanup', async () => {
+  assert.equal(MAX_CRITIC_LOOPS, 2) // ADR-0012 default blocking rounds; test overrides maxPlanCriticRounds: 1
   const { base, repoDir, stateDir } = makeGitRepo('mission-critic-loop-')
   try {
     let criticCalls = 0
@@ -733,8 +738,16 @@ test('plan-review.js Plan Critic loop: deep-only gating, configurable REVISE cap
 
       const payload1 = makeDeepPayload({ clarifications: { status: 'clarified', decisions: ['Return 401 on expired tokens'] } })
 
-      // 1. First submit: Critic returns REVISE -> returns structured non-error revise before PlanReviewPanel, increments criticLoopsUsed=1, clears inFlightReview
-      const reviseRes1 = await h.control.proposePlan(h.leadAgent, payload1, { signal: new AbortController().signal })
+      // 1. First submit via mission_critic_plan: Critic settles REVISE -> increments criticLoopsUsed=1; proposePlan returns revise without card
+      const waitSettled = async p => {
+        for (let i = 0; i < 100 && (p.jobs.size > 0 || p.inFlightCritic); i++) {
+          await new Promise(r => setTimeout(r, 10))
+        }
+      }
+      const crit1 = await h.control.criticPlan(h.leadAgent, payload1, { signal: new AbortController().signal })
+      assert.equal(crit1.status, 'critic_started')
+      await waitSettled(plan)
+      const reviseRes1 = await h.control.proposePlan(h.leadAgent, { use_verified_draft: true }, { signal: new AbortController().signal })
       assert.equal(reviseRes1.status, 'revise')
       assert.equal(reviseRes1.approved, false)
       assert.match(
@@ -794,21 +807,27 @@ test('plan-review.js Plan Critic loop: deep-only gating, configurable REVISE cap
         const p2 = h2.control.getPlan(h2.leadAgent)
         p2.planningStats = { researchRuns: 1, catalogSearches: 0, researchArtifact: null, qualityRetries: 0, clarificationsAsked: 1 }
 
-        // First call -> returns non-error revise (criticCalls=1)
-        const rev1 = await h2.control.proposePlan(h2.leadAgent, payload1, { signal: new AbortController().signal })
+        // First call -> criticPlan settles REVISE (criticCalls=1) -> proposePlan returns revise
+        const cRev1 = await h2.control.criticPlan(h2.leadAgent, payload1, { signal: new AbortController().signal })
+        assert.equal(cRev1.status, 'critic_started')
+        await waitSettled(p2)
+        const rev1 = await h2.control.proposePlan(h2.leadAgent, { use_verified_draft: true }, { signal: new AbortController().signal })
         assert.equal(rev1.status, 'revise')
         assert.equal(rev1.approved, false)
         assert.equal(criticCalls, 1)
 
-        // Identical re-submit -> cached (still criticCalls=1) + hits MAX_CRITIC_LOOPS=1 -> opens card with prominent warning
-        const openRes = await h2.control.proposePlan(h2.leadAgent, payload1, { signal: new AbortController().signal })
+        // Identical re-submit to mission_critic_plan -> cached (still criticCalls=1) + hits MAX_CRITIC_LOOPS=1 -> opens card with red warning banner
+        const cRev2 = await h2.control.criticPlan(h2.leadAgent, payload1, { signal: new AbortController().signal })
+        assert.equal(cRev2.status, 'cached_loop_cap')
+        assert.equal(cRev2.ready_to_propose, true)
+        const openRes = await h2.control.proposePlan(h2.leadAgent, { use_verified_draft: true }, { signal: new AbortController().signal })
         assert.equal(criticCalls, 1, 'identical planHash must hit critic cache without extra LLM call')
         assert.equal(h2.askCalls.length, 1)
         assert.equal(openRes.status, 'revise')
-        assert.ok(h2.askCalls[0].questions[0].detail.includes('CẢNH BÁO CRITIC'))
+        assert.ok(h2.askCalls[0].questions[0].detail.includes('CẢNH BÁO ĐỎ — PLAN CRITIC CHƯA DUYỆT'))
         assert.ok(h2.askCalls[0].questions[0].detail.includes('Caller missing'))
 
-        // Modified plan with critic throwing -> fails open with error warning & releases inFlightReview
+        // Modified plan with critic throwing -> fails closed in blocking mode (no Review Card, stalled, releases inFlightReview)
         criticMode = 'throw'
         cardChoice = 'approve'
         const payload2 = makeDeepPayload({
@@ -819,13 +838,24 @@ test('plan-review.js Plan Critic loop: deep-only gating, configurable REVISE cap
             write_scopes: ['src/auth.js', 'src/routes.js', 'test/auth.test.js'],
           }],
         })
-        const errOpenRes = await h2.control.proposePlan(h2.leadAgent, payload2, { signal: new AbortController().signal })
+        let errConcluded = 0
+        const cErr = await h2.control.criticPlan(h2.leadAgent, payload2, { signal: new AbortController().signal })
+        assert.equal(cErr.status, 'critic_started')
+        await waitSettled(p2)
+        const errOpenRes = await h2.control.proposePlan(h2.leadAgent, { use_verified_draft: true }, {
+          signal: new AbortController().signal,
+          concludeTurn: () => { errConcluded++ },
+        })
         assert.equal(criticCalls, 2)
-        assert.equal(errOpenRes.approved, true)
+        assert.equal(errOpenRes.status, 'critic_error')
+        assert.equal(errOpenRes.approved, false)
+        assert.equal(h2.askCalls.length, 1, 'Review Card must NOT open on blocking Critic timeout/error')
+        assert.equal(errConcluded, 1)
+        assert.equal(p2.planningState, 'stalled')
+        assert.equal(p2.planningBlockedReason, 'critic_timeout')
         assert.equal(p2.inFlightReview, false)
         assert.equal(p2.planningStats.lastCritic.verdict, 'ERROR')
-        assert.ok(h2.askCalls[1].questions[0].detail.includes('không thể hoàn tất phản biện do lỗi/timeout'))
-        assert.ok(h2.askCalls[1].questions[0].detail.includes('Upstream 524 timeout'))
+        assert.match(errOpenRes.message, /blocking/i)
       } finally {
         await h2.control.dispose()
       }
@@ -926,23 +956,23 @@ test('plan-review.js aborts cleanly on epoch change during async Plan Critic awa
       const plan = h.control.getPlan(h.leadAgent)
       plan.planningStats = { researchRuns: 1, catalogSearches: 0, researchArtifact: null, qualityRetries: 0, clarificationsAsked: 1 }
 
-      const proposePromise = h.control.proposePlan(
+      const criticStart = await h.control.criticPlan(
         h.leadAgent,
         makeDeepPayload({ clarifications: { status: 'locked_spec' } }),
         { signal: new AbortController().signal },
       )
+      assert.equal(criticStart.status, 'critic_started')
       await new Promise(r => setTimeout(r, 15))
       assert.equal(plan.inFlightCritic, true, 'Critic runs under inFlightCritic, not inFlightReview (Phase 0 lock separation)')
       assert.equal(plan.inFlightReview, false, 'inFlightReview is set only when the human Review Card actually opens')
-      // Simulate concurrent pause / epoch bump while Plan Critic is running
+      // Simulate concurrent pause / epoch bump while Plan Critic is running in background
       plan.epoch++
       releaseCritic()
-
-      await assert.rejects(
-        () => proposePromise,
-        /đã thay đổi hoặc tạm dừng trong lúc chạy Adversarial Plan Critic/i,
-      )
-      assert.equal(plan.inFlightReview, false, 'inFlightReview must always be cleared in finally')
+      for (let i = 0; i < 100 && (plan.jobs.size > 0 || plan.inFlightCritic); i++) {
+        await new Promise(r => setTimeout(r, 10))
+      }
+      assert.equal(plan.inFlightCritic, false, 'inFlightCritic must be released when epoch changes')
+      assert.equal(plan.inFlightReview, false, 'inFlightReview must stay false')
       assert.equal(h.askCalls.length, 0)
     } finally {
       await h.control.dispose()

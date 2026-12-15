@@ -476,10 +476,11 @@ export function validatePlanContractAll(rawPlan = {}, opts = {}) {
   }
   // Milestones (best-effort: fall back to synthesized M1 for cross-checks).
   let milestones = null
+  let milestonesThrew = false
   try { milestones = normalizeMilestones(plan.milestones, { maxMilestones: opts.maxMilestones }) }
-  catch (e) { push('milestones', e.message); milestones = [{ id: DEFAULT_MILESTONE_ID, title: 'Default Milestone', description: '', order: 0, status: 'active' }] }
+  catch (e) { milestonesThrew = true; push('milestones', e.message); milestones = [{ id: DEFAULT_MILESTONE_ID, title: 'Default Milestone', description: '', order: 0, status: 'active' }] }
   const msCeiling = Number.isSafeInteger(opts.maxMilestones) && opts.maxMilestones >= 1 ? opts.maxMilestones : MAX_MILESTONES
-  if (Array.isArray(plan.milestones) && plan.milestones.length > msCeiling) {
+  if (!milestonesThrew && Array.isArray(plan.milestones) && plan.milestones.length > msCeiling) {
     push('milestones', `Kế hoạch hỗ trợ tối đa ${msCeiling} milestone.`)
   }
   let validationContract = []
@@ -507,19 +508,24 @@ export function validatePlanContractAll(rawPlan = {}, opts = {}) {
       const tg = item.tool_groups ?? item.toolGroups
       if (tg !== undefined && !Array.isArray(tg)) push(`${label}.tool_groups`, `Task "${taskIdForMsg}" khai báo tool_groups phải là một mảng.`)
       if (Array.isArray(tg) && tg.length > 16) push(`${label}.tool_groups`, `Task "${taskIdForMsg}" khai báo tối đa 16 tool_groups.`)
-      if ((item.mode === 'readonly' || (!item.mode && !(item.write_scopes?.length))) && Array.isArray(tg) && tg.includes('core-dev')) {
+      const hasScopes = Array.isArray(item.write_scopes) && item.write_scopes.some(s => typeof s === 'string' && s.trim().length > 0)
+      const hasCoreDev = Array.isArray(tg) && tg.some(g => typeof g === 'string' && g.trim() === 'core-dev')
+      if ((item.mode === 'readonly' || (!item.mode && !hasScopes)) && hasCoreDev) {
         push(`${label}.tool_groups`, `Task "${taskIdForMsg}" ở mode readonly không được khai báo tool_groups "core-dev".`)
       }
     })
   }
   // Cross-task checks on the successfully normalized subset.
-  const byId = new Map(normalizedTasks.map(t => [t.id, t]))
+  const byId = new Map()
+  for (const t of normalizedTasks) {
+    if (!byId.has(t.id)) byId.set(t.id, t)
+  }
   const orderOf = new Map(milestones.map(m => [m.id, m.order]))
   for (const task of normalizedTasks) {
     for (const dep of task.blockedBy) {
       if (dep === task.id) push(`tasks.${task.id}.blocked_by`, `Task "${task.id}" không thể tự phụ thuộc vào chính nó.`)
-      else if (!byId.has(dep)) push(`tasks.${task.id}.blocked_by`, `Task "${task.id}" khai báo blocked_by "${dep}" không tồn tại trong kế hoạch.`)
-      else if ((orderOf.get(byId.get(dep).milestoneId) ?? 0) > (orderOf.get(task.milestoneId) ?? 0)) {
+      else if (!seenTaskIds.has(dep)) push(`tasks.${task.id}.blocked_by`, `Task "${task.id}" khai báo blocked_by "${dep}" không tồn tại trong kế hoạch.`)
+      else if (byId.has(dep) && (orderOf.get(byId.get(dep).milestoneId) ?? 0) > (orderOf.get(task.milestoneId) ?? 0)) {
         push(`tasks.${task.id}.blocked_by`, `Task "${task.id}" thuộc milestone ${task.milestoneId} không thể phụ thuộc vào task "${dep}" của milestone ${byId.get(dep).milestoneId} (milestone sau).`)
       }
     }
@@ -555,9 +561,6 @@ export function validatePlanContractAll(rawPlan = {}, opts = {}) {
   catch (e) { push('risks', e.message) }
   try { capabilities = normalizeRequestedCapabilities(plan.capabilities) }
   catch (e) { push('capabilities', e.message) }
-  if (capabilities && typeof plan.capabilities?.reason === 'string' && plan.capabilities.reason.trim().length > 600) {
-    push('capabilities.reason', 'capabilities.reason vượt quá 600 ký tự.')
-  }
   try { clarifications = normalizePlanClarifications(plan.clarifications) }
   catch (e) { push('clarifications', e.message) }
   // Title/summary scale checks (mirrors proposePlan guards).
@@ -619,6 +622,38 @@ function scopesOverlap(a, b) {
   if (left === null || right === null) return false
   if (left === '' || right === '') return true
   return left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`)
+}
+
+export function isScopeCoveredByApproved(requestedScope, approvedScope) {
+  const reqNorm = normalizeScopePath(requestedScope)
+  const appNorm = normalizeScopePath(approvedScope)
+  if (reqNorm === null || appNorm === null) return false
+  if (appNorm === '') return true
+  if (reqNorm === '') return false
+  return reqNorm === appNorm || reqNorm.startsWith(`${appNorm}/`)
+}
+
+export function findScopesOutsideApproved(requestedScopes, approvedScopes) {
+  const requested = sanitizeWriteScopes(requestedScopes)
+  if (requested.length === 0) return []
+  const approved = sanitizeWriteScopes(approvedScopes)
+  if (approved.length === 0) return requested
+  return requested.filter(req => !approved.some(app => isScopeCoveredByApproved(req, app)))
+}
+
+/**
+ * Collect the baseline approved write_scopes for a Mission plan.
+ * Uses `plan.approvedWriteScopes` recorded at Plan Review approval (Tầng 2 Mức A),
+ * falling back to non-fix worktree task scopes for legacy pre-ADR-0012 snapshots.
+ */
+export function collectApprovedWriteScopes(plan) {
+  if (Array.isArray(plan?.approvedWriteScopes)) {
+    return sanitizeWriteScopes(plan.approvedWriteScopes)
+  }
+  const baseScopes = (Array.isArray(plan?.tasks) ? plan.tasks : [])
+    .filter(task => task && task.origin !== 'fix' && !task.isFixTask && task.mode === 'worktree')
+    .flatMap(task => (Array.isArray(task.writeScopes) ? task.writeScopes : []))
+  return sanitizeWriteScopes(baseScopes)
 }
 
 function transitiveDependencies(tasks, taskId) {

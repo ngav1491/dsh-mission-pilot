@@ -56,10 +56,11 @@ const DEFAULT_EXTRAS = {
   fsInspectFallback: 'auto',
   planningDepth: 'auto',
   maxPlanCriticRounds: DEFAULT_MAX_PLAN_CRITIC_ROUNDS,
-  planCriticMode: 'advisory',
+  planCriticMode: 'blocking',
   planningMcpGroups: [],
   planCriticTimeoutMs: models.DEFAULT_PLAN_CRITIC_TIMEOUT_MS,
   planningResearchTimeoutMs: models.DEFAULT_PLANNING_RESEARCH_TIMEOUT_MS,
+  activationWaitTimeoutMs: models.DEFAULT_ACTIVATION_WAIT_TIMEOUT_MS,
   stallAutoAbortMs: DEFAULT_STALL_AUTO_ABORT_MS,
   stallThresholdIdleMs: models.DEFAULT_STALL_THRESHOLD_IDLE_MS,
   stallThresholdShellMs: models.DEFAULT_STALL_THRESHOLD_SHELL_MS,
@@ -111,7 +112,7 @@ test('actual DSH schema exposes editable volatile fields with safe defaults and 
     assert.deepEqual(Object.keys(Config.dict[key].dict), ['provider', 'model', 'reasoningEffort'])
     assert.deepEqual(value[key].get(), {})
   }
-  for (const key of ['maxWorkers', 'workerTimeoutMs', 'validatorTimeoutMs', 'reviewTimeoutMs', 'disposeGraceMs', 'autoEnableTeams', 'stateTtlDays', 'workerPool', 'workerPoolMode', 'validatorMode', 'planCritic', 'scrutinyValidator', 'userTestingValidator', 'maxValidationRounds', 'validationBudgetScope', 'enforceSessionModelPolicy', 'toolIsolation', 'leadAutoApproveSensitive', 'capabilityCurator', 'repoMirrorMode', 'repoMirrorMaxKeep', 'fsInspectFallback', 'planningDepth', 'maxPlanCriticRounds', 'planningMcpGroups', 'planCriticTimeoutMs', 'planningResearchTimeoutMs', 'stallAutoAbortMs', 'stallThresholdIdleMs', 'stallThresholdShellMs', 'stallThresholdToolMs', 'stallRepeatErrorStreak', 'transientMaxRetries', 'maxMissionTasks', 'maxMilestones', 'maxAssertions', 'planQualityMinDescStandard', 'planQualityMinDescDeep', 'maxResearchAgents', 'maxResearchSummaryChars', 'maxPersonaChars', 'maxSkillChars', 'maxDispatchPromptChars', 'maxWarmRetryContextChars', 'missionGoalMaxRounds']) {
+  for (const key of ['maxWorkers', 'workerTimeoutMs', 'validatorTimeoutMs', 'reviewTimeoutMs', 'disposeGraceMs', 'autoEnableTeams', 'stateTtlDays', 'workerPool', 'workerPoolMode', 'validatorMode', 'planCritic', 'scrutinyValidator', 'userTestingValidator', 'maxValidationRounds', 'validationBudgetScope', 'enforceSessionModelPolicy', 'toolIsolation', 'leadAutoApproveSensitive', 'capabilityCurator', 'repoMirrorMode', 'repoMirrorMaxKeep', 'fsInspectFallback', 'planningDepth', 'maxPlanCriticRounds', 'planningMcpGroups', 'planCriticTimeoutMs', 'planningResearchTimeoutMs', 'activationWaitTimeoutMs', 'stallAutoAbortMs', 'stallThresholdIdleMs', 'stallThresholdShellMs', 'stallThresholdToolMs', 'stallRepeatErrorStreak', 'transientMaxRetries', 'maxMissionTasks', 'maxMilestones', 'maxAssertions', 'planQualityMinDescStandard', 'planQualityMinDescDeep', 'maxResearchAgents', 'maxResearchSummaryChars', 'maxPersonaChars', 'maxSkillChars', 'maxDispatchPromptChars', 'maxWarmRetryContextChars', 'missionGoalMaxRounds']) {
     assert.equal(Config.dict[key].meta.volatile, true)
   }
   assert.deepEqual(value.workerPool.get(), [])
@@ -128,10 +129,10 @@ test('actual DSH schema exposes editable volatile fields with safe defaults and 
   assert.equal(DEFAULT_ENFORCE_SESSION_MODEL_POLICY, false)
   assert.match(Config.dict.maxWorkers.meta.description, /1.*maxWorkers/)
 
-  assert.deepEqual(inspectConfig(value), { lead: {}, worker: {}, validator: {}, planCritic: {}, scrutinyValidator: {}, userTestingValidator: {}, maxWorkers: 2, planCriticMode: 'advisory', ...DEFAULT_EXTRAS })
-  assert.deepEqual(normalizeConfig(value), { lead: undefined, worker: undefined, validator: undefined, planCritic: undefined, scrutinyValidator: undefined, userTestingValidator: undefined, maxWorkers: 2, planCriticMode: 'advisory', ...DEFAULT_EXTRAS })
+  assert.deepEqual(inspectConfig(value), { lead: {}, worker: {}, validator: {}, planCritic: {}, scrutinyValidator: {}, userTestingValidator: {}, maxWorkers: 2, planCriticMode: 'blocking', ...DEFAULT_EXTRAS })
+  assert.deepEqual(normalizeConfig(value), { lead: undefined, worker: undefined, validator: undefined, planCritic: undefined, scrutinyValidator: undefined, userTestingValidator: undefined, maxWorkers: 2, planCriticMode: 'blocking', ...DEFAULT_EXTRAS })
   assert.deepEqual(normalizeConfig(Config(config)), { lead: undefined, worker, validator, planCritic: undefined, scrutinyValidator: undefined, userTestingValidator: undefined, maxWorkers: 2, ...DEFAULT_EXTRAS })
-  assert.deepEqual(normalizeConfig({}), { lead: undefined, worker: undefined, validator: undefined, planCritic: undefined, scrutinyValidator: undefined, userTestingValidator: undefined, maxWorkers: 2, planCriticMode: 'advisory', ...DEFAULT_EXTRAS })
+  assert.deepEqual(normalizeConfig({}), { lead: undefined, worker: undefined, validator: undefined, planCritic: undefined, scrutinyValidator: undefined, userTestingValidator: undefined, maxWorkers: 2, planCriticMode: 'blocking', ...DEFAULT_EXTRAS })
 })
 
 test('worker bound is a true integer range in both schema and execution', () => {
@@ -706,7 +707,11 @@ test('planningDepth validates default "auto", accepts "auto" | "deep", and rejec
 })
 
 test('0.5.1: planCritic route inheritance, maxPlanCriticRounds (0..5), and planningMcpGroups validation', async () => {
-  assert.equal(DEFAULT_MAX_PLAN_CRITIC_ROUNDS, 0) // v0.6.0 Phase 0: blocking Critic disabled by default
+  assert.equal(DEFAULT_MAX_PLAN_CRITIC_ROUNDS, 2) // ADR-0012 default blocking rounds; set 0 to disable blocking Critic
+  assert.equal(models.DEFAULT_ACTIVATION_WAIT_TIMEOUT_MS, 120_000)
+  assert.equal(normalizeConfig(Config({ activationWaitTimeoutMs: 45_000 })).activationWaitTimeoutMs, 45_000)
+  assert.throws(() => Config({ activationWaitTimeoutMs: 9_000 }))
+  assert.throws(() => normalizeConfig({ activationWaitTimeoutMs: 700_000 }), /activationWaitTimeoutMs/)
   assert.equal(MIN_PLAN_CRITIC_ROUNDS, 0)
   assert.equal(MAX_PLAN_CRITIC_ROUNDS, 5)
   assert.equal(MAX_PLANNING_MCP_GROUPS, 16)

@@ -55,7 +55,12 @@ const {
   writeWorkerReport,
 } = await import('../artifacts.js')
 const { createController } = await import('../controller.js')
-const { APPROVE_LABEL, REVIEW_QUESTION_ID } = await import('../plan-review.js')
+const {
+  APPROVE_LABEL,
+  REVIEW_QUESTION_ID,
+  SCOPE_EXPANSION_CONFIRM_LABEL,
+  SCOPE_EXPANSION_QUESTION_ID,
+} = await import('../plan-review.js')
 
 const leadRoute = { provider: 'p', model: 'lead-1' }
 const workerRoute = { provider: 'p', model: 'worker-1' }
@@ -628,7 +633,13 @@ function createFullWorkerHarness({ repoDir, stateDir, onDispatch, config = {} })
       getTask: () => ({ revision: 1 }),
     },
     userQuestions: {
-      ask: async () => ({ answers: [{ id: REVIEW_QUESTION_ID, selected: [APPROVE_LABEL] }] }),
+      ask: async req => {
+        const qId = req?.questions?.[0]?.id
+        if (qId === SCOPE_EXPANSION_QUESTION_ID) {
+          return { answers: [{ id: SCOPE_EXPANSION_QUESTION_ID, selected: [SCOPE_EXPANSION_CONFIRM_LABEL] }] }
+        }
+        return { answers: [{ id: REVIEW_QUESTION_ID, selected: [APPROVE_LABEL] }] }
+      },
     },
   }
   const ctx = {

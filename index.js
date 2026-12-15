@@ -120,8 +120,7 @@ function parseMissionProjectionView(value) {
 
   coerceBool('paused')
   coerceBool('approved')
-  coerceBool('deepPlanning') // handled below as drop; corrected here
-  for (const key of ['maxWorkers', 'runningWorkers', 'runningValidators', 'stoppingUnconfirmed', 'roundsUsed', 'attemptsRun', 'maxValidationRounds', 'keptWorktreesCount']) {
+  for (const key of ['maxWorkers', 'runningWorkers', 'runningValidators', 'runningResearch', 'runningCritics', 'stoppingUnconfirmed', 'roundsUsed', 'attemptsRun', 'maxValidationRounds', 'keptWorktreesCount']) {
     coerceInt(key)
   }
   if (value.updatedAt !== undefined && (typeof value.updatedAt !== 'number' || !Number.isFinite(value.updatedAt))) {
@@ -139,8 +138,7 @@ function parseMissionProjectionView(value) {
   if (value.tasks !== undefined && !Array.isArray(value.tasks)) {
     ensureCopy().tasks = []
   } else if (Array.isArray(value.tasks)) {
-    let tasksCopy = null
-    const tasks = value.tasks.map((t, i) => {
+    const tasks = value.tasks.map(t => {
       if (!isPlainObject(t)) return t
       let task = t
       const taskCopy = () => {
@@ -165,17 +163,17 @@ function parseMissionProjectionView(value) {
         delete taskCopy().scopeExpansions
       }
       if (Array.isArray(t.runHistory)) {
-        let rhCopy = null
+        let rhDirty = false
         const cleaned = t.runHistory.map(rh => {
           if (!rh || typeof rh !== 'object') return rh
           if (rh.reusedWorktree !== undefined && typeof rh.reusedWorktree !== 'boolean') {
-            if (!rhCopy) rhCopy = [...t.runHistory]
+            rhDirty = true
             const { reusedWorktree, ...rest } = rh
             return rest
           }
           return rh
         })
-        if (rhCopy) taskCopy().runHistory = cleaned
+        if (rhDirty) taskCopy().runHistory = cleaned
       }
       return task
     })
@@ -225,17 +223,17 @@ function parseMissionProjectionView(value) {
     if (!Array.isArray(value.validationContract)) {
       ensureCopy().validationContract = []
     } else {
-      let vcCopy = null
+      let vcDirty = false
       const cleaned = value.validationContract.map(item => {
         if (!isPlainObject(item)) return item
         if (item.synthesized !== undefined && typeof item.synthesized !== 'boolean') {
-          if (!vcCopy) vcCopy = [...value.validationContract]
+          vcDirty = true
           const { synthesized, ...rest } = item
           return rest
         }
         return item
       })
-      if (vcCopy) ensureCopy().validationContract = cleaned
+      if (vcDirty) ensureCopy().validationContract = cleaned
     }
   }
 
@@ -280,9 +278,9 @@ function parseMissionProjectionView(value) {
     }
   }
 
-  // Planning state machine (ADR-0010): coerce/drop drifted additive fields.
+  // Planning state machine (ADR-0010 / ADR-0013): coerce/drop drifted additive fields.
   if (value.planningState !== undefined && value.planningState !== null
-    && !['drafting', 'validating', 'card_open', 'resumable', 'stalled'].includes(value.planningState)) {
+    && !['drafting', 'researching', 'validating', 'critiquing', 'card_open', 'resumable', 'stalled'].includes(value.planningState)) {
     ensureCopy().planningState = null
   }
   if (value.planningBlockedReason !== undefined && value.planningBlockedReason !== null
@@ -303,7 +301,7 @@ function parseMissionProjectionView(value) {
     const ps = (view !== value && isPlainObject(view.planningStats)) ? view.planningStats : value.planningStats
     let cleanPs2 = null
     for (const key of ['planningBudgetMs', 'researchElapsedMs', 'criticElapsedMs', 'planningStartedAtMs']) {
-      if (ps[key] !== undefined && !(Number.isInteger(ps[key]) && ps[key] >= 0)) {
+      if (ps[key] !== undefined && !(key === 'planningStartedAtMs' && ps[key] === null) && !(Number.isInteger(ps[key]) && ps[key] >= 0)) {
         if (!cleanPs2) cleanPs2 = { ...ps }
         delete cleanPs2[key]
       }
@@ -373,7 +371,7 @@ export function apply(ctx, config) {
   ctx.effect(() => registerCommandSafe(ctx, {
     name: 'mission',
     description: 'Khởi chạy và điều phối Mission tự động trên WebUI (Lead · Worker · Validator)',
-    input: { hint: '[--deep <mục tiêu> | <mục tiêu> | plan | doctor | models | board | pause | resume | history | rescue | clear | cancel | worktrees | gc]', attachments: true },
+    input: { hint: '[--deep <mục tiêu> | <mục tiêu> | plan | doctor | models | critic [cancel] | board | pause | resume | history | rescue | clear | cancel | worktrees | gc]', attachments: true },
     handler: control.handler,
   }, { logger: ctx.logger }), 'mission command')
 

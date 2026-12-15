@@ -12,6 +12,8 @@ const {
   APPROVE_LABEL,
   MAX_WARM_RETRY_CONTEXT_CHARS,
   REVIEW_QUESTION_ID,
+  SCOPE_EXPANSION_CONFIRM_LABEL,
+  SCOPE_EXPANSION_QUESTION_ID,
   buildWorkerPrompt,
   formatWarmRetryContext,
 } = await import('../plan-review.js')
@@ -87,6 +89,10 @@ function createHarness({ repoDir, stateDir, config = {}, askHandler = null, onDi
     userQuestions: {
       ask: async req => {
         if (typeof askHandler === 'function') return askHandler(req)
+        const qId = req?.questions?.[0]?.id
+        if (qId === SCOPE_EXPANSION_QUESTION_ID) {
+          return { answers: [{ id: SCOPE_EXPANSION_QUESTION_ID, selected: [SCOPE_EXPANSION_CONFIRM_LABEL] }] }
+        }
         return { answers: [{ id: REVIEW_QUESTION_ID, selected: [APPROVE_LABEL] }] }
       },
     },
@@ -750,6 +756,9 @@ test('E2E regression: superseded blocked task passes validateMission gate and co
           return {
             answers: [{ id: 'mission-validation-escalation', selected: ['Chấp nhận & Đóng Mission (kèm cảnh báo)'] }],
           }
+        }
+        if (qId === SCOPE_EXPANSION_QUESTION_ID) {
+          return { answers: [{ id: SCOPE_EXPANSION_QUESTION_ID, selected: [SCOPE_EXPANSION_CONFIRM_LABEL] }] }
         }
         return { answers: [{ id: REVIEW_QUESTION_ID, selected: [APPROVE_LABEL] }] }
       },

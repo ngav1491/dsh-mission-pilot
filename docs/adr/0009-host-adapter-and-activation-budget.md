@@ -72,8 +72,8 @@ Every config field is read through `unwrapVolatileValue` / `readHostConfigSnapsh
 2. `capabilities.js` + `curator.js` import zero orchestration modules and never import `host-adapter.js` (Option-B seam, Rule R11).
 3. Mission activation ceiling is always `<=` host pool `8`; `stopping-unconfirmed` children count until disposal finishes or the timed bound expires.
 4. No `steer()`/`followup()` ever reaches an `outputSchema` child — enforced at the single `safeSteerChild`/`canSteerChild` point, proven against the real host gate.
-5. Every `Config` field reads through the one unwrapped path (`unwrapVolatileValue`); ref-shaped parity is test-enforced for all 48 fields.
-6. Module-identity mismatches are loud (Doctor/startup warnings), never silent preset/projection loss.
+5. Every `Config` field reads through the one unwrapped path (`unwrapVolatileValue`); ref-shaped parity is test-enforced for all 49 fields.
+6. Module-identity mismatches are loud (Doctor warnings), never silent preset/projection loss.
 7. Projection parsing coerces/drops drifted fields; only missing identity/phase throws.
 8. Real-host tests run offline against the installed host tree and must stay green across host bumps (with T-10).
 

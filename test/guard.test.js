@@ -20,7 +20,7 @@ const { MISSION_POLICY } = await import('../tools.js')
 const { createController, computePlanHash } = await import('../index.js')
 
 test('readonly guard is a strict allowlist: read tools pass, mutation/shell/MCP/delegation and unknown tools fail closed', () => {
-  for (const name of ['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'session_search', 'list_mcp_resources']) {
+  for (const name of ['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'session_search', 'list_mcp_resources', 'todo_write']) {
     assert.ok(READONLY_ALLOWED_TOOLS.has(name), `${name} should be allowlisted`)
     assert.equal(checkReadonlyTool(name, {}, { allowedRoots: ['/repo'] }), undefined, `${name} should pass`)
   }
@@ -28,7 +28,7 @@ test('readonly guard is a strict allowlist: read tools pass, mutation/shell/MCP/
     'write', 'edit', 'apply_patch', 'str_replace_editor', 'create_worktree',
     'bash', 'pwsh', 'execute', 'shell', 'run_command', 'terminal_open', 'terminal_send',
     'subagent', 'send_message', 'interrupt_agent', 'team_task_create', 'job_kill',
-    'mcp__server__mutate', 'unknown_mcp_tool', 'todo_write',
+    'mcp__server__mutate', 'unknown_mcp_tool',
   ]) {
     const denial = checkReadonlyTool(name, {}, { allowedRoots: ['/repo'] })
     assert.ok(denial, `${name} must be denied`)
@@ -63,12 +63,12 @@ test('readonly path arguments are contained to the workspace and never follow sy
 })
 
 test('planning Lead cannot mutate files, run shell, or delegate until the plan is approved', () => {
-  for (const name of ['write', 'edit', 'apply_patch', 'str_replace_editor', 'bash', 'pwsh', 'terminal_open', 'subagent', 'send_message', 'mission_dispatch', 'mission_complete', 'team_task_update', 'todo_write']) {
+  for (const name of ['write', 'edit', 'apply_patch', 'str_replace_editor', 'bash', 'pwsh', 'terminal_open', 'subagent', 'send_message', 'mission_dispatch', 'mission_complete', 'team_task_update']) {
     const denial = checkPlanningTool(name, { approved: false, phase: 'planning' })
     assert.ok(denial, `${name} must be blocked while planning`)
     assert.equal(denial.info.code, 'MISSION_PLANNING_DENIED')
   }
-  for (const name of ['read', 'glob', 'grep', 'mission_propose_plan', 'ask_user_question', 'web_search', 'session_search']) {
+  for (const name of ['read', 'glob', 'grep', 'mission_propose_plan', 'ask_user_question', 'web_search', 'session_search', 'todo_write']) {
     assert.equal(checkPlanningTool(name, { approved: false, phase: 'planning' }), undefined, `${name} should be allowed while planning`)
   }
   // After approval, the planning guard lifts (normal Lead tools return).

@@ -15,8 +15,10 @@ import * as contractMod from './contract.js'
 import {
   DEFAULT_MILESTONE_ID,
   assertionSummary,
+  collectApprovedWriteScopes,
   computePlanHash,
   describeOverlaps,
+  findScopesOutsideApproved,
   isMilestoneDispatchable,
   sanitizeWriteScopes,
   validateRawWriteScopes,
@@ -606,6 +608,7 @@ export const WORKER_RUNNER_PORT_KEYS = Object.freeze([
   'isFsInspectActiveFor',
   'stopJob',
   'transientRetryOptions',
+  'confirmApprovedScopeExpansion',
 ])
 // Narrow port contract (ADR-0011): freeze the exact keys above so
 // renaming a port field breaks loudly in tests instead of silently.
@@ -708,6 +711,7 @@ export function createWorkerRunner(svc) {
     releaseLock,
     leases,
     isClosed,
+    confirmApprovedScopeExpansion,
   } = svc
 
   async function dispatchTasks(
@@ -737,166 +741,219 @@ export function createWorkerRunner(svc) {
     let earlyReturn = null
     let preflightFailures = []
     let pendingScopeExpansion = null
+    let needScopeConfirm = null
     const taskBaseRefs = new Map()
 
-    await withPlanLock(sessionId, async () => {
-      plan = getPlan(agent)
-      ensureLegacyMilestones(plan)
-      if (!plan || !plan.approved) throw new Error('Kế hoạch Mission chưa được duyệt. Hãy gọi mission_propose_plan trước.')
-      if (plan.phase === 'completed') throw new Error('Mission này đã nghiệm thu và đóng.')
-      if (plan.paused) throw new Error('Mission đang tạm dừng (/mission pause).')
-      if (plan.completing) throw new Error('Mission đang trong quá trình đóng (seal); không thể cấp phát thêm Worker.')
-      if (plan.validatingStarting || [...plan.jobs].some(job => job.role === 'validator')) {
-        throw new Error('Validator đang chạy; hãy đợi Validator hoàn tất trước khi cấp phát Worker.')
-      }
-      startGen = plan.generation
+    const enterDispatchPhase = async (allowOutsideScopeConfirm, { expectedGeneration = null, confirmedOutside = false } = {}) => {
+      await withPlanLock(sessionId, async () => {
+        toStart = []
+        deferred = []
+        earlyReturn = null
+        preflightFailures = []
+        pendingScopeExpansion = null
+        needScopeConfirm = null
+        taskBaseRefs.clear()
 
-      const byId = new Map(plan.tasks.map(t => [t.id, t]))
-      const hasExpandScopes = expandWriteScopes !== undefined && expandWriteScopes !== null
-      let uniqueIds = []
-      let candidates
-      if (Array.isArray(taskIds) && taskIds.length > 0) {
-        uniqueIds = [...new Set(taskIds.map(id => String(id ?? '').trim()).filter(Boolean))]
-        candidates = uniqueIds.map(id => {
-          const t = byId.get(id)
-          if (!t) throw new Error(`Không tìm thấy task "${id}" trong kế hoạch Mission.`)
-          if (t.status === 'in_progress' || plan.dispatchingTasks.has(id)) {
-            throw new Error(`Task "${id}" đang có Worker thực thi hoặc đang được khởi tạo (${t.workerName || 'starting'}).`)
+        plan = getPlan(agent)
+        ensureLegacyMilestones(plan)
+        if (!plan || !plan.approved) throw new Error('Kế hoạch Mission chưa được duyệt. Hãy gọi mission_propose_plan trước.')
+        if (plan.phase === 'completed') throw new Error('Mission này đã nghiệm thu và đóng.')
+        if (plan.paused) throw new Error('Mission đang tạm dừng (/mission pause).')
+        if (plan.completing) throw new Error('Mission đang trong quá trình đóng (seal); không thể cấp phát thêm Worker.')
+        if (plan.validatingStarting || [...plan.jobs].some(job => job.role === 'validator')) {
+          throw new Error('Validator đang chạy; hãy đợi Validator hoàn tất trước khi cấp phát Worker.')
+        }
+        if (expectedGeneration !== null && plan.generation !== expectedGeneration) {
+          throw new Error('Phiên Mission đã đặt lại hoặc thay đổi trong lúc chờ xác nhận mở rộng write_scopes.')
+        }
+        startGen = plan.generation
+
+        const byId = new Map(plan.tasks.map(t => [t.id, t]))
+        const hasExpandScopes = expandWriteScopes !== undefined && expandWriteScopes !== null
+        let uniqueIds = []
+        let candidates
+        if (Array.isArray(taskIds) && taskIds.length > 0) {
+          uniqueIds = [...new Set(taskIds.map(id => String(id ?? '').trim()).filter(Boolean))]
+          candidates = uniqueIds.map(id => {
+            const t = byId.get(id)
+            if (!t) throw new Error(`Không tìm thấy task "${id}" trong kế hoạch Mission.`)
+            if (t.status === 'in_progress' || plan.dispatchingTasks.has(id)) {
+              throw new Error(`Task "${id}" đang có Worker thực thi hoặc đang được khởi tạo (${t.workerName || 'starting'}).`)
+            }
+            if (!isMilestoneDispatchable(plan, t.milestoneId ?? DEFAULT_MILESTONE_ID)) {
+              throw new Error(
+                `Task "${id}" thuộc milestone ${t.milestoneId ?? DEFAULT_MILESTONE_ID} chưa được mở: `
+                + 'milestone trước đó phải hoàn tất và được cả hai validator xác nhận trước khi dispatch milestone kế tiếp.',
+              )
+            }
+            const unmet = t.blockedBy.filter(dep => !isTaskResolvedHelper(byId.get(dep), byId))
+            if (unmet.length > 0) {
+              throw new Error(`Task "${id}" vẫn đang chờ các task phụ thuộc hoàn thành: ${unmet.join(', ')}.`)
+            }
+            return t
+          })
+        } else {
+          if (hasExpandScopes) {
+            throw new Error('expand_write_scopes chỉ được dùng khi truyền đúng 1 task_ids cho task đang bị blocked (needs_scope).')
           }
-          if (!isMilestoneDispatchable(plan, t.milestoneId ?? DEFAULT_MILESTONE_ID)) {
+          candidates = readyTasksOf(plan)
+        }
+
+        if (hasExpandScopes) {
+          if (!Array.isArray(expandWriteScopes) || expandWriteScopes.length === 0) {
+            throw new Error('expand_write_scopes phải là mảng không rỗng các đường dẫn tương đối.')
+          }
+          if (uniqueIds.length !== 1 || candidates.length !== 1) {
+            throw new Error('expand_write_scopes chỉ được dùng cho đúng 1 task cụ thể qua task_ids.')
+          }
+          const targetTask = candidates[0]
+          if (targetTask.status !== 'blocked' || targetTask.blockInfo?.reasonCode !== 'needs_scope') {
             throw new Error(
-              `Task "${id}" thuộc milestone ${t.milestoneId ?? DEFAULT_MILESTONE_ID} chưa được mở: `
-              + 'milestone trước đó phải hoàn tất và được cả hai validator xác nhận trước khi dispatch milestone kế tiếp.',
+              `expand_write_scopes chỉ hợp lệ cho task đang ở trạng thái blocked với reasonCode="needs_scope" `
+              + `(task "${targetTask.id}" hiện có status="${targetTask.status}", reasonCode="${targetTask.blockInfo?.reasonCode ?? 'none'}").`,
             )
           }
-          const unmet = t.blockedBy.filter(dep => !isTaskResolvedHelper(byId.get(dep), byId))
-          if (unmet.length > 0) {
-            throw new Error(`Task "${id}" vẫn đang chờ các task phụ thuộc hoàn thành: ${unmet.join(', ')}.`)
+          if (targetTask.mode !== 'worktree') {
+            throw new Error(`Task "${targetTask.id}" ở chế độ readonly; không thể mở rộng write_scopes.`)
           }
-          return t
-        })
-      } else {
-        if (hasExpandScopes) {
-          throw new Error('expand_write_scopes chỉ được dùng khi truyền đúng 1 task_ids cho task đang bị blocked (needs_scope).')
-        }
-        candidates = readyTasksOf(plan)
-      }
-
-      if (hasExpandScopes) {
-        if (!Array.isArray(expandWriteScopes) || expandWriteScopes.length === 0) {
-          throw new Error('expand_write_scopes phải là mảng không rỗng các đường dẫn tương đối.')
-        }
-        if (uniqueIds.length !== 1 || candidates.length !== 1) {
-          throw new Error('expand_write_scopes chỉ được dùng cho đúng 1 task cụ thể qua task_ids.')
-        }
-        const targetTask = candidates[0]
-        if (targetTask.status !== 'blocked' || targetTask.blockInfo?.reasonCode !== 'needs_scope') {
-          throw new Error(
-            `expand_write_scopes chỉ hợp lệ cho task đang ở trạng thái blocked với reasonCode="needs_scope" `
-            + `(task "${targetTask.id}" hiện có status="${targetTask.status}", reasonCode="${targetTask.blockInfo?.reasonCode ?? 'none'}").`,
-          )
-        }
-        if (targetTask.mode !== 'worktree') {
-          throw new Error(`Task "${targetTask.id}" ở chế độ readonly; không thể mở rộng write_scopes.`)
-        }
-        validateRawWriteScopes(expandWriteScopes, targetTask.id)
-        const sanitizedAdded = sanitizeWriteScopes(expandWriteScopes)
-        if (sanitizedAdded.length === 0) {
-          throw new Error('expand_write_scopes không chứa đường dẫn hợp lệ nào sau khi chuẩn hóa.')
-        }
-        const existingScopes = Array.isArray(targetTask.writeScopes) ? targetTask.writeScopes : []
-        const mergedScopes = [...new Set([...existingScopes, ...sanitizedAdded])]
-        const addedScopes = sanitizedAdded.filter(s => !existingScopes.includes(s))
-        const targetMilestone = targetTask.milestoneId ?? DEFAULT_MILESTONE_ID
-        const milestoneTasks = (plan.tasks ?? [])
-          .filter(t => (t.milestoneId ?? DEFAULT_MILESTONE_ID) === targetMilestone && !t.supersededBy)
-          .map(t => (t.id === targetTask.id ? { ...t, writeScopes: mergedScopes } : t))
-        const conflicts = findOverlapsHelper(milestoneTasks)
-          .filter(c => c.left === targetTask.id || c.right === targetTask.id)
-        if (conflicts.length > 0) {
-          const conflictIds = [...new Set(conflicts.map(c => (c.left === targetTask.id ? c.right : c.left)))]
-          throw new Error(
-            `Không thể mở rộng write_scopes cho task "${targetTask.id}" vì chồng lấn với các task cùng milestone: ${conflictIds.join(', ')}.\n`
-            + `${describeOverlaps(conflicts)}\n`
-            + `Hãy đợi đợt Worker hiện tại dừng (runningJobs = 0) rồi dùng mission_add_fix_tasks kèm supersedes_task_ids: ["${targetTask.id}"].`,
-          )
-        }
-        pendingScopeExpansion = {
-          taskId: targetTask.id,
-          milestoneId: targetMilestone,
-          mergedScopes,
-          addedScopes,
-          reason: retryNotes
+          validateRawWriteScopes(expandWriteScopes, targetTask.id)
+          const sanitizedAdded = sanitizeWriteScopes(expandWriteScopes)
+          if (sanitizedAdded.length === 0) {
+            throw new Error('expand_write_scopes không chứa đường dẫn hợp lệ nào sau khi chuẩn hóa.')
+          }
+          const existingScopes = Array.isArray(targetTask.writeScopes) ? targetTask.writeScopes : []
+          const mergedScopes = [...new Set([...existingScopes, ...sanitizedAdded])]
+          const addedScopes = sanitizedAdded.filter(s => !existingScopes.includes(s))
+          const targetMilestone = targetTask.milestoneId ?? DEFAULT_MILESTONE_ID
+          const milestoneTasks = (plan.tasks ?? [])
+            .filter(t => (t.milestoneId ?? DEFAULT_MILESTONE_ID) === targetMilestone && !t.supersededBy)
+            .map(t => (t.id === targetTask.id ? { ...t, writeScopes: mergedScopes } : t))
+          const conflicts = findOverlapsHelper(milestoneTasks)
+            .filter(c => c.left === targetTask.id || c.right === targetTask.id)
+          if (conflicts.length > 0) {
+            const conflictIds = [...new Set(conflicts.map(c => (c.left === targetTask.id ? c.right : c.left)))]
+            throw new Error(
+              `Không thể mở rộng write_scopes cho task "${targetTask.id}" vì chồng lấn với các task cùng milestone: ${conflictIds.join(', ')}.\n`
+              + `${describeOverlaps(conflicts)}\n`
+              + `Hãy đợi đợt Worker hiện tại dừng (runningJobs = 0) rồi dùng mission_add_fix_tasks kèm supersedes_task_ids: ["${targetTask.id}"].`,
+            )
+          }
+          const reason = retryNotes
             ? clipText(String(retryNotes).trim(), 400)
-            : (targetTask.blockInfo?.summary ? clipText(targetTask.blockInfo.summary, 400) : 'Expanded write_scopes for blocked task'),
-        }
-      }
-
-      if (candidates.length === 0) {
-        earlyReturn = {
-          started: [],
-          failed: [],
-          deferred_task_ids: [],
-          running_count: plan.jobs.size,
-          message: plan.jobs.size > 0
-            ? `Hiện không có thêm task mới sẵn sàng; đang có ${plan.jobs.size} Worker chạy nền. Hãy kết thúc lượt để chờ các Worker hoàn tất.`
-            : 'Không còn task nào ở trạng thái chờ chạy. Nếu tất cả task đã hoàn tất, hãy gọi mission_validate.',
-        }
-        return
-      }
-
-      const cfg = safeConfigSnapshot(agent)
-      const activeCount = plan.jobs.size + plan.dispatchingTasks.size
-      const availableSlots = Math.max(0, cfg.maxWorkers - activeCount)
-      if (availableSlots === 0) {
-        earlyReturn = {
-          started: [],
-          failed: [],
-          deferred_task_ids: candidates.map(t => t.id),
-          running_count: plan.jobs.size,
-          message: `Đã đạt trần ${cfg.maxWorkers} Worker chạy đồng thời. Các task chờ lượt kế tiếp: ${candidates.map(t => t.id).join(', ')}. Hãy kết thúc lượt chờ Worker hiện tại hoàn thành.`,
-        }
-        return
-      }
-
-      const effectiveLimit = Math.min(availableSlots, limit ?? availableSlots)
-      toStart = candidates.slice(0, effectiveLimit)
-      deferred = candidates.slice(effectiveLimit).map(t => t.id)
-      for (const task of toStart) plan.dispatchingTasks.add(task.id)
-
-      // P0-1: integrate completed dependency branches BEFORE branching dependents
-      // (both worktree tasks and readonly tasks depending on worktree tasks) so
-      // dependent Workers always see every prerequisite's integrated tree.
-      const byIdForLineage = new Map(plan.tasks.map(t => [t.id, t]))
-      const resolveCompletedWorktreeDep = depId => {
-        const seen = new Set()
-        let cur = byIdForLineage.get(depId)
-        while (cur && !seen.has(cur.id)) {
-          seen.add(cur.id)
-          if (cur.status === 'completed' && cur.mode === 'worktree') return cur
-          if (typeof cur.supersededBy === 'string' && cur.supersededBy) {
-            cur = byIdForLineage.get(cur.supersededBy)
-          } else {
-            break
+            : (targetTask.blockInfo?.summary ? clipText(targetTask.blockInfo.summary, 400) : 'Expanded write_scopes for blocked task')
+          if (allowOutsideScopeConfirm && addedScopes.length > 0) {
+            const approvedSnapshot = collectApprovedWriteScopes(plan)
+            const outsideScopes = findScopesOutsideApproved(addedScopes, approvedSnapshot)
+            if (outsideScopes.length > 0) {
+              needScopeConfirm = {
+                taskId: targetTask.id,
+                outsideScopes,
+                approvedSnapshot,
+                reason,
+              }
+              return
+            }
+          }
+          pendingScopeExpansion = {
+            taskId: targetTask.id,
+            milestoneId: targetMilestone,
+            mergedScopes,
+            addedScopes,
+            reason,
+            confirmedOutside,
           }
         }
-        return null
-      }
-      for (const task of [...toStart]) {
-        const hasWorktreeDeps = (task.blockedBy ?? []).some(depId => Boolean(resolveCompletedWorktreeDep(depId)))
-        if (task.mode !== 'worktree' && !hasWorktreeDeps) continue
-        const issue = await prepareWorktreeLineage(agent, plan, task)
-        if (issue) {
-          plan.dispatchingTasks.delete(task.id)
-          toStart = toStart.filter(candidate => candidate !== task)
-          preflightFailures.push({ task_id: task.id, error: issue })
-          continue
+
+        if (candidates.length === 0) {
+          earlyReturn = {
+            started: [],
+            failed: [],
+            deferred_task_ids: [],
+            running_count: plan.jobs.size,
+            message: plan.jobs.size > 0
+              ? `Hiện không có thêm task mới sẵn sàng; đang có ${plan.jobs.size} Worker chạy nền. Hãy kết thúc lượt để chờ các Worker hoàn tất.`
+              : 'Không còn task nào ở trạng thái chờ chạy. Nếu tất cả task đã hoàn tất, hãy gọi mission_validate.',
+          }
+          return
         }
-        if (task.mode === 'worktree') {
-          taskBaseRefs.set(task.id, plan.integration?.headSha ?? null)
+
+        const cfg = safeConfigSnapshot(agent)
+        const activeCount = plan.jobs.size + plan.dispatchingTasks.size
+        const availableSlots = Math.max(0, cfg.maxWorkers - activeCount)
+        if (availableSlots === 0) {
+          earlyReturn = {
+            started: [],
+            failed: [],
+            deferred_task_ids: candidates.map(t => t.id),
+            running_count: plan.jobs.size,
+            message: `Đã đạt trần ${cfg.maxWorkers} Worker chạy đồng thời. Các task chờ lượt kế tiếp: ${candidates.map(t => t.id).join(', ')}. Hãy kết thúc lượt chờ Worker hiện tại hoàn thành.`,
+          }
+          return
         }
+
+        const effectiveLimit = Math.min(availableSlots, limit ?? availableSlots)
+        toStart = candidates.slice(0, effectiveLimit)
+        deferred = candidates.slice(effectiveLimit).map(t => t.id)
+        for (const task of toStart) plan.dispatchingTasks.add(task.id)
+
+        // P0-1: integrate completed dependency branches BEFORE branching dependents
+        // (both worktree tasks and readonly tasks depending on worktree tasks) so
+        // dependent Workers always see every prerequisite's integrated tree.
+        const byIdForLineage = new Map(plan.tasks.map(t => [t.id, t]))
+        const resolveCompletedWorktreeDep = depId => {
+          const seen = new Set()
+          let cur = byIdForLineage.get(depId)
+          while (cur && !seen.has(cur.id)) {
+            seen.add(cur.id)
+            if (cur.status === 'completed' && cur.mode === 'worktree') return cur
+            if (typeof cur.supersededBy === 'string' && cur.supersededBy) {
+              cur = byIdForLineage.get(cur.supersededBy)
+            } else {
+              break
+            }
+          }
+          return null
+        }
+        for (const task of [...toStart]) {
+          const hasWorktreeDeps = (task.blockedBy ?? []).some(depId => Boolean(resolveCompletedWorktreeDep(depId)))
+          if (task.mode !== 'worktree' && !hasWorktreeDeps) continue
+          const issue = await prepareWorktreeLineage(agent, plan, task)
+          if (issue) {
+            plan.dispatchingTasks.delete(task.id)
+            toStart = toStart.filter(candidate => candidate !== task)
+            preflightFailures.push({ task_id: task.id, error: issue })
+            continue
+          }
+          if (task.mode === 'worktree') {
+            taskBaseRefs.set(task.id, plan.integration?.headSha ?? null)
+          }
+        }
+      })
+    }
+
+    await enterDispatchPhase(true)
+    if (needScopeConfirm) {
+      if (typeof confirmApprovedScopeExpansion !== 'function') {
+        throw new Error(
+          `expand_write_scopes yêu cầu mở rộng ra ngoài phạm vi plan đã duyệt (${needScopeConfirm.outsideScopes.join(', ')}) `
+          + 'nhưng dịch vụ confirmApprovedScopeExpansion không khả dụng.',
+        )
       }
-    })
+      const confirm = await confirmApprovedScopeExpansion(agent, plan, {
+        source: 'expand_scopes',
+        taskIds: [needScopeConfirm.taskId],
+        requestedScopes: needScopeConfirm.outsideScopes,
+        approvedScopes: needScopeConfirm.approvedSnapshot,
+        reason: needScopeConfirm.reason,
+        signal,
+      })
+      if (!confirm?.approved) {
+        throw new Error(confirm?.message || 'Người dùng từ chối mở rộng write_scopes ra ngoài phạm vi plan đã duyệt.')
+      }
+      const expectedGen = startGen
+      needScopeConfirm = null
+      await enterDispatchPhase(false, { expectedGeneration: expectedGen, confirmedOutside: true })
+    }
 
     if (earlyReturn) return earlyReturn
     if (toStart.length === 0 && preflightFailures.length > 0) {
@@ -1102,6 +1159,7 @@ export function createWorkerRunner(svc) {
         blockInfo: task.blockInfo ? { ...task.blockInfo } : null,
         writeScopes: Array.isArray(task.writeScopes) ? [...task.writeScopes] : [],
         scopeExpansions: Array.isArray(task.scopeExpansions) ? [...task.scopeExpansions] : [],
+        approvedWriteScopes: Array.isArray(plan.approvedWriteScopes) ? [...plan.approvedWriteScopes] : null,
         planHash: plan.planHash ?? null,
         validatedCycle: plan.validatedCycle,
         validatedPlanHash: plan.validatedPlanHash ?? null,
@@ -1126,6 +1184,9 @@ export function createWorkerRunner(svc) {
         task.blockInfo = prevSnapshot.blockInfo
         task.writeScopes = prevSnapshot.writeScopes
         task.scopeExpansions = prevSnapshot.scopeExpansions
+        plan.approvedWriteScopes = Array.isArray(prevSnapshot.approvedWriteScopes)
+          ? [...prevSnapshot.approvedWriteScopes]
+          : prevSnapshot.approvedWriteScopes
         plan.planHash = prevSnapshot.planHash
         plan.validatedCycle = prevSnapshot.validatedCycle
         plan.validatedPlanHash = prevSnapshot.validatedPlanHash
@@ -1380,6 +1441,8 @@ export function createWorkerRunner(svc) {
         if (leaseKey) leases.set(leaseKey, job)
 
         const startSignal = AbortSignal.any([signal, job.ctrl.signal].filter(Boolean))
+        const allocatedIds = new Set([reservedChildId])
+        let activeChildId = reservedChildId
         registerPendingChildIsolation?.(reservedChildId, buildWorkerIsolationProfile())
         trackChild(job)
         job.start = Promise.resolve().then(async () => {
@@ -1406,10 +1469,17 @@ export function createWorkerRunner(svc) {
                 cwd: targetCwd,
                 worktreeTop: wtInfo?.worktreeTop,
                 delivery: 'caller',
-                childId: reservedChildId,
+                childId: activeChildId,
                 autoEnableTeams: live.autoEnableTeams,
                 maxPromptChars,
                 signal: startSignal,
+                onAttemptChildId: newId => {
+                  if (newId) {
+                    allocatedIds.add(newId)
+                    activeChildId = newId
+                    job.childId = newId
+                  }
+                },
               })
               job.route = {
                 ...tierRoute(candidate),
@@ -1437,8 +1507,8 @@ export function createWorkerRunner(svc) {
                   if (!slept || startSignal.aborted || !usable(agent, plan, startSignal) || plan.generation !== startGen) {
                     throw new Error('Cổng Mission đã đóng hoặc tạm dừng trong lúc chờ thử lại Worker.')
                   }
-                  disposeChildIsolation?.(reservedChildId)
-                  registerPendingChildIsolation?.(reservedChildId, buildWorkerIsolationProfile())
+                  disposeChildIsolation?.(activeChildId)
+                  registerPendingChildIsolation?.(activeChildId, buildWorkerIsolationProfile())
                   failoverState.triedKeys.delete(key)
                   continue
                 }
@@ -1453,8 +1523,8 @@ export function createWorkerRunner(svc) {
               candidate = nextPoolTier()
               if (candidate) {
                 consumeSlot(candidate)
-                disposeChildIsolation?.(reservedChildId)
-                registerPendingChildIsolation?.(reservedChildId, buildWorkerIsolationProfile())
+                disposeChildIsolation?.(activeChildId)
+                registerPendingChildIsolation?.(activeChildId, buildWorkerIsolationProfile())
               }
             }
           }
@@ -1464,7 +1534,10 @@ export function createWorkerRunner(svc) {
             `Không thể khởi chạy Worker trên bất kỳ model nào còn khả dụng trong Worker Pool. Lỗi route cuối: ${detail}`,
           )
         }).catch(error => {
-          clearPendingChildIsolation?.(reservedChildId)
+          for (const cid of allocatedIds) {
+            clearPendingChildIsolation?.(cid)
+            if (cid !== job.childId || error) disposeChildIsolation?.(cid)
+          }
           untrackChild(job.runId)
           throw error
         })
@@ -1474,7 +1547,7 @@ export function createWorkerRunner(svc) {
           throw new Error('Dịch vụ subagent trả về activation không hợp lệ.')
         }
         job.activation = activation
-        job.childId = activation.childId ?? reservedChildId
+        job.childId = activation.childId ?? activeChildId
         job.name = activation.name || workerName
         untrackChild(job.runId)
         trackChild(job)
@@ -1498,6 +1571,12 @@ export function createWorkerRunner(svc) {
             })
             if (task.scopeExpansions.length > 16) {
               task.scopeExpansions = task.scopeExpansions.slice(-16)
+            }
+            if (Array.isArray(plan.approvedWriteScopes) || expandedForTask.confirmedOutside) {
+              plan.approvedWriteScopes = sanitizeWriteScopes([
+                ...collectApprovedWriteScopes(plan),
+                ...expandedForTask.addedScopes,
+              ])
             }
           }
           if (isPlainObject(plan.milestoneValidations)) {
@@ -1611,6 +1690,8 @@ export function createWorkerRunner(svc) {
           )
 
           const retryStartSignal = retryJob.ctrl.signal
+          const retryAllocatedIds = new Set([nextChildId])
+          let activeRetryId = nextChildId
           registerPendingChildIsolation?.(nextChildId, buildWorkerIsolationProfile())
           trackChild(retryJob)
           retryJob.start = Promise.resolve().then(async () => {
@@ -1637,9 +1718,16 @@ export function createWorkerRunner(svc) {
                   cwd: targetCwd,
                   worktreeTop: wtInfo?.worktreeTop,
                   delivery: 'caller',
-                  childId: nextChildId,
+                  childId: activeRetryId,
                   autoEnableTeams: live.autoEnableTeams,
                   signal: retryStartSignal,
+                  onAttemptChildId: newId => {
+                    if (newId) {
+                      retryAllocatedIds.add(newId)
+                      activeRetryId = newId
+                      retryJob.childId = newId
+                    }
+                  },
                 })
                 retryJob.route = {
                   ...tierRoute(candidate),
@@ -1651,6 +1739,10 @@ export function createWorkerRunner(svc) {
                 lastRouteError = error
                 markPoolTierDegraded(ctx, plan, candidate, error, now())
                 candidate = pickFailoverTier(retryJob, failoverState.triedKeys)
+                if (candidate) {
+                  disposeChildIsolation?.(activeRetryId)
+                  registerPendingChildIsolation?.(activeRetryId, buildWorkerIsolationProfile())
+                }
               }
             }
 
@@ -1659,7 +1751,10 @@ export function createWorkerRunner(svc) {
               `Không thể khởi chạy lại Worker trên bất kỳ model nào còn khả dụng trong Worker Pool. Lỗi route cuối: ${detail}`,
             )
           }).catch(error => {
-            clearPendingChildIsolation?.(nextChildId)
+            for (const cid of retryAllocatedIds) {
+              clearPendingChildIsolation?.(cid)
+              disposeChildIsolation?.(cid)
+            }
             untrackChild(retryJob.runId)
             throw error
           })
@@ -1670,7 +1765,7 @@ export function createWorkerRunner(svc) {
               throw new Error('Dịch vụ subagent trả về activation không hợp lệ khi failover.')
             }
             retryJob.activation = retryActivation
-            retryJob.childId = retryActivation.childId ?? nextChildId
+            retryJob.childId = retryActivation.childId ?? activeRetryId
             retryJob.name = retryActivation.name || nextWorkerName
             untrackChild(retryJob.runId)
             trackChild(retryJob)
@@ -1854,6 +1949,8 @@ export function createWorkerRunner(svc) {
 
           retryJob.state = 'running'
           retryJob.startedAt = now()
+          const transientAllocatedIds = new Set([nextChildId])
+          let activeTransientId = nextChildId
           registerPendingChildIsolation?.(nextChildId, buildWorkerIsolationProfile())
           trackChild(retryJob)
           retryJob.start = Promise.resolve().then(async () => {
@@ -1871,12 +1968,22 @@ export function createWorkerRunner(svc) {
               cwd: targetCwd,
               worktreeTop: wtInfo?.worktreeTop,
               delivery: 'caller',
-              childId: nextChildId,
+              childId: activeTransientId,
               autoEnableTeams: live.autoEnableTeams,
               signal: retryStartSignal,
+              onAttemptChildId: newId => {
+                if (newId) {
+                  transientAllocatedIds.add(newId)
+                  activeTransientId = newId
+                  retryJob.childId = newId
+                }
+              },
             })
           }).catch(error => {
-            clearPendingChildIsolation?.(nextChildId)
+            for (const cid of transientAllocatedIds) {
+              clearPendingChildIsolation?.(cid)
+              disposeChildIsolation?.(cid)
+            }
             untrackChild(retryJob.runId)
             throw error
           })
@@ -1887,7 +1994,7 @@ export function createWorkerRunner(svc) {
               throw new Error('Dịch vụ subagent trả về activation không hợp lệ khi thử lại sau lỗi upstream tạm thời.')
             }
             retryJob.activation = retryActivation
-            retryJob.childId = retryActivation.childId ?? nextChildId
+            retryJob.childId = retryActivation.childId ?? activeTransientId
             retryJob.name = retryActivation.name || nextWorkerName
             untrackChild(retryJob.runId)
             trackChild(retryJob)

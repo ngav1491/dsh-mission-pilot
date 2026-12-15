@@ -82,7 +82,11 @@
     function isMissionRunning(mission) {
       if (!mission || mission.phase === 'completed') return false
       const activeJobsCount = Array.isArray(mission.activeJobs) ? mission.activeJobs.length : 0
-      return Number(mission.runningWorkers ?? 0) > 0 || Number(mission.runningValidators ?? 0) > 0 || activeJobsCount > 0
+      return Number(mission.runningWorkers ?? 0) > 0
+        || Number(mission.runningValidators ?? 0) > 0
+        || Number(mission.runningResearch ?? 0) > 0
+        || Number(mission.runningCritics ?? 0) > 0
+        || activeJobsCount > 0
     }
 
     function shouldPollLiveActivity(mission) {
@@ -695,10 +699,13 @@
       const timerRef = React.useRef(null)
       const runningWorkers = Number(mission?.runningWorkers ?? 0)
       const runningValidators = Number(mission?.runningValidators ?? 0)
+      const runningResearch = Number(mission?.runningResearch ?? 0)
+      const runningCritics = Number(mission?.runningCritics ?? 0)
       const stoppingCount = typeof mission?.stoppingUnconfirmed === 'boolean'
         ? (mission.stoppingUnconfirmed ? 1 : 0)
         : Number(mission?.stoppingUnconfirmed ?? 0)
-      const needsConfirm = Boolean(mission) && stoppingCount === 0 && (runningWorkers > 0 || runningValidators > 0)
+      const needsConfirm = Boolean(mission) && stoppingCount === 0
+        && (runningWorkers > 0 || runningValidators > 0 || runningResearch > 0 || runningCritics > 0)
 
       const clear = React.useCallback(() => {
         if (timerRef.current !== null) {

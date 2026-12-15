@@ -45,6 +45,21 @@ const spawnProvider = await hostImport('@deepseek-ai/dsh-subagent-spawn-in-proce
 const persistencePlugin = await hostImport('@deepseek-ai/dsh-session-persistence-jsonl')
 
 const missionPilot = await import('../index.js')
+const {
+  MISSION_PROPOSE_PLAN,
+  MISSION_DISPATCH,
+  MISSION_INTEGRATE,
+  MISSION_VALIDATE,
+  MISSION_COMPLETE,
+  MISSION_ADD_FIX_TASKS,
+  MISSION_GIT_INSPECT,
+  MISSION_FS_INSPECT,
+  MISSION_INSPECT_ARTIFACT,
+  MISSION_CATALOG_SEARCH,
+  MISSION_PLANNING_RESEARCH,
+  MISSION_GRANT_CAPABILITIES,
+  MISSION_WORKER_ESCALATE,
+} = await import('../tools.js')
 const { dispatchRole } = await import('../dispatch.js')
 const { createMissionMessage } = await import('../util.js')
 const hostAdapter = await import('../host-adapter.js')
@@ -497,8 +512,42 @@ test('real-host seam 5: mounting a second Mission Pilot fiber before disposing t
     // Both fibers attempted registration; duplicates were tolerated.
     assert.ok(registeredCommands.length >= 2, 'both mounts attempted /mission registration')
 
-    // Projection still folds after overlap: start a mission through the
-    // newest registration and read the durable projection back.
+    // Dispose the OLD fiber FIRST (real HMR unwind order): fiberB must keep/reclaim
+    // all 13 Mission tools via registerToolsSafe + tools/change/retry.
+    await fiberA.dispose()
+    await wait(150)
+
+    const ALL_MISSION_TOOLS = [
+      MISSION_PROPOSE_PLAN,
+      MISSION_DISPATCH,
+      MISSION_INTEGRATE,
+      MISSION_VALIDATE,
+      MISSION_COMPLETE,
+      MISSION_ADD_FIX_TASKS,
+      MISSION_GIT_INSPECT,
+      MISSION_FS_INSPECT,
+      MISSION_INSPECT_ARTIFACT,
+      MISSION_CATALOG_SEARCH,
+      MISSION_PLANNING_RESEARCH,
+      MISSION_GRANT_CAPABILITIES,
+      MISSION_WORKER_ESCALATE,
+    ]
+    for (const toolName of ALL_MISSION_TOOLS) {
+      assert.ok(root.tools.get(toolName), `surviving fiber retains/reclaims tool ${toolName}`)
+    }
+    assert.throws(
+      () => root.systemPrompt.section({ name: 'mission:policy', order: 9800, text: () => '' }),
+      /already registered/,
+      'surviving fiber reclaimed mission:policy section',
+    )
+    assert.throws(
+      () => root.systemPrompt.context({ name: 'mission:state', order: 650, text: () => '' }),
+      /already registered/,
+      'surviving fiber reclaimed mission:state context',
+    )
+
+    // Projection and /mission handler still work after fiberA unwind: start a mission
+    // through fiberB's registration and read the durable projection back.
     const handler = registeredCommands.at(-1).handler
     const res = await handler({
       agent: lead, rawInput: 'Real-host HMR overlap mission',
@@ -511,7 +560,6 @@ test('real-host seam 5: mounting a second Mission Pilot fiber before disposing t
     assert.equal(snap.objective, 'Real-host HMR overlap mission')
 
     if (fiberB) await fiberB.dispose().catch(() => {})
-    await fiberA.dispose().catch(() => {})
   } finally {
     await h.dispose()
   }
@@ -704,7 +752,7 @@ test('real-host: parseMissionProjectionView coerces drifted fields instead of po
 // ---------------------------------------------------------------------------
 
 test('real-host: every Config field unwraps cleanly through the single volatile path', () => {
-  assert.equal(CONFIG_FIELDS.length, 49, '49 settings registered')
+  assert.equal(CONFIG_FIELDS.length, 50, '50 settings registered')
   const ref = value => ({ get: () => value })
 
   // A ref-shaped value for EVERY field (routes, pool, scalars, MCP groups).
@@ -744,8 +792,8 @@ test('real-host: every Config field unwraps cleanly through the single volatile 
   const inRange = {
     maxWorkers: 2, workerTimeoutMs: 1_200_000, validatorTimeoutMs: 600_000,
     reviewTimeoutMs: 1_800_000, disposeGraceMs: 15_000, stateTtlDays: 14,
-    maxValidationRounds: 3, maxPlanCriticRounds: 0, planCriticTimeoutMs: 240_000,
-    planningResearchTimeoutMs: 300_000, stallAutoAbortMs: 0,
+    maxValidationRounds: 3, maxPlanCriticRounds: 2, planCriticTimeoutMs: 240_000,
+    planningResearchTimeoutMs: 300_000, activationWaitTimeoutMs: 120_000, stallAutoAbortMs: 0,
     stallThresholdIdleMs: 180_000, stallThresholdShellMs: 360_000,
     stallThresholdToolMs: 120_000, stallRepeatErrorStreak: 5,
     transientMaxRetries: 2, maxMissionTasks: 16, maxMilestones: 32,

@@ -37,6 +37,8 @@ export const READONLY_ALLOWED_TOOLS = Object.freeze(new Set([
   'skill',
   // Structured output reporting (required by DSH outputSchema on Validators).
   'structured_output',
+  // Agent-local progress checklist (writes only to own session todo/write events).
+  'todo_write',
   // Presentation + ordinary read-only inspection.
   'present',
   'list_agents',
@@ -142,6 +144,7 @@ const PLANNING_EXPLICIT_DENY = new Set([
 
 const PLANNING_SAFE_TOOLS = new Set([
   ...READONLY_ALLOWED_TOOLS,
+  'mission_critic_plan',
   'mission_propose_plan',
   'mission_git_inspect',
   'mission_inspect_artifact',
@@ -1191,6 +1194,7 @@ export function checkPlanningTool(toolName, {
   fsInspectActive = false,
   inFlightReview = false,
   inFlightCritic = false,
+  inFlightResearch = false,
   args = undefined,
 } = {}) {
   if (approved || phase !== 'planning') return undefined
@@ -1204,6 +1208,19 @@ export function checkPlanningTool(toolName, {
       + 'Hãy gọi `working_directory()` không đối số để xem thư mục hiện tại.',
       'MissionPlanningGuardError',
       'MISSION_PLANNING_DENIED',
+    )
+  }
+  if (inFlightResearch && (
+    toolName === 'ask_user_question'
+    || toolName === 'mission_critic_plan'
+    || toolName === 'mission_propose_plan'
+    || toolName === 'mission_planning_research'
+  )) {
+    return denial(
+      'Các subagent Planning Research đang chạy nền (`inFlightResearch=true`); '
+      + 'hãy kết thúc lượt để chờ kết quả khảo sát (hệ thống tự đánh thức khi xong) trước khi phỏng vấn người dùng hoặc gửi bản kế hoạch.',
+      'MissionPlanningResearchLockError',
+      'MISSION_PLANNING_RESEARCH_IN_FLIGHT',
     )
   }
   // Separated locks (Phase 0): `inFlightReview` (card actually open) blocks
@@ -1220,11 +1237,14 @@ export function checkPlanningTool(toolName, {
       'MISSION_PLANNING_REVIEW_LOCKED',
     )
   }
-  if (inFlightCritic && toolName === 'ask_user_question') {
+  if (inFlightCritic && (
+    toolName === 'ask_user_question'
+    || toolName === 'mission_propose_plan'
+    || toolName === 'mission_critic_plan'
+  )) {
     return denial(
-      'Adversarial Plan Critic đang chạy ở giai đoạn trước thẻ (`inFlightCritic=true`); '
-      + 'không được mở `ask_user_question` trong lúc Critic đang kiểm chứng. '
-      + 'Hãy chờ Critic hoàn tất (nó sẽ trả kết quả hoặc fail-open) rồi mới phỏng vấn tiếp.',
+      'Adversarial Plan Critic đang chạy nền (`inFlightCritic=true`); '
+      + 'hãy kết thúc lượt để chờ Critic thẩm định xong (hoặc hủy bằng `/mission critic cancel`) trước khi phỏng vấn tiếp hoặc trình Thẻ Duyệt.',
       'MissionPlanningCriticLockError',
       'MISSION_PLANNING_CRITIC_LOCKED',
     )

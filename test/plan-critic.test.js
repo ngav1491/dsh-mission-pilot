@@ -292,12 +292,13 @@ test('capabilities.js planning_critic allowlist enforces Git/fsInspect gating an
     'mnemon_recall',
     'read',
     'structured_output',
+    'todo_write',
     'working_directory',
   ])
 
-  // Non-Git, fsInspect off -> excludes mission_git_inspect AND mission_fs_inspect
+  // Non-Git, fsInspect off -> excludes mission_git_inspect AND mission_fs_inspect (still includes todo_write)
   const nonGitNoFs = buildRoleAllowlist('planning_critic', { isGitReady: false, fsInspectActive: false })
-  assert.deepEqual(nonGitNoFs, expectedBase)
+  assert.deepEqual(nonGitNoFs, [...expectedBase, 'todo_write'].sort())
   assert.equal(nonGitNoFs.includes('mission_git_inspect'), false)
   assert.equal(nonGitNoFs.includes('mission_fs_inspect'), false)
 
@@ -798,8 +799,8 @@ function createE2EHarness({ repoDir, stateDir, onDispatch, onAsk = null, config 
   return { control, leadAgent, askCalls, dispatchedSpecs }
 }
 
-test('E2E proposePlan + Plan Critic: REVISE returns structured revise once when maxPlanCriticRounds=1, 2nd pass fails open into PlanReviewPanel with warning', async () => {
-  assert.equal(MAX_CRITIC_LOOPS, 0) // v0.6.0 Phase 0 default; Critic tests opt in with maxPlanCriticRounds: 1
+test('E2E proposePlan + Plan Critic: REVISE returns structured revise once when maxPlanCriticRounds=1, 2nd pass opens PlanReviewPanel with red unresolved warning banner', async () => {
+  assert.equal(MAX_CRITIC_LOOPS, 2) // ADR-0012 default blocking rounds; test overrides maxPlanCriticRounds: 1
   const { base, repoDir, stateDir } = makeGitRepo('mission-e2e-critic-revise-')
   try {
     let criticCalls = 0
@@ -847,8 +848,16 @@ test('E2E proposePlan + Plan Critic: REVISE returns structured revise once when 
       plan.planningStats.researchRuns = 1
 
       const payloadV1 = makeCandidatePlanPayload()
-      // 1st proposePlan: Critic returns REVISE -> returns non-error structured { status: 'revise', approved: false } BEFORE PlanReviewPanel!
-      const revised = await h.control.proposePlan(h.leadAgent, payloadV1, { signal: new AbortController().signal })
+      const waitCritic = async p => {
+        for (let i = 0; i < 100 && (p.jobs.size > 0 || p.inFlightCritic); i++) {
+          await new Promise(r => setTimeout(r, 10))
+        }
+      }
+      // 1st criticPlan: Critic returns REVISE -> proposePlan returns non-error structured { status: 'revise', approved: false } BEFORE PlanReviewPanel!
+      const c1 = await h.control.criticPlan(h.leadAgent, payloadV1, { signal: new AbortController().signal })
+      assert.equal(c1.status, 'critic_started')
+      await waitCritic(plan)
+      const revised = await h.control.proposePlan(h.leadAgent, { use_verified_draft: true }, { signal: new AbortController().signal })
       assert.equal(revised.status, 'revise')
       assert.equal(revised.approved, false)
       assert.match(revised.feedback, /Adversarial Plan Critic|src\/routes\.js/i)
@@ -864,11 +873,14 @@ test('E2E proposePlan + Plan Critic: REVISE returns structured revise once when 
       assert.equal(researchArt.ok, true)
       assert.match(researchArt.value.text, /plan_critic|src\/routes\.js/i)
 
-      // 2nd proposePlan with modified plan (new planHash): Critic still returns REVISE,
+      // 2nd criticPlan with modified plan (new planHash): Critic still returns REVISE,
       // hits MAX_CRITIC_LOOPS=1 -> MUST FAIL OPEN into PlanReviewPanel with prominent Critic warning!
       const payloadV2 = makeCandidatePlanPayload()
       payloadV2.tasks[0].write_scopes = ['src/auth.js', 'src/routes.js', 'test/auth.test.js']
-      const approved = await h.control.proposePlan(h.leadAgent, payloadV2, { signal: new AbortController().signal })
+      const c2 = await h.control.criticPlan(h.leadAgent, payloadV2, { signal: new AbortController().signal })
+      assert.equal(c2.status, 'critic_started')
+      await waitCritic(plan)
+      const approved = await h.control.proposePlan(h.leadAgent, { use_verified_draft: true }, { signal: new AbortController().signal })
       assert.equal(criticCalls, 2)
       assert.equal(h.askCalls.length, 1, '2nd REVISE hitting MAX_CRITIC_LOOPS=1 must fail open into PlanReviewPanel')
       assert.equal(approved.approved, true)
@@ -880,7 +892,7 @@ test('E2E proposePlan + Plan Critic: REVISE returns structured revise once when 
       assert.match(reviewDetail, /Adversarial Plan Critic/i)
       assert.match(reviewDetail, /REVISE/)
       assert.match(reviewDetail, /src\/routes\.js/)
-      assert.match(reviewDetail, /chạm trần vòng phản biện|fail-open|MAX_CRITIC_LOOPS/i)
+      assert.match(reviewDetail, /CẢNH BÁO ĐỎ — PLAN CRITIC CHƯA DUYỆT|chạm trần vòng phản biện/i)
     } finally {
       await h.control.dispose()
     }
@@ -936,7 +948,12 @@ test('E2E proposePlan + Plan Critic: APPROVE renders critic summary and planHash
 
       // 1st call runs Plan Critic -> opens PlanReviewPanel (user chooses revise)
       const payload = makeCandidatePlanPayload()
-      const first = await h.control.proposePlan(h.leadAgent, payload, {
+      const cInit = await h.control.criticPlan(h.leadAgent, payload, { signal: new AbortController().signal })
+      assert.equal(cInit.status, 'critic_started')
+      for (let i = 0; i < 100 && (plan.jobs.size > 0 || plan.inFlightCritic); i++) {
+        await new Promise(r => setTimeout(r, 10))
+      }
+      const first = await h.control.proposePlan(h.leadAgent, { use_verified_draft: true }, {
         signal: new AbortController().signal,
       })
       assert.equal(criticCalls, 1)
@@ -945,7 +962,10 @@ test('E2E proposePlan + Plan Critic: APPROVE renders critic summary and planHash
 
       // 2nd identical proposal reuses cached lastCritic by planHash -> zero extra critic spawn!
       askMode = 'approve'
-      const approved = await h.control.proposePlan(h.leadAgent, payload, {
+      const cCached = await h.control.criticPlan(h.leadAgent, payload, { signal: new AbortController().signal })
+      assert.equal(cCached.status, 'cached_approved')
+      assert.equal(cCached.ready_to_propose, true)
+      const approved = await h.control.proposePlan(h.leadAgent, { use_verified_draft: true }, {
         signal: new AbortController().signal,
       })
       assert.equal(criticCalls, 1, 'identical planHash must reuse cached critic result')
@@ -967,9 +987,10 @@ test('E2E proposePlan + Plan Critic: APPROVE renders critic summary and planHash
   }
 })
 
-test('E2E proposePlan + Plan Critic: critic error fails open with warning and always releases inFlightReview', async () => {
+test('E2E proposePlan + Plan Critic: critic error in blocking mode fails closed without opening Review Card and releases inFlightReview', async () => {
   const { base, repoDir, stateDir } = makeGitRepo('mission-e2e-critic-error-')
   try {
+    let concluded = 0
     const h = createE2EHarness({
       repoDir,
       stateDir,
@@ -989,15 +1010,26 @@ test('E2E proposePlan + Plan Critic: critic error fails open with warning and al
       const plan = h.control.getPlan(h.leadAgent)
       plan.planningStats.researchRuns = 1
 
-      const res = await h.control.proposePlan(h.leadAgent, makeCandidatePlanPayload(), {
+      const cErr = await h.control.criticPlan(h.leadAgent, makeCandidatePlanPayload(), {
         signal: new AbortController().signal,
       })
-      assert.equal(res.approved, true, 'Critic error must fail open so human can still review and approve')
-      assert.equal(h.askCalls.length, 1)
+      assert.equal(cErr.status, 'critic_started')
+      for (let i = 0; i < 100 && (plan.jobs.size > 0 || plan.inFlightCritic); i++) {
+        await new Promise(r => setTimeout(r, 10))
+      }
+      const res = await h.control.proposePlan(h.leadAgent, { use_verified_draft: true }, {
+        signal: new AbortController().signal,
+        concludeTurn: () => { concluded++ },
+      })
+      assert.equal(res.status, 'critic_error', 'Blocking Critic error must fail closed with status=critic_error')
+      assert.equal(res.approved, false, 'Blocking Critic error must NOT approve or open Review Card')
+      assert.equal(h.askCalls.length, 0, 'PlanReviewPanel must NOT open when Critic fails in blocking mode')
+      assert.equal(concluded, 1, 'concludeTurn must halt Lead loop cleanly')
+      assert.equal(plan.planningState, 'stalled')
+      assert.equal(plan.planningBlockedReason, 'critic_error')
       assert.equal(plan.inFlightReview, false, 'inFlightReview must be released cleanly in finally')
       assert.equal(plan.planningStats.lastCritic.verdict, 'ERROR')
-      assert.match(h.askCalls[0].questions[0].detail, /Adversarial Plan Critic/i)
-      assert.match(h.askCalls[0].questions[0].detail, /ERROR|không thể hoàn tất/i)
+      assert.match(res.message, /blocking/i)
     } finally {
       await h.control.dispose()
     }
@@ -1133,7 +1165,12 @@ test('0.5.2 Plan Critic: deep-only gating (skips auto mode), respects maxPlanCri
         await hDeep.control.handler({ agent: hDeep.leadAgent, rawInput: 'Deep plan route priority', attachments: [], signal: new AbortController().signal })
         const pDeep = hDeep.control.getPlan(hDeep.leadAgent)
         pDeep.planningStats.researchRuns = 1
-        await hDeep.control.proposePlan(hDeep.leadAgent, makeCandidatePlanPayload(), { signal: new AbortController().signal })
+        const cDeep = await hDeep.control.criticPlan(hDeep.leadAgent, makeCandidatePlanPayload(), { signal: new AbortController().signal })
+        assert.equal(cDeep.status, 'critic_started')
+        for (let i = 0; i < 100 && (pDeep.jobs.size > 0 || pDeep.inFlightCritic); i++) {
+          await new Promise(r => setTimeout(r, 10))
+        }
+        await hDeep.control.proposePlan(hDeep.leadAgent, { use_verified_draft: true }, { signal: new AbortController().signal })
         assert.equal(deepSpecs.length, 1, 'deep mode triggers Plan Critic')
         assert.deepEqual(deepSpecs[0].route, planCriticRoute, 'explicit planCritic route takes top priority')
       } finally {
@@ -1203,14 +1240,24 @@ test('0.5.2 Plan Critic: deep-only gating (skips auto mode), respects maxPlanCri
         }
       }
       for (let i = 1; i <= 3; i++) {
-        const rev = await hThree.control.proposePlan(hThree.leadAgent, makeDistinctPlan(i), { signal: new AbortController().signal })
+        const cLoop = await hThree.control.criticPlan(hThree.leadAgent, makeDistinctPlan(i), { signal: new AbortController().signal })
+        assert.equal(cLoop.status, 'critic_started')
+        for (let k = 0; k < 100 && (pThree.jobs.size > 0 || pThree.inFlightCritic); k++) {
+          await new Promise(r => setTimeout(r, 10))
+        }
+        const rev = await hThree.control.proposePlan(hThree.leadAgent, { use_verified_draft: true }, { signal: new AbortController().signal })
         assert.equal(rev.status, 'revise')
         assert.equal(rev.approved, false)
         assert.equal(pThree.planningStats.criticLoopsUsed, i)
       }
+      const cFinal = await hThree.control.criticPlan(hThree.leadAgent, makeDistinctPlan(4), { signal: new AbortController().signal })
+      assert.equal(cFinal.status, 'critic_started')
+      for (let k = 0; k < 100 && (pThree.jobs.size > 0 || pThree.inFlightCritic); k++) {
+        await new Promise(r => setTimeout(r, 10))
+      }
       const finalRes = await hThree.control.proposePlan(
         hThree.leadAgent,
-        makeDistinctPlan(4),
+        { use_verified_draft: true },
         { signal: new AbortController().signal },
       )
       assert.equal(finalRes.approved, true)

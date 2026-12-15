@@ -19,12 +19,10 @@ import { createActivationBudget, isLiveRoot, loadHostSessionModule, publishHostP
 import { createMissionStore, hydratePlan, serializePlan, DEFAULT_MAX_VALIDATION_ROUNDS } from './state.js'
 import { recordMissionHistory } from './history.js'
 import { createMissionArtifacts } from './artifacts.js'
-import { DEFAULT_MILESTONE_ID } from './contract.js'
-import * as contractMod from './contract.js'
-import { syncMilestoneStatuses } from './contract.js'
+import { DEFAULT_MILESTONE_ID, syncMilestoneStatuses } from './contract.js'
 import { MISSION_RECORD_TYPE, buildMissionWireView, jobCountsOf } from './projection.js'
 import { INTEGRATION_TASK_STATUS } from './integration.js'
-import { applyAgentIsolation, buildRoleAllowlist, discoverCapabilitiesCatalog, isHardDeniedGroup, isHardDeniedTool } from './capabilities.js'
+import { applyAgentIsolation, buildRoleAllowlist, computeEffectiveAllowTools, discoverCapabilitiesCatalog, isHardDeniedGroup, isHardDeniedTool } from './capabilities.js'
 import * as guardMod from './guard.js'
 import { clipText, ignore, isPlainObject, boundedSetAdd as boundedAdd, createMissionMessage as requireMissionMessage } from './util.js'
 import { resolveDshInstallRoots, schemaAnchor } from './schema.js'
@@ -74,10 +72,9 @@ function projectCompactRoute(route) {
  * @returns {object} session-lifecycle API (also threaded as narrow ports)
  */
 export function createSessionLifecycle(deps) {
-  const { ctx, config, now, stateDir } = deps
+  const { ctx, now, stateDir } = deps
   const callbacks = deps.callbacks ?? {}
   const closedRef = { value: false }
-  const closedProxy = new Proxy({}, {})
   // `closed` reads in the moved bodies must observe dispose() live.
   const isClosed = () => closedRef.value
   const store = createMissionStore(stateDir, { logger: ctx?.logger, now })
@@ -86,7 +83,6 @@ export function createSessionLifecycle(deps) {
   const historyWrites = new Set()
   const defaultMaxValidationRounds = deps.defaultMaxValidationRounds ?? DEFAULT_MAX_VALIDATION_ROUNDS
   const resolvedWakeBatchMs = deps.resolvedWakeBatchMs ?? 150
-  const MAX_TASK_RUN_HISTORY_LOCAL = 30
 
   const plans = new Map() // Keyed by exact live root Agent instance.
   const sessionGenerations = new Map() // sessionId -> monotonic integer generation.
@@ -109,6 +105,20 @@ export function createSessionLifecycle(deps) {
   const pendingWakes = new Map() // agent -> { events: [], timer }
   const latestViews = new Map() // sessionId -> MissionWireView | null
   const leadIsolationDisposers = new Map() // agent -> () => void
+  // Signature of the last successfully applied Lead isolation per agent
+  // (role + post-intersection effectiveAllowTools + raw allowTools + mode).
+  // `tools.restrict()` itself emits `tools/change`, so re-applying an
+  // identical isolation on every tools/change refresh would self-trigger an
+  // unbounded loop (dispose -> restrict -> tools/change -> refresh -> dispose ...).
+  // See ADR-0011 note.
+  const leadIsolationSignatures = new Map() // agent -> string
+  // Per-agent serialization + monotonic sequence guard prevent concurrent
+  // `applyLeadIsolation` calls (e.g. tools/change refresh vs plan approval or
+  // disposeLeadIsolation) from overlapping `tools.restrict()` layers or
+  // re-applying stale roles after phase transitions / clear / seal.
+  const leadIsolationLocks = new WeakMap() // agent -> Promise<void>
+  const leadIsolationSeq = new WeakMap() // agent -> number
+  const leadIsolationDisposeSeq = new WeakMap() // agent -> number (cancels already-queued applies on synchronous dispose)
   const rehydratingIsolation = new WeakSet() // agent -> async recovery in flight
   const pendingChildIsolations = new Map() // childId -> isolation profile
   const childIsolationDisposers = new Map() // childId -> () => void
@@ -162,8 +172,35 @@ export function createSessionLifecycle(deps) {
     }
   }
 
-  function disposeLeadIsolation(agent) {
+  function getLeadIsolationSeq(agent) {
+    return agent && typeof agent === 'object' ? (leadIsolationSeq.get(agent) ?? 0) : 0
+  }
+
+  function bumpLeadIsolationSeq(agent) {
+    if (!agent || typeof agent !== 'object') return 0
+    const next = getLeadIsolationSeq(agent) + 1
+    leadIsolationSeq.set(agent, next)
+    return next
+  }
+
+  function getLeadIsolationDisposeSeq(agent) {
+    return agent && typeof agent === 'object' ? (leadIsolationDisposeSeq.get(agent) ?? 0) : 0
+  }
+
+  function bumpLeadIsolationDisposeSeq(agent) {
+    if (!agent || typeof agent !== 'object') return 0
+    const next = getLeadIsolationDisposeSeq(agent) + 1
+    leadIsolationDisposeSeq.set(agent, next)
+    return next
+  }
+
+  function disposeLeadIsolationInner(agent, { bumpSeq = true } = {}) {
     if (!agent) return
+    if (bumpSeq) {
+      bumpLeadIsolationSeq(agent)
+      bumpLeadIsolationDisposeSeq(agent)
+    }
+    leadIsolationSignatures.delete(agent)
     const dispose = leadIsolationDisposers.get(agent)
     if (dispose) {
       leadIsolationDisposers.delete(agent)
@@ -171,34 +208,96 @@ export function createSessionLifecycle(deps) {
     }
   }
 
-  async function applyLeadIsolation(agent, plan, role = 'lead_planning') {
+  function disposeLeadIsolation(agent) {
+    disposeLeadIsolationInner(agent, { bumpSeq: true })
+  }
+
+  function leadIsolationSignature(role, effectiveAllowTools, rawAllowTools, toolIsolation) {
+    const eff = [...new Set(Array.isArray(effectiveAllowTools) ? effectiveAllowTools : [])].sort()
+    const raw = [...new Set(Array.isArray(rawAllowTools) ? rawAllowTools : [])].sort()
+    return `${role ?? ''}|${toolIsolation ?? ''}|${eff.join('\u0000')}|${raw.join('\u0000')}`
+  }
+
+  async function applyLeadIsolation(agent, plan, role = 'lead_planning', { force = false } = {}) {
     if (!agent) return
-    // Always lift any prior restriction before re-applying (DSH tools.restrict calls intersect).
-    disposeLeadIsolation(agent)
-    const cfg = safeConfigSnapshot(agent)
-    if (cfg.toolIsolation !== 'strict') return
-    const rootCwd = cwdOf(agent)
-    const catalog = await discoverCapabilitiesCatalog(ctx, rootCwd, undefined, { scope: agent }).catch(() => null)
-    const allowTools = buildRoleAllowlist(role, {
-      plan,
-      catalog,
-      isGitReady: isGitReadyForAgent(agent),
-      fsInspectActive: isFsInspectActiveFor(agent),
-      planningMcpGroups: cfg.planningMcpGroups,
-    })
-    const dispose = await applyAgentIsolation(agent, {
-      toolIsolation: cfg.toolIsolation,
-      allowTools,
-      filterPromptSections: true,
-      suppressRuntimeContext: false,
-      skills: [],
-      personaSlug: null,
-    }, { ctx, cwd: rootCwd, logger: ctx?.logger })
-    if (closedRef.value || !rootIsLive(agent)) {
-      try { dispose?.() } catch { /* ignore late disposal */ }
-      return
+    const entryDisposeSeq = getLeadIsolationDisposeSeq(agent)
+    const runSerialized = async () => {
+      const seq = bumpLeadIsolationSeq(agent)
+      const wasRegistered = Boolean(plan && plans.get(agent) === plan)
+      const isStale = () => (
+        closedRef.value
+        || !rootIsLive(agent)
+        || getLeadIsolationSeq(agent) !== seq
+        || getLeadIsolationDisposeSeq(agent) !== entryDisposeSeq
+        || (plan && plan.phase === 'completed')
+        || (wasRegistered && plans.get(agent) !== plan)
+        || (plan && plans.has(agent) && plans.get(agent) !== plan)
+      )
+      if (isStale()) return
+      const resolvedRole = (role === 'auto' || !role)
+        ? ((!plan?.approved || plan?.phase === 'planning') ? 'lead_planning' : 'lead_executing')
+        : role
+      const cfg = safeConfigSnapshot(agent)
+      if (cfg.toolIsolation !== 'strict') {
+        disposeLeadIsolationInner(agent, { bumpSeq: false })
+        return
+      }
+      const rootCwd = cwdOf(agent)
+      // Lead never receives skills or persona overlays, so skip async
+      // skills.list() / 332-persona catalog scans on every tools/change event.
+      const catalog = await discoverCapabilitiesCatalog(ctx, rootCwd, undefined, {
+        scope: agent,
+        includeSkills: false,
+        includeExperts: false,
+      }).catch(() => null)
+      if (isStale()) return
+      const allowTools = buildRoleAllowlist(resolvedRole, {
+        plan,
+        catalog,
+        isGitReady: isGitReadyForAgent(agent),
+        fsInspectActive: isFsInspectActiveFor(agent),
+        planningMcpGroups: cfg.planningMcpGroups,
+      })
+      const effectiveAllowTools = computeEffectiveAllowTools(agent, allowTools, {
+        ctx,
+        logger: ctx?.logger,
+      })
+      const signature = leadIsolationSignature(resolvedRole, effectiveAllowTools, allowTools, cfg.toolIsolation)
+      // Skip the dispose+restrict cycle when nothing changed. Host
+      // `tools.restrict()` emits `tools/change`, so an unconditional re-apply
+      // from the tools/change refresh path feeding itself is an unbounded
+      // self-triggered loop (100% CPU, ~1s request latency). Callers that
+      // intentionally mutate capabilities (grant/approve/resume) pass
+      // `{ force: true }` to bypass this guard.
+      if (!force && leadIsolationDisposers.has(agent) && leadIsolationSignatures.get(agent) === signature) {
+        return
+      }
+      // Lift any prior restriction before re-applying (DSH tools.restrict calls intersect).
+      disposeLeadIsolationInner(agent, { bumpSeq: false })
+      const dispose = await applyAgentIsolation(agent, {
+        toolIsolation: cfg.toolIsolation,
+        allowTools,
+        filterPromptSections: true,
+        suppressRuntimeContext: false,
+        skills: [],
+        personaSlug: null,
+      }, { ctx, cwd: rootCwd, logger: ctx?.logger })
+      if (isStale()) {
+        try { dispose?.() } catch { /* ignore late disposal */ }
+        return
+      }
+      leadIsolationDisposers.set(agent, dispose)
+      if (dispose?.restrictApplied !== false) {
+        leadIsolationSignatures.set(agent, signature)
+      }
     }
-    leadIsolationDisposers.set(agent, dispose)
+
+    if (typeof agent !== 'object') return runSerialized()
+    const prev = leadIsolationLocks.get(agent) ?? Promise.resolve()
+    const next = prev.then(runSerialized, runSerialized)
+    const settled = next.catch(() => {})
+    leadIsolationLocks.set(agent, settled)
+    return next
   }
 
   function registerPendingChildIsolation(childId, profile) {
@@ -225,8 +324,7 @@ export function createSessionLifecycle(deps) {
     }
   }
 
-  function recoverResumedChildProfile(childAgent, childId, payload) {
-    const source = payload?.source ?? childAgent?.source ?? childAgent?.session?.source ?? null
+  function recoverResumedChildProfile(childAgent, childId, _payload) {
     const tracked = [...missionChildren.values()].find(e => e.childId === childId) ?? null
     let ownerPlan = tracked ? findPlanForTrackedChild(tracked) : undefined
     let ownerAgent = null
@@ -243,7 +341,7 @@ export function createSessionLifecycle(deps) {
           ownerAgent = rootAgent
           break
         }
-        if (candidate?.tasks?.some(t => t.childId === childId)) {
+        if (candidate?.tasks?.some(t => t.childId === childId || (t.runHistory ?? []).some(r => r?.childId === childId))) {
           ownerPlan = candidate
           ownerAgent = rootAgent
           break
@@ -258,6 +356,12 @@ export function createSessionLifecycle(deps) {
         for (const recent of candidate?.recentJobs ?? []) {
           if (recent?.childId) historyIds.add(recent.childId)
         }
+        for (const valEntry of candidate?.validationHistory ?? []) {
+          if (valEntry?.childId) historyIds.add(valEntry.childId)
+        }
+        if (candidate?.planningStats?.lastCritic?.childId) {
+          historyIds.add(candidate.planningStats.lastCritic.childId)
+        }
         if (historyIds.has(childId)) {
           ownerPlan = candidate
           ownerAgent = rootAgent
@@ -266,35 +370,57 @@ export function createSessionLifecycle(deps) {
       }
     }
     if (!ownerPlan && !tracked) return null
-    const isResume = source === 'resume'
-    if (!isResume && !tracked && !ownerPlan) return null
     // Only recover when this really is a Mission child (tracked, in a live
-    // job, or in persisted history) — foreign agents stay untouched.
-    const inLiveJob = ownerPlan
-      ? [...(ownerPlan.jobs ?? [])].some(j => j.childId === childId)
-      : false
-    const inTaskHistory = ownerPlan
-      ? (ownerPlan.tasks ?? []).some(t => t.childId === childId
-        || (t.runHistory ?? []).some(r => r?.childId === childId))
-      : false
-    if (!tracked && !inLiveJob && !inTaskHistory) return null
+    // job, or in persisted history: tasks, runHistory, recentJobs,
+    // validationHistory, or lastCritic) — foreign agents stay untouched.
+    const liveJob = ownerPlan
+      ? ([...(ownerPlan.jobs ?? [])].find(j => j.childId === childId) ?? null)
+      : null
+    const task = ownerPlan?.tasks?.find(t =>
+      t.childId === childId || (t.runHistory ?? []).some(r => r?.childId === childId)) ?? null
+    const recentJob = ownerPlan
+      ? ((ownerPlan.recentJobs ?? []).find(r => r?.childId === childId) ?? null)
+      : null
+    const valHist = ownerPlan
+      ? ((ownerPlan.validationHistory ?? []).find(v => v?.childId === childId) ?? null)
+      : null
+    const isLastCritic = ownerPlan?.planningStats?.lastCritic?.childId === childId
+    if (!tracked && !liveJob && !task && !recentJob && !valHist && !isLastCritic) return null
 
-    const task = ownerPlan?.tasks?.find(t => t.childId === childId) ?? null
-    let role = tracked?.role ?? null
-    if (!role && tracked?.validatorKind) role = 'validator'
-    if (!role && task) role = 'worker'
-    if (!role) role = 'worker'
-    const mode = tracked?.mode ?? task?.mode ?? null
+    const role = tracked?.role
+      ?? liveJob?.role
+      ?? recentJob?.role
+      ?? (valHist ? 'validator' : null)
+      ?? (isLastCritic ? 'planning_critic' : null)
+      ?? (task ? 'worker' : null)
+      ?? 'worker'
+    const validatorKind = tracked?.validatorKind
+      ?? liveJob?.validatorKind
+      ?? recentJob?.validatorKind
+      ?? valHist?.kind
+      ?? null
+    const researchRole = tracked?.researchRole
+      ?? liveJob?.researchRole
+      ?? recentJob?.researchRole
+      ?? null
+    // Fail-closed: default unknown mode to 'readonly', never writable 'worker_worktree'.
+    const mode = tracked?.mode
+      ?? liveJob?.mode
+      ?? recentJob?.mode
+      ?? task?.mode
+      ?? 'readonly'
     const profileRole = role === 'validator'
-      ? (tracked?.validatorKind === 'user_testing' ? 'validator_user_testing' : 'validator_scrutiny')
+      ? (validatorKind === 'user_testing' ? 'validator_user_testing' : 'validator_scrutiny')
       : role === 'planning_critic'
         ? 'planning_critic'
         : role === 'research'
-          ? 'research'
-          : (mode === 'readonly' ? 'worker_readonly' : 'worker_worktree')
+          ? (researchRole ? `research_${researchRole}` : 'research_codebase_scout')
+          : (mode === 'worktree' ? 'worker_worktree' : 'worker_readonly')
     const rootAgentForPlan = ownerAgent ?? [...plans.entries()].find(([, c]) => c === ownerPlan)?.[0] ?? null
     const cwd = tracked?.cwd
       ?? tracked?.worktreeTop
+      ?? liveJob?.cwd
+      ?? liveJob?.worktreeTop
       ?? task?.worktree
       ?? (ownerAgent ? cwdOf(ownerAgent) : null)
       ?? (rootAgentForPlan ? cwdOf(rootAgentForPlan) : null)
@@ -303,10 +429,10 @@ export function createSessionLifecycle(deps) {
       role: profileRole,
       plan: ownerPlan ?? null,
       task,
-      isGitReady: tracked?.isGitReady ?? true,
+      isGitReady: tracked?.isGitReady ?? liveJob?.isGitReady ?? true,
       fsInspectActive: Boolean(tracked?.fsInspectActive ?? false),
       toolIsolation: 'strict',
-      allowShell: tracked?.validatorKind === 'user_testing',
+      allowShell: Boolean(validatorKind === 'user_testing' && tracked?.targetHeadSource !== 'lead' && (tracked || liveJob?.integrationWorktree)),
       skills: [],
       personaSlug: tracked?.personaSlug ?? task?.personaSlug ?? null,
       cwd,
@@ -423,6 +549,7 @@ export function createSessionLifecycle(deps) {
 
   let sessionHostModule = null
   let sessionHostLoadStarted = false
+  const pendingInitialPublishes = new Set() // agents whose first publish fired before loadHostSessionModule() settled
   function publishProjection(agent, plan) {
     const sessionId = agent?.session?.id
     if (!sessionId) return
@@ -435,19 +562,30 @@ export function createSessionLifecycle(deps) {
     // directly (never gated on `instanceof`) and falls back to the
     // session-method path for mocks. The anchored module loads lazily on
     // first publish so controller import never blocks on the host tree.
+    if (!sessionHostModule) {
+      pendingInitialPublishes.add(agent)
+    }
     if (!sessionHostLoadStarted) {
       sessionHostLoadStarted = true
       void loadHostSessionModule().then(mod => {
         sessionHostModule = mod
-        // Republish the latest view once the anchored copy is ready so the
-        // very first projection of a fresh mount is not lost.
-        try {
-          if (!closedRef.value && sessionId) {
-            const current = plans.get(agent)
-            if (current) publishProjection(agent, current)
-          }
-        } catch { /* ignore late republish */ }
-      }).catch(() => { sessionHostModule = null })
+        // Republish all queued initial sessions (including explicit clears)
+        // once the anchored copy is ready so no session's first projection is lost.
+        const queued = [...pendingInitialPublishes]
+        pendingInitialPublishes.clear()
+        for (const queuedAgent of queued) {
+          try {
+            const sid = queuedAgent?.session?.id
+            if (closedRef.value || !sid) continue
+            const current = plans.get(queuedAgent)
+            const queuedView = current ? viewFor(current, queuedAgent) : (latestViews.has(sid) ? latestViews.get(sid) : null)
+            publishHostProjectionRecord({ sessionHost: sessionHostModule }, queuedAgent.session, MISSION_RECORD_TYPE, queuedView)
+          } catch { /* ignore late republish */ }
+        }
+      }).catch(() => {
+        sessionHostModule = null
+        pendingInitialPublishes.clear()
+      })
     }
     publishHostProjectionRecord({ sessionHost: sessionHostModule }, agent.session, MISSION_RECORD_TYPE, view)
   }
@@ -472,6 +610,7 @@ export function createSessionLifecycle(deps) {
       childId: job.childId ?? job.activation?.childId ?? null,
       name: job.name ?? null,
       role: job.role ?? 'worker',
+      researchRole: job.researchRole ?? null,
       mode: job.mode ?? null,
       validatorKind: job.validatorKind ?? null,
       taskId: job.taskId ?? null,
@@ -902,7 +1041,7 @@ export function createSessionLifecycle(deps) {
       publishProjection(agent, loaded)
       if (!closedRef.value && loaded.phase !== 'completed' && !leadIsolationDisposers.has(agent) && !rehydratingIsolation.has(agent)) {
         rehydratingIsolation.add(agent)
-        const targetRole = loaded.phase === 'planning' ? 'lead_planning' : 'lead_executing'
+        const targetRole = (!loaded.approved || loaded.phase === 'planning') ? 'lead_planning' : 'lead_executing'
         void applyLeadIsolation(agent, loaded, targetRole)
           .catch(ignore)
           .finally(() => rehydratingIsolation.delete(agent))
@@ -1037,6 +1176,46 @@ export function createSessionLifecycle(deps) {
           lines.push('  → Gợi ý Warm Retry: các task đã completed thuộc milestone bị RETRY có thể chạy lại trực tiếp bằng `mission_dispatch({ task_ids: [...], retry_notes })` (tự nạp ngữ cảnh worktree/diff/blockers), hoặc dùng `mission_add_fix_tasks` để thêm fix task.')
         }
         if (ev.summary) lines.push(`  Tóm tắt: ${clipText(ev.summary, 1200)}`)
+      } else if (ev.role === 'planning_critic') {
+        const roundInfo = Number.isInteger(ev.round) && Number.isInteger(ev.maxRounds) && ev.maxRounds > 0
+          ? ` (vòng ${ev.round}/${ev.maxRounds})`
+          : ''
+        lines.push(`- Plan Critic @${ev.name}${roundInfo}: verdict=${ev.verdict ?? 'ERROR'}${ev.model ? ` [model=${ev.model}]` : ''}`)
+        if (ev.reportName) {
+          lines.push(`  Biên bản đầy đủ: reports/${ev.reportName} (đọc qua \`mission_inspect_artifact({ kind: "critic_report", name: "${ev.reportName}" })\`)`)
+        }
+        if (ev.summary) lines.push(`  Nhận xét: ${clipText(ev.summary, 1000)}`)
+        if (Array.isArray(ev.criticalFindings) && ev.criticalFindings.length > 0) {
+          lines.push('  Phát hiện nghiêm trọng:')
+          for (const f of ev.criticalFindings.slice(0, 10)) {
+            lines.push(`  - [${f?.area || 'general'}] ${clipText(String(f?.message ?? ''), 320)}${f?.evidence ? ` (bằng chứng: ${clipText(String(f.evidence), 180)})` : ''}`)
+          }
+        }
+        if (Array.isArray(ev.warnings) && ev.warnings.length > 0) {
+          lines.push(`  Cảnh báo: ${ev.warnings.slice(0, 6).map(w => clipText(String(w ?? ''), 200)).join(' | ')}`)
+        }
+        if (Array.isArray(ev.openQuestions) && ev.openQuestions.length > 0) {
+          lines.push(`  Câu hỏi mở cho người dùng: ${ev.openQuestions.slice(0, 6).map(q => clipText(String(q ?? ''), 220)).join(' | ')}`)
+        }
+        if (ev.verdict === 'ERROR') {
+          lines.push(`  ⛔ FAIL-CLOSED${ev.error ? ` (${clipText(String(ev.error), 300)})` : ''}: Không mở Thẻ Duyệt Kế Hoạch. Hãy báo rõ nguyên nhân cho người dùng và DỪNG LẠI.`)
+        } else if (ev.verdict === 'REVISE' && !ev.bypassedByLoopCap) {
+          lines.push('  → Hãy đọc kiểm tra lại mã nguồn/callers liên quan hoặc hỏi người dùng qua `ask_user_question` (nếu có câu hỏi mở), cập nhật bản kế hoạch rồi gọi lại `mission_critic_plan`.')
+        } else if (ev.bypassedByLoopCap) {
+          lines.push('  ⚠️ Đã chạm trần vòng phản biện Plan Critic (`maxPlanCriticRounds`) mà vẫn còn mục chưa duyệt — hãy gọi `mission_propose_plan({ use_verified_draft: true })` để mở Thẻ Duyệt kèm cảnh báo đỏ nổi bật cho người dùng tự quyết định.')
+        } else {
+          lines.push('  → Kế hoạch đã được Plan Critic thẩm định. Hãy gọi `mission_propose_plan({ use_verified_draft: true })` ngay để mở Thẻ Duyệt Kế Hoạch cho người dùng.')
+        }
+      } else if (ev.role === 'research') {
+        lines.push(`- Planning Research hoàn tất (${ev.okCount ?? 0}/${ev.total ?? 0} subagent thành công)${ev.researchArtifact ? ` — artifact: \`${ev.researchArtifact}\` (\`mission_inspect_artifact({ kind: "research" })\`)` : ''}`)
+        for (const item of Array.isArray(ev.entries) ? ev.entries : []) {
+          const badge = item.name ? `@${item.name} (${item.role})` : item.role
+          const reportBit = item.reportName ? ` · report: reports/${item.reportName} (\`mission_inspect_artifact({ kind: "research_report", name: "${item.reportName}" })\`)` : ''
+          lines.push(`  - ${badge}: status=${item.status}${item.model ? ` [${item.model}]` : ''}${reportBit}`)
+          if (item.summary) lines.push(`    ${clipText(item.summary, 900)}`)
+          else if (item.error) lines.push(`    Lỗi: ${clipText(item.error, 300)}`)
+        }
+        lines.push('  → Bước tiếp theo theo workflow: dùng `ask_user_question` làm rõ với người dùng các điểm còn mở dựa trên bằng chứng vừa thu thập (hoặc dùng `locked_spec` nếu đặc tả đã chốt rõ), sau đó soạn Draft Plan và gửi `mission_critic_plan` (ở deep mode) / `mission_propose_plan`.')
       } else {
         const gitBit = ev.branch
           ? ` [branch=${ev.branch}${ev.commits ? `, ${ev.commits} commit` : ''}${ev.dirtyCount ? `, ${ev.dirtyCount} dirty` : ''}]`
@@ -1069,16 +1248,29 @@ export function createSessionLifecycle(deps) {
         if (ev.summary) lines.push(`  Tóm tắt: ${clipText(ev.summary, 1000)}`)
       }
     }
-    const { runningWorkers, runningValidators, stoppingUnconfirmed } = jobCountsOf(plan)
-    const activeTotal = runningWorkers + runningValidators + stoppingUnconfirmed
+    const { runningWorkers, runningValidators, runningResearch, runningCritics, stoppingUnconfirmed } = jobCountsOf(plan)
+    const activeTotal = runningWorkers + runningValidators + runningResearch + runningCritics + stoppingUnconfirmed
     if (activeTotal > 0) {
-      lines.push('', `Trạng thái hiện tại: còn ${activeTotal} tác vụ nền (${runningWorkers} worker, ${runningValidators} validator${stoppingUnconfirmed ? `, ${stoppingUnconfirmed} stopping-unconfirmed` : ''}).`)
+      const parts = [
+        `${runningWorkers} worker`,
+        `${runningValidators} validator`,
+        ...(runningResearch > 0 ? [`${runningResearch} research`] : []),
+        ...(runningCritics > 0 ? [`${runningCritics} plan_critic`] : []),
+        ...(stoppingUnconfirmed ? [`${stoppingUnconfirmed} stopping-unconfirmed`] : []),
+      ]
+      lines.push('', `Trạng thái hiện tại: còn ${activeTotal} tác vụ nền (${parts.join(', ')}).`)
     } else {
       lines.push('', 'Trạng thái hiện tại: không còn tác vụ nền đang chạy (runningJobs = 0).')
     }
 
     const summaryTitle = events.length === 1
-      ? `${events[0].role === 'validator' ? 'Validator' : 'Worker'} @${events[0].name} settled`
+      ? (events[0].role === 'validator'
+        ? `Validator @${events[0].name} settled`
+        : (events[0].role === 'planning_critic'
+          ? `Plan Critic @${events[0].name} (${events[0].verdict ?? 'settled'})`
+          : (events[0].role === 'research'
+            ? `Planning Research (${events[0].okCount ?? 0}/${events[0].total ?? 0}) settled`
+            : `Worker @${events[0].name} settled`)))
       : `${events.length} Mission jobs settled`
 
     try {
@@ -1167,6 +1359,7 @@ export function createSessionLifecycle(deps) {
     // maps ran unrestricted. Await the bounded race, then lift.
     const liftIsolationAndClear = () => {
       for (const agent of [...leadIsolationDisposers.keys()]) disposeLeadIsolation(agent)
+      leadIsolationSignatures.clear()
       for (const childId of [...childIsolationDisposers.keys()]) disposeChildIsolation(childId)
       pendingChildIsolations.clear()
       childWrapUpNotices.clear()
@@ -1202,8 +1395,6 @@ export function createSessionLifecycle(deps) {
     sessionGenerations.set(sessionId, next)
     return next
   }
-
-  let invalidGlobalConfigWarned = false
 
   function markGuardInstalled() { guardInstalled = true }
   function isGuardInstalled() { return guardInstalled }

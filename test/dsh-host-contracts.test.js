@@ -488,8 +488,7 @@ test('Contract 6: computeCriticInputHash sensitivity, Critic 12/18 read budget, 
       plan.planCritic = null
       plan.planningStats = { researchRuns: 1, qualityNudged: true, interviewNudged: true }
 
-      let deepRejection = null
-      const deepPromise = control.proposePlan(leadAgent, {
+      const criticStart = await control.criticPlan(leadAgent, {
         title: 'Deep Plan',
         summary: 'Deep mode critic check with worktree task and design options.',
         design_options: [
@@ -507,15 +506,13 @@ test('Contract 6: computeCriticInputHash sensitivity, Critic 12/18 read budget, 
           write_scopes: ['README.md'],
           assertion_ids: ['A1'],
         }],
-      }, { signal: new AbortController().signal, concludeTurn: () => {} }).catch(err => {
-        deepRejection = err
-        return null
-      })
+      }, { signal: new AbortController().signal })
+      assert.equal(criticStart.status, 'critic_started')
+      assert.equal(plan.planningState, 'critiquing')
 
-      for (let i = 0; i < 30 && !pendingCritic && !deepRejection; i++) {
+      for (let i = 0; i < 30 && !pendingCritic; i++) {
         await new Promise(r => setTimeout(r, 10))
       }
-      if (deepRejection) throw deepRejection
       assert.ok(pendingCritic, 'deep mode must dispatch Plan Critic')
       assert.equal(criticDispatches, 1)
 
@@ -557,7 +554,13 @@ test('Contract 6: computeCriticInputHash sensitivity, Critic 12/18 read budget, 
           open_questions: [],
         },
       })
-      const reviseRes = await deepPromise
+      for (let i = 0; i < 100 && (plan.jobs.size > 0 || plan.inFlightCritic); i++) {
+        await new Promise(r => setTimeout(r, 10))
+      }
+      const reviseRes = await control.proposePlan(leadAgent, { use_verified_draft: true }, {
+        signal: new AbortController().signal,
+        concludeTurn: () => {},
+      })
       assert.equal(reviseRes.status, 'revise')
       assert.equal(reviseRes.approved, false)
       assert.ok(String(reviseRes.feedback ?? '').includes('Missing verify check'))

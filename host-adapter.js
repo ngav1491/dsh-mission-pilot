@@ -174,7 +174,21 @@ export async function withActivationBudget(budget, fn, {
   signal = undefined,
   waitTimeoutMs = ACTIVATION_WAIT_TIMEOUT_MS,
   now = Date.now,
-  sleep = undefined,
+  sleep = (ms, sig) => new Promise(resolve => {
+    if (sig?.aborted) { resolve(false); return }
+    let timer = null
+    const onAbort = () => {
+      if (timer) { clearTimeout(timer); timer = null }
+      resolve(false)
+    }
+    if (sig) sig.addEventListener('abort', onAbort, { once: true })
+    timer = setTimeout(() => {
+      timer = null
+      if (sig) sig.removeEventListener('abort', onAbort)
+      resolve(true)
+    }, ms)
+    timer.unref?.()
+  }),
 } = {}) {
   if (!budget || typeof budget.acquireWithWait !== 'function') {
     return fn()
@@ -196,9 +210,17 @@ export async function withActivationBudget(budget, fn, {
     if (isActivationLimitError(error)) {
       budget.release(activeToken)
       activeToken = null
+      const waitStarted = now()
       const retryToken = await budget.acquireWithWait({ key, signal, waitTimeoutMs })
       if (!retryToken) throw error
       activeToken = retryToken
+      // When foreign non-Mission subagents saturate the host pool while
+      // Mission holds < ceiling, acquireWithWait resolves immediately in 0ms;
+      // yield briefly so the pool has a chance to drain instead of spinning.
+      if (now() - waitStarted < 100 && !signal?.aborted) {
+        const slept = await sleep(250, signal)
+        if (!slept || signal?.aborted) throw error
+      }
       return await fn(activeToken)
     }
     throw error
@@ -241,9 +263,10 @@ export function isLiveRoot(subagents, agentsService, agent) {
  * Wrap a tool-guard predicate so it NEVER throws for foreign agents
  * (fail-open `undefined`), while Mission Lead / tracked children keep
  * strict fail-closed semantics: an unexpected internal error for *our*
- * agents is logged and contained (returns `undefined`, never rethrown into
- * the global `tools.guard` pipeline where it would become a tool error
- * for EVERY session — F-12).
+ * agents is logged, contained (never rethrown into the global `tools.guard`
+ * pipeline where it would break foreign sessions — F-12), and returns a
+ * structured denial so `ToolsService.checkGuards()` blocks execution instead
+ * of failing open.
  *
  * @param {(exec: any) => any} innerGuard - the real guard implementation
  * @param {{ isOurs?: (agent: any) => boolean, logger?: any }} [opts]
@@ -263,7 +286,13 @@ export function wrapForeignSafeGuard(innerGuard, { isOurs, logger } = {}) {
       try {
         logger?.warn?.(`Mission: lỗi nội bộ tools.guard cho agent Mission (đã chứa, fail-closed mặc định): ${error?.message || String(error)}`)
       } catch { /* logging must never break the guard */ }
-      return undefined
+      return {
+        reason: `Mission guard gặp lỗi nội bộ và đã chặn fail-closed (${error?.message || String(error)}).`,
+        info: {
+          name: 'MissionGuardInternalError',
+          code: 'MISSION_GUARD_INTERNAL_ERROR',
+        },
+      }
     }
   }
 }
@@ -777,7 +806,8 @@ export async function probeHostModuleIdentity(opts = {}) {
   const moduleDir = typeof options.moduleDir === 'string' && options.moduleDir
     ? options.moduleDir
     : DEFAULT_MODULE_DIR
-  const warnings = []
+  const scopeWarnings = []
+  const sessionWarnings = []
   const scope = { ok: false, entry: null, foreignSymbol: false, roundTrip: false }
   const session = { ok: false, entry: null, hasAppendPluginRecord: false }
 
@@ -786,13 +816,13 @@ export async function probeHostModuleIdentity(opts = {}) {
     const located = resolveInstall('@deepseek-ai/dsh-scope')
     scope.entry = located?.entry ?? null
   } catch (error) {
-    warnings.push(`dsh-scope: không resolve được từ host install tree (${error?.message || String(error)})`)
+    scopeWarnings.push(`dsh-scope: không resolve được từ host install tree (${error?.message || String(error)})`)
   }
   try {
     const mod = await importAnchored('@deepseek-ai/dsh-scope')
     const { createScope, scopeOf, scopeParentOf } = mod ?? {}
     if (typeof createScope !== 'function' || typeof scopeOf !== 'function' || typeof scopeParentOf !== 'function') {
-      warnings.push('dsh-scope: module thiếu createScope/scopeOf/scopeParentOf (có thể là bản sao sai/phiên bản khác).')
+      scopeWarnings.push('dsh-scope: module thiếu createScope/scopeOf/scopeParentOf (có thể là bản sao sai/phiên bản khác).')
     } else {
       const probeCtx = options.ctx ?? null
       if (probeCtx && typeof probeCtx.plugin === 'function') {
@@ -813,7 +843,7 @@ export async function probeHostModuleIdentity(opts = {}) {
             && Array.isArray(chain) && chain[0] === childKey && chain[1] === parentKey
           if (!scope.roundTrip) {
             scope.foreignSymbol = true
-            warnings.push(
+            scopeWarnings.push(
               'dsh-scope: createScope/scopeOf round-trip THẤT BẠI — bản sao @deepseek-ai/dsh-scope '
               + 'đang nạp khác với bản sao của Host (Symbol("dsh.scope") là module-local). '
               + 'Preset tools sẽ biến mất âm thầm. Hãy chắc chắn Mission Pilot nạp dsh-scope từ host install tree.',
@@ -822,20 +852,20 @@ export async function probeHostModuleIdentity(opts = {}) {
           try { childScope.dispose?.() } catch { /* ignore */ }
           try { parentScope.dispose?.() } catch { /* ignore */ }
         } catch (error) {
-          warnings.push(`dsh-scope: probe round-trip lỗi (${error?.message || String(error)}).`)
+          scopeWarnings.push(`dsh-scope: probe round-trip lỗi (${error?.message || String(error)}).`)
         }
       } else {
         // No live Cordis ctx to mint scopes under: at least prove the
         // module shape + host-tree location.
         scope.roundTrip = false
-        warnings.push('dsh-scope: chưa có Cordis ctx sống để probe createScope/scopeOf round-trip; chỉ kiểm tra hình dạng module + vị trí host-tree.')
+        scopeWarnings.push('dsh-scope: chưa có Cordis ctx sống để probe createScope/scopeOf round-trip; chỉ kiểm tra hình dạng module + vị trí host-tree.')
       }
     }
   } catch (error) {
-    warnings.push(`dsh-scope: import host-anchored thất bại (${error?.message || String(error)}).`)
+    scopeWarnings.push(`dsh-scope: import host-anchored thất bại (${error?.message || String(error)}).`)
   }
   if (scope.entry && isInsideDir(scope.entry, moduleDir)) {
-    warnings.push(
+    scopeWarnings.push(
       `dsh-scope: entry "${scope.entry}" nằm TRONG thư mục plugin ("${moduleDir}") — `
       + 'đây là bản sao cục bộ thứ hai, không phải host install tree. Module identity sẽ lệch với Host.',
     )
@@ -846,30 +876,31 @@ export async function probeHostModuleIdentity(opts = {}) {
     const located = resolveInstall('@deepseek-ai/dsh-session')
     session.entry = located?.entry ?? null
   } catch (error) {
-    warnings.push(`dsh-session: không resolve được từ host install tree (${error?.message || String(error)})`)
+    sessionWarnings.push(`dsh-session: không resolve được từ host install tree (${error?.message || String(error)})`)
   }
   try {
     const mod = await importAnchored('@deepseek-ai/dsh-session')
     session.hasAppendPluginRecord = typeof mod?.appendPluginRecord === 'function'
     if (typeof mod?.Session !== 'function') {
-      warnings.push('dsh-session: module thiếu Session constructor (có thể là bản sao sai/phiên bản khác).')
+      sessionWarnings.push('dsh-session: module thiếu Session constructor (có thể là bản sao sai/phiên bản khác).')
     }
     if (!session.hasAppendPluginRecord) {
-      warnings.push('dsh-session: module thiếu appendPluginRecord — projection publishing sẽ tắt âm thầm.')
+      sessionWarnings.push('dsh-session: module thiếu appendPluginRecord — projection publishing sẽ tắt âm thầm.')
     }
   } catch (error) {
-    warnings.push(`dsh-session: import host-anchored thất bại (${error?.message || String(error)}).`)
+    sessionWarnings.push(`dsh-session: import host-anchored thất bại (${error?.message || String(error)}).`)
   }
   if (session.entry && isInsideDir(session.entry, moduleDir)) {
-    warnings.push(
+    sessionWarnings.push(
       `dsh-session: entry "${session.entry}" nằm TRONG thư mục plugin ("${moduleDir}") — `
       + 'đây là bản sao cục bộ thứ hai; appendPluginRecord sẽ reject mọi Session thật của Host (T-10).',
     )
   }
 
+  const warnings = [...scopeWarnings, ...sessionWarnings]
   const ok = warnings.length === 0
-  scope.ok = ok && scope.roundTrip === true
-  session.ok = ok && session.hasAppendPluginRecord === true && typeof session.entry === 'string'
+  scope.ok = scopeWarnings.length === 0 && scope.roundTrip === true
+  session.ok = sessionWarnings.length === 0 && session.hasAppendPluginRecord === true && typeof session.entry === 'string'
   if (!ok) {
     try {
       options.logger?.warn?.(
@@ -923,37 +954,139 @@ export function isDuplicateRegistrationError(error) {
   return DUPLICATE_REGISTRATION_MESSAGE_RE.test(String(error.message ?? ''))
 }
 
-/**
- * Register a `/mission` slash command, tolerating a still-mounted old
- * fiber during HMR overlap (F-06). Duplicate registrations are logged and
- * skipped (returns a no-op disposer); every other failure rethrows.
- */
-export function registerCommandSafe(ctx, definition, { logger } = {}) {
+const DEFAULT_HMR_RETRY_DELAYS_MS = Object.freeze([25, 75, 200, 500, 1_000, 2_000])
+
+function registerWithHmrRetry({
+  registerOnce,
+  eventName = null,
+  dupMessage,
+  failMessage,
+  ctx = null,
+  logger = null,
+  retryDelaysMs = DEFAULT_HMR_RETRY_DELAYS_MS,
+}) {
+  let realDispose = null
+  let disposed = false
+  let timer = null
+  let unsubChange = null
+  let attemptIdx = 0
+  const cleanupPending = () => {
+    if (timer) { clearTimeout(timer); timer = null }
+    if (unsubChange) {
+      const u = unsubChange
+      unsubChange = null
+      try { u() } catch { /* ignore */ }
+    }
+  }
+  const compositeDispose = () => {
+    if (disposed) return
+    disposed = true
+    cleanupPending()
+    const fn = realDispose
+    realDispose = null
+    if (typeof fn === 'function') {
+      try { fn() } catch { /* ignore late disposal */ }
+    }
+  }
+  const tryRegisterAgain = () => {
+    if (disposed || realDispose) return true
+    try {
+      realDispose = registerOnce()
+      cleanupPending()
+      return true
+    } catch (err) {
+      if (isDuplicateRegistrationError(err)) return false
+      cleanupPending()
+      try { logger?.warn?.(failMessage(err)) } catch { /* ignore */ }
+      return true
+    }
+  }
+  const scheduleTimer = () => {
+    if (disposed || realDispose) return
+    const delays = Array.isArray(retryDelaysMs) ? retryDelaysMs : DEFAULT_HMR_RETRY_DELAYS_MS
+    if (attemptIdx >= delays.length) return
+    const delay = delays[attemptIdx++]
+    if (!Number.isFinite(delay) || delay < 0) return
+    timer = setTimeout(() => {
+      timer = null
+      if (!tryRegisterAgain()) scheduleTimer()
+    }, delay)
+    timer.unref?.()
+  }
   try {
-    return ctx.commands.register(definition)
+    realDispose = registerOnce()
+    return compositeDispose
   } catch (error) {
     if (isDuplicateRegistrationError(error)) {
-      try { logger?.warn?.(`Mission: bỏ qua đăng ký lệnh /mission trùng trong lúc HMR overlap: ${error?.message ?? String(error)}`) } catch { /* ignore */ }
-      return () => {}
+      try { logger?.warn?.(dupMessage(error)) } catch { /* ignore */ }
+      if (eventName && ctx && typeof ctx.on === 'function') {
+        try {
+          unsubChange = ctx.on(eventName, () => {
+            if (!disposed && !realDispose) void tryRegisterAgain()
+          })
+        } catch { unsubChange = null }
+      }
+      scheduleTimer()
+      return compositeDispose
     }
     throw error
   }
 }
 
 /**
- * Register one model-facing tool, tolerating HMR-overlap duplicates
- * (F-06). Returns the host disposer, or a no-op disposer for duplicates.
+ * Register a `/mission` slash command, tolerating a still-mounted old
+ * fiber during HMR overlap (F-06). On duplicate registration, schedules
+ * bounded retries so once the old fiber finishes unwinding, the surviving
+ * fiber reclaims `/mission` instead of leaving the host commandless.
  */
-export function registerToolsSafe(toolsService, tool, options, { logger } = {}) {
-  try {
-    return toolsService.register(tool, options)
-  } catch (error) {
-    if (isDuplicateRegistrationError(error)) {
-      try { logger?.warn?.(`Mission: bỏ qua đăng ký tool trùng trong lúc HMR overlap: ${tool?.name ?? '(unknown)'} (${error?.message ?? String(error)})`) } catch { /* ignore */ }
-      return () => {}
-    }
-    throw error
+export function registerCommandSafe(ctx, definition, { logger, retryDelaysMs = DEFAULT_HMR_RETRY_DELAYS_MS } = {}) {
+  return registerWithHmrRetry({
+    registerOnce: () => ctx.commands.register(definition),
+    dupMessage: error => `Mission: bỏ qua đăng ký lệnh /mission trùng trong lúc HMR overlap: ${error?.message ?? String(error)}`,
+    failMessage: err => `Mission: đăng ký lại lệnh /mission sau HMR overlap thất bại: ${err?.message ?? String(err)}`,
+    logger,
+    retryDelaysMs,
+  })
+}
+
+/**
+ * Register one model-facing tool, tolerating HMR-overlap duplicates
+ * (F-06). On duplicate registration, subscribes to `tools/change` (when
+ * `ctx` is supplied) and schedules bounded fallback retries so the surviving
+ * fiber claims the tool slot as soon as the disposing fiber unregisters it.
+ */
+export function registerToolsSafe(toolsService, tool, options, { ctx = null, logger, retryDelaysMs = DEFAULT_HMR_RETRY_DELAYS_MS } = {}) {
+  return registerWithHmrRetry({
+    registerOnce: () => toolsService.register(tool, options),
+    eventName: 'tools/change',
+    dupMessage: error => `Mission: bỏ qua đăng ký tool trùng trong lúc HMR overlap: ${tool?.name ?? '(unknown)'} (${error?.message ?? String(error)})`,
+    failMessage: err => `Mission: đăng ký lại tool ${tool?.name ?? '(unknown)'} sau HMR overlap thất bại: ${err?.message ?? String(err)}`,
+    ctx,
+    logger,
+    retryDelaysMs,
+  })
+}
+
+/**
+ * Register one global system prompt `section` or `context` entry,
+ * tolerating HMR-overlap duplicates (F-06). Subscribes to `system-prompt/change`
+ * and schedules bounded fallback retries so the surviving fiber reclaims
+ * `mission:policy` / `mission:state` immediately when the old fiber unwinds.
+ */
+export function registerPromptEntrySafe(systemPromptService, kind, entry, { ctx = null, logger, retryDelaysMs = DEFAULT_HMR_RETRY_DELAYS_MS } = {}) {
+  if (kind !== 'section' && kind !== 'context') {
+    throw new TypeError(`registerPromptEntrySafe: unsupported kind "${String(kind)}"`)
   }
+  const entryName = entry?.name ?? '(unknown)'
+  return registerWithHmrRetry({
+    registerOnce: () => systemPromptService[kind](entry),
+    eventName: 'system-prompt/change',
+    dupMessage: error => `Mission: bỏ qua đăng ký prompt ${kind} trùng "${entryName}" trong lúc HMR overlap (${error?.message ?? String(error)})`,
+    failMessage: err => `Mission: đăng ký lại prompt ${kind} "${entryName}" sau HMR overlap thất bại: ${err?.message ?? String(err)}`,
+    ctx,
+    logger,
+    retryDelaysMs,
+  })
 }
 
 /**
@@ -1014,38 +1147,101 @@ export async function disposeChildBounded(activation, { graceMs = 15_000, subage
  * Works with any Cordis-like ctx exposing `.on(event, fn)` returning a
  * disposer (or `undefined`). Returns an unsubscribe function.
  */
-export function subscribeToolsChange(ctx, onToolsChanged, { debounceMs = 150, logger = null } = {}) {
+export function subscribeToolsChange(ctx, onToolsChanged, { debounceMs = 150, inFlightTimeoutMs = 30_000, logger = null } = {}) {
   if (!ctx || typeof ctx.on !== 'function' || typeof onToolsChanged !== 'function') return () => {}
   const safeDebounceMs = Number.isSafeInteger(debounceMs) && debounceMs >= 0 ? debounceMs : 150
+  const safeInFlightTimeoutMs = Number.isSafeInteger(inFlightTimeoutMs) && inFlightTimeoutMs >= 0 ? inFlightTimeoutMs : 30_000
   let timer = null
+  let inFlightTimer = null
   let disposed = false
-  const fire = () => {
-    timer = null
-    if (disposed) return
+  // Coalescing state: while a refresh is in flight, further `tools/change`
+  // events (including the ones emitted by the refresh's own
+  // `tools.restrict()` calls) collapse into exactly ONE trailing run.
+  // A bounded `inFlightTimeoutMs` guarantees a hung async callback (e.g.,
+  // hung MCP/skills provider) can never wedge `inFlight` permanently.
+  let inFlight = false
+  let trailing = false
+  let activeRunId = 0
+  const clearInFlightTimer = () => {
+    if (inFlightTimer) {
+      clearTimeout(inFlightTimer)
+      inFlightTimer = null
+    }
+  }
+  const settleFor = runId => {
+    if (runId !== activeRunId) return
+    clearInFlightTimer()
+    inFlight = false
+    if (disposed) {
+      trailing = false
+      return
+    }
+    if (trailing) {
+      trailing = false
+      schedule()
+    }
+  }
+  const run = () => {
+    if (disposed || inFlight) return
+    inFlight = true
+    const runId = ++activeRunId
+    let result
     try {
-      const result = onToolsChanged()
-      if (result && typeof result.catch === 'function') {
-        result.catch(error => {
-          try { logger?.warn?.(`Mission: tools/change refresh lỗi: ${error?.message || String(error)}`) } catch { /* ignore */ }
-        })
-      }
+      result = onToolsChanged()
     } catch (error) {
       try { logger?.warn?.(`Mission: tools/change refresh lỗi: ${error?.message || String(error)}`) } catch { /* ignore */ }
+      settleFor(runId)
+      return
     }
+    if (result && typeof result.then === 'function') {
+      if (safeInFlightTimeoutMs > 0) {
+        clearInFlightTimer()
+        inFlightTimer = setTimeout(() => {
+          inFlightTimer = null
+          if (runId !== activeRunId || !inFlight) return
+          try { logger?.warn?.(`Mission: tools/change refresh quá hạn ${safeInFlightTimeoutMs}ms; tự giải phóng cờ inFlight.`) } catch { /* ignore */ }
+          settleFor(runId)
+        }, safeInFlightTimeoutMs)
+        inFlightTimer.unref?.()
+      }
+      result.then(
+        () => settleFor(runId),
+        error => {
+          try { logger?.warn?.(`Mission: tools/change refresh lỗi: ${error?.message || String(error)}`) } catch { /* ignore */ }
+          settleFor(runId)
+        },
+      )
+    } else {
+      settleFor(runId)
+    }
+  }
+  const schedule = () => {
+    if (disposed) return
+    if (inFlight) {
+      trailing = true
+      return
+    }
+    if (timer) clearTimeout(timer)
+    timer = setTimeout(() => {
+      timer = null
+      run()
+    }, safeDebounceMs)
+    timer.unref?.()
   }
   let disposeListener = null
   try {
     disposeListener = ctx.on('tools/change', () => {
       if (disposed) return
-      if (timer) clearTimeout(timer)
-      timer = setTimeout(fire, safeDebounceMs)
-      timer.unref?.()
+      schedule()
     })
   } catch {
     return () => {}
   }
   return () => {
     disposed = true
+    trailing = false
+    activeRunId++
+    clearInFlightTimer()
     if (timer) { clearTimeout(timer); timer = null }
     try { disposeListener?.() } catch { /* ignore late disposal */ }
   }

@@ -748,6 +748,7 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
       ? opts.retryDelayMs
       : (Number.isSafeInteger(transientRetryOptions?.baseDelayMs) ? transientRetryOptions.baseDelayMs : 1_500)
 
+    const sharedJob = opts?.sharedJob && typeof opts.sharedJob === 'object' ? opts.sharedJob : null
     let transientRetriesUsed = 0
 
     while (true) {
@@ -763,10 +764,14 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
         })
       }
 
-      const runId = `pc-${token()}`
-      let activeChildId = randomUUID()
+      const runId = (typeof sharedJob?.runId === 'string' && sharedJob.runId) ? sharedJob.runId : `pc-${token()}`
+      let activeChildId = (transientRetriesUsed === 0 && typeof sharedJob?.childId === 'string' && sharedJob.childId)
+        ? sharedJob.childId
+        : randomUUID()
       const allocatedChildIds = new Set([activeChildId])
-      const subagentName = makeSubagentName('validator', 'plan-critic')
+      const subagentName = (typeof sharedJob?.name === 'string' && sharedJob.name)
+        ? sharedJob.name
+        : makeSubagentName('validator', 'plan-critic')
       const ctrl = new AbortController()
       const childSignal = signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal
       const attemptTimer = setTimeout(() => ctrl.abort(new Error('Plan critic timed out')), Math.max(1, budgetLeft))
@@ -775,7 +780,7 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
       let usedRoute = candidateRoutes[0]
       let activation = null
       let softTimer = null
-      const job = {
+      const jobFields = {
         runId,
         childId: activeChildId,
         sessionId,
@@ -787,11 +792,12 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
         milestoneId: null,
         route: usedRoute,
         cwd: rootCwd,
-        startedAt: nowFn(),
-        deadlineMs: timeoutMs,
-        state: 'running',
+        startedAt: sharedJob?.startedAt ?? nowFn(),
+        deadlineMs: Math.max(1, budgetLeft),
+        state: transientRetriesUsed > 0 ? 'retrying' : 'running',
         extraAllowedTools: [],
       }
+      const job = sharedJob ? Object.assign(sharedJob, jobFields) : jobFields
 
       const criticIsolationProfile = {
         role: 'planning_critic',
@@ -827,6 +833,13 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
             autoEnableTeams: live.autoEnableTeams ?? cfg?.autoEnableTeams ?? true,
             maxPromptChars,
             signal: childSignal,
+            onAttemptChildId: newId => {
+              if (newId) {
+                activeChildId = newId
+                allocatedChildIds.add(newId)
+                job.childId = newId
+              }
+            },
           })
         }
         const subagents = ctx?.get?.('subagents')
@@ -899,6 +912,7 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
           job.childId = activation.childId
           trackMissionChild?.(job, plan)
         }
+        job.state = 'running'
 
         const modelLabel = usedRoute?.provider && usedRoute?.model ? poolTierModel(usedRoute) : null
         const budgetBeforeAwait = Math.max(1, remainingMs())
@@ -911,7 +925,7 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
           if (softAtMs > 0 && softAtMs < budgetBeforeAwait) {
             softTimer = setTimeout(() => {
               softTimer = null
-              if (childSignal?.aborted || job?.state !== 'running' || !job?.childId) return
+              if (childSignal?.aborted || (job?.state !== 'running' && job?.state !== 'retrying') || !job?.childId) return
               const remSec = Math.max(1, Math.round((budgetBeforeAwait - softAtMs) / 1000))
               svc.setChildWrapUpNotice?.(
                 job.childId,
@@ -1042,7 +1056,7 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
           clearPendingChildIsolation?.(cid)
           disposeChildIsolation?.(cid)
         }
-        untrackMissionChild?.(runId)
+        if (!sharedJob || !shouldRetryTransient) untrackMissionChild?.(runId)
       }
 
       if (shouldRetryTransient) {
@@ -1053,6 +1067,7 @@ export async function runPlanCritic(svc, agent, candidatePlan = {}, signal = und
         )
         const slept = await cancellableCriticSleep(delayMs, signal)
         if (!slept || signal?.aborted) {
+          untrackMissionChild?.(runId)
           return makeResult({ ok: false, verdict: 'ERROR', error: 'Plan critic bị hủy trong lúc chờ thử lại (aborted).' })
         }
         continue

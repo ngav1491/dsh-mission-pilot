@@ -47,13 +47,14 @@ window.__ModuleLoader__.load({
       repoMirrorMaxKeep: 10,
       fsInspectFallback: 'auto',
       planningDepth: 'auto',
-      planCriticMode: 'advisory',
-      // Phase 0 (v0.6.0): blocking Plan Critic disabled by default (0);
-      // set >= 1 to opt back into the hardened deep-mode Critic path.
-      maxPlanCriticRounds: 0,
+      planCriticMode: 'blocking',
+      // ADR-0012: blocking Plan Critic defaults to 2 rounds in deep planning;
+      // set 0 to explicitly disable blocking runs.
+      maxPlanCriticRounds: 2,
       planningMcpGroups: [],
       planCriticTimeoutMs: 240_000,
       planningResearchTimeoutMs: 300_000,
+      activationWaitTimeoutMs: 120_000,
       stallAutoAbortMs: 0,
       stallThresholdIdleMs: 180_000,
       stallThresholdShellMs: 360_000,
@@ -89,6 +90,7 @@ window.__ModuleLoader__.load({
     const GLOBAL_ADVANCED_INT_FIELDS = Object.freeze([
       Object.freeze({ key: 'planCriticTimeoutMs', id: 'plan-critic-timeout-ms', group: 'timeouts', min: 60_000, max: 7_200_000, step: 1_000 }),
       Object.freeze({ key: 'planningResearchTimeoutMs', id: 'planning-research-timeout-ms', group: 'timeouts', min: 60_000, max: 7_200_000, step: 1_000 }),
+      Object.freeze({ key: 'activationWaitTimeoutMs', id: 'activation-wait-timeout-ms', group: 'timeouts', min: 10_000, max: 600_000, step: 1_000 }),
       Object.freeze({ key: 'transientMaxRetries', id: 'transient-max-retries', group: 'timeouts', min: 0, max: 5, step: 1 }),
       Object.freeze({ key: 'stallThresholdIdleMs', id: 'stall-threshold-idle-ms', group: 'watchdog', min: 30_000, max: 3_600_000, step: 1_000 }),
       Object.freeze({ key: 'stallThresholdShellMs', id: 'stall-threshold-shell-ms', group: 'watchdog', min: 60_000, max: 3_600_000, step: 1_000 }),
@@ -113,7 +115,7 @@ window.__ModuleLoader__.load({
     const REPO_MIRROR_MODES = Object.freeze(['on-approve', 'on-seal', 'off'])
     const FS_INSPECT_FALLBACK_MODES = Object.freeze(['auto', 'always', 'off'])
     const PLANNING_DEPTH_MODES = Object.freeze(['auto', 'deep'])
-    const PLAN_CRITIC_MODES = Object.freeze(['advisory', 'on_demand', 'off', 'blocking'])
+    const PLAN_CRITIC_MODES = Object.freeze(['blocking', 'advisory', 'on_demand', 'off'])
     const PROJECT_OVERRIDE_KEYS = Object.freeze([
       'lead',
       'worker',
@@ -268,13 +270,15 @@ window.__ModuleLoader__.load({
       'advanced.planningDepth.auto': 'Adaptive (standard)',
       'advanced.planningDepth.deep': 'Deep planning (research + trade-offs + strict gate)',
       'advanced.planCriticMode.label': 'Plan Critic mode',
-      'advanced.planCriticMode.hint': 'Advisory (default): review card opens immediately and the Critic runs in background; On-demand: only via /mission critic; Off: never; Blocking: legacy pre-card with unified budget.',
-      'advanced.planCriticMode.advisory': 'Advisory — card first, Critic in background (default)',
+      'advanced.planCriticMode.hint': 'Blocking (default): criticises final deep plan pre-card (fails closed on error/timeout; opens card with red warning on loop cap); Advisory: card first, Critic in background; On-demand: only via /mission critic; Off: never.',
+      'advanced.planCriticMode.blocking': 'Blocking — strict final-plan gate pre-card (default)',
+      'advanced.planCriticMode.advisory': 'Advisory — card first, Critic in background',
       'advanced.planCriticMode.on_demand': 'On-demand — only via /mission critic',
       'advanced.planCriticMode.off': 'Off — never run',
-      'advanced.planCriticMode.blocking': 'Blocking — legacy pre-card gate',
       'planning.state.drafting': 'Drafting',
+      'planning.state.researching': 'Researching',
       'planning.state.validating': 'Validating',
+      'planning.state.critiquing': 'Critiquing plan',
       'planning.state.card_open': 'Review card open',
       'planning.state.resumable': 'Resumable',
       'planning.state.stalled': 'Stalled (Lead turn ended)',
@@ -286,8 +290,12 @@ window.__ModuleLoader__.load({
       'planning.blockedReason.card_dismissed': 'Review card was dismissed; the candidate plan is saved and can be re-proposed.',
       'planning.blockedReason.contract_validation_failed': 'Plan contract validation failed — revise and re-propose.',
       'planning.blockedReason.critic_cancelled': 'Advisory Critic was cancelled.',
+      'planning.blockedReason.critic_timeout': 'Plan Critic timed out in blocking mode — planning stopped without opening the Review Card.',
+      'planning.blockedReason.critic_error': 'Plan Critic failed in blocking mode — planning stopped without opening the Review Card.',
+      'planning.blockedReason.critic_revise': 'Plan Critic requested revisions before opening the Review Card.',
       'planning.blockedReason.unknown': 'Planning is blocked: {reason}',
       'planning.resumeHint': 'Resume planning by asking Lead to continue and re-propose the plan.',
+      'planning.resumePrompt': 'Continue planning for mission "{title}" and call mission_propose_plan.',
       'planning.resumeAction': 'Copy resume prompt',
       'planning.resumeCopied': 'Resume prompt copied',
       'planning.cancelCritic': 'Cancel Critic',
@@ -297,7 +305,7 @@ window.__ModuleLoader__.load({
       'dock.planningState.stalled': 'Planning stalled',
       'dock.planningState.resumable': 'Planning resumable',
       'advanced.maxPlanCriticRounds.label': 'Max Plan Critic rounds',
-      'advanced.maxPlanCriticRounds.hint': 'Blocking-mode Critic->Lead revision cycles before failing open (0–5; in blocking mode 0 means 1). Advisory/on-demand ignore this.',
+      'advanced.maxPlanCriticRounds.hint': 'Blocking-mode Critic->Lead revision cycles before opening card with red warning (0–5; default 2; 0 disables blocking Critic). Advisory/on-demand ignore this.',
       'advanced.planningMcpGroups.label': 'Additional planning MCP groups',
       'advanced.planningMcpGroups.hint': 'Comma-separated extra MCP groups (e.g. mcp:my-docs, mcp:search) admitted during planning & web research alongside vetted search MCPs (exa, tavily, context7, brave, perplexity, firecrawl, fetch, deepwiki).',
       'advanced.stallAutoAbortMs.label': 'Stall watchdog auto-abort (ms)',
@@ -306,9 +314,11 @@ window.__ModuleLoader__.load({
       'advanced.group.watchdog': 'Stall Watchdog thresholds (Global-only)',
       'advanced.group.scaleAndLimits': 'Mission scale, quality & prompt caps (Global-only)',
       'advanced.planCriticTimeoutMs.label': 'Plan Critic timeout (ms)',
-      'advanced.planCriticTimeoutMs.hint': 'Max time for Adversarial Plan Critic before fail-open (60,000–7,200,000 ms; default 240,000 = 4m).',
+      'advanced.planCriticTimeoutMs.hint': 'Max time for Adversarial Plan Critic (60,000–7,200,000 ms; default 240,000 = 4m; fails closed in blocking mode).',
       'advanced.planningResearchTimeoutMs.label': 'Planning research timeout (ms)',
       'advanced.planningResearchTimeoutMs.hint': 'Max time per read-only subagent in mission_planning_research (60,000–7,200,000 ms; default 300,000 = 5m).',
+      'advanced.activationWaitTimeoutMs.label': 'Subagent activation wait timeout (ms)',
+      'advanced.activationWaitTimeoutMs.hint': 'Max wait for a Mission subagent activation to become ready/settled per dispatch call (10,000–600,000 ms; default 120,000 = 2m).',
       'advanced.transientMaxRetries.label': 'Upstream transient max retries',
       'advanced.transientMaxRetries.hint': 'Auto-retries on transient upstream/network errors (0–5; default 2).',
       'advanced.stallThresholdIdleMs.label': 'Watchdog idle stall threshold (ms)',
@@ -400,10 +410,11 @@ window.__ModuleLoader__.load({
       'error.stateTtlDays': 'stateTtlDays must be an integer from 0 to 365.',
       'error.stallAutoAbortMs': 'stallAutoAbortMs must be 0 or an integer from 60,000 to 7,200,000.',
       'error.maxPlanCriticRounds': 'maxPlanCriticRounds must be an integer from 0 to 5.',
-      'error.planCriticMode': 'planCriticMode must be advisory, on_demand, off, or blocking.',
+      'error.planCriticMode': 'planCriticMode must be blocking, advisory, on_demand, or off.',
       'error.planningMcpGroups': 'planningMcpGroups supports at most 16 valid mcp:* or comma-separated group names.',
       'error.planCriticTimeoutMs': 'planCriticTimeoutMs must be an integer from 60,000 to 7,200,000.',
       'error.planningResearchTimeoutMs': 'planningResearchTimeoutMs must be an integer from 60,000 to 7,200,000.',
+      'error.activationWaitTimeoutMs': 'activationWaitTimeoutMs must be an integer from 10,000 to 600,000.',
       'error.transientMaxRetries': 'transientMaxRetries must be an integer from 0 to 5.',
       'error.stallThresholdIdleMs': 'stallThresholdIdleMs must be an integer from 30,000 to 3,600,000.',
       'error.stallThresholdShellMs': 'stallThresholdShellMs must be an integer from 60,000 to 3,600,000.',
@@ -432,6 +443,8 @@ window.__ModuleLoader__.load({
       'dock.tasks': '{done}/{total} tasks',
       'dock.workers': '{running}/{max} workers',
       'dock.validators': '{running} validator',
+      'dock.research': '{running} research',
+      'dock.critics': '{running} critic',
       'dock.validation': 'Val {used}/{max}',
       'dock.budgetScopeMilestone': 'per milestone',
       'dock.budgetScopeMission': 'whole mission',
@@ -650,6 +663,11 @@ window.__ModuleLoader__.load({
       'agents.role.validator': 'Validator',
       'agents.role.scrutiny': 'Scrutiny',
       'agents.role.userTesting': 'User Testing',
+      'agents.role.planningCritic': 'Plan Critic',
+      'agents.role.research': 'Research',
+      'agents.role.codebaseScout': 'Codebase Scout',
+      'agents.role.capabilityCurator': 'Capability Curator',
+      'agents.role.webResearcher': 'Web Researcher',
       'agents.state.running': 'running',
       'agents.state.retrying': 'Retrying',
       'agents.state.stopping': 'stopping',
@@ -945,13 +963,15 @@ window.__ModuleLoader__.load({
       'advanced.planningDepth.auto': 'Thích ứng (mặc định)',
       'advanced.planningDepth.deep': 'Lập kế hoạch chuyên sâu (khảo sát + đánh đổi + cổng kiểm soát chặt)',
       'advanced.planCriticMode.label': 'Chế độ Plan Critic',
-      'advanced.planCriticMode.hint': 'Advisory (mặc định): thẻ duyệt mở ngay, Critic chạy nền; On-demand: chỉ qua /mission critic; Off: không bao giờ chạy; Blocking: cổng chặn legacy với ngân sách tổng duy nhất.',
-      'advanced.planCriticMode.advisory': 'Advisory — thẻ trước, Critic chạy nền (mặc định)',
+      'advanced.planCriticMode.hint': 'Blocking (mặc định): phản biện deep plan trước thẻ (lỗi/timeout thì dừng không mở thẻ; chạm trần vòng sẽ mở thẻ kèm cảnh báo đỏ); Advisory: mở thẻ trước, Critic chạy nền; On-demand: chỉ qua /mission critic; Off: không bao giờ chạy.',
+      'advanced.planCriticMode.blocking': 'Blocking — cổng thẩm định chặt trước thẻ (mặc định)',
+      'advanced.planCriticMode.advisory': 'Advisory — mở thẻ trước, Critic chạy nền',
       'advanced.planCriticMode.on_demand': 'On-demand — chỉ qua /mission critic',
       'advanced.planCriticMode.off': 'Off — không bao giờ chạy',
-      'advanced.planCriticMode.blocking': 'Blocking — cổng chặn legacy trước thẻ',
       'planning.state.drafting': 'Đang soạn',
+      'planning.state.researching': 'Đang khảo sát',
       'planning.state.validating': 'Đang validate',
+      'planning.state.critiquing': 'Đang phản biện kế hoạch',
       'planning.state.card_open': 'Thẻ duyệt đang mở',
       'planning.state.resumable': 'Có thể mở lại',
       'planning.state.stalled': 'Stalled (lượt Lead kết thúc)',
@@ -963,8 +983,12 @@ window.__ModuleLoader__.load({
       'planning.blockedReason.card_dismissed': 'Thẻ duyệt đã bị đóng; bản kế hoạch ứng viên đã lưu và có thể đề xuất lại.',
       'planning.blockedReason.contract_validation_failed': 'Validate hợp đồng kế hoạch thất bại — sửa và đề xuất lại.',
       'planning.blockedReason.critic_cancelled': 'Critic tư vấn đã bị hủy.',
+      'planning.blockedReason.critic_timeout': 'Plan Critic bị timeout ở chế độ blocking — tạm dừng và không mở Thẻ Duyệt.',
+      'planning.blockedReason.critic_error': 'Plan Critic gặp lỗi ở chế độ blocking — tạm dừng và không mở Thẻ Duyệt.',
+      'planning.blockedReason.critic_revise': 'Plan Critic yêu cầu chỉnh sửa kế hoạch trước khi mở Thẻ Duyệt.',
       'planning.blockedReason.unknown': 'Lập kế hoạch bị chặn: {reason}',
       'planning.resumeHint': 'Tiếp tục lập kế hoạch bằng cách yêu cầu Lead tiếp tục và đề xuất lại kế hoạch.',
+      'planning.resumePrompt': 'Tiếp tục lập kế hoạch cho mission "{title}" và gọi mission_propose_plan.',
       'planning.resumeAction': 'Sao chép lệnh tiếp tục',
       'planning.resumeCopied': 'Đã sao chép lệnh tiếp tục',
       'planning.cancelCritic': 'Hủy Critic',
@@ -974,7 +998,7 @@ window.__ModuleLoader__.load({
       'dock.planningState.stalled': 'Lập kế hoạch bị dừng',
       'dock.planningState.resumable': 'Lập kế hoạch có thể tiếp tục',
       'advanced.maxPlanCriticRounds.label': 'Số vòng Plan Critic tối đa',
-      'advanced.maxPlanCriticRounds.hint': 'Số vòng phản biện ở chế độ blocking trước khi fail-open (0–5; ở blocking, 0 nghĩa là 1). Advisory/on-demand bỏ qua giá trị này.',
+      'advanced.maxPlanCriticRounds.hint': 'Số vòng phản biện ở chế độ blocking trước khi mở thẻ kèm cảnh báo đỏ (0–5; mặc định 2; đặt 0 để tắt Plan Critic ở blocking). Advisory/on-demand bỏ qua.',
       'advanced.planningMcpGroups.label': 'Nhóm MCP bổ sung khi lập kế hoạch',
       'advanced.planningMcpGroups.hint': 'Danh sách nhóm MCP cách nhau bởi dấu phẩy (vd: mcp:my-docs, mcp:search) được nạp khi lập kế hoạch & nghiên cứu ngoài các MCP tìm kiếm mặc định (exa, tavily, context7, brave, perplexity, firecrawl, fetch, deepwiki).',
       'advanced.stallAutoAbortMs.label': 'Tự ngắt agent treo (ms)',
@@ -983,9 +1007,11 @@ window.__ModuleLoader__.load({
       'advanced.group.watchdog': 'Ngưỡng Stall Watchdog (Chỉ mặc định toàn cục)',
       'advanced.group.scaleAndLimits': 'Quy mô Mission, chất lượng & giới hạn prompt (Chỉ mặc định toàn cục)',
       'advanced.planCriticTimeoutMs.label': 'Timeout Plan Critic (ms)',
-      'advanced.planCriticTimeoutMs.hint': 'Thời gian chờ tối đa cho Adversarial Plan Critic trước khi fail-open (60.000–7.200.000 ms; mặc định 240.000 = 4 phút).',
+      'advanced.planCriticTimeoutMs.hint': 'Thời gian chờ tối đa cho Adversarial Plan Critic (60.000–7.200.000 ms; mặc định 240.000 = 4 phút; fail-closed ở chế độ blocking).',
       'advanced.planningResearchTimeoutMs.label': 'Timeout khảo sát planning (ms)',
       'advanced.planningResearchTimeoutMs.hint': 'Thời gian chờ tối đa mỗi subagent trong mission_planning_research (60.000–7.200.000 ms; mặc định 300.000 = 5 phút).',
+      'advanced.activationWaitTimeoutMs.label': 'Timeout chờ kích hoạt subagent (ms)',
+      'advanced.activationWaitTimeoutMs.hint': 'Thời gian chờ tối đa để subagent sẵn sàng/ổn định khi dispatch (10.000–600.000 ms; mặc định 120.000 = 2 phút).',
       'advanced.transientMaxRetries.label': 'Số lần thử lại lỗi tạm thời',
       'advanced.transientMaxRetries.hint': 'Số lần tự thử lại khi gặp lỗi mạng/upstream tạm thời (0–5; mặc định 2).',
       'advanced.stallThresholdIdleMs.label': 'Ngưỡng watchdog im lặng (ms)',
@@ -1077,10 +1103,11 @@ window.__ModuleLoader__.load({
       'error.stateTtlDays': 'stateTtlDays phải là số nguyên từ 0 đến 365.',
       'error.stallAutoAbortMs': 'stallAutoAbortMs phải là 0 hoặc số nguyên từ 60.000 đến 7.200.000.',
       'error.maxPlanCriticRounds': 'maxPlanCriticRounds phải là số nguyên từ 0 đến 5.',
-      'error.planCriticMode': 'planCriticMode phải là advisory, on_demand, off hoặc blocking.',
+      'error.planCriticMode': 'planCriticMode phải là blocking, advisory, on_demand hoặc off.',
       'error.planningMcpGroups': 'planningMcpGroups tối đa 16 nhóm MCP hợp lệ (dạng mcp:* cách nhau bởi dấu phẩy).',
       'error.planCriticTimeoutMs': 'planCriticTimeoutMs phải là số nguyên từ 60.000 đến 7.200.000.',
       'error.planningResearchTimeoutMs': 'planningResearchTimeoutMs phải là số nguyên từ 60.000 đến 7.200.000.',
+      'error.activationWaitTimeoutMs': 'activationWaitTimeoutMs phải là số nguyên từ 10.000 đến 600.000.',
       'error.transientMaxRetries': 'transientMaxRetries phải là số nguyên từ 0 đến 5.',
       'error.stallThresholdIdleMs': 'stallThresholdIdleMs phải là số nguyên từ 30.000 đến 3.600.000.',
       'error.stallThresholdShellMs': 'stallThresholdShellMs phải là số nguyên từ 60.000 đến 3.600.000.',
@@ -1109,6 +1136,8 @@ window.__ModuleLoader__.load({
       'dock.tasks': '{done}/{total} task',
       'dock.workers': '{running}/{max} worker',
       'dock.validators': '{running} validator',
+      'dock.research': '{running} khảo sát',
+      'dock.critics': '{running} phản biện',
       'dock.validation': 'KĐ {used}/{max}',
       'dock.budgetScopeMilestone': 'theo milestone',
       'dock.budgetScopeMission': 'toàn mission',
@@ -1327,6 +1356,11 @@ window.__ModuleLoader__.load({
       'agents.role.validator': 'Validator',
       'agents.role.scrutiny': 'Scrutiny',
       'agents.role.userTesting': 'User Testing',
+      'agents.role.planningCritic': 'Phản biện kế hoạch',
+      'agents.role.research': 'Khảo sát',
+      'agents.role.codebaseScout': 'Khảo sát mã nguồn',
+      'agents.role.capabilityCurator': 'Tuyển chọn năng lực',
+      'agents.role.webResearcher': 'Tra cứu web',
       'agents.state.running': 'đang chạy',
       'agents.state.retrying': 'Đang thử lại',
       'agents.state.stopping': 'đang dừng',
@@ -3528,10 +3562,10 @@ window.__ModuleLoader__.load({
               gridStyle,
               onChange: value => onStageEdit(current => ({ ...current, planCriticMode: value })),
             },
+              h('option', { value: 'blocking' }, t('advanced.planCriticMode.blocking')),
               h('option', { value: 'advisory' }, t('advanced.planCriticMode.advisory')),
               h('option', { value: 'on_demand' }, t('advanced.planCriticMode.on_demand')),
-              h('option', { value: 'off' }, t('advanced.planCriticMode.off')),
-              h('option', { value: 'blocking' }, t('advanced.planCriticMode.blocking'))),
+              h('option', { value: 'off' }, t('advanced.planCriticMode.off'))),
             h(NumberField, {
               id: `${idPrefix}-max-plan-critic-rounds`,
               label: t('advanced.maxPlanCriticRounds.label'),
@@ -3882,7 +3916,11 @@ window.__ModuleLoader__.load({
     function isMissionRunning(mission) {
       if (!mission || mission.phase === 'completed') return false
       const activeJobsCount = Array.isArray(mission.activeJobs) ? mission.activeJobs.length : 0
-      return Number(mission.runningWorkers ?? 0) > 0 || Number(mission.runningValidators ?? 0) > 0 || activeJobsCount > 0
+      return Number(mission.runningWorkers ?? 0) > 0
+        || Number(mission.runningValidators ?? 0) > 0
+        || Number(mission.runningResearch ?? 0) > 0
+        || Number(mission.runningCritics ?? 0) > 0
+        || activeJobsCount > 0
     }
 
     function shouldPollLiveActivity(mission) {
@@ -4495,10 +4533,13 @@ window.__ModuleLoader__.load({
       const timerRef = React.useRef(null)
       const runningWorkers = Number(mission?.runningWorkers ?? 0)
       const runningValidators = Number(mission?.runningValidators ?? 0)
+      const runningResearch = Number(mission?.runningResearch ?? 0)
+      const runningCritics = Number(mission?.runningCritics ?? 0)
       const stoppingCount = typeof mission?.stoppingUnconfirmed === 'boolean'
         ? (mission.stoppingUnconfirmed ? 1 : 0)
         : Number(mission?.stoppingUnconfirmed ?? 0)
-      const needsConfirm = Boolean(mission) && stoppingCount === 0 && (runningWorkers > 0 || runningValidators > 0)
+      const needsConfirm = Boolean(mission) && stoppingCount === 0
+        && (runningWorkers > 0 || runningValidators > 0 || runningResearch > 0 || runningCritics > 0)
 
       const clear = React.useCallback(() => {
         if (timerRef.current !== null) {
@@ -4792,6 +4833,8 @@ window.__ModuleLoader__.load({
       const runningWorkers = Number(mission.runningWorkers ?? 0)
       const maxWorkers = Number(mission.maxWorkers ?? DEFAULTS.maxWorkers)
       const runningValidators = Number(mission.runningValidators ?? 0)
+      const runningResearch = Number(mission.runningResearch ?? 0)
+      const runningCritics = Number(mission.runningCritics ?? 0)
       const val = validationMeta(mission, t)
       const keptCount = Number(mission.keptWorktreesCount ?? 0)
       const stalledCount = missionStalledCount(liveActivity)
@@ -4933,6 +4976,12 @@ window.__ModuleLoader__.load({
           h('span', { style: { ...S.pill, ...S.dockPill } }, t('dock.workers', { running: runningWorkers, max: maxWorkers })),
           runningValidators > 0
             ? h('span', { style: { ...S.pill, ...S.pillActive, ...S.dockPill } }, t('dock.validators', { running: runningValidators }))
+            : null,
+          runningResearch > 0
+            ? h('span', { style: { ...S.pill, ...S.pillActive, ...S.dockPill }, 'data-mission-dock-research': String(runningResearch) }, t('dock.research', { running: runningResearch }))
+            : null,
+          runningCritics > 0
+            ? h('span', { style: { ...S.pill, ...S.pillActive, ...S.dockPill }, 'data-mission-dock-critics': String(runningCritics) }, t('dock.critics', { running: runningCritics }))
             : null,
           h('span', { style: { ...S.pill, ...S.dockPill }, title: val.tooltip }, val.validationLabel),
           val.hasAttemptMismatch
@@ -5383,6 +5432,13 @@ window.__ModuleLoader__.load({
         if (job.validatorKind === 'user_testing' || job.validatorKind === 'userTesting') return t('agents.role.userTesting')
         return t('agents.role.validator')
       }
+      if (job?.role === 'planning_critic') return t('agents.role.planningCritic')
+      if (job?.role === 'research') {
+        if (job.researchRole === 'codebase_scout') return t('agents.role.codebaseScout')
+        if (job.researchRole === 'capability_curator') return t('agents.role.capabilityCurator')
+        if (job.researchRole === 'web_researcher') return t('agents.role.webResearcher')
+        return t('agents.role.research')
+      }
       return t('agents.role.worker')
     }
 
@@ -5530,6 +5586,128 @@ window.__ModuleLoader__.load({
       return `${lines.join('\n').trim()}\n`
     }
 
+    function PlanningDiagnosticsPanel({ ctx, sessionId, mission, copyFeedback: propCopyFeedback = null, flashCopy: propFlashCopy = null, t: propT }) {
+      const t = useMissionT(ctx, propT)
+      const [localCopyFeedback, setLocalCopyFeedback] = React.useState(null)
+      const mountedRef = React.useRef(true)
+      const copyTimerRef = React.useRef(null)
+
+      React.useEffect(() => {
+        mountedRef.current = true
+        return () => {
+          mountedRef.current = false
+          if (copyTimerRef.current !== null && clearTimer) clearTimer(copyTimerRef.current)
+        }
+      }, [])
+
+      const triggerCopyNotice = (kind, ok) => {
+        if (!mountedRef.current || !ok) return
+        setLocalCopyFeedback(kind)
+        if (copyTimerRef.current !== null && clearTimer) clearTimer(copyTimerRef.current)
+        if (setTimer) {
+          copyTimerRef.current = setTimer(() => {
+            copyTimerRef.current = null
+            if (mountedRef.current) setLocalCopyFeedback(null)
+          }, 2000)
+        }
+      }
+
+      const activeCopyFeedback = propFlashCopy ? propCopyFeedback : localCopyFeedback
+      const notifyCopy = (kind, ok) => {
+        if (propFlashCopy) propFlashCopy(kind, ok)
+        else triggerCopyNotice(kind, ok)
+      }
+
+      const pState = typeof mission?.planningState === 'string' && mission.planningState ? mission.planningState : null
+      const blockedReason = typeof mission?.planningBlockedReason === 'string' && mission.planningBlockedReason
+        ? mission.planningBlockedReason : null
+      const diagnostics = mission?.planningDiagnostics && typeof mission.planningDiagnostics === 'object'
+        ? mission.planningDiagnostics : null
+      const stats = mission?.planningStats && typeof mission.planningStats === 'object' ? mission.planningStats : null
+      const budgetMs = Number.isInteger(stats?.planningBudgetMs) && stats.planningBudgetMs > 0 ? stats.planningBudgetMs : null
+      const elapsedMs = Number.isInteger(diagnostics?.elapsedMs) && diagnostics.elapsedMs >= 0
+        ? diagnostics.elapsedMs
+        : (Number.isInteger(stats?.researchElapsedMs) ? stats.researchElapsedMs : null)
+      const running = Boolean(mission?.inFlightCritic || mission?.pendingReview?.inFlightCritic)
+      const advisoryCritic = mission?.pendingReview?.advisoryCritic && typeof mission.pendingReview.advisoryCritic === 'object'
+        ? mission.pendingReview.advisoryCritic : null
+      const showBanner = Boolean(pState === 'stalled' || pState === 'resumable' || blockedReason)
+      const hasBudgetChip = budgetMs !== null && elapsedMs !== null
+      const hasAdvisoryChip = Boolean(advisoryCritic?.verdict)
+      const hasBottomRow = running || hasBudgetChip || hasAdvisoryChip
+      const hasStandaloneGate = !showBanner && Boolean(diagnostics?.gate)
+      if (!showBanner && !hasBottomRow && !hasStandaloneGate) return null
+
+      const reasonKey = blockedReason ? `planning.blockedReason.${blockedReason}` : null
+      const reasonText = reasonKey && Object.prototype.hasOwnProperty.call(DICT_EN, reasonKey)
+        ? t(reasonKey)
+        : (blockedReason ? t('planning.blockedReason.unknown', { reason: blockedReason }) : null)
+      const handleResumeCopy = () => {
+        const prompt = `${t('planning.resumePrompt', { title: mission?.title || mission?.objective || '' })} ${t('planning.resumeHint')}`.trim()
+        void copyToClipboard(prompt).then(ok => { if (ok) notifyCopy('resume', true) })
+      }
+      const handleCancelCritic = () => {
+        void executeMissionCommand(ctx, sessionId, '/mission critic cancel')
+          .then(res => { if (res && res.ok !== false) notifyCopy('critic-cancel', true) })
+          .catch(() => {})
+      }
+
+      return h('section', {
+        style: S.section,
+        'data-mission-planning-diagnostics': '',
+        'data-mission-planning-state-banner': pState || '',
+      },
+      showBanner
+        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' }, role: 'alert' },
+          h('span', { style: { ...S.pill, ...S.pillWarn }, 'data-mission-planning-blocked': blockedReason || pState || '' },
+            t('planning.blockedTitle')),
+          reasonText ? h('p', { style: S.note, 'data-mission-planning-blocked-reason': blockedReason || '' }, reasonText) : null,
+          diagnostics?.gate
+            ? h('p', { style: S.note, 'data-mission-planning-gate': String(diagnostics.gate) },
+              t('planning.diagnosticsGate', { gate: String(diagnostics.gate) })
+              + (diagnostics.detail ? ` — ${diagnostics.detail}` : ''))
+            : null,
+          h('div', { style: S.row },
+            h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.buttonCompact,
+              'data-mission-planning-resume': '',
+              onClick: handleResumeCopy,
+            }, activeCopyFeedback === 'resume' ? t('planning.resumeCopied') : t('planning.resumeAction'))))
+        : null,
+      hasStandaloneGate
+        ? h('p', { style: S.note, 'data-mission-planning-gate': String(diagnostics.gate) },
+          t('planning.diagnosticsGate', { gate: String(diagnostics.gate) })
+          + (diagnostics.detail ? ` — ${diagnostics.detail}` : ''))
+        : null,
+      hasBottomRow
+        ? h('div', { style: S.row },
+          running
+            ? h('span', { style: S.pill, 'data-mission-critic-running-banner': '' }, t('planning.criticRunning'))
+            : null,
+          running
+            ? h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.buttonCompact,
+              'data-mission-critic-cancel': '',
+              onClick: handleCancelCritic,
+            }, activeCopyFeedback === 'critic-cancel' ? t('planning.cancelCriticDone') : t('planning.cancelCritic'))
+            : null,
+          hasAdvisoryChip
+            ? h('span', {
+              style: criticVerdictStyle(String(advisoryCritic.verdict)),
+              'data-mission-advisory-critic': String(advisoryCritic.verdict),
+            }, t('planning.advisoryCritic', { verdict: String(advisoryCritic.verdict) }))
+            : null,
+          hasBudgetChip
+            ? h('span', { style: S.pill, 'data-mission-planning-budget': '' },
+              t('planning.budget', { elapsed: formatWireDuration(elapsedMs), budget: formatWireDuration(budgetMs) }))
+            : null)
+        : null)
+    }
+
     function FinalizedPlanView({ ctx, sessionId, mission, tabInfo, onOpenArtifact, onInspectTask, t }) {
       const currentVersion = Number.isInteger(mission?.planVersion) && mission.planVersion > 0 ? mission.planVersion : 1
       const rawVersions = Array.isArray(mission?.planVersions) && mission.planVersions.length > 0
@@ -5618,76 +5796,14 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const renderPlanningDiagnostics = () => {
-        const pState = typeof mission?.planningState === 'string' && mission.planningState ? mission.planningState : null
-        const blockedReason = typeof mission?.planningBlockedReason === 'string' && mission.planningBlockedReason
-          ? mission.planningBlockedReason : null
-        const diagnostics = mission?.planningDiagnostics && typeof mission.planningDiagnostics === 'object'
-          ? mission.planningDiagnostics : null
-        const stats = mission?.planningStats && typeof mission.planningStats === 'object' ? mission.planningStats : null
-        const budgetMs = Number.isInteger(stats?.planningBudgetMs) && stats.planningBudgetMs > 0 ? stats.planningBudgetMs : null
-        const elapsedMs = Number.isInteger(diagnostics?.elapsedMs) && diagnostics.elapsedMs >= 0
-          ? diagnostics.elapsedMs
-          : (Number.isInteger(stats?.researchElapsedMs) ? stats.researchElapsedMs : null)
-        const running = Boolean(mission?.inFlightCritic || mission?.pendingReview?.inFlightCritic)
-        const showBanner = Boolean(pState === 'stalled' || pState === 'resumable' || blockedReason)
-        const reasonKey = blockedReason ? `planning.blockedReason.${blockedReason}` : null
-        const reasonText = reasonKey && Object.prototype.hasOwnProperty.call(DICT_EN, reasonKey)
-          ? t(reasonKey)
-          : (blockedReason ? t('planning.blockedReason.unknown', { reason: blockedReason }) : null)
-        const handleResumeCopy = () => {
-          const prompt = `Continue planning for mission "${mission?.title || mission?.objective || ''}" and call mission_propose_plan. ${t('planning.resumeHint')}`
-          void copyToClipboard(prompt).then(ok => { if (ok) flashCopy('resume', true) })
-        }
-        const handleCancelCritic = () => {
-          void executeMissionCommand(ctx, sessionId, '/mission critic cancel')
-            .then(() => flashCopy('critic-cancel', true))
-            .catch(() => {})
-        }
-        return (showBanner || running || budgetMs !== null || diagnostics?.gate)
-          ? h('section', {
-            style: S.section,
-            'data-mission-planning-diagnostics': '',
-            'data-mission-planning-state-banner': pState || '',
-          },
-            showBanner
-              ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' }, role: 'alert' },
-                h('span', { style: { ...S.pill, ...S.pillWarn }, 'data-mission-planning-blocked': blockedReason || pState || '' },
-                  t('planning.blockedTitle')),
-                reasonText ? h('p', { style: S.note, 'data-mission-planning-blocked-reason': blockedReason || '' }, reasonText) : null,
-                diagnostics?.gate
-                  ? h('p', { style: S.note, 'data-mission-planning-gate': String(diagnostics.gate) },
-                    t('planning.diagnosticsGate', { gate: String(diagnostics.gate) })
-                    + (diagnostics.detail ? ` — ${diagnostics.detail}` : ''))
-                  : null,
-                h('div', { style: S.row },
-                  h('button', {
-                    type: 'button',
-                    className: 'mp-control',
-                    style: S.buttonCompact,
-                    'data-mission-planning-resume': '',
-                    onClick: handleResumeCopy,
-                  }, copyFeedback === 'resume' ? t('planning.resumeCopied') : t('planning.resumeAction'))))
-              : null,
-            h('div', { style: S.row },
-              running
-                ? h('span', { style: S.pill, 'data-mission-critic-running-banner': '' }, t('planning.criticRunning'))
-                : null,
-              running
-                ? h('button', {
-                  type: 'button',
-                  className: 'mp-control',
-                  style: S.buttonCompact,
-                  'data-mission-critic-cancel': '',
-                  onClick: handleCancelCritic,
-                }, copyFeedback === 'critic-cancel' ? t('planning.cancelCriticDone') : t('planning.cancelCritic'))
-                : null,
-              budgetMs !== null && elapsedMs !== null
-                ? h('span', { style: S.pill, 'data-mission-planning-budget': '' },
-                  t('planning.budget', { elapsed: formatWireDuration(elapsedMs), budget: formatWireDuration(budgetMs) }))
-                : null))
-          : null
-      }
+      const renderPlanningDiagnostics = () => h(PlanningDiagnosticsPanel, {
+        ctx,
+        sessionId,
+        mission,
+        copyFeedback,
+        flashCopy,
+        t,
+      })
 
       if (!mission?.approved && !(Number(mission?.planVersion ?? 0) > 0)) {
         return h('div', { style: S.boardInner, 'data-mission-plan-view': 'empty' },
@@ -6237,7 +6353,7 @@ window.__ModuleLoader__.load({
       const stalledCount = missionStalledCount(liveActivity)
       const taskById = new Map((Array.isArray(mission?.tasks) ? mission.tasks : []).map(item => [item.id, item]))
 
-      if (activeJobs.length === 0 && recentJobs.length === 0 && Number(mission?.runningWorkers ?? 0) === 0 && Number(mission?.runningValidators ?? 0) === 0) {
+      if (activeJobs.length === 0 && recentJobs.length === 0 && Number(mission?.runningWorkers ?? 0) === 0 && Number(mission?.runningValidators ?? 0) === 0 && Number(mission?.runningResearch ?? 0) === 0 && Number(mission?.runningCritics ?? 0) === 0) {
         return null
       }
 
@@ -8120,6 +8236,8 @@ window.__ModuleLoader__.load({
       const runningWorkers = Number(mission.runningWorkers ?? 0)
       const maxWorkers = Number(mission.maxWorkers ?? DEFAULTS.maxWorkers)
       const runningValidators = Number(mission.runningValidators ?? 0)
+      const runningResearch = Number(mission.runningResearch ?? 0)
+      const runningCritics = Number(mission.runningCritics ?? 0)
       const val = validationMeta(mission, t)
       const keptCount = Number(mission.keptWorktreesCount ?? 0)
       const stalledCount = missionStalledCount(liveActivity)
@@ -8408,6 +8526,12 @@ window.__ModuleLoader__.load({
             runningValidators > 0
               ? h('span', { style: { ...S.pill, ...S.pillActive } }, t('dock.validators', { running: runningValidators }))
               : null,
+            runningResearch > 0
+              ? h('span', { style: { ...S.pill, ...S.pillActive }, 'data-mission-board-research': String(runningResearch) }, t('dock.research', { running: runningResearch }))
+              : null,
+            runningCritics > 0
+              ? h('span', { style: { ...S.pill, ...S.pillActive }, 'data-mission-board-critics': String(runningCritics) }, t('dock.critics', { running: runningCritics }))
+              : null,
             stalledCount > 0
               ? h('span', {
                 style: { ...S.pill, ...S.pillError },
@@ -8476,6 +8600,9 @@ window.__ModuleLoader__.load({
               Array.isArray(boardLastCritic?.warnings) && boardLastCritic.warnings.length > 0
                 ? h('span', { style: { ...S.pill, ...S.pillWarn } }, t('planView.criticWarnings', { count: boardLastCritic.warnings.length }))
                 : null)
+            : null,
+          showBoardPlanningSummary
+            ? h(PlanningDiagnosticsPanel, { ctx, sessionId, mission, t })
             : null,
           awaitingClarification
             ? h('p', { style: S.warnNotice, role: 'status', 'data-mission-board-clarification-banner': '' }, t('board.awaitingClarificationBanner'))

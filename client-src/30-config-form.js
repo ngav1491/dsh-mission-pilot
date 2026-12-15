@@ -595,10 +595,10 @@
               gridStyle,
               onChange: value => onStageEdit(current => ({ ...current, planCriticMode: value })),
             },
+              h('option', { value: 'blocking' }, t('advanced.planCriticMode.blocking')),
               h('option', { value: 'advisory' }, t('advanced.planCriticMode.advisory')),
               h('option', { value: 'on_demand' }, t('advanced.planCriticMode.on_demand')),
-              h('option', { value: 'off' }, t('advanced.planCriticMode.off')),
-              h('option', { value: 'blocking' }, t('advanced.planCriticMode.blocking'))),
+              h('option', { value: 'off' }, t('advanced.planCriticMode.off'))),
             h(NumberField, {
               id: `${idPrefix}-max-plan-critic-rounds`,
               label: t('advanced.maxPlanCriticRounds.label'),

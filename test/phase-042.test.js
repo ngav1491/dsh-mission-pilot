@@ -771,7 +771,7 @@ test('E2E 0.4.2: --deep planning, Lead isolation, parallel mission_planning_rese
       /sau khi kế hoạch đã duyệt/,
     )
 
-    // 2. Run parallel `mission_planning_research` (3 read-only subagents).
+    // 2. Run parallel async `mission_planning_research` (3 read-only subagents).
     const research = await control.runPlanningResearch(h.leadAgent, {
       agents: [
         { role: 'capability_curator', focus: 'Select minimal tool groups and backend persona', query_hints: ['backend'] },
@@ -780,8 +780,13 @@ test('E2E 0.4.2: --deep planning, Lead isolation, parallel mission_planning_rese
       ],
     }, new AbortController().signal)
     assert.equal(research.ok, true)
-    assert.equal(research.results.length, 3)
-    assert.ok(research.results.every(r => r.status === 'completed'))
+    assert.equal(research.status, 'started')
+    assert.equal(research.started.length, 3)
+    for (let i = 0; i < 100 && (plan.jobs.size > 0 || plan.planningState === 'researching'); i++) {
+      await new Promise(r => setTimeout(r, 10))
+    }
+    assert.equal(plan.jobs.size, 0)
+    assert.equal(plan.recentJobs.filter(j => j.role === 'research').length, 3)
 
     // Verify strict per-role tool isolation on each research subagent!
     const curatorCall = h.dispatched.find(d => d.label.includes('capability_curator'))
@@ -1234,9 +1239,14 @@ test('toolIsolation="workers-only" keeps Lead unrestricted while isolating Worke
     assert.ok(h.root.tools.get('mcp__frida__attach', h.leadAgent))
 
     // Planning research child IS restricted!
-    await control.runPlanningResearch(h.leadAgent, {
+    const res1 = await control.runPlanningResearch(h.leadAgent, {
       agents: [{ role: 'codebase_scout', focus: 'Scan codebase' }],
     }, new AbortController().signal)
+    assert.equal(res1.status, 'started')
+    const p1 = control.getPlan(h.leadAgent)
+    for (let i = 0; i < 100 && (p1.jobs.size > 0 || p1.planningState === 'researching'); i++) {
+      await new Promise(r => setTimeout(r, 10))
+    }
     const scoutCall = h.dispatched.find(d => d.label.includes('codebase_scout'))
     assert.ok(scoutCall._observed.visibleTools.includes('read'))
     assert.ok(!scoutCall._observed.visibleTools.includes('skill'))
@@ -1261,6 +1271,10 @@ test('toolIsolation="workers-only" keeps Lead unrestricted while isolating Worke
     await control2.runPlanningResearch(h2.leadAgent, {
       agents: [{ role: 'codebase_scout', focus: 'Scan codebase' }],
     }, new AbortController().signal)
+    const p2 = control2.getPlan(h2.leadAgent)
+    for (let i = 0; i < 100 && (p2.jobs.size > 0 || p2.planningState === 'researching'); i++) {
+      await new Promise(r => setTimeout(r, 10))
+    }
     const scoutCall2 = h2.dispatched.find(d => d.label.includes('codebase_scout'))
     // In 'off' mode, tools.restrict is not applied so skill stays visible.
     assert.ok(scoutCall2._observed.visibleTools.includes('skill'))
@@ -1325,12 +1339,18 @@ test('mission_planning_research fails over across Worker Pool to Lead route, bou
 
     try {
       await control.handler({ agent: h.leadAgent, rawInput: 'Failover research test', signal: new AbortController().signal })
+      const failoverPlan = control.getPlan(h.leadAgent)
       const res = await control.runPlanningResearch(h.leadAgent, {
         agents: [{ role: 'capability_curator', focus: 'Test pool failover' }],
       }, new AbortController().signal)
       assert.equal(res.ok, true)
-      assert.equal(res.results[0].status, 'completed')
-      assert.equal(res.results[0].model, `${leadRoute.provider}/${leadRoute.model}`)
+      assert.equal(res.status, 'started')
+      for (let i = 0; i < 100 && (failoverPlan.jobs.size > 0 || failoverPlan.planningState === 'researching'); i++) {
+        await new Promise(r => setTimeout(r, 10))
+      }
+      await new Promise(r => setTimeout(r, 15))
+      assert.equal(failoverPlan.recentJobs[0].state, 'completed')
+      assert.ok(h.followups.some(f => String(f?.content?.[0]?.text ?? '').includes(`${leadRoute.provider}/${leadRoute.model}`)))
       assert.ok(triedModels.includes(workerRouteA.model))
       assert.ok(triedModels.includes(workerRouteB.model))
       assert.ok(triedModels.includes(leadRoute.model))
@@ -1339,8 +1359,13 @@ test('mission_planning_research fails over across Worker Pool to Lead route, bou
       const timed = await control.runPlanningResearch(h.leadAgent, {
         agents: [{ role: 'web_researcher', focus: 'Slow external page' }],
       }, new AbortController().signal)
-      assert.equal(timed.ok, false)
-      assert.equal(timed.results[0].status, 'timed_out')
+      assert.equal(timed.ok, true)
+      assert.equal(timed.status, 'started')
+      for (let i = 0; i < 100 && (failoverPlan.jobs.size > 0 || failoverPlan.planningState === 'researching'); i++) {
+        await new Promise(r => setTimeout(r, 10))
+      }
+      await new Promise(r => setTimeout(r, 15))
+      assert.equal(failoverPlan.recentJobs[failoverPlan.recentJobs.length - 1].state, 'timeout')
 
       // Approve plan, then test `set_persona_slug` via `mission_grant_capabilities`.
       mode = 'ok'

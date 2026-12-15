@@ -37,17 +37,23 @@ export function ensureLegacyMilestones(plan) {
 export function jobCountsOf(plan) {
   let runningWorkers = 0
   let runningValidators = 0
+  let runningResearch = 0
+  let runningCritics = 0
   let stoppingUnconfirmed = 0
   for (const job of plan?.jobs ?? []) {
     if (job.state === 'stopping-unconfirmed') {
       stoppingUnconfirmed++
     } else if (job.role === 'validator') {
       runningValidators++
+    } else if (job.role === 'research') {
+      runningResearch++
+    } else if (job.role === 'planning_critic') {
+      runningCritics++
     } else {
       runningWorkers++
     }
   }
-  return { runningWorkers, runningValidators, stoppingUnconfirmed }
+  return { runningWorkers, runningValidators, runningResearch, runningCritics, stoppingUnconfirmed }
 }
 
 export function formatGoalObjective(plan) {
@@ -222,6 +228,7 @@ function projectActiveJobs(plan) {
     childId: job?.childId ?? job?.activation?.childId ?? null,
     name: job?.name ?? null,
     role: job?.role ?? 'worker',
+    ...(typeof job?.researchRole === 'string' && job.researchRole ? { researchRole: job.researchRole } : {}),
     mode: job?.mode ?? null,
     validatorKind: job?.validatorKind ?? null,
     taskId: job?.taskId ?? null,
@@ -246,6 +253,7 @@ function projectRecentJobs(plan) {
       childId: job?.childId ?? null,
       name: job?.name ?? null,
       role: job?.role ?? 'worker',
+      ...(typeof job?.researchRole === 'string' && job.researchRole ? { researchRole: job.researchRole } : {}),
       mode: job?.mode ?? null,
       validatorKind: job?.validatorKind ?? null,
       taskId: job?.taskId ?? null,
@@ -337,7 +345,7 @@ function projectPlanningStats(plan) {
   }
 }
 
-const VALID_PLANNING_STATES_PROJ = new Set(['drafting', 'validating', 'card_open', 'resumable', 'stalled'])
+const VALID_PLANNING_STATES_PROJ = new Set(['drafting', 'researching', 'validating', 'critiquing', 'card_open', 'resumable', 'stalled'])
 
 function projectPlanningState(plan) {
   if (plan?.phase !== 'planning') return null
@@ -350,19 +358,30 @@ function projectPendingReview(plan) {
   const ac = isPlainObject(raw.advisoryCritic) && typeof raw.advisoryCritic.verdict === 'string'
     ? {
       verdict: raw.advisoryCritic.verdict,
+      planHash: typeof raw.advisoryCritic.planHash === 'string' ? raw.advisoryCritic.planHash : null,
       summary: clipText(String(raw.advisoryCritic.summary ?? ''), 1_000),
       criticalFindingsCount: Array.isArray(raw.advisoryCritic.criticalFindings) ? raw.advisoryCritic.criticalFindings.length : 0,
       warningsCount: Array.isArray(raw.advisoryCritic.warnings) ? raw.advisoryCritic.warnings.length : 0,
       at: typeof raw.advisoryCritic.at === 'string' ? raw.advisoryCritic.at : null,
     }
     : null
+  const rawProp = isPlainObject(raw.proposal) ? raw.proposal : null
+  const proposal = rawProp
+    ? {
+      title: clipText(String(rawProp.title ?? ''), 200),
+      summary: clipText(String(rawProp.summary ?? ''), 800),
+      basePlanHash: typeof rawProp.basePlanHash === 'string' ? rawProp.basePlanHash : null,
+    }
+    : null
   return {
     candidatePlanHash: raw.candidatePlanHash,
+    ...(proposal ? { proposal } : {}),
     status: typeof raw.status === 'string' ? raw.status : 'resumable',
+    ...(raw.criticBypassedByLoopCap === true ? { criticBypassedByLoopCap: true } : {}),
     createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : null,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
     advisoryCritic: ac,
-    inFlightCritic: Boolean(plan?.inFlightCritic),
+    inFlightCritic: plan?.phase === 'planning' && Boolean(plan?.inFlightCritic),
   }
 }
 
@@ -386,7 +405,7 @@ export function buildMissionWireView(plan, {
 } = {}) {
   if (!plan) return null
   ensureLegacyMilestones(plan)
-  const { runningWorkers, runningValidators, stoppingUnconfirmed } = jobCountsOf(plan)
+  const { runningWorkers, runningValidators, runningResearch, runningCritics, stoppingUnconfirmed } = jobCountsOf(plan)
   return {
     id: plan.id,
     title: plan.title ?? null,
@@ -424,6 +443,8 @@ export function buildMissionWireView(plan, {
     maxWorkers,
     runningWorkers,
     runningValidators,
+    runningResearch,
+    runningCritics,
     stoppingUnconfirmed,
     activeJobs: projectActiveJobs(plan),
     recentJobs: projectRecentJobs(plan),
@@ -656,7 +677,18 @@ function ownedGoal(goals, agent, plan) {
 }
 
 /** Goal UI synchronisation (create/pause/resume/edit/block/complete/clear). */
-export function createGoalSync({ ctx, now, persist, rootIsLive, getPlan, stopJob, ignore, getGoalMaxRounds = null }) {
+export function createGoalSync({
+  ctx,
+  now,
+  persist,
+  rootIsLive,
+  getPlan,
+  stopJob,
+  ignore,
+  getGoalMaxRounds = null,
+  cancelInFlightCritic = null,
+  applyLeadIsolation = null,
+}) {
   const syncingGoals = new Set()
   const goalMaxRounds = () => {
     const raw = typeof getGoalMaxRounds === 'function' ? getGoalMaxRounds() : MISSION_GOAL_MAX_ROUNDS
@@ -834,6 +866,9 @@ export function createGoalSync({ ctx, now, persist, rootIsLive, getPlan, stopJob
       if (edited && edited !== plan.objective && edited !== plan.title && edited !== rendered) {
         const wasApproved = plan.approved
         plan.objective = edited
+        if (typeof cancelInFlightCritic === 'function') {
+          try { cancelInFlightCritic(agent, 'goal_edited') } catch { /* best-effort */ }
+        }
         if (wasApproved) {
           plan.approved = false
           plan.phase = 'planning'
@@ -842,6 +877,12 @@ export function createGoalSync({ ctx, now, persist, rootIsLive, getPlan, stopJob
           plan.approvedAt = null
           plan.planVersion = Number.isInteger(plan.planVersion) ? plan.planVersion : 0
         }
+        if (plan.phase === 'planning' || wasApproved) {
+          plan.planningState = 'drafting'
+          plan.planningBlockedReason = null
+          plan.planningDiagnostics = null
+          plan.pendingReview = null
+        }
         // Do NOT overwrite plan.title; invalidate prior validation pass so re-validation is required.
         plan.validationCycle++
         plan.validatedCycle = -1
@@ -849,6 +890,9 @@ export function createGoalSync({ ctx, now, persist, rootIsLive, getPlan, stopJob
         plan.lastValidationDiagnostic = false
         persist(agent, plan)
         if (wasApproved) {
+          if (typeof applyLeadIsolation === 'function') {
+            void Promise.resolve(applyLeadIsolation(agent, plan, 'lead_planning', { force: true })).catch(() => {})
+          }
           syncGoalDisarm(agent, plan)
           try {
             agent.followup(createMissionMessage(

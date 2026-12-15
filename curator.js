@@ -534,7 +534,7 @@ async function disposeActivationBounded(activation, graceMs, ctx, childId) {
  * during `phase === 'planning'` (Lead only). Uses Worker Pool routes with
  * failover and Lead route fallback, bounded by a 180s timeout.
  */
-export async function runPlanningResearch(svc, agent, args = {}, signal = undefined) {
+export async function runPlanningResearch(svc, agent, args = {}, signal = undefined, opts = {}) {
   const {
     ctx,
     config,
@@ -567,6 +567,10 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
   if (plan.paused) {
     throw new Error('Mission đang tạm dừng (/mission pause).')
   }
+  const runAsync = opts?.sync !== true && plan.jobs instanceof Set && typeof svc?.enqueueLeadWake === 'function'
+  if (runAsync && [...plan.jobs].some(j => j?.role === 'research')) {
+    throw new Error('Đang có đợt Planning Research chạy nền; hãy kết thúc lượt để chờ các subagent khảo sát hoàn tất.')
+  }
 
   const cfg = safeConfigSnapshot(agent)
   const effectiveCfg = typeof svc.effectiveConfigFor === 'function' ? svc.effectiveConfigFor(agent) : config
@@ -585,6 +589,7 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
 
   const sessionId = agent.session.id
   const startGen = plan.generation
+  const startEpoch = plan.epoch
   const gitProbe = await probeWorkspaceGitState(rootCwd).catch(() => ({ gitState: 'no_git' }))
   const isGitReady = gitProbe.gitState === 'ready'
   const fsInspectActive = Boolean(svc.isFsInspectActiveFor?.(agent))
@@ -645,10 +650,68 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
   // failover (ADR-0010): every attempt draws from this single clock.
   const deadlineAt = now() + timeoutMs
   const remainingMs = () => deadlineAt - now()
+  const waitSignal = runAsync ? null : signal
+  const nextRunNumber = (Number.isInteger(plan?.planningStats?.researchRuns) ? plan.planningStats.researchRuns : 0) + 1
   const fullEntries = new Array(specs.length)
+  const reportNames = new Array(specs.length).fill(null)
 
-  const runOne = async (spec, idx) => {
+  const preppedJobs = specs.map((spec, idx) => {
     const runId = `pr-${token()}`
+    const roleLabel = spec.role.replaceAll('_', '-')
+    const subagentName = makeSubagentName('worker', `pr-${roleLabel}`)
+    const orderedRoutes = [
+      ...baseRoutes.slice(idx % baseRoutes.length),
+      ...baseRoutes.slice(0, idx % baseRoutes.length),
+    ]
+    const baseRoleTools = (RESEARCH_ROLE_ALLOWLISTS[spec.role] ?? [])
+      .filter(name => (isGitReady || name !== 'mission_git_inspect'))
+    const extraAllowedTools = [
+      ...new Set([
+        ...baseRoleTools,
+        ...(fsInspectActive ? ['mission_fs_inspect'] : []),
+        ...(spec.role === 'web_researcher' ? vettedResearchMcpTools : []),
+      ]),
+    ]
+    const job = {
+      runId,
+      childId: randomUUID(),
+      sessionId,
+      name: subagentName,
+      role: 'research',
+      researchRole: spec.role,
+      focus: spec.focus,
+      mode: 'readonly',
+      isGitReady,
+      taskId: null,
+      milestoneId: null,
+      route: orderedRoutes[0],
+      cwd: rootCwd,
+      startedAt: now(),
+      deadlineMs: Math.max(1, timeoutMs),
+      state: 'running',
+      stopping: null,
+      isCapabilityCurator: spec.role === 'capability_curator',
+      ctrl: new AbortController(),
+      extraAllowedTools,
+      activation: null,
+    }
+    return { spec, idx, job, orderedRoutes }
+  })
+
+  if (runAsync) {
+    plan.planningState = 'researching'
+    for (const { job } of preppedJobs) {
+      plan.jobs.add(job)
+      trackMissionChild?.(job, plan)
+    }
+    try { svc.syncGoalDisarm?.(agent, plan) } catch { /* best-effort */ }
+    try { await Promise.resolve(svc.persist?.(agent, plan)) } catch { /* best-effort */ }
+  }
+
+  const runOne = async ({ spec, idx, job, orderedRoutes }) => {
+    const runId = job.runId
+    const subagentName = job.name
+    const jobCtrl = job.ctrl
     const allowTools = buildRoleAllowlist(`research_${spec.role}`, {
       plan,
       catalog,
@@ -656,8 +719,6 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
       fsInspectActive,
       planningMcpGroups,
     })
-    const roleLabel = spec.role.replaceAll('_', '-')
-    const subagentName = makeSubagentName('worker', `pr-${roleLabel}`)
     const prompt = buildResearchPrompt(spec.role, {
       objective: plan.objective,
       focus: spec.focus,
@@ -672,21 +733,6 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
       maxPromptChars,
     })
 
-    // Rotate starting route across parallel agents, with full failover to remaining routes + Lead.
-    const orderedRoutes = [
-      ...baseRoutes.slice(idx % baseRoutes.length),
-      ...baseRoutes.slice(0, idx % baseRoutes.length),
-    ]
-
-    const baseRoleTools = (RESEARCH_ROLE_ALLOWLISTS[spec.role] ?? [])
-      .filter(name => (isGitReady || name !== 'mission_git_inspect'))
-    const extraAllowedTools = [
-      ...new Set([
-        ...baseRoleTools,
-        ...(fsInspectActive ? ['mission_fs_inspect'] : []),
-        ...(spec.role === 'web_researcher' ? vettedResearchMcpTools : []),
-      ]),
-    ]
     const researchIsolationProfile = {
       toolIsolation: cfg.toolIsolation,
       allowTools,
@@ -699,255 +745,379 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
       cwd: rootCwd,
     }
 
-    let transientRetriesUsed = 0
-    while (true) {
-      if (signal?.aborted) {
-        const abortedEntry = {
-          role: spec.role,
-          focus: spec.focus,
-          status: 'aborted',
-          model: `${orderedRoutes[0].provider}/${orderedRoutes[0].model}`,
-          summary: '',
-          error: 'Planning research bị hủy bởi người dùng (aborted).',
-        }
-        fullEntries[idx] = { ...abortedEntry, fullText: '' }
-        return abortedEntry
-      }
-      const budgetLeft = remainingMs()
-      if (budgetLeft <= 0) {
-        const timedEntry = {
-          role: spec.role,
-          focus: spec.focus,
-          status: 'timed_out',
-          model: `${orderedRoutes[0].provider}/${orderedRoutes[0].model}`,
-          summary: '',
-          error: `Research agent "${spec.role}" vượt quá thời gian chờ (${Math.round(timeoutMs / 1000)}s).`,
-        }
-        fullEntries[idx] = { ...timedEntry, fullText: '' }
-        return timedEntry
-      }
-
-      let activeChildId = randomUUID()
-      const allocatedChildIds = new Set([activeChildId])
-      const ctrl = new AbortController()
-      const childSignal = signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal
-      const job = {
-        runId,
-        childId: activeChildId,
-        sessionId,
-        name: subagentName,
-        role: 'research',
-        researchRole: spec.role,
-        mode: 'readonly',
-        isGitReady,
-        taskId: null,
-        milestoneId: null,
-        route: orderedRoutes[0],
-        cwd: rootCwd,
-        startedAt: now(),
-        deadlineMs: timeoutMs,
-        state: 'running',
-        isCapabilityCurator: spec.role === 'capability_curator',
-        extraAllowedTools,
-      }
-
-      registerPendingChildIsolation?.(activeChildId, researchIsolationProfile)
-      trackMissionChild?.(job, plan)
-
-      let activation = null
-      let usedRoute = orderedRoutes[0]
-      let shouldRetryTransient = false
-      let retryLogMsg = ''
-
+    const settleJob = (entry, finishedAt) => {
+      const fullText = fullEntries[idx]?.fullText ?? entry.summary ?? ''
+      let reportName = null
       try {
-        let lastErr = null
-        for (let routeIdx = 0; routeIdx < orderedRoutes.length; routeIdx++) {
-          const route = orderedRoutes[routeIdx]
-          childSignal.throwIfAborted()
-          if (!usable(agent, plan, childSignal) || plan.generation !== startGen) {
-            throw new Error('Phiên Mission đã đóng hoặc thay đổi trong lúc chạy planning research.')
-          }
-          if (routeIdx > 0) {
-            const prevChildId = activeChildId
-            clearPendingChildIsolation?.(prevChildId)
-            disposeChildIsolation?.(prevChildId)
-            // Keep the failed attempt's id in the cleanup set (Phase 0):
-            // deleting it here leaked its tracking/isolation entry when the
-            // `finally` block swept only the surviving id.
-            activeChildId = randomUUID()
-            allocatedChildIds.add(activeChildId)
-            job.childId = activeChildId
-            registerPendingChildIsolation?.(activeChildId, researchIsolationProfile)
-            trackMissionChild?.(job, plan)
-          }
-          try {
-            usedRoute = route
-            job.route = route
-            activation = await dispatch(ctx, { agent }, {
-              role: 'worker',
-              mode: 'readonly',
-              route,
-              prompt,
-              name: subagentName,
-              label: `Mission · research · ${spec.role}`,
-              cwd: rootCwd,
-              delivery: 'caller',
-              childId: activeChildId,
-              autoEnableTeams: live.autoEnableTeams,
-              maxPromptChars,
-              signal: childSignal,
-            })
-            break
-          } catch (error) {
-            lastErr = error
-            if (childSignal.aborted || !isRouteSelectionFailure(error)) throw error
-          }
+        const artifacts = svc.artifactsFor?.(sessionId)
+        if (artifacts && typeof artifacts.writeResearchReport === 'function') {
+          reportName = artifacts.writeResearchReport({
+            runNumber: nextRunNumber,
+            runId,
+            role: spec.role,
+            focus: spec.focus,
+            status: entry.status,
+            model: entry.model,
+            fullText,
+            error: entry.error ?? null,
+            at: finishedAt,
+          })
         }
-        if (!activation) {
-          throw lastErr ?? new Error('Không thể khởi chạy research subagent trên bất kỳ route nào.')
-        }
+      } catch { /* best-effort */ }
+      reportNames[idx] = reportName
+      job.state = entry.status === 'completed'
+        ? 'completed'
+        : (entry.status === 'timed_out' ? 'timeout' : (entry.status === 'aborted' ? 'aborted' : 'error'))
+      job.finishedAt = finishedAt
+      if (runAsync) {
+        plan.jobs.delete(job)
+        untrackMissionChild?.(runId)
+        try {
+          svc.recordRecentJob?.(plan, job, {
+            state: job.state,
+            finishedAt,
+            reportName,
+            error: entry.error ?? null,
+          })
+        } catch { /* best-effort */ }
+      }
+      return entry
+    }
 
-        if (activation.childId && activation.childId !== activeChildId) {
-          allocatedChildIds.add(activation.childId)
-          job.childId = activation.childId
-          trackMissionChild?.(job, plan)
-        }
-
-        const budgetBeforeAwait = Math.max(1, remainingMs())
-        const awaited = await awaitCriticWithBudget(activation.result, budgetBeforeAwait, childSignal, signal)
-        if (awaited.aborted) {
-          job.state = 'aborted'
-          ctrl.abort()
-          const subagents = ctx.get('subagents')
-          if (job.childId && typeof subagents?.interrupt === 'function') {
-            try { subagents.interrupt(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
-          }
-          await disposeActivationBounded(activation, live.disposeGraceMs, ctx, job.childId)
+    let transientRetriesUsed = 0
+    try {
+      while (true) {
+        if (waitSignal?.aborted || jobCtrl.signal.aborted) {
           const abortedEntry = {
             role: spec.role,
             focus: spec.focus,
             status: 'aborted',
-            model: `${usedRoute.provider}/${usedRoute.model}`,
+            model: `${orderedRoutes[0].provider}/${orderedRoutes[0].model}`,
             summary: '',
             error: 'Planning research bị hủy bởi người dùng (aborted).',
           }
           fullEntries[idx] = { ...abortedEntry, fullText: '' }
-          return abortedEntry
+          return settleJob(abortedEntry, now())
         }
-        if (awaited.timedOut) {
-          job.state = 'timed_out'
-          ctrl.abort()
-          const subagents = ctx.get('subagents')
-          if (job.childId && typeof subagents?.interrupt === 'function') {
-            try { subagents.interrupt(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
-          }
-          await disposeActivationBounded(activation, live.disposeGraceMs, ctx, job.childId)
+        const budgetLeft = remainingMs()
+        if (budgetLeft <= 0) {
           const timedEntry = {
             role: spec.role,
             focus: spec.focus,
             status: 'timed_out',
-            model: `${usedRoute.provider}/${usedRoute.model}`,
+            model: `${orderedRoutes[0].provider}/${orderedRoutes[0].model}`,
             summary: '',
             error: `Research agent "${spec.role}" vượt quá thời gian chờ (${Math.round(timeoutMs / 1000)}s).`,
           }
           fullEntries[idx] = { ...timedEntry, fullText: '' }
-          return timedEntry
+          return settleJob(timedEntry, now())
         }
 
-        const sum = summarize(awaited.value)
-        await disposeActivationBounded(activation, live.disposeGraceMs, ctx, job.childId)
-        if (sum.reason !== 'completed') {
-          const capturedChildError = getTrackedChildError?.(runId, job.childId) ?? null
-          if (!signal?.aborted
-            && transientRetriesUsed < maxTransientRetries
-            && isTransientCriticError([awaited.value, sum.text, capturedChildError])
-            && remainingMs() > 3_000) {
-            shouldRetryTransient = true
-            retryLogMsg = `stopReason=${sum.reason}`
-          } else {
-            job.state = sum.reason
-            const rawText = sum.fullText || sum.text || '(không có phản hồi)'
-            const incompleteEntry = {
+        let activeChildId = transientRetriesUsed === 0 ? job.childId : randomUUID()
+        job.childId = activeChildId
+        const allocatedChildIds = new Set([activeChildId])
+        const ctrl = new AbortController()
+        const childSignal = waitSignal
+          ? AbortSignal.any([waitSignal, jobCtrl.signal, ctrl.signal])
+          : AbortSignal.any([jobCtrl.signal, ctrl.signal])
+        job.route = orderedRoutes[0]
+        job.deadlineMs = Math.max(1, budgetLeft)
+        job.state = transientRetriesUsed > 0 ? 'retrying' : 'running'
+        job.activation = null
+
+        registerPendingChildIsolation?.(activeChildId, researchIsolationProfile)
+        trackMissionChild?.(job, plan)
+
+        let activation = null
+        let usedRoute = orderedRoutes[0]
+        let shouldRetryTransient = false
+        let retryLogMsg = ''
+
+        try {
+          let lastErr = null
+          for (let routeIdx = 0; routeIdx < orderedRoutes.length; routeIdx++) {
+            const route = orderedRoutes[routeIdx]
+            childSignal.throwIfAborted()
+            if (!usable(agent, plan, childSignal) || plan.generation !== startGen) {
+              throw new Error('Phiên Mission đã đóng hoặc thay đổi trong lúc chạy planning research.')
+            }
+            if (routeIdx > 0) {
+              const prevChildId = activeChildId
+              clearPendingChildIsolation?.(prevChildId)
+              disposeChildIsolation?.(prevChildId)
+              // Keep the failed attempt's id in the cleanup set (Phase 0):
+              // deleting it here leaked its tracking/isolation entry when the
+              // `finally` block swept only the surviving id.
+              activeChildId = randomUUID()
+              allocatedChildIds.add(activeChildId)
+              job.childId = activeChildId
+              registerPendingChildIsolation?.(activeChildId, researchIsolationProfile)
+              trackMissionChild?.(job, plan)
+            }
+            try {
+              usedRoute = route
+              job.route = route
+              activation = await dispatch(ctx, { agent }, {
+                role: 'worker',
+                mode: 'readonly',
+                route,
+                prompt,
+                name: subagentName,
+                label: `Mission · research · ${spec.role}`,
+                cwd: rootCwd,
+                delivery: 'caller',
+                childId: activeChildId,
+                autoEnableTeams: live.autoEnableTeams,
+                maxPromptChars,
+                signal: childSignal,
+                onAttemptChildId: newId => {
+                  if (newId) {
+                    activeChildId = newId
+                    allocatedChildIds.add(newId)
+                    job.childId = newId
+                  }
+                },
+              })
+              break
+            } catch (error) {
+              lastErr = error
+              if (childSignal.aborted || !isRouteSelectionFailure(error)) throw error
+            }
+          }
+          if (!activation) {
+            throw lastErr ?? new Error('Không thể khởi chạy research subagent trên bất kỳ route nào.')
+          }
+
+          job.activation = activation
+          if (activation.childId && activation.childId !== activeChildId) {
+            allocatedChildIds.add(activation.childId)
+            job.childId = activation.childId
+            trackMissionChild?.(job, plan)
+          }
+
+          const budgetBeforeAwait = Math.max(1, remainingMs())
+          const combinedAbortSignal = waitSignal
+            ? AbortSignal.any([waitSignal, jobCtrl.signal])
+            : jobCtrl.signal
+          const awaited = await awaitCriticWithBudget(activation.result, budgetBeforeAwait, childSignal, combinedAbortSignal)
+          if (awaited.aborted) {
+            job.state = 'aborted'
+            ctrl.abort()
+            const subagents = ctx.get('subagents')
+            if (job.childId && typeof subagents?.interrupt === 'function') {
+              try { subagents.interrupt(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
+            }
+            await disposeActivationBounded(activation, live.disposeGraceMs, ctx, job.childId)
+            const abortedEntry = {
               role: spec.role,
               focus: spec.focus,
-              status: sum.reason,
+              status: 'aborted',
+              model: `${usedRoute.provider}/${usedRoute.model}`,
+              summary: '',
+              error: 'Planning research bị hủy bởi người dùng (aborted).',
+            }
+            fullEntries[idx] = { ...abortedEntry, fullText: '' }
+            return settleJob(abortedEntry, now())
+          }
+          if (awaited.timedOut) {
+            job.state = 'timed_out'
+            ctrl.abort()
+            const subagents = ctx.get('subagents')
+            if (job.childId && typeof subagents?.interrupt === 'function') {
+              try { subagents.interrupt(job.childId, { kind: 'user' }) } catch { /* best-effort */ }
+            }
+            await disposeActivationBounded(activation, live.disposeGraceMs, ctx, job.childId)
+            const timedEntry = {
+              role: spec.role,
+              focus: spec.focus,
+              status: 'timed_out',
+              model: `${usedRoute.provider}/${usedRoute.model}`,
+              summary: '',
+              error: `Research agent "${spec.role}" vượt quá thời gian chờ (${Math.round(timeoutMs / 1000)}s).`,
+            }
+            fullEntries[idx] = { ...timedEntry, fullText: '' }
+            return settleJob(timedEntry, now())
+          }
+
+          const sum = summarize(awaited.value)
+          await disposeActivationBounded(activation, live.disposeGraceMs, ctx, job.childId)
+          if (sum.reason !== 'completed') {
+            const capturedChildError = getTrackedChildError?.(runId, job.childId) ?? null
+            if (!waitSignal?.aborted
+              && !jobCtrl.signal.aborted
+              && transientRetriesUsed < maxTransientRetries
+              && isTransientCriticError([awaited.value, sum.text, capturedChildError])
+              && remainingMs() > 3_000) {
+              shouldRetryTransient = true
+              retryLogMsg = `stopReason=${sum.reason}`
+            } else {
+              job.state = sum.reason
+              const rawText = sum.fullText || sum.text || '(không có phản hồi)'
+              const incompleteEntry = {
+                role: spec.role,
+                focus: spec.focus,
+                status: sum.reason,
+                model: `${usedRoute.provider}/${usedRoute.model}`,
+                summary: clipText(rawText, maxSummaryChars),
+                error: `stopReason=${sum.reason}`,
+              }
+              fullEntries[idx] = { ...incompleteEntry, fullText: rawText }
+              return settleJob(incompleteEntry, now())
+            }
+          } else {
+            job.state = 'completed'
+            const rawText = sum.fullText || sum.text || '(không có phản hồi)'
+            const doneEntry = {
+              role: spec.role,
+              focus: spec.focus,
+              status: 'completed',
               model: `${usedRoute.provider}/${usedRoute.model}`,
               summary: clipText(rawText, maxSummaryChars),
-              error: `stopReason=${sum.reason}`,
             }
-            fullEntries[idx] = { ...incompleteEntry, fullText: rawText }
-            return incompleteEntry
+            fullEntries[idx] = { ...doneEntry, fullText: rawText }
+            return settleJob(doneEntry, now())
           }
-        } else {
-          job.state = 'completed'
-          const rawText = sum.fullText || sum.text || '(không có phản hồi)'
-          const doneEntry = {
-            role: spec.role,
-            focus: spec.focus,
-            status: 'completed',
-            model: `${usedRoute.provider}/${usedRoute.model}`,
-            summary: clipText(rawText, maxSummaryChars),
+        } catch (error) {
+          job.state = 'error'
+          ctrl.abort()
+          if (activation) await disposeActivationBounded(activation, live.disposeGraceMs, ctx, job.childId)
+          if (!waitSignal?.aborted
+            && !jobCtrl.signal.aborted
+            && transientRetriesUsed < maxTransientRetries
+            && isTransientCriticError(error)
+            && remainingMs() > 3_000) {
+            shouldRetryTransient = true
+            retryLogMsg = clipText(error?.message || String(error), 200)
+          } else {
+            const errEntry = {
+              role: spec.role,
+              focus: spec.focus,
+              status: 'error',
+              model: `${usedRoute.provider}/${usedRoute.model}`,
+              summary: '',
+              error: clipText(error?.message || String(error), 400),
+            }
+            fullEntries[idx] = { ...errEntry, fullText: '' }
+            return settleJob(errEntry, now())
           }
-          fullEntries[idx] = { ...doneEntry, fullText: rawText }
-          return doneEntry
-        }
-      } catch (error) {
-        job.state = 'error'
-        ctrl.abort()
-        if (activation) await disposeActivationBounded(activation, live.disposeGraceMs, ctx, job.childId)
-        if (!signal?.aborted
-          && transientRetriesUsed < maxTransientRetries
-          && isTransientCriticError(error)
-          && remainingMs() > 3_000) {
-          shouldRetryTransient = true
-          retryLogMsg = clipText(error?.message || String(error), 200)
-        } else {
-          const errEntry = {
-            role: spec.role,
-            focus: spec.focus,
-            status: 'error',
-            model: `${usedRoute.provider}/${usedRoute.model}`,
-            summary: '',
-            error: clipText(error?.message || String(error), 400),
+        } finally {
+          if (job.childId) allocatedChildIds.add(job.childId)
+          for (const cid of allocatedChildIds) {
+            clearPendingChildIsolation?.(cid)
+            disposeChildIsolation?.(cid)
           }
-          fullEntries[idx] = { ...errEntry, fullText: '' }
-          return errEntry
+          if (!runAsync) untrackMissionChild?.(runId)
         }
-      } finally {
-        if (job.childId) allocatedChildIds.add(job.childId)
-        for (const cid of allocatedChildIds) {
-          clearPendingChildIsolation?.(cid)
-          disposeChildIsolation?.(cid)
+
+        if (shouldRetryTransient) {
+          transientRetriesUsed++
+          const delayMs = Math.min(retryBaseDelayMs, Math.max(0, remainingMs() - 50))
+          ctx?.logger?.warn?.(
+            `Mission: research "${spec.role}" gặp lỗi upstream tạm thời (${retryLogMsg}); thử lại (${transientRetriesUsed}/${maxTransientRetries}) sau ${delayMs}ms.`,
+          )
+          const sleepSignal = waitSignal ? AbortSignal.any([waitSignal, jobCtrl.signal]) : jobCtrl.signal
+          const slept = await cancellableCriticSleep(delayMs, sleepSignal)
+          if (!slept || waitSignal?.aborted || jobCtrl.signal.aborted) {
+            const abortedEntry = {
+              role: spec.role,
+              focus: spec.focus,
+              status: 'aborted',
+              model: `${usedRoute.provider}/${usedRoute.model}`,
+              summary: '',
+              error: 'Planning research bị hủy trong lúc chờ thử lại (aborted).',
+            }
+            fullEntries[idx] = { ...abortedEntry, fullText: '' }
+            return settleJob(abortedEntry, now())
+          }
+          continue
         }
+        break
+      }
+    } finally {
+      if (runAsync && plan.jobs.has(job)) {
+        plan.jobs.delete(job)
         untrackMissionChild?.(runId)
       }
-
-      if (shouldRetryTransient) {
-        transientRetriesUsed++
-        const delayMs = Math.min(retryBaseDelayMs, Math.max(0, remainingMs() - 50))
-        ctx?.logger?.warn?.(
-          `Mission: research "${spec.role}" gặp lỗi upstream tạm thời (${retryLogMsg}); thử lại (${transientRetriesUsed}/${maxTransientRetries}) sau ${delayMs}ms.`,
-        )
-        const slept = await cancellableCriticSleep(delayMs, signal)
-        if (!slept || signal?.aborted) {
-          const abortedEntry = {
-            role: spec.role,
-            focus: spec.focus,
-            status: 'aborted',
-            model: `${usedRoute.provider}/${usedRoute.model}`,
-            summary: '',
-            error: 'Planning research bị hủy trong lúc chờ thử lại (aborted).',
-          }
-          fullEntries[idx] = { ...abortedEntry, fullText: '' }
-          return abortedEntry
-        }
-        continue
-      }
-      break
     }
   }
 
-  const settled = await Promise.all(specs.map((spec, idx) => runOne(spec, idx)))
+  if (runAsync) {
+    const wavePromise = Promise.all(preppedJobs.map(item => runOne(item))).then(async settled => {
+      const okCount = settled.filter(r => r.status === 'completed').length
+      const allAborted = preppedJobs.every(({ job }) => job.ctrl?.signal?.aborted)
+        || (settled.length > 0 && settled.every(r => r.status === 'aborted'))
+      const alive = (typeof svc.isCurrentPlan === 'function' ? svc.isCurrentPlan(agent, plan) : true)
+        && plan.generation === startGen
+        && plan.epoch === startEpoch
+        && !plan.approved
+        && !plan.paused
+        && plan.phase === 'planning'
+        && rootIsLive(agent)
+      if (!alive || allAborted) {
+        if (plan.phase === 'planning' && plan.planningState === 'researching' && plan.jobs.size === 0) {
+          plan.planningState = 'drafting'
+          try { await Promise.resolve(svc.persist?.(agent, plan)) } catch { /* best-effort */ }
+        }
+        return settled
+      }
+      const persistedArtifact = await Promise.resolve(
+        svc.recordPlanningResearch?.(agent, plan, {
+          results: settled,
+          fullEntries: fullEntries.filter(Boolean),
+          okCount,
+          at: now(),
+        }),
+      ).catch(() => null)
+      if (plan.phase === 'planning' && plan.planningState === 'researching') {
+        plan.planningState = 'drafting'
+      }
+      try { await Promise.resolve(svc.persist?.(agent, plan)) } catch { /* best-effort */ }
+      svc.enqueueLeadWake(agent, plan, {
+        role: 'research',
+        okCount,
+        total: settled.length,
+        researchArtifact: typeof persistedArtifact === 'string' ? persistedArtifact : null,
+        entries: settled.map((entry, idx) => ({
+          role: entry.role,
+          name: preppedJobs[idx]?.job?.name ?? null,
+          status: entry.status,
+          model: entry.model,
+          summary: entry.summary,
+          error: entry.error,
+          reportName: reportNames[idx] ?? null,
+        })),
+      }, { immediate: true })
+      return settled
+    }).catch(error => {
+      ctx?.logger?.warn?.(`Mission: background planning research wave failed: ${error?.message || String(error)}`)
+      for (const { job } of preppedJobs) {
+        if (plan.jobs.has(job)) plan.jobs.delete(job)
+        untrackMissionChild?.(job.runId)
+      }
+      if (plan.phase === 'planning' && plan.planningState === 'researching') {
+        plan.planningState = 'drafting'
+        try { svc.persist?.(agent, plan) } catch { /* best-effort */ }
+      }
+    })
+    void wavePromise
+    const startedList = preppedJobs.map(({ job }) => ({
+      role: job.researchRole,
+      name: job.name,
+      child_id: job.childId,
+      run_id: job.runId,
+      focus: job.focus,
+      model: `${job.route.provider}/${job.route.model}`,
+    }))
+    return {
+      ok: true,
+      status: 'started',
+      started: startedList,
+      results: [],
+      message: `Đã khởi chạy nền ${startedList.length} subagent Planning Research (${startedList.map(s => `@${s.name} [${s.role}]`).join(', ')}). Hãy kết thúc lượt ngay để hệ thống đánh thức kèm đầy đủ kết quả khảo sát.`,
+    }
+  }
+
+  const settled = await Promise.all(preppedJobs.map(item => runOne(item)))
   const okCount = settled.filter(r => r.status === 'completed').length
   const canPersistResearch = !signal?.aborted
     && (typeof usable !== 'function' || (usable(agent, plan, signal) && plan.generation === startGen))
@@ -971,6 +1141,7 @@ export async function runPlanningResearch(svc, agent, args = {}, signal = undefi
 
   return {
     ok: okCount > 0,
+    status: 'completed',
     results: settled,
     ...(typeof persistedArtifact === 'string' && persistedArtifact ? { research_artifact: persistedArtifact } : {}),
     message: [

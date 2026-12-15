@@ -60,6 +60,13 @@ Each consumer now exports a frozen `*_PORT_KEYS` manifest computed as the exact 
 4. **Unit tests** for `session-lifecycle.js` (state ownership, `withPlanLock` serialization, wake coalescing), `planning-orchestrator.js` (stalled detection, advisory cancel), and `watchdog.js` (telemetry without planning Stage-1 steers).
 5. **WebUI i18n parity + diagnostics rendering:** EN/VI key parity and `planningState`/`planningBlockedReason`/`advisoryCritic` rendering incl. snapshot-primary fallback without `faceOf`.
 
+### 5. `tools/change` self-loop & isolation race hardening
+
+To prevent DSH's `ScopedLayers.restrict()` emission of `tools/change` from triggering an unbounded refresh loop or clobbering concurrent isolation transitions:
+
+- `subscribeToolsChange` (`host-adapter.js`) coalesces bursts arriving while a refresh is in flight into at most one trailing run, and bounds `inFlight` via `inFlightTimeoutMs` (default `30_000` ms) with monotonic run IDs so a hung refresh never permanently wedges future refreshes.
+- `applyLeadIsolation` (`session-lifecycle.js`) serializes per agent (`leadIsolationLocks`) with monotonic sequence checks (`leadIsolationSeq`) across awaits, hashes post-intersection `effectiveAllowTools` alongside raw tools + role + `toolIsolation` (`computeEffectiveAllowTools` in `capabilities.js`), skips caching when `dispose.restrictApplied === false` (so failed/skipped restricts retry), and reserves `{ force: true }` for intentional state transitions (grant/approve/resume/begin/goal change).
+
 ## Invariants
 
 1. `capabilities.js` + `curator.js` import zero orchestration modules and never import `host-adapter.js`/`plan-critic.js` (Option-B seam, Rule R11) — now test-enforced (§4.1), not just grep-reviewed.

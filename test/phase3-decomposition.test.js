@@ -119,15 +119,15 @@ test('phase3 ports: frozen, narrow, declared-keys-only, no cross-subsystem leaka
 // ---------------------------------------------------------------------------
 // 3. Docs-match-code gate (Proposal §6 item 3, ADR-0011 §4.3)
 // ---------------------------------------------------------------------------
-test('phase3 docs drift: policy + registry reflect advisory default and zero-steer invariant', () => {
+test('phase3 docs drift: policy + registry reflect blocking default and zero-steer invariant', () => {
   const tools = read('tools.js')
   const registry = read('docs/FEATURE-REGISTRY.md')
 
-  // Default planCriticMode is advisory (models.js + policy text + registry agree).
-  assert.match(tools, /mặc định `advisory`/, 'tools.js policy must state advisory is the default Critic mode')
-  assert.match(registry, /`advisory` \(default\)/, 'FEATURE-REGISTRY must state advisory is the default Critic mode')
+  // Default planCriticMode is blocking (models.js + policy text + registry agree).
+  assert.match(tools, /mặc định `blocking`/, 'tools.js policy must state blocking is the default Critic mode')
+  assert.match(registry, /`blocking` \(default\)/, 'FEATURE-REGISTRY must state blocking is the default Critic mode')
   const models = read('models.js')
-  assert.match(models, /DEFAULT_PLAN_CRITIC_MODE\s*=\s*'advisory'/, 'models.js default must be advisory')
+  assert.match(models, /DEFAULT_PLAN_CRITIC_MODE\s*=\s*'blocking'/, 'models.js default must be blocking')
 
   // Zero-steer for outputSchema children.
   assert.match(registry, /NO `steer\(\)`\/`followup\(\)` ever reaches an `outputSchema` child/,

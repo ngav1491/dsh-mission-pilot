@@ -6392,8 +6392,9 @@ test('0.5.1 client: planCritic effectiveRoute chain, Models tab controls, maxPla
     MissionBoardTab,
   } = mod.__internals
 
-  assert.equal(DEFAULTS.maxPlanCriticRounds, 0) // blocking rounds default; advisory is the default mode
-  assert.equal(DEFAULTS.planCriticMode, 'advisory')
+  assert.equal(DEFAULTS.maxPlanCriticRounds, 2) // ADR-0012 default blocking rounds
+  assert.equal(DEFAULTS.planCriticMode, 'blocking')
+  assert.equal(DEFAULTS.activationWaitTimeoutMs, 120_000)
   assert.deepEqual(plain(DEFAULTS.planningMcpGroups), [])
   assert.deepEqual([...PROJECT_OVERRIDE_KEYS].sort(), [...ALLOWED_WORKSPACE_OVERRIDE_KEYS].sort())
   assert.deepEqual(Object.keys(DICT_EN).sort(), Object.keys(DICT_VI).sort())
@@ -6515,7 +6516,7 @@ test('0.5.1 Group A & B client UI: all 19 global-only Advanced fields validate b
     MissionModelsPanel,
   } = mod.__internals
 
-  assert.equal(GLOBAL_ADVANCED_INT_FIELDS.length, 19)
+  assert.equal(GLOBAL_ADVANCED_INT_FIELDS.length, 20)
   assert.equal(PROJECT_OVERRIDE_KEYS.length, 23)
   assert.deepEqual([...PROJECT_OVERRIDE_KEYS].sort(), [...ALLOWED_WORKSPACE_OVERRIDE_KEYS].sort())
   assert.deepEqual(Object.keys(DICT_EN).sort(), Object.keys(DICT_VI).sort())
@@ -6535,7 +6536,7 @@ test('0.5.1 Group A & B client UI: all 19 global-only Advanced fields validate b
   }
 
   const ops = operations(edited, base)
-  assert.equal(ops.length, 19)
+  assert.equal(ops.length, 20)
   // buildWorkspaceOverrides must NEVER leak any of the 19 global-only keys
   const wsOv = plain(buildWorkspaceOverrides(edited, base))
   assert.deepEqual(wsOv, {})
@@ -6597,4 +6598,78 @@ test('0.5.1 client fixes: shouldPollLiveActivity in planning/validating & cleari
   const clearedDraft = { ...invalidBase, planningMcpGroups: '' }
   const ops = operations(clearedDraft, invalidBase, t)
   assert.deepEqual(plain(ops), [{ op: 'set', path: ['planningMcpGroups'], value: [] }])
+})
+
+test('0.6.0 MissionBoardTab: renders PlanningDiagnosticsPanel in pre-approval planning & ignores failed Cancel Critic', async () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { MissionBoardTab } = mod.__internals
+
+  const boardCtx = createMockCtx({ localeActive: 'en' })
+  boardCtx.remote.commands.execute = async (sessionId, line) => {
+    boardCtx.executedCommands.push({ sessionId, line })
+    return { ok: false, error: { message: 'cancel failed' } }
+  }
+
+  const stalledFace = createObservable({
+    id: 'm-diag-1',
+    title: 'Diagnostics planning',
+    objective: 'Diagnostics planning',
+    phase: 'planning',
+    paused: false,
+    approved: false,
+    planVersion: 0,
+    deepPlanning: true,
+    planningState: 'stalled',
+    planningBlockedReason: 'lead_turn_ended_without_propose',
+    inFlightCritic: true,
+    maxWorkers: 2,
+    runningWorkers: 0,
+    runningValidators: 0,
+    stoppingUnconfirmed: 0,
+    roundsUsed: 0,
+    attemptsRun: 0,
+    maxValidationRounds: 3,
+    tasks: [],
+  })
+
+  const mounted = mount(MissionBoardTab, { ctx: boardCtx, sessionId: 's-diag-1', missionFace: stalledFace })
+  assert.equal(findAll(mounted.tree, n => n.props?.['data-mission-planning-diagnostics'] !== undefined).length, 1,
+    'PlanningDiagnosticsPanel renders on Board during pre-approval planning')
+  assert.equal(findAll(mounted.tree, n => n.props?.['data-mission-planning-resume'] !== undefined).length, 1,
+    'Resume copy button renders for stalled planning state')
+  const cancelBtns = findAll(mounted.tree, n => n.props?.['data-mission-critic-cancel'] !== undefined)
+  assert.equal(cancelBtns.length, 1, 'Cancel Critic button renders while inFlightCritic is true')
+  assert.equal(textOf(cancelBtns[0]), 'Cancel Critic')
+
+  cancelBtns[0].props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 15))
+  mounted.rerender()
+
+  assert.equal(boardCtx.executedCommands.some(c => c.line === '/mission critic cancel'), true)
+  const cancelBtnsAfter = findAll(mounted.tree, n => n.props?.['data-mission-critic-cancel'] !== undefined)
+  assert.equal(cancelBtnsAfter.length, 1)
+  assert.equal(textOf(cancelBtnsAfter[0]), 'Cancel Critic',
+    'failed /mission critic cancel must NOT flip label to "Critic cancelled"')
+
+  // Settled advisoryCritic renders cleanly even when inFlightCritic settles to false
+  stalledFace.set({
+    ...stalledFace.getSnapshot(),
+    planningState: 'resumable',
+    planningBlockedReason: 'review_card_timeout',
+    inFlightCritic: false,
+    pendingReview: {
+      candidatePlanHash: 'hash-1',
+      status: 'open',
+      advisoryCritic: {
+        verdict: 'APPROVE_WITH_NOTES',
+        summary: 'Checked paths',
+        warningsCount: 1,
+      },
+    },
+  })
+  mounted.rerender()
+  const advisoryChip = findAll(mounted.tree, n => n.props?.['data-mission-advisory-critic'] === 'APPROVE_WITH_NOTES')
+  assert.equal(advisoryChip.length, 1, 'settled advisoryCritic renders on Board in pre-approval planning')
+  mounted.unmount()
 })

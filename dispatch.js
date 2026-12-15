@@ -293,15 +293,37 @@ export async function dispatchRole(
             activationBudget.release(budgetToken)
             budgetToken = null
           }
-          if (limitRetriesUsed < 1 && !signal?.aborted) {
+          if (limitRetriesUsed < 1 && attempt < MAX_START_ATTEMPTS - 1 && !signal?.aborted) {
             limitRetriesUsed++
             if (activationBudget && typeof activationBudget.acquireWithWait === 'function') {
+              const waitStarted = Date.now()
               budgetToken = await activationBudget.acquireWithWait({
                 key: budgetKey,
                 signal,
                 waitTimeoutMs: activationWaitTimeoutMs,
               })
-              if (budgetToken) continue
+              if (budgetToken) {
+                // If foreign non-Mission subagents saturate the host pool while
+                // Mission holds < ceiling, acquireWithWait resolves immediately in
+                // 0ms; pause briefly so a foreign activation can finish instead of
+                // burning the retry immediately.
+                if (Date.now() - waitStarted < 100 && !signal?.aborted) {
+                  await new Promise(resolve => {
+                    const t = setTimeout(resolve, 250)
+                    t.unref?.()
+                    if (signal) {
+                      const onAbort = () => { clearTimeout(t); resolve() }
+                      signal.addEventListener('abort', onAbort, { once: true })
+                    }
+                  })
+                  if (signal?.aborted) {
+                    activationBudget.release?.(budgetToken)
+                    budgetToken = null
+                    throw error
+                  }
+                }
+                continue
+              }
             }
           }
           throw error

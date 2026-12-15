@@ -231,7 +231,7 @@ export function createPlanningOrchestrator(deps) {
         ? safeConfigSnapshot(agent).planningResearchTimeoutMs : 300_000
     }
     stats.researchElapsedMs = Math.max(0, at - stats.planningStartedAtMs)
-    if (plan.phase === 'planning' && plan.planningState === 'stalled') {
+    if (plan.phase === 'planning' && (plan.planningState === 'stalled' || plan.planningState === 'researching')) {
       plan.planningState = 'drafting'
       plan.planningBlockedReason = null
       plan.planningDiagnostics = null
@@ -278,7 +278,7 @@ export function createPlanningOrchestrator(deps) {
 
   function trackAdvisoryCritic(agent, plan, promise, candidatePlanHash) {
     const sessionId = agent?.session?.id
-    if (!sessionId || !promise) return
+    if (!sessionId || !promise) return null
     const previous = advisoryCriticControllers.get(sessionId)
     if (previous && previous.promise) {
       try { previous.controller.abort() } catch { /* best-effort */ }
@@ -294,9 +294,14 @@ export function createPlanningOrchestrator(deps) {
       const current = advisoryCriticControllers.get(sessionId)
       if (current && current.controller === controller) {
         advisoryCriticControllers.delete(sessionId)
-        if (plan) { plan.inFlightCritic = false; plan.criticStartedAt = null }
+        if (plan) {
+          plan.inFlightCritic = false
+          plan.criticStartedAt = null
+          try { persist(agent, plan) } catch { /* best-effort */ }
+        }
       }
     }).catch(() => {})
+    return controller.signal
   }
 
   function hasInFlightCritic(agent) {
@@ -312,8 +317,12 @@ export function createPlanningOrchestrator(deps) {
     const sessionId = agent?.session?.id
     if (!sessionId) return false
     const entry = advisoryCriticControllers.get(sessionId)
+    const activeEntry = entry && !entry.controller?.signal?.aborted ? entry : null
     const plan = getPlan(agent)
-    if (!entry && !plan?.inFlightCritic) return false
+    if (!activeEntry && !plan?.inFlightCritic) {
+      if (entry) advisoryCriticControllers.delete(sessionId)
+      return false
+    }
     if (entry) {
       try { entry.controller.abort(new Error(`critic-cancelled:${reason}`)) } catch { try { entry.controller.abort() } catch { /* ignore */ } }
       advisoryCriticControllers.delete(sessionId)
@@ -321,6 +330,13 @@ export function createPlanningOrchestrator(deps) {
     if (plan) {
       plan.inFlightCritic = false
       plan.criticStartedAt = null
+      for (const job of [...(plan.jobs ?? [])]) {
+        if (job?.role !== 'planning_critic') continue
+        try { job.ctrl?.abort?.(new Error(`critic-cancelled:${reason}`)) } catch { /* best-effort */ }
+      }
+      if (plan.phase === 'planning' && plan.planningState === 'critiquing') {
+        plan.planningState = 'drafting'
+      }
       if (plan.phase === 'planning' && typeof reason === 'string' && reason) {
         plan.planningBlockedReason = plan.planningBlockedReason ?? 'critic_cancelled'
       }
@@ -347,7 +363,9 @@ export function createPlanningOrchestrator(deps) {
     const plan = agent ? getPlan(agent) : undefined
     if (!plan || plan.phase !== 'planning' || plan.approved || plan.paused) return
     if (plan.inFlightReview || plan.inFlightCritic || plan.pendingAskInFlight) return
-    if (plan.planningState === 'card_open' || plan.planningState === 'resumable') return
+    if (plan.planningState === 'card_open' || plan.planningState === 'resumable'
+      || plan.planningState === 'researching' || plan.planningState === 'critiquing') return
+    if ([...(plan.jobs ?? [])].some(job => job?.role === 'research' || job?.role === 'planning_critic')) return
     const stats = ensurePlanningStats(plan)
     const didPlanningWork = (stats.researchRuns ?? 0) > 0 || (stats.catalogSearches ?? 0) > 0
       || (stats.clarificationsAsked ?? 0) > 0 || plan.planningState === 'validating' || plan.planningState === 'drafting'
@@ -374,30 +392,42 @@ export function createPlanningOrchestrator(deps) {
   async function runPlanCritic(agent, candidatePlan, signal = undefined, opts = undefined) {
     const sessionId = agent?.session?.id
     let effectiveSignal = signal
+    let createdOwn = false
+    let ownController = null
     const entry = sessionId ? advisoryCriticControllers.get(sessionId) : null
-    if (entry?.controller?.signal) {
+    if (entry?.controller?.signal && !entry.controller.signal.aborted) {
       effectiveSignal = signal ? AbortSignal.any([signal, entry.controller.signal]) : entry.controller.signal
     } else if (sessionId) {
-      const controller = new AbortController()
-      advisoryCriticControllers.set(sessionId, { controller, candidatePlanHash: candidatePlan?.planHash ?? null, promise: null })
-      effectiveSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
+      ownController = new AbortController()
+      createdOwn = true
+      advisoryCriticControllers.set(sessionId, { controller: ownController, candidatePlanHash: candidatePlan?.planHash ?? null, promise: null })
+      effectiveSignal = signal ? AbortSignal.any([signal, ownController.signal]) : ownController.signal
     }
     const runner = deps?.runCritic
-    if (typeof runner === 'function') {
-      return runner(agent, candidatePlan, effectiveSignal, opts)
-    }
-    return {
-      ok: false,
-      verdict: 'SKIPPED',
-      summary: 'Plan critic module is not available.',
-      verifiedPaths: [],
-      criticalFindings: [],
-      warnings: [],
-      openQuestions: [],
-      childId: null,
-      modelLabel: null,
-      error: null,
-      at: new Date(now()).toISOString(),
+    try {
+      if (typeof runner === 'function') {
+        return await runner(agent, candidatePlan, effectiveSignal, opts)
+      }
+      return {
+        ok: false,
+        verdict: 'SKIPPED',
+        summary: 'Plan critic module is not available.',
+        verifiedPaths: [],
+        criticalFindings: [],
+        warnings: [],
+        openQuestions: [],
+        childId: null,
+        modelLabel: null,
+        error: null,
+        at: new Date(now()).toISOString(),
+      }
+    } finally {
+      if (createdOwn && sessionId) {
+        const cur = advisoryCriticControllers.get(sessionId)
+        if (cur && cur.controller === ownController && !cur.promise) {
+          advisoryCriticControllers.delete(sessionId)
+        }
+      }
     }
   }
 

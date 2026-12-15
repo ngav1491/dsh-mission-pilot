@@ -921,9 +921,11 @@ test('Phase B.8: net-diff scope revert, write_scopes glob rejection, reset_workt
       })
       assert.equal(h.createdTeamTasks.length, teamBefore + 1)
       assert.ok(plan.tasks.find(t => t.id === 'fix-t2').teamTaskId)
-      // Immutable plan-v2.md written alongside preserved plan-v1.md!
+      // ADR-0012 Mức A: approved plan-v1.md and plan.planVersions stay strictly immutable on addFixTasks.
       assert.equal(readArtifact(stateDir, { sessionId: 'sess-041', kind: 'plan_version', name: 'plan-v1.md' }).ok, true)
-      assert.equal(readArtifact(stateDir, { sessionId: 'sess-041', kind: 'plan_version', name: 'plan-v2.md' }).ok, true)
+      assert.equal(readArtifact(stateDir, { sessionId: 'sess-041', kind: 'plan_version', name: 'plan-v2.md' }).ok, false)
+      assert.equal(plan.planVersions.length, 1)
+      assert.equal(plan.planVersions[0].artifactName, 'plan-v1.md')
 
       // Dispatch and complete fix-t2 cleanly.
       await h.control.dispatchTasks(h.agent, { taskIds: ['fix-t2'] })

@@ -45,7 +45,7 @@ const FIXED_ARTIFACT_KINDS = Object.freeze({
 })
 
 const PLAN_VERSION_NAME_RE = /^plan-v\d{1,4}\.md$/
-const REPORT_NAME_RE = /^(?:candidate|validator|worker)-[A-Za-z0-9._-]{1,160}\.md$/
+const REPORT_NAME_RE = /^(?:candidate|validator|worker|critic|research)-[A-Za-z0-9._-]{1,160}\.md$/
 
 /**
  * Resolve an allowlisted artifact address inside one session's mission directory.
@@ -306,6 +306,129 @@ export function writeWorkerReport(artifactsDir, { taskId, attempt = 1, content, 
     try {
       logger?.warn?.(`Mission artifacts: không ghi được worker report (${taskId}): ${error?.message || String(error)}`)
     } catch { /* ignore logger */ }
+    return null
+  }
+}
+
+/**
+ * Persist an individual Adversarial Plan Critic verdict report into
+ * `reports/critic-r<round>-<id>.md` (0o600 atomic, path-contained) and return
+ * its filename (`null` on failure).
+ */
+export function writeCriticReport(artifactsDir, {
+  round = 1,
+  runId = null,
+  verdict = 'UNKNOWN',
+  modelLabel = null,
+  summary = '',
+  verifiedPaths = [],
+  criticalFindings = [],
+  warnings = [],
+  openQuestions = [],
+  error = null,
+  at = Date.now(),
+  logger = null,
+} = {}) {
+  if (typeof artifactsDir !== 'string' || !artifactsDir.trim()) return null
+  try {
+    const baseDir = resolve(artifactsDir)
+    const baseReportsDir = resolve(baseDir, ARTIFACT_FILES.reports)
+    const safeRound = Number.isSafeInteger(round) && round >= 0 ? round : 1
+    const rawSuffix = typeof runId === 'string' && runId.trim()
+      ? sanitizeFileKey(runId.trim())
+      : createHash('sha256').update(`${safeRound}:${String(at)}:${String(verdict)}`).digest('hex').slice(0, 8)
+    const safeSuffix = String(rawSuffix).replace(/[^A-Za-z0-9._-]/gu, '').slice(0, 32) || 'run'
+    const name = `critic-r${safeRound}-${safeSuffix}.md`
+    const target = resolve(baseReportsDir, name)
+    if (!isPathInsideCrossPlatform(target, baseReportsDir, { allowEqual: false })) return null
+    const lines = [
+      `# Adversarial Plan Critic — round ${safeRound}`,
+      '',
+      `- **Verdict:** \`${String(verdict ?? 'UNKNOWN')}\``,
+      `- **Model:** ${modelLabel || '—'}`,
+      `- **At:** ${typeof at === 'string' ? at : formatTime(at)}`,
+    ]
+    if (error) lines.push(`- **Error:** ${String(error).replace(/\r?\n/gu, ' ')}`)
+    lines.push('', '## Summary', '', String(summary ?? '').trim() || '_(empty)_')
+    if (Array.isArray(criticalFindings) && criticalFindings.length > 0) {
+      lines.push('', '## Critical Findings', '')
+      for (const f of criticalFindings) {
+        const area = f?.area ? `[${f.area}] ` : ''
+        const ev = f?.evidence ? ` (evidence: ${String(f.evidence).replace(/\r?\n/gu, ' ')})` : ''
+        lines.push(`- ${area}${String(f?.message ?? '').replace(/\r?\n/gu, ' ')}${ev}`)
+      }
+    }
+    if (Array.isArray(warnings) && warnings.length > 0) {
+      lines.push('', '## Warnings', '')
+      for (const w of warnings) lines.push(`- ${String(w).replace(/\r?\n/gu, ' ')}`)
+    }
+    if (Array.isArray(openQuestions) && openQuestions.length > 0) {
+      lines.push('', '## Open Questions', '')
+      for (const q of openQuestions) lines.push(`- ${String(q).replace(/\r?\n/gu, ' ')}`)
+    }
+    if (Array.isArray(verifiedPaths) && verifiedPaths.length > 0) {
+      lines.push('', '## Verified Paths', '')
+      for (const p of verifiedPaths) lines.push(`- \`${String(p).replace(/`/gu, "'")}\``)
+    }
+    mkdirSync(baseDir, { recursive: true, mode: DIR_MODE })
+    mkdirSync(baseReportsDir, { recursive: true, mode: DIR_MODE })
+    atomicWriteSync(target, `${lines.join('\n').trim()}\n`)
+    return name
+  } catch (err) {
+    try {
+      logger?.warn?.(`Mission artifacts: không ghi được critic report: ${err?.message || String(err)}`)
+    } catch { /* ignore */ }
+    return null
+  }
+}
+
+/**
+ * Persist an individual Planning Research subagent report into
+ * `reports/research-r<run>-<role>-<id>.md` and return its filename (`null` on failure).
+ */
+export function writeResearchReport(artifactsDir, {
+  runNumber = 1,
+  runId = null,
+  role = 'research',
+  focus = '',
+  status = 'completed',
+  model = '',
+  fullText = '',
+  error = null,
+  at = Date.now(),
+  logger = null,
+} = {}) {
+  if (typeof artifactsDir !== 'string' || !artifactsDir.trim()) return null
+  try {
+    const baseDir = resolve(artifactsDir)
+    const baseReportsDir = resolve(baseDir, ARTIFACT_FILES.reports)
+    const safeRun = Number.isSafeInteger(runNumber) && runNumber >= 1 ? runNumber : 1
+    const safeRole = String(role ?? 'research').replace(/[^a-zA-Z0-9_-]/gu, '_').slice(0, 40) || 'research'
+    const rawSuffix = typeof runId === 'string' && runId.trim()
+      ? sanitizeFileKey(runId.trim())
+      : createHash('sha256').update(`${safeRun}:${safeRole}:${String(at)}`).digest('hex').slice(0, 8)
+    const safeSuffix = String(rawSuffix).replace(/[^A-Za-z0-9._-]/gu, '').slice(0, 24) || 'run'
+    const name = `research-r${safeRun}-${safeRole}-${safeSuffix}.md`
+    const target = resolve(baseReportsDir, name)
+    if (!isPathInsideCrossPlatform(target, baseReportsDir, { allowEqual: false })) return null
+    const lines = [
+      `# Planning Research — ${safeRole} (run ${safeRun})`,
+      '',
+      `- **Status:** \`${String(status ?? 'completed')}\``,
+      `- **Model:** ${model || '—'}`,
+      `- **Focus:** ${String(focus ?? '').replace(/\r?\n/gu, ' ') || '—'}`,
+      `- **At:** ${formatTime(at)}`,
+    ]
+    if (error) lines.push(`- **Error:** ${String(error).replace(/\r?\n/gu, ' ')}`)
+    lines.push('', '## Findings', '', String(fullText ?? '').trim() || '_(empty)_')
+    mkdirSync(baseDir, { recursive: true, mode: DIR_MODE })
+    mkdirSync(baseReportsDir, { recursive: true, mode: DIR_MODE })
+    atomicWriteSync(target, `${lines.join('\n').trim()}\n`)
+    return name
+  } catch (err) {
+    try {
+      logger?.warn?.(`Mission artifacts: không ghi được research report (${role}): ${err?.message || String(err)}`)
+    } catch { /* ignore */ }
     return null
   }
 }
@@ -1086,6 +1209,14 @@ export function createMissionArtifacts({ stateDir, sessionId, now = Date.now, lo
     /** Persist full worker output to `reports/worker-<sanitized-taskId>-a<attempt>.md`. */
     writeWorkerReport({ taskId, attempt = 1, content } = {}) {
       return writeWorkerReport(dir, { taskId, attempt, content, logger })
+    },
+    /** Persist Plan Critic output to `reports/critic-r<round>-<runId>.md`. */
+    writeCriticReport(opts = {}) {
+      return writeCriticReport(dir, { ...opts, logger })
+    },
+    /** Persist Planning Research agent output to `reports/research-r<run>-<role>-<runId>.md`. */
+    writeResearchReport(opts = {}) {
+      return writeResearchReport(dir, { ...opts, logger })
     },
     /** Read a bounded, containment-checked excerpt of a prior worker report. */
     readWorkerReportExcerpt(reportPathOrName, maxChars = DEFAULT_WORKER_REPORT_EXCERPT_CHARS) {

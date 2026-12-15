@@ -183,6 +183,13 @@
         if (job.validatorKind === 'user_testing' || job.validatorKind === 'userTesting') return t('agents.role.userTesting')
         return t('agents.role.validator')
       }
+      if (job?.role === 'planning_critic') return t('agents.role.planningCritic')
+      if (job?.role === 'research') {
+        if (job.researchRole === 'codebase_scout') return t('agents.role.codebaseScout')
+        if (job.researchRole === 'capability_curator') return t('agents.role.capabilityCurator')
+        if (job.researchRole === 'web_researcher') return t('agents.role.webResearcher')
+        return t('agents.role.research')
+      }
       return t('agents.role.worker')
     }
 
@@ -330,6 +337,128 @@
       return `${lines.join('\n').trim()}\n`
     }
 
+    function PlanningDiagnosticsPanel({ ctx, sessionId, mission, copyFeedback: propCopyFeedback = null, flashCopy: propFlashCopy = null, t: propT }) {
+      const t = useMissionT(ctx, propT)
+      const [localCopyFeedback, setLocalCopyFeedback] = React.useState(null)
+      const mountedRef = React.useRef(true)
+      const copyTimerRef = React.useRef(null)
+
+      React.useEffect(() => {
+        mountedRef.current = true
+        return () => {
+          mountedRef.current = false
+          if (copyTimerRef.current !== null && clearTimer) clearTimer(copyTimerRef.current)
+        }
+      }, [])
+
+      const triggerCopyNotice = (kind, ok) => {
+        if (!mountedRef.current || !ok) return
+        setLocalCopyFeedback(kind)
+        if (copyTimerRef.current !== null && clearTimer) clearTimer(copyTimerRef.current)
+        if (setTimer) {
+          copyTimerRef.current = setTimer(() => {
+            copyTimerRef.current = null
+            if (mountedRef.current) setLocalCopyFeedback(null)
+          }, 2000)
+        }
+      }
+
+      const activeCopyFeedback = propFlashCopy ? propCopyFeedback : localCopyFeedback
+      const notifyCopy = (kind, ok) => {
+        if (propFlashCopy) propFlashCopy(kind, ok)
+        else triggerCopyNotice(kind, ok)
+      }
+
+      const pState = typeof mission?.planningState === 'string' && mission.planningState ? mission.planningState : null
+      const blockedReason = typeof mission?.planningBlockedReason === 'string' && mission.planningBlockedReason
+        ? mission.planningBlockedReason : null
+      const diagnostics = mission?.planningDiagnostics && typeof mission.planningDiagnostics === 'object'
+        ? mission.planningDiagnostics : null
+      const stats = mission?.planningStats && typeof mission.planningStats === 'object' ? mission.planningStats : null
+      const budgetMs = Number.isInteger(stats?.planningBudgetMs) && stats.planningBudgetMs > 0 ? stats.planningBudgetMs : null
+      const elapsedMs = Number.isInteger(diagnostics?.elapsedMs) && diagnostics.elapsedMs >= 0
+        ? diagnostics.elapsedMs
+        : (Number.isInteger(stats?.researchElapsedMs) ? stats.researchElapsedMs : null)
+      const running = Boolean(mission?.inFlightCritic || mission?.pendingReview?.inFlightCritic)
+      const advisoryCritic = mission?.pendingReview?.advisoryCritic && typeof mission.pendingReview.advisoryCritic === 'object'
+        ? mission.pendingReview.advisoryCritic : null
+      const showBanner = Boolean(pState === 'stalled' || pState === 'resumable' || blockedReason)
+      const hasBudgetChip = budgetMs !== null && elapsedMs !== null
+      const hasAdvisoryChip = Boolean(advisoryCritic?.verdict)
+      const hasBottomRow = running || hasBudgetChip || hasAdvisoryChip
+      const hasStandaloneGate = !showBanner && Boolean(diagnostics?.gate)
+      if (!showBanner && !hasBottomRow && !hasStandaloneGate) return null
+
+      const reasonKey = blockedReason ? `planning.blockedReason.${blockedReason}` : null
+      const reasonText = reasonKey && Object.prototype.hasOwnProperty.call(DICT_EN, reasonKey)
+        ? t(reasonKey)
+        : (blockedReason ? t('planning.blockedReason.unknown', { reason: blockedReason }) : null)
+      const handleResumeCopy = () => {
+        const prompt = `${t('planning.resumePrompt', { title: mission?.title || mission?.objective || '' })} ${t('planning.resumeHint')}`.trim()
+        void copyToClipboard(prompt).then(ok => { if (ok) notifyCopy('resume', true) })
+      }
+      const handleCancelCritic = () => {
+        void executeMissionCommand(ctx, sessionId, '/mission critic cancel')
+          .then(res => { if (res && res.ok !== false) notifyCopy('critic-cancel', true) })
+          .catch(() => {})
+      }
+
+      return h('section', {
+        style: S.section,
+        'data-mission-planning-diagnostics': '',
+        'data-mission-planning-state-banner': pState || '',
+      },
+      showBanner
+        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' }, role: 'alert' },
+          h('span', { style: { ...S.pill, ...S.pillWarn }, 'data-mission-planning-blocked': blockedReason || pState || '' },
+            t('planning.blockedTitle')),
+          reasonText ? h('p', { style: S.note, 'data-mission-planning-blocked-reason': blockedReason || '' }, reasonText) : null,
+          diagnostics?.gate
+            ? h('p', { style: S.note, 'data-mission-planning-gate': String(diagnostics.gate) },
+              t('planning.diagnosticsGate', { gate: String(diagnostics.gate) })
+              + (diagnostics.detail ? ` — ${diagnostics.detail}` : ''))
+            : null,
+          h('div', { style: S.row },
+            h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.buttonCompact,
+              'data-mission-planning-resume': '',
+              onClick: handleResumeCopy,
+            }, activeCopyFeedback === 'resume' ? t('planning.resumeCopied') : t('planning.resumeAction'))))
+        : null,
+      hasStandaloneGate
+        ? h('p', { style: S.note, 'data-mission-planning-gate': String(diagnostics.gate) },
+          t('planning.diagnosticsGate', { gate: String(diagnostics.gate) })
+          + (diagnostics.detail ? ` — ${diagnostics.detail}` : ''))
+        : null,
+      hasBottomRow
+        ? h('div', { style: S.row },
+          running
+            ? h('span', { style: S.pill, 'data-mission-critic-running-banner': '' }, t('planning.criticRunning'))
+            : null,
+          running
+            ? h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.buttonCompact,
+              'data-mission-critic-cancel': '',
+              onClick: handleCancelCritic,
+            }, activeCopyFeedback === 'critic-cancel' ? t('planning.cancelCriticDone') : t('planning.cancelCritic'))
+            : null,
+          hasAdvisoryChip
+            ? h('span', {
+              style: criticVerdictStyle(String(advisoryCritic.verdict)),
+              'data-mission-advisory-critic': String(advisoryCritic.verdict),
+            }, t('planning.advisoryCritic', { verdict: String(advisoryCritic.verdict) }))
+            : null,
+          hasBudgetChip
+            ? h('span', { style: S.pill, 'data-mission-planning-budget': '' },
+              t('planning.budget', { elapsed: formatWireDuration(elapsedMs), budget: formatWireDuration(budgetMs) }))
+            : null)
+        : null)
+    }
+
     function FinalizedPlanView({ ctx, sessionId, mission, tabInfo, onOpenArtifact, onInspectTask, t }) {
       const currentVersion = Number.isInteger(mission?.planVersion) && mission.planVersion > 0 ? mission.planVersion : 1
       const rawVersions = Array.isArray(mission?.planVersions) && mission.planVersions.length > 0
@@ -418,76 +547,14 @@
         }
       }
 
-      const renderPlanningDiagnostics = () => {
-        const pState = typeof mission?.planningState === 'string' && mission.planningState ? mission.planningState : null
-        const blockedReason = typeof mission?.planningBlockedReason === 'string' && mission.planningBlockedReason
-          ? mission.planningBlockedReason : null
-        const diagnostics = mission?.planningDiagnostics && typeof mission.planningDiagnostics === 'object'
-          ? mission.planningDiagnostics : null
-        const stats = mission?.planningStats && typeof mission.planningStats === 'object' ? mission.planningStats : null
-        const budgetMs = Number.isInteger(stats?.planningBudgetMs) && stats.planningBudgetMs > 0 ? stats.planningBudgetMs : null
-        const elapsedMs = Number.isInteger(diagnostics?.elapsedMs) && diagnostics.elapsedMs >= 0
-          ? diagnostics.elapsedMs
-          : (Number.isInteger(stats?.researchElapsedMs) ? stats.researchElapsedMs : null)
-        const running = Boolean(mission?.inFlightCritic || mission?.pendingReview?.inFlightCritic)
-        const showBanner = Boolean(pState === 'stalled' || pState === 'resumable' || blockedReason)
-        const reasonKey = blockedReason ? `planning.blockedReason.${blockedReason}` : null
-        const reasonText = reasonKey && Object.prototype.hasOwnProperty.call(DICT_EN, reasonKey)
-          ? t(reasonKey)
-          : (blockedReason ? t('planning.blockedReason.unknown', { reason: blockedReason }) : null)
-        const handleResumeCopy = () => {
-          const prompt = `Continue planning for mission "${mission?.title || mission?.objective || ''}" and call mission_propose_plan. ${t('planning.resumeHint')}`
-          void copyToClipboard(prompt).then(ok => { if (ok) flashCopy('resume', true) })
-        }
-        const handleCancelCritic = () => {
-          void executeMissionCommand(ctx, sessionId, '/mission critic cancel')
-            .then(() => flashCopy('critic-cancel', true))
-            .catch(() => {})
-        }
-        return (showBanner || running || budgetMs !== null || diagnostics?.gate)
-          ? h('section', {
-            style: S.section,
-            'data-mission-planning-diagnostics': '',
-            'data-mission-planning-state-banner': pState || '',
-          },
-            showBanner
-              ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' }, role: 'alert' },
-                h('span', { style: { ...S.pill, ...S.pillWarn }, 'data-mission-planning-blocked': blockedReason || pState || '' },
-                  t('planning.blockedTitle')),
-                reasonText ? h('p', { style: S.note, 'data-mission-planning-blocked-reason': blockedReason || '' }, reasonText) : null,
-                diagnostics?.gate
-                  ? h('p', { style: S.note, 'data-mission-planning-gate': String(diagnostics.gate) },
-                    t('planning.diagnosticsGate', { gate: String(diagnostics.gate) })
-                    + (diagnostics.detail ? ` — ${diagnostics.detail}` : ''))
-                  : null,
-                h('div', { style: S.row },
-                  h('button', {
-                    type: 'button',
-                    className: 'mp-control',
-                    style: S.buttonCompact,
-                    'data-mission-planning-resume': '',
-                    onClick: handleResumeCopy,
-                  }, copyFeedback === 'resume' ? t('planning.resumeCopied') : t('planning.resumeAction'))))
-              : null,
-            h('div', { style: S.row },
-              running
-                ? h('span', { style: S.pill, 'data-mission-critic-running-banner': '' }, t('planning.criticRunning'))
-                : null,
-              running
-                ? h('button', {
-                  type: 'button',
-                  className: 'mp-control',
-                  style: S.buttonCompact,
-                  'data-mission-critic-cancel': '',
-                  onClick: handleCancelCritic,
-                }, copyFeedback === 'critic-cancel' ? t('planning.cancelCriticDone') : t('planning.cancelCritic'))
-                : null,
-              budgetMs !== null && elapsedMs !== null
-                ? h('span', { style: S.pill, 'data-mission-planning-budget': '' },
-                  t('planning.budget', { elapsed: formatWireDuration(elapsedMs), budget: formatWireDuration(budgetMs) }))
-                : null))
-          : null
-      }
+      const renderPlanningDiagnostics = () => h(PlanningDiagnosticsPanel, {
+        ctx,
+        sessionId,
+        mission,
+        copyFeedback,
+        flashCopy,
+        t,
+      })
 
       if (!mission?.approved && !(Number(mission?.planVersion ?? 0) > 0)) {
         return h('div', { style: S.boardInner, 'data-mission-plan-view': 'empty' },
@@ -1037,7 +1104,7 @@
       const stalledCount = missionStalledCount(liveActivity)
       const taskById = new Map((Array.isArray(mission?.tasks) ? mission.tasks : []).map(item => [item.id, item]))
 
-      if (activeJobs.length === 0 && recentJobs.length === 0 && Number(mission?.runningWorkers ?? 0) === 0 && Number(mission?.runningValidators ?? 0) === 0) {
+      if (activeJobs.length === 0 && recentJobs.length === 0 && Number(mission?.runningWorkers ?? 0) === 0 && Number(mission?.runningValidators ?? 0) === 0 && Number(mission?.runningResearch ?? 0) === 0 && Number(mission?.runningCritics ?? 0) === 0) {
         return null
       }
 

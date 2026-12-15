@@ -30,9 +30,28 @@ export const MAX_SNAPSHOT_BYTES = 512 * 1024
 export const VALID_PHASES = Object.freeze(['planning', 'executing', 'validating', 'completed'])
 export const VALID_TASK_STATUSES = Object.freeze(['pending', 'in_progress', 'blocked', 'completed', 'failed'])
 export const VALID_TASK_MODES = Object.freeze(['readonly', 'worktree'])
-export const VALID_PLANNING_STATES = Object.freeze(['drafting', 'validating', 'card_open', 'resumable', 'stalled'])
+export const VALID_PLANNING_STATES = Object.freeze([
+  'drafting',
+  'researching',
+  'validating',
+  'critiquing',
+  'card_open',
+  'resumable',
+  'stalled',
+])
 const VALID_PLANNING_STATE_SET = new Set(VALID_PLANNING_STATES)
-export const VALID_PENDING_REVIEW_STATUSES = Object.freeze(['card_open', 'resumable', 'approved', 'dismissed', 'timed_out'])
+export const VALID_PENDING_REVIEW_STATUSES = Object.freeze([
+  'card_open',
+  'resumable',
+  'approved',
+  'dismissed',
+  'timed_out',
+  'critiquing',
+  'critic_ready',
+  'critic_loop_cap',
+  'critic_revise',
+  'critic_error',
+])
 
 const VALID_PHASE_SET = new Set(VALID_PHASES)
 const VALID_TASK_STATUS_SET = new Set(VALID_TASK_STATUSES)
@@ -365,6 +384,7 @@ function normalizeRecentJobEntry(raw) {
     childId: typeof raw.childId === 'string' ? raw.childId : null,
     name: typeof raw.name === 'string' ? raw.name : null,
     role: typeof raw.role === 'string' ? raw.role : 'worker',
+    researchRole: typeof raw.researchRole === 'string' && raw.researchRole ? raw.researchRole.slice(0, 64) : null,
     mode: typeof raw.mode === 'string' ? raw.mode : null,
     validatorKind: typeof raw.validatorKind === 'string' ? raw.validatorKind : null,
     taskId: typeof raw.taskId === 'string' ? raw.taskId : null,
@@ -781,17 +801,67 @@ function normalizePlanningDiagnostics(raw) {
   }
 }
 
+function normalizeProposalTaskEntry(raw) {
+  if (!isPlainObject(raw)) return null
+  const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim().slice(0, 64) : null
+  if (!id) return null
+  return {
+    id,
+    subject: typeof raw.subject === 'string' ? raw.subject.trim().slice(0, 200) : id,
+    description: typeof raw.description === 'string' ? raw.description.slice(0, 12_000) : '',
+    mode: raw.mode === 'worktree' ? 'worktree' : 'readonly',
+    writeScopes: normalizeOptionalStringArray(raw.writeScopes, 64).map(s => s.slice(0, 260)),
+    blockedBy: normalizeOptionalStringArray(raw.blockedBy, 64).map(s => s.slice(0, 64)),
+    milestoneId: typeof raw.milestoneId === 'string' && raw.milestoneId.trim() ? raw.milestoneId.trim().slice(0, 64) : 'M1',
+    assertionIds: normalizeOptionalStringArray(raw.assertionIds, 64).map(s => s.slice(0, 64)),
+    personaSlug: typeof raw.personaSlug === 'string' && raw.personaSlug.trim() ? raw.personaSlug.trim().slice(0, 120) : null,
+    personaName: typeof raw.personaName === 'string' && raw.personaName.trim() ? raw.personaName.trim().slice(0, 160) : null,
+    personaEmoji: typeof raw.personaEmoji === 'string' && raw.personaEmoji.trim() ? raw.personaEmoji.trim().slice(0, 16) : null,
+    skills: normalizeOptionalStringArray(raw.skills, 24).map(s => s.slice(0, 120)),
+    toolGroups: normalizeOptionalStringArray(raw.toolGroups, 24).map(s => s.slice(0, 80)),
+  }
+}
+
 function normalizePendingReviewState(raw) {
   if (!isPlainObject(raw)) return null
   const candidatePlanHash = typeof raw.candidatePlanHash === 'string' && /^[a-f0-9]{64}$/u.test(raw.candidatePlanHash)
     ? raw.candidatePlanHash : null
   if (!candidatePlanHash) return null
   const proposal = isPlainObject(raw.proposal) ? raw.proposal : {}
-  // Bounded proposal snapshot: keep only compact durable fields.
+  // Bounded proposal snapshot: keep compact candidate details so `/mission critic`
+  // evaluates the real pending proposal even after HMR/restart.
+  const proposalTasks = Array.isArray(proposal.tasks)
+    ? proposal.tasks.map(normalizeProposalTaskEntry).filter(Boolean).slice(0, 64)
+    : null
+  const proposalMilestones = Array.isArray(proposal.milestones)
+    ? proposal.milestones.map(normalizeMilestoneEntry).filter(Boolean).slice(0, 64)
+    : null
+  const proposalAssertions = Array.isArray(proposal.validationContract)
+    ? proposal.validationContract.map(normalizeAssertionEntry).filter(Boolean).slice(0, 512)
+    : null
+  const proposalDesignOptions = Array.isArray(proposal.designOptions)
+    ? normalizeDesignOptionsState(proposal.designOptions)
+    : null
+  const proposalRisks = Array.isArray(proposal.risks)
+    ? normalizeRisksState(proposal.risks)
+    : null
+  const proposalCaps = isPlainObject(proposal.capabilities)
+    ? normalizeCapabilitiesState(proposal.capabilities)
+    : null
+  const proposalClarifications = isPlainObject(proposal.clarifications)
+    ? normalizePlanClarificationsState(proposal.clarifications)
+    : null
   const compactProposal = {
     title: typeof proposal.title === 'string' ? proposal.title.slice(0, 200) : '',
     summary: typeof proposal.summary === 'string' ? proposal.summary.slice(0, 8_000) : '',
     basePlanHash: typeof proposal.basePlanHash === 'string' ? proposal.basePlanHash.slice(0, 64) : null,
+    ...(proposalTasks ? { tasks: proposalTasks } : {}),
+    ...(proposalMilestones ? { milestones: proposalMilestones } : {}),
+    ...(proposalAssertions ? { validationContract: proposalAssertions } : {}),
+    ...(proposalDesignOptions ? { designOptions: proposalDesignOptions } : {}),
+    ...(proposalRisks ? { risks: proposalRisks } : {}),
+    ...(proposalCaps ? { capabilities: proposalCaps } : {}),
+    ...(proposalClarifications ? { clarifications: proposalClarifications } : {}),
   }
   const status = VALID_PENDING_REVIEW_STATUSES.includes(raw.status) ? raw.status : 'resumable'
   const advisoryCritic = normalizeLastCriticState(raw.advisoryCritic)
@@ -801,6 +871,7 @@ function normalizePendingReviewState(raw) {
     createdAt: typeof raw.createdAt === 'string' ? raw.createdAt.slice(0, 64) : null,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt.slice(0, 64) : null,
     status,
+    ...(raw.criticBypassedByLoopCap === true ? { criticBypassedByLoopCap: true } : {}),
     ...(advisoryCritic !== null ? { advisoryCritic } : {}),
   }
 }
@@ -909,7 +980,8 @@ function normalizeValidationContractState(raw) {
 }
 
 export const VALIDATION_BUDGET_SCOPES = Object.freeze(['milestone', 'mission'])
-const MAX_VALIDATION_BUDGET_BUCKETS = 64
+// Up to 64 milestones + `__final__` + `__mission__` buckets.
+const MAX_VALIDATION_BUDGET_BUCKETS = 66
 
 /**
  * Normalize the durable per-bucket validation budget. `seed` supplies counters
@@ -1349,16 +1421,19 @@ export function migrateSnapshot(raw, { now = Date.now } = {}) {
     planVersions: Array.isArray(current.planVersions)
       ? current.planVersions.map(normalizePlanVersionEntry).filter(Boolean).slice(-MAX_PLAN_VERSIONS)
       : [],
+    approvedWriteScopes: Array.isArray(current.approvedWriteScopes)
+      ? current.approvedWriteScopes.filter(s => typeof s === 'string').slice(0, 512)
+      : null,
     approvedRoutingSnapshot: normalizeApprovedRoutingSnapshot(current.approvedRoutingSnapshot),
     validationMode: current.validationMode === 'single' ? 'single' : 'dual',
     pendingReapproval: Boolean(current.pendingReapproval),
     lastValidationDiagnostic: Boolean(current.lastValidationDiagnostic),
     integration: normalizeIntegrationState(current.integration),
     milestones: Array.isArray(current.milestones)
-      ? current.milestones.map(normalizeMilestoneEntry).filter(Boolean).slice(0, 32)
+      ? current.milestones.map(normalizeMilestoneEntry).filter(Boolean).slice(0, 64)
       : [],
     validationContract: Array.isArray(current.validationContract)
-      ? current.validationContract.map(normalizeAssertionEntry).filter(Boolean).slice(0, 256)
+      ? current.validationContract.map(normalizeAssertionEntry).filter(Boolean).slice(0, 512)
       : [],
     milestoneValidations: normalizeValidationContractState(current.milestoneValidations),
     cumulativeValidation: normalizeMilestoneValidationRecord(current.cumulativeValidation),
@@ -1488,16 +1563,19 @@ export function serializePlan(plan, { now = Date.now } = {}) {
     planVersions: Array.isArray(plan.planVersions)
       ? plan.planVersions.map(normalizePlanVersionEntry).filter(Boolean).slice(-MAX_PLAN_VERSIONS)
       : [],
+    approvedWriteScopes: Array.isArray(plan.approvedWriteScopes)
+      ? plan.approvedWriteScopes.filter(s => typeof s === 'string').slice(0, 512)
+      : null,
     approvedRoutingSnapshot: normalizeApprovedRoutingSnapshot(plan.approvedRoutingSnapshot),
     validationMode: plan.validationMode === 'single' ? 'single' : 'dual',
     pendingReapproval: Boolean(plan.pendingReapproval),
     lastValidationDiagnostic: Boolean(plan.lastValidationDiagnostic),
     integration: normalizeIntegrationState(plan.integration),
     milestones: Array.isArray(plan.milestones)
-      ? plan.milestones.map(normalizeMilestoneEntry).filter(Boolean).slice(0, 32)
+      ? plan.milestones.map(normalizeMilestoneEntry).filter(Boolean).slice(0, 64)
       : [],
     validationContract: Array.isArray(plan.validationContract)
-      ? plan.validationContract.map(normalizeAssertionEntry).filter(Boolean).slice(0, 256)
+      ? plan.validationContract.map(normalizeAssertionEntry).filter(Boolean).slice(0, 512)
       : [],
     milestoneValidations: normalizeValidationContractState(plan.milestoneValidations),
     cumulativeValidation: normalizeMilestoneValidationRecord(plan.cumulativeValidation),
@@ -1650,6 +1728,7 @@ export function hydratePlan(snapshot, { now = Date.now } = {}) {
     approvedAt: migrated.approvedAt,
     planVersion: migrated.planVersion,
     planVersions: migrated.planVersions.map(v => ({ ...v })),
+    approvedWriteScopes: Array.isArray(migrated.approvedWriteScopes) ? [...migrated.approvedWriteScopes] : null,
     approvedRoutingSnapshot: migrated.approvedRoutingSnapshot
       ? {
         ...migrated.approvedRoutingSnapshot,
@@ -1706,12 +1785,26 @@ export function hydratePlan(snapshot, { now = Date.now } = {}) {
     ...(normalizePlanningStatsState(migrated.planningStats)
       ? { planningStats: normalizePlanningStatsState(migrated.planningStats) }
       : {}),
-    planningState: normalizePlanningStateValue(migrated.planningState, migrated.phase),
+    planningState: (() => {
+      const hydratedPlanningState = normalizePlanningStateValue(migrated.planningState, migrated.phase)
+      if (migrated.phase !== 'planning') return null
+      if (hydratedPlanningState === 'card_open') return 'resumable'
+      if (hydratedPlanningState === 'validating' || hydratedPlanningState === 'researching' || hydratedPlanningState === 'critiquing') {
+        return 'drafting'
+      }
+      return hydratedPlanningState
+    })(),
     planningBlockedReason: migrated.phase === 'planning' ? normalizePlanningBlockedReason(migrated.planningBlockedReason) : null,
     ...(normalizePlanningDiagnostics(migrated.planningDiagnostics)
       ? { planningDiagnostics: normalizePlanningDiagnostics(migrated.planningDiagnostics) } : {}),
-    ...(normalizePendingReviewState(migrated.pendingReview)
-      ? { pendingReview: normalizePendingReviewState(migrated.pendingReview) } : {}),
+    ...(() => {
+      const pr = normalizePendingReviewState(migrated.pendingReview)
+      if (!pr) return {}
+      if (migrated.phase === 'planning' && (pr.status === 'card_open' || pr.status === 'critiquing')) {
+        return { pendingReview: { ...pr, status: pr.status === 'card_open' ? 'resumable' : 'critic_error' } }
+      }
+      return { pendingReview: pr }
+    })(),
     validatedHeadSha: migrated.validatedHeadSha ?? null,
     validatedPlanHash: migrated.validatedPlanHash ?? null,
     epoch: 0,

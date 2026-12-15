@@ -8,7 +8,7 @@ export const ROLES = Object.freeze(['lead', 'worker', 'validator'])
 const ROUTE_FIELDS = ['provider', 'model', 'reasoningEffort']
 const POOL_TIER_FIELDS = [...ROUTE_FIELDS, 'weight']
 /**
- * Canonical `Config` field list (48 settings). Exported so the host-adapter
+ * Canonical `Config` field list (50 settings). Exported so the host-adapter
  * volatile-unwrap parity test can assert EVERY field unwraps cleanly
  * through the single `readHostConfigSnapshot` path (ADR-0009).
  */
@@ -42,6 +42,7 @@ export const CONFIG_FIELDS = [
   'planningMcpGroups',
   'planCriticTimeoutMs',
   'planningResearchTimeoutMs',
+  'activationWaitTimeoutMs',
   'stallAutoAbortMs',
   'stallThresholdIdleMs',
   'stallThresholdShellMs',
@@ -91,18 +92,20 @@ export const DEFAULT_FS_INSPECT_FALLBACK = 'auto'
 export const FS_INSPECT_FALLBACK_MODES = Object.freeze(['auto', 'always', 'off'])
 export const DEFAULT_PLANNING_DEPTH = 'auto'
 export const PLANNING_DEPTH_MODES = Object.freeze(['auto', 'deep'])
-export const DEFAULT_PLAN_CRITIC_MODE = 'advisory'
-export const PLAN_CRITIC_MODES = Object.freeze(['advisory', 'on_demand', 'off', 'blocking'])
+export const DEFAULT_PLAN_CRITIC_MODE = 'blocking'
+export const PLAN_CRITIC_MODES = Object.freeze(['blocking', 'advisory', 'on_demand', 'off'])
 const PLAN_CRITIC_MODE_SET = new Set(PLAN_CRITIC_MODES)
-// Phase 0 (v0.6.0): blocking Plan Critic is disabled by default. Users who
-// explicitly set `maxPlanCriticRounds >= 1` keep the hardened Critic path
-// until Phase 2 replaces it with Post-Card Advisory.
-export const DEFAULT_MAX_PLAN_CRITIC_ROUNDS = 0
+// ADR-0012: blocking Plan Critic is enabled by default (deep-mode plans
+// pass through Critic REVISE verification before opening PlanReviewPanel).
+export const DEFAULT_MAX_PLAN_CRITIC_ROUNDS = 2
 export const MIN_PLAN_CRITIC_ROUNDS = 0
 export const MAX_PLAN_CRITIC_ROUNDS = 5
 export const MAX_PLANNING_MCP_GROUPS = 16
 export const DEFAULT_PLAN_CRITIC_TIMEOUT_MS = 240_000
 export const DEFAULT_PLANNING_RESEARCH_TIMEOUT_MS = 300_000
+export const DEFAULT_ACTIVATION_WAIT_TIMEOUT_MS = 120_000
+export const MIN_ACTIVATION_WAIT_TIMEOUT_MS = 10_000
+export const MAX_ACTIVATION_WAIT_TIMEOUT_MS = 600_000
 export const DEFAULT_STALL_AUTO_ABORT_MS = 0
 export const DEFAULT_STALL_THRESHOLD_IDLE_MS = 180_000
 export const MIN_STALL_THRESHOLD_IDLE_MS = 30_000
@@ -267,13 +270,13 @@ export const Config = z.object({
     .default(DEFAULT_PLANNING_DEPTH)
     .description('Độ sâu lập kế hoạch của Lead: "auto" (mặc định, thích ứng theo quy mô) hoặc "deep" (luôn bật lập kế hoạch chuyên sâu như --deep: khảo sát song song, phương án thiết kế, rủi ro và kiểm định chất lượng kế hoạch nghiêm ngặt).')
     .volatile(),
-  planCriticMode: z.union([z.const('advisory'), z.const('on_demand'), z.const('off'), z.const('blocking')])
+  planCriticMode: z.union([z.const('blocking'), z.const('advisory'), z.const('on_demand'), z.const('off')])
     .default(DEFAULT_PLAN_CRITIC_MODE)
-    .description('Chế độ Plan Critic: "advisory" (mặc định — mở Thẻ Duyệt ngay, Critic chạy nền và gắn verdict vào pendingReview), "on_demand" (chỉ chạy khi gọi /mission critic), "off" (tắt hoàn toàn), "blocking" (legacy — chặn trước thẻ với ngân sách tổng duy nhất và maxPlanCriticRounds).')
+    .description('Chế độ Plan Critic cho deep planning: "blocking" (mặc định — Critic phản biện và ép Lead sửa xong thành final plan trước khi mở Thẻ Duyệt, lỗi/timeout sẽ dừng và báo người dùng), "advisory" (mở thẻ ngay, Critic chạy nền), "on_demand" (chỉ chạy qua /mission critic), "off" (tắt hoàn toàn).')
     .volatile(),
   maxPlanCriticRounds: z.natural().min(MIN_PLAN_CRITIC_ROUNDS).max(MAX_PLAN_CRITIC_ROUNDS)
     .default(DEFAULT_MAX_PLAN_CRITIC_ROUNDS)
-    .description('Số vòng phản biện tối đa khi Plan Critic trả REVISE trong deep mode (0–5, mặc định 1; đặt 0 để tắt Plan Critic).')
+    .description('Số vòng phản biện tối đa khi Plan Critic trả REVISE trong deep mode ở chế độ planCriticMode="blocking" (0–5, mặc định 2; ở chế độ blocking, 0 nghĩa là 1 vòng; đặt planCriticMode="off" để tắt Plan Critic).')
     .volatile(),
   planningMcpGroups: z.array(z.string()).default([])
     .description('Tuỳ chọn: danh sách nhóm MCP chỉ đọc bổ sung (vd: mcp:my-docs) cho Leader khi lập kế hoạch và Web Researcher (chặn nhóm nhạy cảm/Hard-Denylist).')
@@ -284,11 +287,15 @@ export const Config = z.object({
   ),
   planCriticTimeoutMs: z.natural().min(MIN_TIMEOUT_MS).max(MAX_TIMEOUT_MS)
     .default(DEFAULT_PLAN_CRITIC_TIMEOUT_MS)
-    .description('Thời gian chờ tối đa (ms) cho Adversarial Plan Critic trước khi fail-open (60.000–7.200.000 ms; mặc định 240.000 = 4 phút).')
+    .description('Thời gian chờ tối đa (ms) cho Adversarial Plan Critic (60.000–7.200.000 ms; mặc định 240.000 = 4 phút; ở chế độ blocking, quá hạn sẽ dừng planning và báo người dùng thay vì chạy tiếp plan chưa hoàn thiện).')
     .volatile(),
   planningResearchTimeoutMs: z.natural().min(MIN_TIMEOUT_MS).max(MAX_TIMEOUT_MS)
     .default(DEFAULT_PLANNING_RESEARCH_TIMEOUT_MS)
     .description('Thời gian chờ tối đa (ms) cho mỗi subagent khảo sát trong mission_planning_research (60.000–7.200.000 ms; mặc định 300.000 = 5 phút).')
+    .volatile(),
+  activationWaitTimeoutMs: z.natural().min(MIN_ACTIVATION_WAIT_TIMEOUT_MS).max(MAX_ACTIVATION_WAIT_TIMEOUT_MS)
+    .default(DEFAULT_ACTIVATION_WAIT_TIMEOUT_MS)
+    .description('Thời gian chờ tối đa (ms) khi hàng đợi pool subagent đầy (backpressure, 10.000–600.000 ms; mặc định 120.000 = 2 phút).')
     .volatile(),
   stallThresholdIdleMs: z.natural().min(MIN_STALL_THRESHOLD_IDLE_MS).max(MAX_STALL_THRESHOLD_MS)
     .default(DEFAULT_STALL_THRESHOLD_IDLE_MS)
@@ -363,6 +370,7 @@ export const Config = z.object({
 const ADVANCED_INT_SPECS = Object.freeze([
   ['planCriticTimeoutMs', DEFAULT_PLAN_CRITIC_TIMEOUT_MS, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS],
   ['planningResearchTimeoutMs', DEFAULT_PLANNING_RESEARCH_TIMEOUT_MS, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS],
+  ['activationWaitTimeoutMs', DEFAULT_ACTIVATION_WAIT_TIMEOUT_MS, MIN_ACTIVATION_WAIT_TIMEOUT_MS, MAX_ACTIVATION_WAIT_TIMEOUT_MS],
   ['stallThresholdIdleMs', DEFAULT_STALL_THRESHOLD_IDLE_MS, MIN_STALL_THRESHOLD_IDLE_MS, MAX_STALL_THRESHOLD_MS],
   ['stallThresholdShellMs', DEFAULT_STALL_THRESHOLD_SHELL_MS, MIN_STALL_THRESHOLD_SHELL_MS, MAX_STALL_THRESHOLD_MS],
   ['stallThresholdToolMs', DEFAULT_STALL_THRESHOLD_TOOL_MS, MIN_STALL_THRESHOLD_TOOL_MS, MAX_STALL_THRESHOLD_MS],
@@ -564,11 +572,30 @@ export function readPlanCriticMode(raw) {
 }
 
 /** Effective blocking rounds: only `blocking` mode uses maxPlanCriticRounds
- * (default 1 when unset/0 in blocking mode); advisory/on_demand ignore it. */
+ * (default 2; explicit 0 disables blocking Plan Critic); advisory/on_demand ignore it. */
 export function effectiveBlockingCriticRounds({ planCriticMode, maxPlanCriticRounds } = {}) {
   if (planCriticMode !== 'blocking') return 0
   const raw = Number.isInteger(maxPlanCriticRounds) ? maxPlanCriticRounds : DEFAULT_MAX_PLAN_CRITIC_ROUNDS
-  return raw >= 1 ? raw : 1
+  return raw >= 0 ? raw : DEFAULT_MAX_PLAN_CRITIC_ROUNDS
+}
+
+export function computePlanningBudgetMs(cfg, { deepPlanning = false } = {}) {
+  const researchMs = Number.isSafeInteger(cfg?.planningResearchTimeoutMs) && cfg.planningResearchTimeoutMs > 0
+    ? cfg.planningResearchTimeoutMs
+    : DEFAULT_PLANNING_RESEARCH_TIMEOUT_MS
+  if (!deepPlanning) return researchMs
+  const mode = typeof cfg?.planCriticMode === 'string' && PLAN_CRITIC_MODE_SET.has(cfg.planCriticMode)
+    ? cfg.planCriticMode
+    : DEFAULT_PLAN_CRITIC_MODE
+  if (mode !== 'blocking') return researchMs
+  const criticMs = Number.isSafeInteger(cfg?.planCriticTimeoutMs) && cfg.planCriticTimeoutMs > 0
+    ? cfg.planCriticTimeoutMs
+    : DEFAULT_PLAN_CRITIC_TIMEOUT_MS
+  const rounds = effectiveBlockingCriticRounds({
+    planCriticMode: mode,
+    maxPlanCriticRounds: cfg?.maxPlanCriticRounds,
+  })
+  return researchMs + criticMs * rounds
 }
 
 export function readPlanningMcpGroups(raw) {
