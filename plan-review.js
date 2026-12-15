@@ -213,17 +213,48 @@ function normalizeCriticOutcome(raw, planHash, now) {
     ? gapsRaw.slice(0, 24).map(item => {
       if (typeof item === 'string' && item.trim()) return item.trim().slice(0, 600)
       if (isPlainObject(item)) {
-        const area = typeof item.area === 'string' && item.area.trim() ? `[${item.area.trim()}] ` : ''
-        const missing = typeof item.missing_item === 'string' ? item.missing_item.trim() : (typeof item.message === 'string' ? item.message.trim() : '')
-        const add = typeof item.suggested_addition === 'string' && item.suggested_addition.trim() ? ` → ${item.suggested_addition.trim()}` : ''
-        return `${area}${missing}${add}`.trim().slice(0, 600)
+        const area = typeof item.area === 'string' && item.area.trim() ? item.area.trim().slice(0, 120) : ''
+        const missingItem = String(item.missingItem ?? item.missing_item ?? item.message ?? item.title ?? '').trim().slice(0, 500)
+        const impact = typeof item.impact === 'string' && item.impact.trim() ? item.impact.trim().slice(0, 40) : ''
+        const suggestedAddition = String(item.suggestedAddition ?? item.suggested_addition ?? item.addition ?? '').trim().slice(0, 800)
+        if (!missingItem && !suggestedAddition) return null
+        return {
+          ...(area ? { area } : {}),
+          missingItem: missingItem || suggestedAddition,
+          ...(impact ? { impact } : {}),
+          ...(suggestedAddition ? { suggestedAddition } : {}),
+        }
       }
-      return ''
+      return null
     }).filter(Boolean)
     : []
   const tradeoffsRaw = raw.adjustmentsAndTradeoffs ?? raw.adjustments_and_tradeoffs ?? raw.tradeoffs
   const tradeoffs = Array.isArray(tradeoffsRaw)
-    ? tradeoffsRaw.slice(0, 24).filter(item => isPlainObject(item) || (typeof item === 'string' && item.trim()))
+    ? tradeoffsRaw.slice(0, 24).map(item => {
+      if (typeof item === 'string' && item.trim()) return item.trim().slice(0, 600)
+      if (!isPlainObject(item)) return null
+      const target = typeof item.target === 'string' ? item.target.trim().slice(0, 160) : ''
+      const title = typeof item.title === 'string' ? item.title.trim().slice(0, 200) : ''
+      const currentPlan = String(item.currentPlan ?? item.current_plan ?? item.current ?? '').trim().slice(0, 500)
+      const proposedAlternative = String(item.proposedAlternative ?? item.proposed_alternative ?? item.alternative ?? '').trim().slice(0, 600)
+      const pros = Array.isArray(item.pros) ? item.pros.map(p => String(p ?? '').trim()).filter(Boolean).slice(0, 8) : undefined
+      const cons = Array.isArray(item.cons) ? item.cons.map(c => String(c ?? '').trim()).filter(Boolean).slice(0, 8) : undefined
+      const tradeoff = typeof item.tradeoff === 'string' ? item.tradeoff.trim().slice(0, 600) : ''
+      const recommendation = typeof item.recommendation === 'string' ? item.recommendation.trim().slice(0, 600) : ''
+      const summary = typeof item.summary === 'string' ? item.summary.trim().slice(0, 600) : ''
+      if (!target && !title && !currentPlan && !proposedAlternative && !tradeoff && !recommendation && !summary) return null
+      return {
+        ...(target ? { target } : {}),
+        ...(title ? { title } : {}),
+        ...(currentPlan ? { currentPlan } : {}),
+        ...(proposedAlternative ? { proposedAlternative } : {}),
+        ...(pros?.length ? { pros } : {}),
+        ...(cons?.length ? { cons } : {}),
+        ...(tradeoff ? { tradeoff } : {}),
+        ...(recommendation ? { recommendation } : {}),
+        ...(summary ? { summary } : {}),
+      }
+    }).filter(Boolean)
     : []
   const risks = Array.isArray(raw.risks)
     ? raw.risks.slice(0, 24).filter(item => isPlainObject(item) || (typeof item === 'string' && item.trim()))
@@ -236,6 +267,7 @@ function normalizeCriticOutcome(raw, planHash, now) {
     ? (raw.recommendedResources ?? raw.recommended_resources).slice(0, 24).filter(item => isPlainObject(item) || (typeof item === 'string' && item.trim()))
     : []
   const strengths = stringList(raw.strengths, 24, 600)
+  const reportName = typeof raw.reportName === 'string' && raw.reportName.trim() ? raw.reportName.trim().slice(0, 160) : null
   return {
     ok: raw.ok !== false && verdict !== 'ERROR',
     verdict,
@@ -245,6 +277,7 @@ function normalizeCriticOutcome(raw, planHash, now) {
     criticalFindings,
     warnings: stringList(raw.warnings, 24, 600),
     openQuestions: stringList(raw.openQuestions ?? raw.open_questions, 16, 500),
+    ...(reportName ? { reportName } : {}),
     ...(lensesApplied.length > 0 ? { lensesApplied } : {}),
     ...(typeof raw.stance === 'string' && raw.stance.trim() ? { stance: raw.stance.trim().slice(0, 60) } : {}),
     ...(typeof raw.confidence === 'number' && Number.isFinite(raw.confidence)
@@ -429,6 +462,10 @@ export function buildPlanReviewMarkdown({
       }
     }
     if (advisoryOutcome.summary) lines.push(`- **Nhận xét tổng quan:** ${clipText(advisoryOutcome.summary, 1_200)}`)
+    if (Array.isArray(advisoryOutcome.strengths) && advisoryOutcome.strengths.length > 0) {
+      lines.push('- **Điểm mạnh / Lựa chọn tốt (Strengths):**')
+      for (const s of advisoryOutcome.strengths.slice(0, 12)) lines.push(`  - ✅ ${clipText(String(s ?? ''), 400)}`)
+    }
     if (Array.isArray(advisoryOutcome.criticalFindings) && advisoryOutcome.criticalFindings.length > 0) {
       lines.push('- **Phát hiện nghiêm trọng:**')
       for (const f of advisoryOutcome.criticalFindings.slice(0, 12)) {
@@ -441,18 +478,39 @@ export function buildPlanReviewMarkdown({
     if (Array.isArray(gapsList) && gapsList.length > 0) {
       lines.push('- **Khoảng trống / Đề xuất bổ sung (Gaps & Additions):**')
       for (const g of gapsList.slice(0, 8)) {
-        const txt = typeof g === 'string' ? g : (g?.missing_item || g?.message || JSON.stringify(g))
-        lines.push(`  - ${clipText(txt, 400)}`)
+        let txt = ''
+        if (typeof g === 'string') {
+          txt = g
+        } else if (isPlainObject(g)) {
+          const area = g.area ? `[${g.area}] ` : ''
+          const missing = g.missingItem ?? g.missing_item ?? g.message ?? g.title ?? ''
+          const impact = g.impact ? ` (${g.impact})` : ''
+          const add = g.suggestedAddition ?? g.suggested_addition ?? ''
+          const suffix = add && add !== missing ? ` → ${add}` : ''
+          txt = `${area}${missing}${impact}${suffix}`.trim()
+        }
+        if (txt) lines.push(`  - ${clipText(txt, 400)}`)
       }
     }
     const tradeoffsList = advisoryOutcome.adjustmentsAndTradeoffs ?? advisoryOutcome.tradeoffs
     if (Array.isArray(tradeoffsList) && tradeoffsList.length > 0) {
       lines.push('- **Điều chỉnh & Đánh đổi (Adjustments & Trade-offs):**')
       for (const t of tradeoffsList.slice(0, 8)) {
-        const txt = typeof t === 'string'
-          ? t
-          : `${t?.target ? `[${t.target}] ` : ''}${t?.proposed_alternative || t?.recommendation || t?.summary || JSON.stringify(t)}`
-        lines.push(`  - ${clipText(txt, 400)}`)
+        let txt = ''
+        if (typeof t === 'string') {
+          txt = t
+        } else if (isPlainObject(t)) {
+          const prefix = t.target ? `[${t.target}] ` : (t.title ? `${t.title}: ` : '')
+          const cur = t.currentPlan ?? t.current_plan ?? t.current ?? ''
+          const alt = t.proposedAlternative ?? t.proposed_alternative ?? t.alternative ?? ''
+          const rec = t.recommendation ?? t.summary ?? t.tradeoff ?? ''
+          if (cur && alt) {
+            txt = `${prefix}${cur} → ${alt}${rec && rec !== alt ? ` (${rec})` : ''}`
+          } else {
+            txt = `${prefix}${alt || rec}`
+          }
+        }
+        if (txt) lines.push(`  - ${clipText(txt.trim(), 400)}`)
       }
     }
     if (Array.isArray(advisoryOutcome.risks) && advisoryOutcome.risks.length > 0) {
@@ -467,8 +525,17 @@ export function buildPlanReviewMarkdown({
     if (Array.isArray(advisoryOutcome.recommendations) && advisoryOutcome.recommendations.length > 0) {
       lines.push('- **Khuyến nghị (Recommendations):**')
       for (const rec of advisoryOutcome.recommendations.slice(0, 8)) {
-        const txt = typeof rec === 'string' ? rec : (rec?.title || rec?.summary || rec?.recommendation || JSON.stringify(rec))
-        lines.push(`  - ${clipText(txt, 400)}`)
+        let txt = ''
+        if (typeof rec === 'string') {
+          txt = rec
+        } else if (isPlainObject(rec)) {
+          const badges = [rec.priority, rec.category].filter(Boolean).join('/')
+          const prefix = `${badges ? `[${badges}] ` : ''}${rec.target ? `(${rec.target}) ` : ''}`
+          const main = rec.action ?? rec.title ?? rec.summary ?? rec.recommendation ?? ''
+          const why = rec.rationale && rec.rationale !== main ? ` — ${rec.rationale}` : ''
+          txt = `${prefix}${main}${why}`.trim()
+        }
+        if (txt) lines.push(`  - ${clipText(txt, 400)}`)
       }
     }
     if (Array.isArray(advisoryOutcome.challengeQuestions) && advisoryOutcome.challengeQuestions.length > 0) {
@@ -862,9 +929,9 @@ export function buildValidatorPrompt(
     ...(fsCheatSheetLine ? [fsCheatSheetLine] : []),
     falsificationRule,
     '5. Phân biệt rõ lỗi nghiêm trọng (blocker: sai sự thật/bằng chứng, thiếu tiêu chí cốt lõi, lỗi logic — MỌI blocker phải nêu rõ `file:line`, symbol hoặc `command + exitCode/stderr`) với lưu ý diễn đạt nhỏ (minor note). Bằng chứng `assertion_results[].evidence` không được rỗng, không được là từ xác nhận chung chung ("ok"/"pass") và không được chỉ lặp lại mô tả assertion.',
-    '6. Trả kết quả theo đúng JSON Schema có cấu trúc (trường verdict nhận một trong ba giá trị "PASS", "PASS_WITH_NOTES", "RETRY" kèm summary, blockers, notes, assertion_results, adversarial_checks, knowledge_notes). Nếu môi trường trả về dạng văn bản thuần, dòng cuối cùng duy nhất của biên bản phải viết từ khóa MISSION_VERDICT theo sau là dấu hai chấm, một khoảng trắng và đúng một mã kết luận ("PASS", "PASS_WITH_NOTES" hoặc "RETRY"), không lặp lại từ khóa đó ở thân bài.',
+    '6. Trả kết quả theo đúng JSON Schema có cấu trúc (trường verdict nhận một trong ba giá trị "PASS", "PASS_WITH_NOTES", "RETRY" kèm summary, blockers, notes, findings, assertion_results, adversarial_checks, knowledge_notes). Nếu môi trường trả về dạng văn bản thuần, dòng cuối cùng duy nhất của biên bản phải viết từ khóa MISSION_VERDICT theo sau là dấu hai chấm, một khoảng trắng và đúng một mã kết luận ("PASS", "PASS_WITH_NOTES" hoặc "RETRY"), không lặp lại từ khóa đó ở thân bài.',
     '   - PASS: đạt toàn bộ mục tiêu và tiêu chí nghiệm thu có bằng chứng xác thực, không còn lỗi đáng kể.',
-    '   - PASS_WITH_NOTES: đã đạt toàn bộ tiêu chí cốt lõi và bằng chứng xác thực; chỉ còn lưu ý/chỉnh sửa diễn đạt rất nhỏ không cần mở thêm vòng kiểm định mới (ghi rõ các lưu ý để Lead phản ánh vào báo cáo cuối).',
+    '   - PASS_WITH_NOTES: đã đạt toàn bộ tiêu chí cốt lõi trong `validationContract` với 0 lỗi nghiêm trọng (`P0_CONTRACT` / `P1_REGRESSION`); mọi góp ý biên/hoàn thiện nhỏ không thuộc hợp đồng cốt lõi hãy gắn `P2_EDGE_NOTE` vào `findings[]` / `notes[]` thay vì ép `RETRY` (ghi rõ các lưu ý để Lead phản ánh vào báo cáo cuối).',
     '   - RETRY: còn lỗi nghiêm trọng (blocker), sai lệch số liệu/bằng chứng hoặc thiếu tiêu chí bắt buộc; liệt kê ngắn gọn, cụ thể các blocker kèm `file:line` hoặc `command + exitCode/stderr` để Worker sửa trúng đích.',
     '',
     `Mục tiêu gốc của Mission:\n${clipText(plan.objective, 6_000)}`,

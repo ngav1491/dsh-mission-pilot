@@ -864,8 +864,9 @@ test('ADR-0014 workerSoftWrapUpLeadMs validates bounds, sanitizes permissively, 
   assert.equal(computeWorkerSoftWrapUpAtMs(1_200_000, 240_000), 960_000)
   assert.equal(computeWorkerSoftWrapUpAtMs(600_000, 240_000), 360_000)
   assert.equal(computeWorkerSoftWrapUpAtMs(1_800_000, 240_000), 1_440_000)
-  assert.equal(computeWorkerSoftWrapUpAtMs(1_200_000, 0), 960_000)
+  assert.equal(computeWorkerSoftWrapUpAtMs(1_200_000, 0), null)
   assert.equal(computeWorkerSoftWrapUpAtMs(240_000, 240_000), 192_000)
+  assert.equal(computeWorkerSoftWrapUpAtMs(200_000, 240_000), 160_000)
 
   const wsValid = validateWorkspaceOverrides({ workerSoftWrapUpLeadMs: 180_000 })
   assert.equal(wsValid.workerSoftWrapUpLeadMs, 180_000)
@@ -918,18 +919,21 @@ test('ADR-0014 advisor* canonical fields normalize cleanly and fall back transpa
     maxPlanCriticRounds: 0,
     advisorTimeoutMs: 360_000,
     planCriticTimeoutMs: 90_000,
-    advisorLenses: ['Security', 'architecture', 'security'],
+    advisorLenses: ['Security', 'technical', 'architecture', 'security'],
   })
   assert.deepEqual(canonicalWins.advisor, advisorRoute)
   assert.deepEqual(canonicalWins.planCritic, advisorRoute)
   assert.equal(canonicalWins.advisorMode, 'blocking')
   assert.equal(canonicalWins.maxAdvisorRounds, 3)
   assert.equal(canonicalWins.advisorTimeoutMs, 360_000)
-  assert.deepEqual(canonicalWins.advisorLenses, ['security', 'architecture'])
+  assert.deepEqual(canonicalWins.advisorLenses, ['security', 'technical'])
   assert.equal(computePlanningBudgetMs(canonicalWins, { deepPlanning: true }), 300_000 + 360_000 * 3)
 
-  // 3. advisorLenses rejects unknown lenses
+  // 3. advisorLenses supports canonical 4 lenses, maps legacy aliases, and rejects unknown lenses
+  assert.deepEqual(models.ADVISOR_LENSES, ['technical', 'delivery', 'security', 'domain'])
   assert.deepEqual(readAdvisorLenses('auto'), 'auto')
+  assert.deepEqual(readAdvisorLenses(['technical', 'delivery', 'domain', 'security']), ['technical', 'delivery', 'domain', 'security'])
+  assert.deepEqual(readAdvisorLenses(['architecture', 'feasibility', 'scope', 'testability']), ['technical', 'delivery'])
   assert.throws(() => normalizeConfig({ advisorLenses: ['unknown-lens'] }), /advisorLenses/)
 
   // 4. Workspace overrides sync paired advisor* <-> planCritic* keys cleanly
@@ -943,12 +947,12 @@ test('ADR-0014 advisor* canonical fields normalize cleanly and fall back transpa
 
   const wsMergedCanonical = mergeWorkspaceConfig(
     { planCriticMode: 'advisory', maxPlanCriticRounds: 4 },
-    { advisorMode: 'off', maxAdvisorRounds: 0, advisorLenses: ['testability', 'scope'] },
+    { advisorMode: 'off', maxAdvisorRounds: 0, advisorLenses: ['testability', 'scope', 'delivery'] },
   )
   assert.equal(wsMergedCanonical.advisorMode, 'off')
   assert.equal(wsMergedCanonical.planCriticMode, 'off')
   assert.equal(wsMergedCanonical.maxPlanCriticRounds, 0)
-  assert.deepEqual(wsMergedCanonical.advisorLenses, ['testability', 'scope'])
+  assert.deepEqual(wsMergedCanonical.advisorLenses, ['delivery'])
 
   assert.throws(() => validateWorkspaceOverrides({ advisorTimeoutMs: 120_000 }), /not allowed/)
 })

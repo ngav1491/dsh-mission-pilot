@@ -976,7 +976,7 @@ test('ADR-0014 state.js additive round-trip & 0.6.0 fallback preserves salvageab
 
   const hydrated = hydratePlan(snap, { now: () => 6000 })
   assert.equal(hydrated.workerSoftWrapUpLeadMs, 180_000)
-  assert.deepEqual(hydrated.advisorLenses, ['security', 'architecture'])
+  assert.deepEqual(hydrated.advisorLenses, ['security', 'technical'])
   assert.equal(hydrated.tasks[0].salvageable.headSha, 'abc111')
   assert.equal(hydrated.lastValidation.hostGate.failedCommands[0], 'npm test')
   assert.equal(hydrated.advisory.verdict, 'APPROVE_WITH_NOTES')

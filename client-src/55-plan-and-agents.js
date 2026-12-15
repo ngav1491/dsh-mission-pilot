@@ -345,22 +345,50 @@
     function formatAdvisoryItemText(item, t) {
       if (typeof item === 'string') return item
       if (!item || typeof item !== 'object') return ''
-      const primary = item.title || item.area || item.risk || item.name || item.tool || item.action || item.recommendation || item.summary || item.detail || item.description
-      const body = item.description && item.description !== primary
-        ? item.description
-        : (item.detail && item.detail !== primary ? item.detail : (item.summary && item.summary !== primary ? item.summary : ''))
+      const badgeParts = [item.severity, item.priority, item.category, item.kind, item.impact]
+        .filter(v => typeof v === 'string' && v.trim())
+        .map(v => v.trim())
+      const badgePrefix = badgeParts.length > 0 ? `[${badgeParts.join('/')}] ` : ''
+      const primary = item.title
+        || item.target
+        || item.area
+        || item.risk
+        || item.name
+        || item.tool
+        || item.action
+        || item.recommendation
+        || item.summary
+        || item.detail
+        || item.description
+      const missingText = item.missingItem ?? item.missing_item ?? ''
+      const body = (missingText && missingText !== primary ? missingText : '')
+        || (item.description && item.description !== primary ? item.description : '')
+        || (item.detail && item.detail !== primary ? item.detail : '')
+        || (item.summary && item.summary !== primary ? item.summary : '')
+        || (item.action && item.action !== primary ? item.action : '')
       const parts = []
-      if (primary && body) parts.push(`${primary}: ${body}`)
-      else if (primary) parts.push(String(primary))
-      else if (body) parts.push(String(body))
-      if (item.suggestedAddition) parts.push(`${t('advisory.additionLabel')}: ${item.suggestedAddition}`)
-      if (item.currentPlan || item.current) parts.push(`${t('advisory.currentPlanLabel')}: ${item.currentPlan || item.current}`)
-      if (item.alternative) parts.push(`${t('advisory.alternativeLabel')}: ${item.alternative}`)
-      if (item.pros) parts.push(`${t('advisory.prosLabel')}: ${Array.isArray(item.pros) ? item.pros.join('; ') : item.pros}`)
-      if (item.cons) parts.push(`${t('advisory.consLabel')}: ${Array.isArray(item.cons) ? item.cons.join('; ') : item.cons}`)
+      if (primary && body) parts.push(`${badgePrefix}${primary}: ${body}`)
+      else if (primary) parts.push(`${badgePrefix}${String(primary)}`)
+      else if (body) parts.push(`${badgePrefix}${String(body)}`)
+      const addition = item.suggestedAddition ?? item.suggested_addition ?? ''
+      if (addition && addition !== primary && addition !== body) {
+        parts.push(`${t('advisory.additionLabel')}: ${addition}`)
+      }
+      const curPlan = item.currentPlan ?? item.current_plan ?? item.current ?? ''
+      if (curPlan) parts.push(`${t('advisory.currentPlanLabel')}: ${curPlan}`)
+      const altPlan = item.proposedAlternative ?? item.proposed_alternative ?? item.alternative ?? ''
+      if (altPlan) parts.push(`${t('advisory.alternativeLabel')}: ${altPlan}`)
+      if (item.pros && (!Array.isArray(item.pros) || item.pros.length > 0)) {
+        parts.push(`${t('advisory.prosLabel')}: ${Array.isArray(item.pros) ? item.pros.join('; ') : item.pros}`)
+      }
+      if (item.cons && (!Array.isArray(item.cons) || item.cons.length > 0)) {
+        parts.push(`${t('advisory.consLabel')}: ${Array.isArray(item.cons) ? item.cons.join('; ') : item.cons}`)
+      }
       if (item.mitigation) parts.push(`${t('advisory.mitigationLabel')}: ${item.mitigation}`)
-      if (item.recommendation && item.recommendation !== primary) parts.push(`${t('advisory.recommendationLabel')}: ${item.recommendation}`)
-      if (item.impact) parts.push(`${t('advisory.impactLabel')}: ${item.impact}`)
+      if (item.recommendation && item.recommendation !== primary && item.recommendation !== altPlan) {
+        parts.push(`${t('advisory.recommendationLabel')}: ${item.recommendation}`)
+      }
+      if (item.reason && item.reason !== primary) parts.push(String(item.reason))
       if (item.rationale) parts.push(String(item.rationale))
       if (item.purpose) parts.push(String(item.purpose))
       if (item.note) parts.push(String(item.note))

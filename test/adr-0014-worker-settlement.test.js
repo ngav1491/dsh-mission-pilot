@@ -297,7 +297,7 @@ test('worker-runner.js: resolveWorkerSoftWrapUpLeadMs & computeWorkerSoftWrapUpA
   assert.equal(computeWorkerSoftWrapUpAtMs(1_200_000, 360_000), 840_000)
   assert.equal(computeWorkerSoftWrapUpAtMs(1_200_000, 60_000), 960_000) // capped at 80%
   assert.equal(computeWorkerSoftWrapUpAtMs(1_200_000, 0), null)
-  assert.equal(computeWorkerSoftWrapUpAtMs(200_000, 240_000), null)
+  assert.equal(computeWorkerSoftWrapUpAtMs(200_000, 240_000), 160_000) // falls back to 80% when timeout < 300_000
 
   const msg = buildWorkerSoftWrapUpMessage({ taskId: 't-soft', remainingSec: 240 })
   assert.match(msg, /240s/)

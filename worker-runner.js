@@ -33,7 +33,14 @@ import {
 } from './contract.js'
 import { execFilePlatformOptions, gitPlatformArgs, resolveGitBinary } from './platform.js'
 import { pickNextPoolTier, routeKey } from './pool.js'
-import { validateLiveConfig } from './models.js'
+import {
+  DEFAULT_WORKER_SOFT_WRAP_UP_LEAD_MS,
+  MAX_WORKER_SOFT_WRAP_UP_LEAD_MS,
+  MIN_WORKER_SOFT_WRAP_UP_LEAD_MS,
+  computeWorkerSoftWrapUpAtMs,
+  sanitizeWorkerSoftWrapUpLeadMs,
+  validateLiveConfig,
+} from './models.js'
 import { buildRoleAllowlist, discoverCapabilitiesCatalog } from './capabilities.js'
 import { buildWorkerPrompt } from './plan-review.js'
 import { ensureLegacyMilestones } from './projection.js'
@@ -55,43 +62,21 @@ const MAX_WARM_DIFF_STAT_CHARS = 2_500
 const MAX_WARM_REPORT_EXCERPT_CHARS = 2_500
 const MAX_WARM_DIRTY_FILES = 30
 
-export const DEFAULT_WORKER_SOFT_WRAP_UP_LEAD_MS = 240_000
-export const MIN_WORKER_SOFT_WRAP_UP_LEAD_MS = 30_000
-export const MAX_WORKER_SOFT_WRAP_UP_LEAD_MS = 600_000
+export {
+  DEFAULT_WORKER_SOFT_WRAP_UP_LEAD_MS,
+  MAX_WORKER_SOFT_WRAP_UP_LEAD_MS,
+  MIN_WORKER_SOFT_WRAP_UP_LEAD_MS,
+  computeWorkerSoftWrapUpAtMs,
+}
 export const MIN_WORKER_SOFT_WRAP_UP_TIMEOUT_MS = 300_000
 
 /**
  * Normalize `workerSoftWrapUpLeadMs` from Advanced config / dispatch options.
- * Returns `0` to disable soft wrap-up warnings, otherwise clamps to `[30_000, 600_000]` ms
- * (defaulting to `240_000` ms = `T - 240s`).
+ * Delegates to `sanitizeWorkerSoftWrapUpLeadMs` (`0` disables, else `[30_000, 600_000]`).
  */
 export function resolveWorkerSoftWrapUpLeadMs(input = undefined) {
   const raw = isPlainObject(input) ? input.workerSoftWrapUpLeadMs : input
-  if (raw === 0 || raw === '0') return 0
-  const parsed = typeof raw === 'number'
-    ? raw
-    : (typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN)
-  if (!Number.isFinite(parsed)) return DEFAULT_WORKER_SOFT_WRAP_UP_LEAD_MS
-  if (parsed <= 0) return 0
-  return Math.max(
-    MIN_WORKER_SOFT_WRAP_UP_LEAD_MS,
-    Math.min(MAX_WORKER_SOFT_WRAP_UP_LEAD_MS, Math.round(parsed)),
-  )
-}
-
-/**
- * Compute when the soft wrap-up notice should fire before `timeoutMs`.
- * Returns `null` when `timeoutMs < 300_000` or `workerSoftWrapUpLeadMs === 0`.
- */
-export function computeWorkerSoftWrapUpAtMs(timeoutMs, workerSoftWrapUpLeadMs = DEFAULT_WORKER_SOFT_WRAP_UP_LEAD_MS) {
-  const timeout = Number(timeoutMs)
-  const leadMs = resolveWorkerSoftWrapUpLeadMs(workerSoftWrapUpLeadMs)
-  if (!Number.isFinite(timeout) || timeout < MIN_WORKER_SOFT_WRAP_UP_TIMEOUT_MS || leadMs <= 0) {
-    return null
-  }
-  const softAtMs = Math.min(Math.floor(timeout * 0.8), Math.max(0, timeout - leadMs))
-  if (softAtMs <= 0 || softAtMs >= timeout) return null
-  return softAtMs
+  return sanitizeWorkerSoftWrapUpLeadMs(raw, DEFAULT_WORKER_SOFT_WRAP_UP_LEAD_MS)
 }
 
 export function buildWorkerSoftWrapUpMessage({ taskId = null, workerName = null, remainingSec = 240 } = {}) {

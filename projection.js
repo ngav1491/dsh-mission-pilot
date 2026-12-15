@@ -299,8 +299,154 @@ function projectRecentJobs(plan) {
     }))
 }
 
+function projectAdvisoryGap(item) {
+  if (typeof item === 'string') {
+    const clean = item.trim()
+    return clean ? clipText(clean, 500) : null
+  }
+  if (!isPlainObject(item)) return null
+  const area = typeof item.area === 'string' && item.area.trim() ? clipText(item.area.trim(), 80) : ''
+  const rawMissing = item.missingItem ?? item.missing_item ?? item.message ?? item.title ?? ''
+  const missingItem = typeof rawMissing === 'string' && rawMissing.trim() ? clipText(rawMissing.trim(), 400) : ''
+  const impact = typeof item.impact === 'string' && item.impact.trim() ? clipText(item.impact.trim(), 40) : ''
+  const rawAdd = item.suggestedAddition ?? item.suggested_addition ?? item.addition ?? ''
+  const suggestedAddition = typeof rawAdd === 'string' && rawAdd.trim() ? clipText(rawAdd.trim(), 500) : ''
+  if (!missingItem && !suggestedAddition) return null
+  return {
+    ...(area ? { area } : {}),
+    missingItem: missingItem || suggestedAddition,
+    ...(impact ? { impact } : {}),
+    ...(suggestedAddition ? { suggestedAddition } : {}),
+  }
+}
+
+function projectAdvisoryTradeoff(item) {
+  if (typeof item === 'string') {
+    const clean = item.trim()
+    return clean ? clipText(clean, 500) : null
+  }
+  if (!isPlainObject(item)) return null
+  const target = typeof item.target === 'string' && item.target.trim() ? clipText(item.target.trim(), 160) : ''
+  const title = typeof item.title === 'string' && item.title.trim() ? clipText(item.title.trim(), 160) : ''
+  const rawCur = item.currentPlan ?? item.current_plan ?? item.current ?? ''
+  const currentPlan = typeof rawCur === 'string' && rawCur.trim() ? clipText(rawCur.trim(), 400) : ''
+  const rawAlt = item.proposedAlternative ?? item.proposed_alternative ?? item.alternative ?? ''
+  const proposedAlternative = typeof rawAlt === 'string' && rawAlt.trim() ? clipText(rawAlt.trim(), 400) : ''
+  const pros = Array.isArray(item.pros)
+    ? item.pros.slice(0, 8).map(p => clipText(String(p ?? ''), 240)).filter(Boolean)
+    : (typeof item.pros === 'string' && item.pros.trim() ? [clipText(item.pros.trim(), 240)] : [])
+  const cons = Array.isArray(item.cons)
+    ? item.cons.slice(0, 8).map(c => clipText(String(c ?? ''), 240)).filter(Boolean)
+    : (typeof item.cons === 'string' && item.cons.trim() ? [clipText(item.cons.trim(), 240)] : [])
+  const tradeoff = typeof item.tradeoff === 'string' && item.tradeoff.trim() ? clipText(item.tradeoff.trim(), 400) : ''
+  const recommendation = typeof item.recommendation === 'string' && item.recommendation.trim() ? clipText(item.recommendation.trim(), 400) : ''
+  const summary = typeof item.summary === 'string' && item.summary.trim() ? clipText(item.summary.trim(), 400) : ''
+  if (!target && !title && !currentPlan && !proposedAlternative && pros.length === 0 && cons.length === 0 && !tradeoff && !recommendation && !summary) {
+    return null
+  }
+  return {
+    ...(target ? { target } : {}),
+    ...(title ? { title } : {}),
+    ...(currentPlan ? { currentPlan } : {}),
+    ...(proposedAlternative ? { proposedAlternative } : {}),
+    ...(pros.length > 0 ? { pros } : {}),
+    ...(cons.length > 0 ? { cons } : {}),
+    ...(tradeoff ? { tradeoff } : {}),
+    ...(recommendation ? { recommendation } : {}),
+    ...(summary ? { summary } : {}),
+  }
+}
+
+function projectAdvisoryRisk(item) {
+  if (typeof item === 'string') {
+    const clean = item.trim()
+    return clean ? clipText(clean, 500) : null
+  }
+  if (!isPlainObject(item)) return null
+  const category = typeof item.category === 'string' && item.category.trim() ? clipText(item.category.trim(), 40) : ''
+  const severity = typeof item.severity === 'string' && item.severity.trim() ? clipText(item.severity.trim(), 24) : ''
+  const risk = typeof item.risk === 'string' && item.risk.trim() ? clipText(item.risk.trim(), 400) : ''
+  const mitigation = typeof item.mitigation === 'string' && item.mitigation.trim() ? clipText(item.mitigation.trim(), 400) : ''
+  if (!risk && !mitigation) return null
+  return {
+    ...(category ? { category } : {}),
+    ...(severity ? { severity } : {}),
+    risk: risk || mitigation,
+    ...(mitigation ? { mitigation } : {}),
+  }
+}
+
+function projectAdvisoryRecommendation(item) {
+  if (typeof item === 'string') {
+    const clean = item.trim()
+    return clean ? clipText(clean, 500) : null
+  }
+  if (!isPlainObject(item)) return null
+  const category = typeof item.category === 'string' && item.category.trim() ? clipText(item.category.trim(), 40) : ''
+  const priority = typeof item.priority === 'string' && item.priority.trim() ? clipText(item.priority.trim(), 24) : ''
+  const target = typeof item.target === 'string' && item.target.trim() ? clipText(item.target.trim(), 160) : ''
+  const action = typeof item.action === 'string' && item.action.trim() ? clipText(item.action.trim(), 400) : ''
+  const rationale = typeof item.rationale === 'string' && item.rationale.trim() ? clipText(item.rationale.trim(), 400) : ''
+  const title = typeof item.title === 'string' && item.title.trim() ? clipText(item.title.trim(), 200) : ''
+  const recommendation = typeof item.recommendation === 'string' && item.recommendation.trim() ? clipText(item.recommendation.trim(), 400) : ''
+  const summary = typeof item.summary === 'string' && item.summary.trim() ? clipText(item.summary.trim(), 400) : ''
+  if (!action && !title && !recommendation && !summary && !rationale) return null
+  return {
+    ...(category ? { category } : {}),
+    ...(priority ? { priority } : {}),
+    ...(target ? { target } : {}),
+    ...(action ? { action } : {}),
+    ...(rationale ? { rationale } : {}),
+    ...(title ? { title } : {}),
+    ...(recommendation ? { recommendation } : {}),
+    ...(summary ? { summary } : {}),
+  }
+}
+
+function projectAdvisoryResource(item) {
+  if (typeof item === 'string') {
+    const clean = item.trim()
+    return clean ? clipText(clean, 400) : null
+  }
+  if (!isPlainObject(item)) return null
+  const kind = typeof item.kind === 'string' && item.kind.trim() ? clipText(item.kind.trim(), 40) : ''
+  const name = typeof item.name === 'string' && item.name.trim() ? clipText(item.name.trim(), 160) : ''
+  const reason = typeof item.reason === 'string' && item.reason.trim() ? clipText(item.reason.trim(), 400) : ''
+  const note = typeof item.note === 'string' && item.note.trim() ? clipText(item.note.trim(), 400) : ''
+  const url = typeof item.url === 'string' && item.url.trim() ? clipText(item.url.trim(), 300) : ''
+  if (!name && !reason && !note && !url) return null
+  return {
+    ...(kind ? { kind } : {}),
+    ...(name ? { name } : {}),
+    ...(reason ? { reason } : {}),
+    ...(note ? { note } : {}),
+    ...(url ? { url } : {}),
+  }
+}
+
 function projectAdvisoryRecord(rawEntry) {
   if (!isPlainObject(rawEntry) || typeof rawEntry.verdict !== 'string') return null
+  const rawGaps = Array.isArray(rawEntry.gapsToAdd)
+    ? rawEntry.gapsToAdd
+    : (Array.isArray(rawEntry.gaps) ? rawEntry.gaps : (Array.isArray(rawEntry.topGaps) ? rawEntry.topGaps : null))
+  const projectedGaps = rawGaps ? rawGaps.slice(0, 16).map(projectAdvisoryGap).filter(Boolean) : null
+  const rawTradeoffs = rawEntry.adjustmentsAndTradeoffs ?? rawEntry.tradeoffs ?? rawEntry.topTradeoffs
+  const projectedTradeoffs = isPlainObject(rawTradeoffs)
+    ? { ...rawTradeoffs }
+    : (Array.isArray(rawTradeoffs) ? rawTradeoffs.slice(0, 16).map(projectAdvisoryTradeoff).filter(Boolean) : null)
+  const rawRisks = Array.isArray(rawEntry.risks)
+    ? rawEntry.risks
+    : (Array.isArray(rawEntry.topRisks) ? rawEntry.topRisks : null)
+  const projectedRisks = rawRisks ? rawRisks.slice(0, 16).map(projectAdvisoryRisk).filter(Boolean) : null
+  const projectedRecs = Array.isArray(rawEntry.recommendations)
+    ? rawEntry.recommendations.slice(0, 16).map(projectAdvisoryRecommendation).filter(Boolean)
+    : null
+  const projectedResources = Array.isArray(rawEntry.recommendedResources)
+    ? rawEntry.recommendedResources.slice(0, 16).map(projectAdvisoryResource).filter(Boolean)
+    : null
+  const rawFindings = Array.isArray(rawEntry.criticalFindings)
+    ? rawEntry.criticalFindings
+    : (Array.isArray(rawEntry.topFindings) ? rawEntry.topFindings : [])
   return {
     ok: rawEntry.ok !== false && rawEntry.verdict !== 'ERROR',
     verdict: rawEntry.verdict,
@@ -309,19 +455,19 @@ function projectAdvisoryRecord(rawEntry) {
     verifiedPaths: Array.isArray(rawEntry.verifiedPaths)
       ? rawEntry.verifiedPaths.slice(0, 64).map(p => clipText(String(p ?? ''), 260))
       : [],
-    criticalFindings: Array.isArray(rawEntry.criticalFindings)
-      ? rawEntry.criticalFindings.slice(0, 12).map(f => ({
-        area: clipText(String(f?.area ?? 'general'), 80),
-        message: clipText(String(f?.message ?? ''), 400),
-        ...(typeof f?.evidence === 'string' && f.evidence ? { evidence: clipText(f.evidence, 300) } : {}),
-      }))
-      : [],
+    criticalFindings: rawFindings.slice(0, 12).map(f => ({
+      area: clipText(String(f?.area ?? 'general'), 80),
+      ...(typeof f?.lens === 'string' && f.lens ? { lens: clipText(f.lens, 40) } : {}),
+      message: clipText(String(f?.message ?? ''), 400),
+      ...(typeof f?.evidence === 'string' && f.evidence ? { evidence: clipText(f.evidence, 300) } : {}),
+    })),
     warnings: Array.isArray(rawEntry.warnings)
       ? rawEntry.warnings.slice(0, 12).map(w => clipText(String(w ?? ''), 400))
       : [],
     openQuestions: Array.isArray(rawEntry.openQuestions)
       ? rawEntry.openQuestions.slice(0, 12).map(q => clipText(String(q ?? ''), 400))
       : [],
+    ...(typeof rawEntry.reportName === 'string' && rawEntry.reportName ? { reportName: reportBaseName(rawEntry.reportName) } : {}),
     ...(Array.isArray(rawEntry.lensesApplied)
       ? { lensesApplied: rawEntry.lensesApplied.slice(0, 12).map(l => clipText(String(l ?? ''), 40)).filter(Boolean) }
       : {}),
@@ -330,17 +476,17 @@ function projectAdvisoryRecord(rawEntry) {
       ? { confidence: rawEntry.confidence }
       : (typeof rawEntry.confidence === 'string' && rawEntry.confidence ? { confidence: clipText(rawEntry.confidence, 24) } : {})),
     ...(Array.isArray(rawEntry.strengths) ? { strengths: rawEntry.strengths.slice(0, 16).map(s => clipText(String(s ?? ''), 400)) } : {}),
-    ...(Array.isArray(rawEntry.gaps) ? { gaps: rawEntry.gaps.slice(0, 16).map(s => clipText(String(s ?? ''), 400)) } : {}),
-    ...(Array.isArray(rawEntry.gapsToAdd) ? { gapsToAdd: rawEntry.gapsToAdd.slice(0, 16).map(s => clipText(String(s ?? ''), 400)) } : {}),
-    ...(isPlainObject(rawEntry.adjustmentsAndTradeoffs)
-      ? { adjustmentsAndTradeoffs: { ...rawEntry.adjustmentsAndTradeoffs } }
-      : (Array.isArray(rawEntry.adjustmentsAndTradeoffs)
-        ? { adjustmentsAndTradeoffs: rawEntry.adjustmentsAndTradeoffs.slice(0, 16) }
-        : {})),
-    ...(Array.isArray(rawEntry.risks) ? { risks: rawEntry.risks.slice(0, 16) } : {}),
-    ...(Array.isArray(rawEntry.recommendations) ? { recommendations: rawEntry.recommendations.slice(0, 16) } : {}),
+    ...(projectedGaps ? { gaps: projectedGaps, gapsToAdd: projectedGaps } : {}),
+    ...(projectedTradeoffs
+      ? {
+        tradeoffs: projectedTradeoffs,
+        adjustmentsAndTradeoffs: projectedTradeoffs,
+      }
+      : {}),
+    ...(projectedRisks ? { risks: projectedRisks } : {}),
+    ...(projectedRecs ? { recommendations: projectedRecs } : {}),
     ...(Array.isArray(rawEntry.challengeQuestions) ? { challengeQuestions: rawEntry.challengeQuestions.slice(0, 16).map(s => clipText(String(s ?? ''), 400)) } : {}),
-    ...(Array.isArray(rawEntry.recommendedResources) ? { recommendedResources: rawEntry.recommendedResources.slice(0, 16) } : {}),
+    ...(projectedResources ? { recommendedResources: projectedResources } : {}),
     childId: typeof rawEntry.childId === 'string' ? rawEntry.childId : null,
     modelLabel: typeof rawEntry.modelLabel === 'string' ? clipText(rawEntry.modelLabel, 120) : null,
     error: typeof rawEntry.error === 'string' && rawEntry.error ? clipText(rawEntry.error, 400) : null,
@@ -519,14 +665,29 @@ function projectPendingReview(plan) {
   const rawAdvisory = isPlainObject(raw.advisory) && typeof raw.advisory.verdict === 'string'
     ? raw.advisory
     : (isPlainObject(raw.advisoryCritic) && typeof raw.advisoryCritic.verdict === 'string' ? raw.advisoryCritic : null)
+  const pendingFindings = Array.isArray(rawAdvisory?.topFindings)
+    ? rawAdvisory.topFindings
+    : (Array.isArray(rawAdvisory?.criticalFindings) ? rawAdvisory.criticalFindings : null)
+  const pendingGapsRaw = Array.isArray(rawAdvisory?.topGaps)
+    ? rawAdvisory.topGaps
+    : (Array.isArray(rawAdvisory?.gapsToAdd) ? rawAdvisory.gapsToAdd : (Array.isArray(rawAdvisory?.gaps) ? rawAdvisory.gaps : null))
+  const pendingGaps = pendingGapsRaw ? pendingGapsRaw.slice(0, 6).map(projectAdvisoryGap).filter(Boolean) : null
+  const pendingRisksRaw = Array.isArray(rawAdvisory?.topRisks)
+    ? rawAdvisory.topRisks
+    : (Array.isArray(rawAdvisory?.risks) ? rawAdvisory.risks : null)
+  const pendingRisks = pendingRisksRaw ? pendingRisksRaw.slice(0, 6).map(projectAdvisoryRisk).filter(Boolean) : null
+  const pendingTradeoffsRaw = Array.isArray(rawAdvisory?.topTradeoffs)
+    ? rawAdvisory.topTradeoffs
+    : (Array.isArray(rawAdvisory?.adjustmentsAndTradeoffs)
+      ? rawAdvisory.adjustmentsAndTradeoffs
+      : (Array.isArray(rawAdvisory?.tradeoffs) ? rawAdvisory.tradeoffs : null))
+  const pendingTradeoffs = pendingTradeoffsRaw ? pendingTradeoffsRaw.slice(0, 6).map(projectAdvisoryTradeoff).filter(Boolean) : null
   const ac = rawAdvisory
     ? {
       verdict: rawAdvisory.verdict,
       planHash: typeof rawAdvisory.planHash === 'string' ? rawAdvisory.planHash : null,
       summary: clipText(String(rawAdvisory.summary ?? ''), 1_000),
-      criticalFindingsCount: Array.isArray(rawAdvisory.topFindings)
-        ? rawAdvisory.topFindings.length
-        : (Array.isArray(rawAdvisory.criticalFindings) ? rawAdvisory.criticalFindings.length : 0),
+      criticalFindingsCount: pendingFindings ? pendingFindings.length : 0,
       warningsCount: Array.isArray(rawAdvisory.warnings) ? rawAdvisory.warnings.length : 0,
       ...(typeof rawAdvisory.reportName === 'string' && rawAdvisory.reportName ? { reportName: reportBaseName(rawAdvisory.reportName) } : {}),
       ...(Array.isArray(rawAdvisory.lensesApplied)
@@ -536,15 +697,15 @@ function projectPendingReview(plan) {
       ...(typeof rawAdvisory.confidence === 'number' && Number.isFinite(rawAdvisory.confidence)
         ? { confidence: rawAdvisory.confidence }
         : (typeof rawAdvisory.confidence === 'string' && rawAdvisory.confidence ? { confidence: clipText(rawAdvisory.confidence, 24) } : {})),
-      ...(Array.isArray(rawAdvisory.topFindings) ? { topFindings: rawAdvisory.topFindings.slice(0, 6) } : {}),
-      ...(Array.isArray(rawAdvisory.topGaps) ? { topGaps: rawAdvisory.topGaps.slice(0, 6) } : {}),
-      ...(Array.isArray(rawAdvisory.topRisks) ? { topRisks: rawAdvisory.topRisks.slice(0, 6) } : {}),
-      ...(Array.isArray(rawAdvisory.topTradeoffs) ? { topTradeoffs: rawAdvisory.topTradeoffs.slice(0, 6) } : {}),
-      ...(Array.isArray(rawAdvisory.recommendations) ? { recommendations: rawAdvisory.recommendations.slice(0, 8) } : {}),
+      ...(pendingFindings ? { topFindings: pendingFindings.slice(0, 6) } : {}),
+      ...(pendingGaps ? { topGaps: pendingGaps } : {}),
+      ...(pendingRisks ? { topRisks: pendingRisks } : {}),
+      ...(pendingTradeoffs ? { topTradeoffs: pendingTradeoffs } : {}),
+      ...(Array.isArray(rawAdvisory.recommendations) ? { recommendations: rawAdvisory.recommendations.slice(0, 8).map(projectAdvisoryRecommendation).filter(Boolean) } : {}),
       ...(Array.isArray(rawAdvisory.strengths) ? { strengths: rawAdvisory.strengths.slice(0, 6) } : {}),
       ...(Array.isArray(rawAdvisory.challengeQuestions) ? { challengeQuestions: rawAdvisory.challengeQuestions.slice(0, 6) } : {}),
-      ...(Array.isArray(rawAdvisory.recommendedResources) ? { recommendedResources: rawAdvisory.recommendedResources.slice(0, 8) } : {}),
-      ...(Array.isArray(rawAdvisory.risks) ? { risksCount: rawAdvisory.risks.length } : (Array.isArray(rawAdvisory.topRisks) ? { risksCount: rawAdvisory.topRisks.length } : {})),
+      ...(Array.isArray(rawAdvisory.recommendedResources) ? { recommendedResources: rawAdvisory.recommendedResources.slice(0, 8).map(projectAdvisoryResource).filter(Boolean) } : {}),
+      ...(pendingRisks ? { risksCount: pendingRisks.length } : {}),
       ...(Array.isArray(rawAdvisory.recommendations) ? { recommendationsCount: rawAdvisory.recommendations.length } : {}),
       at: typeof rawAdvisory.at === 'string' ? rawAdvisory.at : null,
     }

@@ -6711,7 +6711,7 @@ test('0.6.1 Advanced settings: workerSoftWrapUpLeadMs, gateCommands, advisorLens
   assert.equal(DEFAULTS.advisorTimeoutMs, 240_000)
   assert.deepEqual(plain(DEFAULTS.gateCommands), [])
   assert.deepEqual(plain(ADVISOR_MODES), ['blocking', 'advisory', 'on_demand', 'off'])
-  assert.deepEqual(plain(ADVISOR_LENS_OPTIONS), ['architecture', 'testability', 'feasibility', 'scope', 'performance', 'security'])
+  assert.deepEqual(plain(ADVISOR_LENS_OPTIONS), ['technical', 'delivery', 'security', 'domain'])
   assert.deepEqual([...PROJECT_OVERRIDE_KEYS].sort(), [...ALLOWED_WORKSPACE_OVERRIDE_KEYS].sort())
 
   // 100% EN/VI parity & non-empty strings
@@ -6792,11 +6792,12 @@ test('0.6.1 Advanced settings: workerSoftWrapUpLeadMs, gateCommands, advisorLens
   assert.throws(() => parseGateCommandsDraft('x'.repeat(513)), /gateCommands/)
   assert.throws(() => parseGateCommandsDraft(['bad\ncmd']), /gateCommands/)
 
-  // advisorLenses normalization + strict config lens validation (rejects Stage-1 output lenses 'technical'/'delivery')
+  // advisorLenses normalization + canonical 4-lens validation + legacy alias normalization
   assert.equal(parseAdvisorLensesDraft('auto'), 'auto')
-  assert.deepEqual(plain(parseAdvisorLensesDraft('Security, architecture, security')), ['security', 'architecture'])
+  assert.deepEqual(plain(parseAdvisorLensesDraft('Security, architecture, technical, security')), ['security', 'technical'])
+  assert.deepEqual(plain(parseAdvisorLensesDraft(['technical', 'delivery', 'domain'])), ['technical', 'delivery', 'domain'])
   assert.throws(() => parseAdvisorLensesDraft([]), /advisorLenses/)
-  assert.throws(() => parseAdvisorLensesDraft(['technical']), /advisorLenses/)
+  assert.throws(() => parseAdvisorLensesDraft(['unknown']), /advisorLenses/)
 
   const wsEdited = {
     ...base,
@@ -6811,7 +6812,7 @@ test('0.6.1 Advanced settings: workerSoftWrapUpLeadMs, gateCommands, advisorLens
     workerSoftWrapUpLeadMs: 180_000,
     advisorMode: 'advisory',
     maxAdvisorRounds: 3,
-    advisorLenses: ['security', 'testability'],
+    advisorLenses: ['security', 'delivery'],
     gateCommands: ['npm run lint', 'npm test'],
   })
   validateWorkspaceOverrides(wsOv)
@@ -6826,7 +6827,7 @@ test('0.6.1 Advanced settings: workerSoftWrapUpLeadMs, gateCommands, advisorLens
         revision: 1,
         value: {
           workerSoftWrapUpLeadMs: 180_000,
-          advisorLenses: ['architecture', 'security'],
+          advisorLenses: ['technical', 'security'],
           gateCommands: ['npm run check'],
         },
       },
@@ -6840,7 +6841,8 @@ test('0.6.1 Advanced settings: workerSoftWrapUpLeadMs, gateCommands, advisorLens
   assert.ok(findAll(form.tree, n => n.props?.id === 'mp-max-advisor-rounds').length === 1)
   assert.ok(findAll(form.tree, n => n.props?.id === 'mp-advisor-lenses').length === 1)
   assert.ok(findAll(form.tree, n => n.props?.id === 'mp-advisor-lens-security')[0].props.checked === true)
-  assert.ok(findAll(form.tree, n => n.props?.id === 'mp-advisor-lens-scope')[0].props.checked === false)
+  assert.ok(findAll(form.tree, n => n.props?.id === 'mp-advisor-lens-technical')[0].props.checked === true)
+  assert.ok(findAll(form.tree, n => n.props?.id === 'mp-advisor-lens-delivery')[0].props.checked === false)
   assert.equal(findAll(form.tree, n => n.props?.id === 'mp-gate-commands')[0].props.value, 'npm run check')
   form.unmount()
 
@@ -6897,6 +6899,7 @@ test('0.6.1 Unified Advisory UI: advising state, 5 blocks, 4 lenses, Check #7 qu
     FinalizedPlanView,
     PlanningDiagnosticsPanel,
     ActiveAgentsStrip,
+    resolveAdvisoryView,
     parseMissionArtifactAddress,
     createLocalTranslator,
   } = mod.__internals
@@ -7084,6 +7087,64 @@ test('0.6.1 Unified Advisory UI: advising state, 5 blocks, 4 lenses, Check #7 qu
   pv.rerender({ ctx, sessionId: 's-adv', mission: advisoryMission, t: tVi })
   assert.ok(textOf(pv.tree).includes('Kiến trúc & Đánh đổi'))
   pv.unmount()
+
+  // Canonical camelCase `plan-advisor.js` shapes survive resolveAdvisoryView + AdvisoryBlocksView cleanly with zero `[object Object]`
+  const camelAdvisoryMission = {
+    ...advisoryMission,
+    pendingReview: {
+      candidatePlanHash: 'hash-adv-camel',
+      status: 'open',
+      advisory: {
+        verdict: 'APPROVE_WITH_NOTES',
+        stance: 'SUGGEST_IMPROVEMENTS',
+        confidence: 'high',
+        lensesApplied: ['technical', 'delivery'],
+        summary: 'CamelCase structured payload check.',
+        strengths: ['Clean modular split'],
+        topGaps: [{ area: 'rollback', missingItem: 'No snapshot fallback test', impact: 'high', suggestedAddition: 'Add snapshot fallback test' }],
+        topRisks: [{ category: 'delivery', severity: 'medium', risk: 'Parallel lock contention', mitigation: 'Enforce disjoint lock' }],
+        topTradeoffs: [{ target: 'M1', currentPlan: 'Sync write', proposedAlternative: 'Atomic swap', recommendation: 'Use atomic swap' }],
+        recommendations: [{ category: 'sizing', priority: 'should', target: 'M1', action: 'Split UI work into M2', rationale: 'Keep milestone bounded' }],
+        recommendedResources: [{ kind: 'pattern', name: 'Atomic Swap', reason: 'Prevents partial writes' }],
+      },
+    },
+    planningStats: {
+      advisoryRuns: 1,
+      advisoryLoopsUsed: 0,
+      advisoryElapsedMs: 2_000,
+      lastAdvisory: {
+        verdict: 'APPROVE_WITH_NOTES',
+        stance: 'SUGGEST_IMPROVEMENTS',
+        confidence: 'high',
+        lensesApplied: ['technical', 'delivery'],
+        summary: 'CamelCase structured payload check.',
+        strengths: ['Clean modular split'],
+        gapsToAdd: [{ area: 'rollback', missingItem: 'No snapshot fallback test', impact: 'high', suggestedAddition: 'Add snapshot fallback test' }],
+        risks: [{ category: 'delivery', severity: 'medium', risk: 'Parallel lock contention', mitigation: 'Enforce disjoint lock' }],
+        adjustmentsAndTradeoffs: [{ target: 'M1', currentPlan: 'Sync write', proposedAlternative: 'Atomic swap', recommendation: 'Use atomic swap' }],
+        recommendations: [{ category: 'sizing', priority: 'should', target: 'M1', action: 'Split UI work into M2', rationale: 'Keep milestone bounded' }],
+        recommendedResources: [{ kind: 'pattern', name: 'Atomic Swap', reason: 'Prevents partial writes' }],
+      },
+    },
+  }
+  const camelResolved = resolveAdvisoryView(camelAdvisoryMission)
+  assert.equal(camelResolved.gaps.length, 1)
+  assert.equal(camelResolved.tradeoffs.length, 1)
+  const pvCamel = mount(FinalizedPlanView, {
+    ctx,
+    sessionId: 's-adv-camel',
+    mission: camelAdvisoryMission,
+    t: tEn,
+  })
+  const camelText = textOf(pvCamel.tree)
+  assert.ok(!camelText.includes('[object Object]'))
+  assert.ok(camelText.includes('No snapshot fallback test'))
+  assert.ok(camelText.includes('Add snapshot fallback test'))
+  assert.ok(camelText.includes('Atomic swap'))
+  assert.ok(camelText.includes('Split UI work into M2'))
+  assert.ok(camelText.includes('Keep milestone bounded'))
+  assert.ok(camelText.includes('Prevents partial writes'))
+  pvCamel.unmount()
 
   // Planning-phase MissionBoardTab renders Unified Advisory stats cleanly
   const mb = mount(MissionBoardTab, {

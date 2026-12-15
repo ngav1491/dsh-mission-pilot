@@ -19,6 +19,7 @@ import { importHostModule } from './schema.js'
 import { atomicWriteSyncSafe, renameAsyncSafe } from './platform.js'
 import {
   ADVISOR_LENSES,
+  ADVISOR_LENS_ALIASES,
   ADVISOR_MODES,
   DEFAULT_ADVISOR_LENSES,
   DEFAULT_MAX_ADVISOR_ROUNDS,
@@ -380,13 +381,15 @@ function normalizePlanVersionEntry(raw) {
 }
 
 const ADVISOR_MODE_SET = new Set(ADVISOR_MODES)
-const STATE_ADVISOR_LENS_SET = new Set([
-  ...ADVISOR_LENSES,
-  'technical',
-  'domain',
-  'delivery',
-])
+const STATE_ADVISOR_LENS_SET = new Set(ADVISOR_LENSES)
 const VALID_HOST_GATE_STATUSES = new Set(['pass', 'fail', 'skipped', 'error', 'none'])
+
+function normalizeStateAdvisorLens(raw) {
+  if (typeof raw !== 'string') return null
+  const clean = raw.trim().toLowerCase()
+  if (!clean) return null
+  return ADVISOR_LENS_ALIASES[clean] ?? (STATE_ADVISOR_LENS_SET.has(clean) ? clean : null)
+}
 
 function sanitizeSnapshotGateCommands(raw) {
   if (!Array.isArray(raw)) return null
@@ -408,9 +411,8 @@ function sanitizeSnapshotAdvisorLenses(raw) {
   const out = []
   const seen = new Set()
   for (const item of raw) {
-    if (typeof item !== 'string') continue
-    const clean = item.trim().toLowerCase()
-    if (clean && ADVISOR_LENSES.includes(clean) && !seen.has(clean)) {
+    const clean = normalizeStateAdvisorLens(item)
+    if (clean && !seen.has(clean)) {
       seen.add(clean)
       out.push(clean)
     }
@@ -790,6 +792,32 @@ function normalizeLastClarificationsState(raw) {
   }
 }
 
+function normalizeAdvisorGaps(raw) {
+  if (!Array.isArray(raw)) return null
+  const out = []
+  for (const item of raw.slice(0, 24)) {
+    if (typeof item === 'string' && item.trim()) {
+      out.push(item.trim().slice(0, 600))
+    } else if (isPlainObject(item)) {
+      const area = typeof item.area === 'string' ? item.area.trim().slice(0, 120) : ''
+      const rawMissing = item.missingItem ?? item.missing_item ?? item.message ?? item.title ?? ''
+      const missingItem = typeof rawMissing === 'string' ? rawMissing.trim().slice(0, 500) : ''
+      const impact = typeof item.impact === 'string' ? item.impact.trim().slice(0, 80) : ''
+      const rawAdd = item.suggestedAddition ?? item.suggested_addition ?? item.addition ?? ''
+      const suggestedAddition = typeof rawAdd === 'string' ? rawAdd.trim().slice(0, 800) : ''
+      if (missingItem || suggestedAddition) {
+        out.push({
+          ...(area ? { area } : {}),
+          missingItem: missingItem || suggestedAddition,
+          ...(impact ? { impact } : {}),
+          ...(suggestedAddition ? { suggestedAddition } : {}),
+        })
+      }
+    }
+  }
+  return out
+}
+
 function normalizeAdvisorAdjustments(raw) {
   if (!Array.isArray(raw)) return null
   const out = []
@@ -797,14 +825,32 @@ function normalizeAdvisorAdjustments(raw) {
     if (typeof item === 'string' && item.trim()) {
       out.push(item.trim().slice(0, 600))
     } else if (isPlainObject(item)) {
+      const target = typeof item.target === 'string' ? item.target.trim().slice(0, 200) : ''
       const title = typeof item.title === 'string' ? item.title.trim().slice(0, 200) : ''
+      const rawCurrent = item.currentPlan ?? item.current_plan ?? item.current ?? ''
+      const currentPlan = typeof rawCurrent === 'string' ? rawCurrent.trim().slice(0, 500) : ''
+      const rawAlt = item.proposedAlternative ?? item.proposed_alternative ?? item.alternative ?? ''
+      const proposedAlternative = typeof rawAlt === 'string' ? rawAlt.trim().slice(0, 600) : ''
+      const pros = Array.isArray(item.pros)
+        ? normalizeOptionalStringArray(item.pros, 12).map(s => s.slice(0, 300))
+        : (typeof item.pros === 'string' && item.pros.trim() ? [item.pros.trim().slice(0, 300)] : [])
+      const cons = Array.isArray(item.cons)
+        ? normalizeOptionalStringArray(item.cons, 12).map(s => s.slice(0, 300))
+        : (typeof item.cons === 'string' && item.cons.trim() ? [item.cons.trim().slice(0, 300)] : [])
       const tradeoff = typeof item.tradeoff === 'string' ? item.tradeoff.trim().slice(0, 600) : ''
       const recommendation = typeof item.recommendation === 'string' ? item.recommendation.trim().slice(0, 600) : ''
-      if (title || tradeoff || recommendation) {
+      const summary = typeof item.summary === 'string' ? item.summary.trim().slice(0, 600) : ''
+      if (target || title || currentPlan || proposedAlternative || pros.length > 0 || cons.length > 0 || tradeoff || recommendation || summary) {
         out.push({
+          ...(target ? { target } : {}),
           ...(title ? { title } : {}),
+          ...(currentPlan ? { currentPlan } : {}),
+          ...(proposedAlternative ? { proposedAlternative } : {}),
+          ...(pros.length > 0 ? { pros } : {}),
+          ...(cons.length > 0 ? { cons } : {}),
           ...(tradeoff ? { tradeoff } : {}),
           ...(recommendation ? { recommendation } : {}),
+          ...(summary ? { summary } : {}),
         })
       }
     }
@@ -819,9 +865,18 @@ function normalizeAdvisorRisks(raw) {
     if (typeof item === 'string' && item.trim()) {
       out.push(item.trim().slice(0, 600))
     } else if (isPlainObject(item)) {
+      const category = typeof item.category === 'string' ? item.category.trim().toLowerCase().slice(0, 40) : ''
+      const severity = typeof item.severity === 'string' ? item.severity.trim().toLowerCase().slice(0, 24) : ''
       const risk = typeof item.risk === 'string' ? item.risk.trim().slice(0, 600) : ''
       const mitigation = typeof item.mitigation === 'string' ? item.mitigation.trim().slice(0, 600) : ''
-      if (risk) out.push({ risk, ...(mitigation ? { mitigation } : {}) })
+      if (risk || mitigation) {
+        out.push({
+          ...(category ? { category } : {}),
+          ...(severity ? { severity } : {}),
+          risk: risk || mitigation,
+          ...(mitigation ? { mitigation } : {}),
+        })
+      }
     }
   }
   return out
@@ -833,17 +888,19 @@ function normalizeLastCriticState(raw) {
     ? raw.verdict.trim()
     : null
   if (!verdict) return null
-  const criticalFindings = Array.isArray(raw.criticalFindings)
+  const rawFindings = Array.isArray(raw.criticalFindings)
     ? raw.criticalFindings
-      .filter(isPlainObject)
-      .slice(0, 24)
-      .map(item => ({
-        area: typeof item.area === 'string' && item.area.trim() ? item.area.trim().slice(0, 120) : 'general',
-        message: typeof item.message === 'string' ? item.message.trim().slice(0, 800) : '',
-        ...(typeof item.evidence === 'string' && item.evidence.trim() ? { evidence: item.evidence.trim().slice(0, 600) } : {}),
-      }))
-      .filter(item => item.message)
-    : []
+    : (Array.isArray(raw.topFindings) ? raw.topFindings : [])
+  const criticalFindings = rawFindings
+    .filter(isPlainObject)
+    .slice(0, 24)
+    .map(item => ({
+      area: typeof item.area === 'string' && item.area.trim() ? item.area.trim().slice(0, 120) : 'general',
+      ...(typeof item.lens === 'string' && item.lens.trim() ? { lens: normalizeStateAdvisorLens(item.lens) ?? item.lens.trim().toLowerCase().slice(0, 40) } : {}),
+      message: typeof item.message === 'string' ? item.message.trim().slice(0, 800) : '',
+      ...(typeof item.evidence === 'string' && item.evidence.trim() ? { evidence: item.evidence.trim().slice(0, 600) } : {}),
+    }))
+    .filter(item => item.message)
   const base = {
     ok: raw.ok !== false && verdict !== 'ERROR',
     verdict,
@@ -855,23 +912,23 @@ function normalizeLastCriticState(raw) {
     openQuestions: normalizeOptionalStringArray(raw.openQuestions, 16).map(s => s.slice(0, 500)),
     childId: typeof raw.childId === 'string' && raw.childId.trim() ? raw.childId.trim().slice(0, 128) : null,
     modelLabel: typeof raw.modelLabel === 'string' && raw.modelLabel.trim() ? raw.modelLabel.trim().slice(0, 160) : null,
+    ...(typeof raw.reportName === 'string' && raw.reportName.trim() ? { reportName: raw.reportName.trim().slice(0, 160) } : {}),
     error: typeof raw.error === 'string' && raw.error.trim() ? raw.error.trim().slice(0, 600) : null,
     at: typeof raw.at === 'string' && raw.at.trim() ? raw.at.trim().slice(0, 64) : null,
   }
   const lensesApplied = Array.isArray(raw.lensesApplied)
-    ? normalizeOptionalStringArray(raw.lensesApplied, 12)
-      .map(s => s.toLowerCase().slice(0, 40))
-      .filter(s => STATE_ADVISOR_LENS_SET.has(s))
+    ? [...new Set(normalizeOptionalStringArray(raw.lensesApplied, 12).map(normalizeStateAdvisorLens).filter(Boolean))]
     : null
   const stance = typeof raw.stance === 'string' && raw.stance.trim() ? raw.stance.trim().slice(0, 60) : null
   const confidence = typeof raw.confidence === 'number' && Number.isFinite(raw.confidence)
     ? Math.max(0, Math.min(1, raw.confidence))
     : (typeof raw.confidence === 'string' && raw.confidence.trim() ? raw.confidence.trim().slice(0, 24) : null)
   const strengths = Array.isArray(raw.strengths) ? normalizeOptionalStringArray(raw.strengths, 24).map(s => s.slice(0, 600)) : null
-  const gaps = Array.isArray(raw.gaps) ? normalizeOptionalStringArray(raw.gaps, 24).map(s => s.slice(0, 600)) : null
-  const gapsToAdd = Array.isArray(raw.gapsToAdd) ? normalizeOptionalStringArray(raw.gapsToAdd, 24).map(s => s.slice(0, 600)) : null
-  const adjustmentsAndTradeoffs = normalizeAdvisorAdjustments(raw.adjustmentsAndTradeoffs)
-  const advisorRisks = normalizeAdvisorRisks(raw.risks)
+  const gapsToAdd = normalizeAdvisorGaps(raw.gapsToAdd ?? raw.gaps ?? raw.topGaps)
+  const gaps = normalizeAdvisorGaps(raw.gaps ?? raw.gapsToAdd ?? raw.topGaps)
+  const adjustmentsAndTradeoffs = normalizeAdvisorAdjustments(raw.adjustmentsAndTradeoffs ?? raw.tradeoffs ?? raw.topTradeoffs)
+  const tradeoffs = normalizeAdvisorAdjustments(raw.tradeoffs ?? raw.adjustmentsAndTradeoffs ?? raw.topTradeoffs)
+  const advisorRisks = normalizeAdvisorRisks(raw.risks ?? raw.topRisks)
   const recommendations = Array.isArray(raw.recommendations)
     ? raw.recommendations.slice(0, 24).map(item => (typeof item === 'string' ? item.trim().slice(0, 600) : (isPlainObject(item) ? { ...item } : null))).filter(Boolean)
     : null
@@ -889,6 +946,7 @@ function normalizeLastCriticState(raw) {
     ...(strengths ? { strengths } : {}),
     ...(gaps ? { gaps } : {}),
     ...(gapsToAdd ? { gapsToAdd } : {}),
+    ...(tradeoffs ? { tradeoffs } : {}),
     ...(adjustmentsAndTradeoffs ? { adjustmentsAndTradeoffs } : {}),
     ...(advisorRisks ? { risks: advisorRisks } : {}),
     ...(recommendations ? { recommendations } : {}),

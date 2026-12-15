@@ -120,13 +120,22 @@ export const MAX_PLANNING_MCP_GROUPS = 16
 export const DEFAULT_PLAN_CRITIC_TIMEOUT_MS = 240_000
 export const DEFAULT_ADVISOR_TIMEOUT_MS = DEFAULT_PLAN_CRITIC_TIMEOUT_MS
 export const ADVISOR_LENSES = Object.freeze([
-  'architecture',
-  'testability',
-  'feasibility',
-  'scope',
-  'performance',
+  'technical',
+  'delivery',
   'security',
+  'domain',
 ])
+export const ADVISOR_LENS_ALIASES = Object.freeze({
+  technical: 'technical',
+  delivery: 'delivery',
+  security: 'security',
+  domain: 'domain',
+  architecture: 'technical',
+  feasibility: 'technical',
+  performance: 'technical',
+  scope: 'delivery',
+  testability: 'delivery',
+})
 const ADVISOR_LENS_SET = new Set(ADVISOR_LENSES)
 export const DEFAULT_ADVISOR_LENSES = 'auto'
 export const MAX_GATE_COMMANDS = 16
@@ -225,12 +234,16 @@ const legacyRole = description => z.object({
 }).description(description).volatile()
 
 const advisorLens = z.union([
+  z.const('technical'),
+  z.const('delivery'),
+  z.const('security'),
+  z.const('domain'),
+  // Backward-compatible 0.6.1-preview aliases normalized by `readAdvisorLenses`.
   z.const('architecture'),
   z.const('testability'),
   z.const('feasibility'),
   z.const('scope'),
   z.const('performance'),
-  z.const('security'),
 ])
 
 const gateCommandEntry = z.object({
@@ -349,7 +362,7 @@ export const Config = z.object({
     .volatile(),
   advisorLenses: z.union([z.const('auto'), z.array(advisorLens)])
     .default(DEFAULT_ADVISOR_LENSES)
-    .description('Bộ góc nhìn (lenses) cho Planning Advisor: "auto" (mặc định) hoặc mảng trong [architecture, testability, feasibility, scope, performance, security].')
+    .description('Bộ góc nhìn (lenses) cho Planning Advisor: "auto" (mặc định) hoặc mảng trong [technical, delivery, security, domain] (tự động ánh xạ alias architecture/testability/feasibility/scope/performance).')
     .volatile(),
   planningMcpGroups: z.array(z.string()).default([])
     .description('Tuỳ chọn: danh sách nhóm MCP chỉ đọc bổ sung (vd: mcp:my-docs) cho Leader khi lập kế hoạch và Web Researcher (chặn nhóm nhạy cảm/Hard-Denylist).')
@@ -668,15 +681,17 @@ export function sanitizeWorkerSoftWrapUpLeadMs(raw, fallback = DEFAULT_WORKER_SO
 
 /**
  * Compute Worker soft wrap-up delay (ms after turn start) from `workerTimeoutMs`
- * and `workerSoftWrapUpLeadMs`. Applies fixed lead (`T - leadMs`) alongside the
- * 80% ceiling when `timeoutMs >= 300_000` and `leadMs > 0`; returns `null` when
- * timeout is disabled (`0` or invalid).
+ * and `workerSoftWrapUpLeadMs`. Returns `null` when timeout is disabled (`<= 0`)
+ * or when `workerSoftWrapUpLeadMs === 0` (explicitly disabled per ADR-0014 §1).
+ * Applies `min(floor(timeoutMs * 0.8), timeoutMs - safeLeadMs)` when `timeoutMs >= 300_000`
+ * and `safeLeadMs > 0`, falling back to `Math.floor(timeoutMs * 0.8)` otherwise.
  */
 export function computeWorkerSoftWrapUpAtMs(timeoutMs, leadMs = DEFAULT_WORKER_SOFT_WRAP_UP_LEAD_MS) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return null
+  const safeLeadMs = sanitizeWorkerSoftWrapUpLeadMs(leadMs)
+  if (safeLeadMs === 0) return null
   const pctAtMs = Math.floor(timeoutMs * 0.8)
   if (pctAtMs <= 0) return null
-  const safeLeadMs = sanitizeWorkerSoftWrapUpLeadMs(leadMs)
   if (timeoutMs >= 300_000 && safeLeadMs > 0) {
     const leadAtMs = timeoutMs - safeLeadMs
     if (leadAtMs > 0 && leadAtMs < timeoutMs) {
@@ -714,14 +729,15 @@ export function readAdvisorLenses(raw, label = 'advisorLenses') {
     if (typeof item !== 'string') {
       throw new Error(`${label}[${i}] must be a lens string`)
     }
-    const normalized = item.trim().toLowerCase()
-    if (!normalized) continue
-    if (!ADVISOR_LENS_SET.has(normalized)) {
+    const rawKey = item.trim().toLowerCase()
+    if (!rawKey) continue
+    const canonical = ADVISOR_LENS_ALIASES[rawKey] ?? null
+    if (!canonical || !ADVISOR_LENS_SET.has(canonical)) {
       throw new Error(`${label}[${i}] ("${item}") must be one of: ${ADVISOR_LENSES.join(', ')}`)
     }
-    if (seen.has(normalized)) continue
-    seen.add(normalized)
-    out.push(normalized)
+    if (seen.has(canonical)) continue
+    seen.add(canonical)
+    out.push(canonical)
   }
   return out
 }

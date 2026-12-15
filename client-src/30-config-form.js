@@ -635,7 +635,7 @@
                 advisorLenses: value === 'custom'
                   ? (Array.isArray(current.advisorLenses) && current.advisorLenses.length > 0
                     ? current.advisorLenses
-                    : ['architecture', 'security'])
+                    : ['technical', 'security'])
                   : 'auto',
               })),
             },

@@ -97,13 +97,22 @@ window.__ModuleLoader__.load({
     const MAX_GATE_COMMANDS = 16
     const MAX_GATE_COMMAND_CHARS = 512
     const ADVISOR_LENS_OPTIONS = Object.freeze([
-      'architecture',
-      'testability',
-      'feasibility',
-      'scope',
-      'performance',
+      'technical',
+      'delivery',
       'security',
+      'domain',
     ])
+    const ADVISOR_LENS_ALIASES = Object.freeze({
+      technical: 'technical',
+      delivery: 'delivery',
+      security: 'security',
+      domain: 'domain',
+      architecture: 'technical',
+      feasibility: 'technical',
+      performance: 'technical',
+      scope: 'delivery',
+      testability: 'delivery',
+    })
     const ADVISORY_OUTPUT_LENS_IDS = Object.freeze(['technical', 'security', 'domain', 'delivery'])
     const GLOBAL_ADVANCED_INT_FIELDS = Object.freeze([
       Object.freeze({ key: 'advisorTimeoutMs', legacyKey: 'planCriticTimeoutMs', id: 'advisor-timeout-ms', group: 'timeouts', min: 60_000, max: 7_200_000, step: 1_000 }),
@@ -364,12 +373,10 @@ window.__ModuleLoader__.load({
       'advanced.advisorLenses.hint': 'Select "Auto" (recommended: 1–2 adaptive lenses from repo & plan signals) or choose explicit perspective lenses.',
       'advanced.advisorLenses.auto': 'Auto — adaptive lenses from repo & plan (default)',
       'advanced.advisorLenses.custom': 'Custom — select specific lenses',
-      'advanced.advisorLenses.architecture': 'architecture',
-      'advanced.advisorLenses.testability': 'testability',
-      'advanced.advisorLenses.feasibility': 'feasibility',
-      'advanced.advisorLenses.scope': 'scope',
-      'advanced.advisorLenses.performance': 'performance',
-      'advanced.advisorLenses.security': 'security',
+      'advanced.advisorLenses.technical': 'technical — Architecture & Trade-offs',
+      'advanced.advisorLenses.delivery': 'delivery — Execution & Process',
+      'advanced.advisorLenses.security': 'security — Risk & Edge-cases',
+      'advanced.advisorLenses.domain': 'domain — Domain & UX',
       'advanced.gateCommands.label': 'Host Pre-Validation Gate commands',
       'advanced.gateCommands.hint': 'Optional shell commands run deterministically by Host in integrationWorktree before Scrutiny (newline or comma-separated, max 16; leave empty to auto-detect).',
       'advanced.gateCommands.placeholder': 'npm run typecheck\nnpm test',
@@ -483,7 +490,7 @@ window.__ModuleLoader__.load({
       'error.stallAutoAbortMs': 'stallAutoAbortMs must be 0 or an integer from 60,000 to 7,200,000.',
       'error.maxAdvisorRounds': 'maxAdvisorRounds must be an integer from 0 to 5.',
       'error.advisorMode': 'advisorMode must be blocking, advisory, on_demand, or off.',
-      'error.advisorLenses': 'advisorLenses must be "auto" or valid lenses from architecture, testability, feasibility, scope, performance, security.',
+      'error.advisorLenses': 'advisorLenses must be "auto" or valid lenses from technical, delivery, security, domain.',
       'error.gateCommands': 'gateCommands supports at most 16 single-line commands (<= 512 chars each).',
       'error.maxPlanCriticRounds': 'maxPlanCriticRounds must be an integer from 0 to 5.',
       'error.planCriticMode': 'planCriticMode must be blocking, advisory, on_demand, or off.',
@@ -1178,12 +1185,10 @@ window.__ModuleLoader__.load({
       'advanced.advisorLenses.hint': 'Chọn "Tự động" (khuyến nghị: 1–2 góc nhìn thích ứng theo repo & kế hoạch) hoặc chọn các góc nhìn cụ thể.',
       'advanced.advisorLenses.auto': 'Tự động — thích ứng theo repo & kế hoạch (mặc định)',
       'advanced.advisorLenses.custom': 'Tuỳ chỉnh — chọn góc nhìn cụ thể',
-      'advanced.advisorLenses.architecture': 'architecture',
-      'advanced.advisorLenses.testability': 'testability',
-      'advanced.advisorLenses.feasibility': 'feasibility',
-      'advanced.advisorLenses.scope': 'scope',
-      'advanced.advisorLenses.performance': 'performance',
-      'advanced.advisorLenses.security': 'security',
+      'advanced.advisorLenses.technical': 'technical — Kiến trúc & Đánh đổi',
+      'advanced.advisorLenses.delivery': 'delivery — Thực thi & Quy trình',
+      'advanced.advisorLenses.security': 'security — Rủi ro & Biên',
+      'advanced.advisorLenses.domain': 'domain — Nghiệp vụ & UX',
       'advanced.gateCommands.label': 'Lệnh Host Pre-Validation Gate',
       'advanced.gateCommands.hint': 'Các lệnh shell tùy chọn để Host chạy xác thực trong integrationWorktree trước Scrutiny (mỗi dòng hoặc cách nhau bởi dấu phẩy, tối đa 16; để trống để tự nhận diện).',
       'advanced.gateCommands.placeholder': 'npm run typecheck\nnpm test',
@@ -1297,7 +1302,7 @@ window.__ModuleLoader__.load({
       'error.stallAutoAbortMs': 'stallAutoAbortMs phải là 0 hoặc số nguyên từ 60.000 đến 7.200.000.',
       'error.maxAdvisorRounds': 'maxAdvisorRounds phải là số nguyên từ 0 đến 5.',
       'error.advisorMode': 'advisorMode phải là blocking, advisory, on_demand hoặc off.',
-      'error.advisorLenses': 'advisorLenses phải là "auto" hoặc các góc nhìn hợp lệ (architecture, testability, feasibility, scope, performance, security).',
+      'error.advisorLenses': 'advisorLenses phải là "auto" hoặc các góc nhìn hợp lệ (technical, delivery, security, domain).',
       'error.gateCommands': 'gateCommands hỗ trợ tối đa 16 lệnh đơn dòng (<= 512 ký tự mỗi lệnh).',
       'error.maxPlanCriticRounds': 'maxPlanCriticRounds phải là số nguyên từ 0 đến 5.',
       'error.planCriticMode': 'planCriticMode phải là blocking, advisory, on_demand hoặc off.',
@@ -2223,7 +2228,7 @@ window.__ModuleLoader__.load({
       if (typeof raw === 'string') {
         const trimmed = raw.trim()
         if (!trimmed || trimmed.toLowerCase() === 'auto') return 'auto'
-        const parts = trimmed.split(/[\s,]+/).map(s => s.trim().toLowerCase()).filter(Boolean)
+        const parts = trimmed.split(/[\s,]+/).map(s => ADVISOR_LENS_ALIASES[s.trim().toLowerCase()] ?? null).filter(Boolean)
         const dedup = [...new Set(parts)].filter(lens => ADVISOR_LENS_OPTIONS.includes(lens))
         return dedup.length > 0 ? dedup : DEFAULTS.advisorLenses
       }
@@ -2231,7 +2236,8 @@ window.__ModuleLoader__.load({
         const dedup = []
         const seen = new Set()
         for (const item of raw) {
-          const lens = String(item ?? '').trim().toLowerCase()
+          const rawKey = String(item ?? '').trim().toLowerCase()
+          const lens = ADVISOR_LENS_ALIASES[rawKey] ?? null
           if (!lens || seen.has(lens) || !ADVISOR_LENS_OPTIONS.includes(lens)) continue
           seen.add(lens)
           dedup.push(lens)
@@ -2341,9 +2347,10 @@ window.__ModuleLoader__.load({
         const out = []
         const seen = new Set()
         for (const part of parts) {
-          const lens = part.trim().toLowerCase()
-          if (!lens) continue
-          if (!ADVISOR_LENS_OPTIONS.includes(lens)) {
+          const rawKey = part.trim().toLowerCase()
+          if (!rawKey) continue
+          const lens = ADVISOR_LENS_ALIASES[rawKey] ?? null
+          if (!lens || !ADVISOR_LENS_OPTIONS.includes(lens)) {
             throw new Error(t('error.advisorLenses'))
           }
           if (seen.has(lens)) continue
@@ -2357,9 +2364,10 @@ window.__ModuleLoader__.load({
         const out = []
         const seen = new Set()
         for (const item of raw) {
-          const lens = String(item ?? '').trim().toLowerCase()
-          if (!lens) continue
-          if (!ADVISOR_LENS_OPTIONS.includes(lens)) {
+          const rawKey = String(item ?? '').trim().toLowerCase()
+          if (!rawKey) continue
+          const lens = ADVISOR_LENS_ALIASES[rawKey] ?? null
+          if (!lens || !ADVISOR_LENS_OPTIONS.includes(lens)) {
             throw new Error(t('error.advisorLenses'))
           }
           if (seen.has(lens)) continue
@@ -4143,7 +4151,7 @@ window.__ModuleLoader__.load({
                 advisorLenses: value === 'custom'
                   ? (Array.isArray(current.advisorLenses) && current.advisorLenses.length > 0
                     ? current.advisorLenses
-                    : ['architecture', 'security'])
+                    : ['technical', 'security'])
                   : 'auto',
               })),
             },
@@ -6344,22 +6352,50 @@ window.__ModuleLoader__.load({
     function formatAdvisoryItemText(item, t) {
       if (typeof item === 'string') return item
       if (!item || typeof item !== 'object') return ''
-      const primary = item.title || item.area || item.risk || item.name || item.tool || item.action || item.recommendation || item.summary || item.detail || item.description
-      const body = item.description && item.description !== primary
-        ? item.description
-        : (item.detail && item.detail !== primary ? item.detail : (item.summary && item.summary !== primary ? item.summary : ''))
+      const badgeParts = [item.severity, item.priority, item.category, item.kind, item.impact]
+        .filter(v => typeof v === 'string' && v.trim())
+        .map(v => v.trim())
+      const badgePrefix = badgeParts.length > 0 ? `[${badgeParts.join('/')}] ` : ''
+      const primary = item.title
+        || item.target
+        || item.area
+        || item.risk
+        || item.name
+        || item.tool
+        || item.action
+        || item.recommendation
+        || item.summary
+        || item.detail
+        || item.description
+      const missingText = item.missingItem ?? item.missing_item ?? ''
+      const body = (missingText && missingText !== primary ? missingText : '')
+        || (item.description && item.description !== primary ? item.description : '')
+        || (item.detail && item.detail !== primary ? item.detail : '')
+        || (item.summary && item.summary !== primary ? item.summary : '')
+        || (item.action && item.action !== primary ? item.action : '')
       const parts = []
-      if (primary && body) parts.push(`${primary}: ${body}`)
-      else if (primary) parts.push(String(primary))
-      else if (body) parts.push(String(body))
-      if (item.suggestedAddition) parts.push(`${t('advisory.additionLabel')}: ${item.suggestedAddition}`)
-      if (item.currentPlan || item.current) parts.push(`${t('advisory.currentPlanLabel')}: ${item.currentPlan || item.current}`)
-      if (item.alternative) parts.push(`${t('advisory.alternativeLabel')}: ${item.alternative}`)
-      if (item.pros) parts.push(`${t('advisory.prosLabel')}: ${Array.isArray(item.pros) ? item.pros.join('; ') : item.pros}`)
-      if (item.cons) parts.push(`${t('advisory.consLabel')}: ${Array.isArray(item.cons) ? item.cons.join('; ') : item.cons}`)
+      if (primary && body) parts.push(`${badgePrefix}${primary}: ${body}`)
+      else if (primary) parts.push(`${badgePrefix}${String(primary)}`)
+      else if (body) parts.push(`${badgePrefix}${String(body)}`)
+      const addition = item.suggestedAddition ?? item.suggested_addition ?? ''
+      if (addition && addition !== primary && addition !== body) {
+        parts.push(`${t('advisory.additionLabel')}: ${addition}`)
+      }
+      const curPlan = item.currentPlan ?? item.current_plan ?? item.current ?? ''
+      if (curPlan) parts.push(`${t('advisory.currentPlanLabel')}: ${curPlan}`)
+      const altPlan = item.proposedAlternative ?? item.proposed_alternative ?? item.alternative ?? ''
+      if (altPlan) parts.push(`${t('advisory.alternativeLabel')}: ${altPlan}`)
+      if (item.pros && (!Array.isArray(item.pros) || item.pros.length > 0)) {
+        parts.push(`${t('advisory.prosLabel')}: ${Array.isArray(item.pros) ? item.pros.join('; ') : item.pros}`)
+      }
+      if (item.cons && (!Array.isArray(item.cons) || item.cons.length > 0)) {
+        parts.push(`${t('advisory.consLabel')}: ${Array.isArray(item.cons) ? item.cons.join('; ') : item.cons}`)
+      }
       if (item.mitigation) parts.push(`${t('advisory.mitigationLabel')}: ${item.mitigation}`)
-      if (item.recommendation && item.recommendation !== primary) parts.push(`${t('advisory.recommendationLabel')}: ${item.recommendation}`)
-      if (item.impact) parts.push(`${t('advisory.impactLabel')}: ${item.impact}`)
+      if (item.recommendation && item.recommendation !== primary && item.recommendation !== altPlan) {
+        parts.push(`${t('advisory.recommendationLabel')}: ${item.recommendation}`)
+      }
+      if (item.reason && item.reason !== primary) parts.push(String(item.reason))
       if (item.rationale) parts.push(String(item.rationale))
       if (item.purpose) parts.push(String(item.purpose))
       if (item.note) parts.push(String(item.note))
@@ -10880,6 +10916,7 @@ window.__ModuleLoader__.load({
         ADVISOR_MODES,
         PLAN_CRITIC_MODES,
         ADVISOR_LENS_OPTIONS,
+        ADVISOR_LENS_ALIASES,
         ADVISORY_OUTPUT_LENS_IDS,
         MAX_GATE_COMMANDS,
         MAX_GATE_COMMAND_CHARS,

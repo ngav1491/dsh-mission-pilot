@@ -73,7 +73,7 @@
       if (typeof raw === 'string') {
         const trimmed = raw.trim()
         if (!trimmed || trimmed.toLowerCase() === 'auto') return 'auto'
-        const parts = trimmed.split(/[\s,]+/).map(s => s.trim().toLowerCase()).filter(Boolean)
+        const parts = trimmed.split(/[\s,]+/).map(s => ADVISOR_LENS_ALIASES[s.trim().toLowerCase()] ?? null).filter(Boolean)
         const dedup = [...new Set(parts)].filter(lens => ADVISOR_LENS_OPTIONS.includes(lens))
         return dedup.length > 0 ? dedup : DEFAULTS.advisorLenses
       }
@@ -81,7 +81,8 @@
         const dedup = []
         const seen = new Set()
         for (const item of raw) {
-          const lens = String(item ?? '').trim().toLowerCase()
+          const rawKey = String(item ?? '').trim().toLowerCase()
+          const lens = ADVISOR_LENS_ALIASES[rawKey] ?? null
           if (!lens || seen.has(lens) || !ADVISOR_LENS_OPTIONS.includes(lens)) continue
           seen.add(lens)
           dedup.push(lens)
@@ -191,9 +192,10 @@
         const out = []
         const seen = new Set()
         for (const part of parts) {
-          const lens = part.trim().toLowerCase()
-          if (!lens) continue
-          if (!ADVISOR_LENS_OPTIONS.includes(lens)) {
+          const rawKey = part.trim().toLowerCase()
+          if (!rawKey) continue
+          const lens = ADVISOR_LENS_ALIASES[rawKey] ?? null
+          if (!lens || !ADVISOR_LENS_OPTIONS.includes(lens)) {
             throw new Error(t('error.advisorLenses'))
           }
           if (seen.has(lens)) continue
@@ -207,9 +209,10 @@
         const out = []
         const seen = new Set()
         for (const item of raw) {
-          const lens = String(item ?? '').trim().toLowerCase()
-          if (!lens) continue
-          if (!ADVISOR_LENS_OPTIONS.includes(lens)) {
+          const rawKey = String(item ?? '').trim().toLowerCase()
+          if (!rawKey) continue
+          const lens = ADVISOR_LENS_ALIASES[rawKey] ?? null
+          if (!lens || !ADVISOR_LENS_OPTIONS.includes(lens)) {
             throw new Error(t('error.advisorLenses'))
           }
           if (seen.has(lens)) continue

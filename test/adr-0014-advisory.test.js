@@ -761,3 +761,150 @@ test('ADR-0014 integration: honors models.js advisor route, advisorTimeoutMs, an
     rmSync(base, { recursive: true, force: true })
   }
 })
+
+test('ADR-0014 cross-layer seam regression: full 5-block Advisory round-trip, validator PASS_WITH_NOTES + findings, 4-lens parity, and single wrap-up calculator', async () => {
+  const modelsMod = await import('../models.js')
+  const workerMod = await import('../worker-runner.js')
+  const stateMod = await import('../state.js')
+  const projectionMod = await import('../projection.js')
+  const planReviewMod = await import('../plan-review.js')
+  const orchMod = await import('../planning-orchestrator.js')
+
+  // 1. Canonical 4 lenses & single wrap-up calculator across models.js <-> worker-runner.js
+  assert.deepEqual([...modelsMod.ADVISOR_LENSES].sort(), [...ADVISORY_LENS_IDS].sort())
+  assert.deepEqual(modelsMod.readAdvisorLenses(['technical', 'delivery', 'architecture', 'scope']), ['technical', 'delivery'])
+  assert.equal(workerMod.computeWorkerSoftWrapUpAtMs, modelsMod.computeWorkerSoftWrapUpAtMs)
+  for (const [timeout, lead] of [[1_200_000, 240_000], [1_200_000, 0], [200_000, 240_000], [600_000, 240_000]]) {
+    assert.equal(workerMod.computeWorkerSoftWrapUpAtMs(timeout, lead), modelsMod.computeWorkerSoftWrapUpAtMs(timeout, lead))
+  }
+
+  // 2. End-to-end 5-block Advisory payload survives orchestrator -> state serialize/hydrate -> projection -> PlanReviewMarkdown -> client UI formatters
+  const rawParsed = parsePlanAdvisorOutput({
+    verdict: 'APPROVE_WITH_NOTES',
+    summary: 'Plan addresses core seam cleanly.',
+    confidence: 'high',
+    stance: 'SUGGEST_IMPROVEMENTS',
+    lenses_applied: ['technical', 'delivery'],
+    verified_paths: ['models.js', 'state.js'],
+    critical_findings: [],
+    warnings: ['Verify reload path'],
+    open_questions: ['Rotate token window?'],
+    strengths: ['Deterministic gate execution', 'Clean additive v4 persistence'],
+    gaps_to_add: [{
+      area: 'rollback',
+      missing_item: 'No corrupted snapshot fallback check',
+      impact: 'high',
+      suggested_addition: 'Add malformed snapshot test case',
+    }],
+    risks: [{
+      category: 'delivery',
+      severity: 'medium',
+      risk: 'Parallel lock contention during fix batch',
+      mitigation: 'Enforce disjoint write_scopes lock',
+    }],
+    challenge_questions: ['What happens if pendingReview reloads after restart?'],
+    adjustments_and_tradeoffs: [{
+      target: 'M1',
+      current_plan: 'Truncate nested advisory fields',
+      proposed_alternative: 'Preserve structured objects end-to-end',
+      pros: ['Full WebUI visibility'],
+      cons: ['Slightly larger wire payload'],
+      recommendation: 'Preserve bounded structured objects',
+    }],
+    recommendations: [{
+      category: 'sizing',
+      target: 'M1',
+      action: 'Split UI changes into M2',
+      rationale: 'Keeps milestone <= 4 tasks',
+      priority: 'should',
+    }],
+    recommended_resources: [{
+      kind: 'pattern',
+      name: 'Additive Schema Projection',
+      reason: 'Preserves v4 backward compatibility',
+    }],
+  })
+  const planHash = 'b'.repeat(64)
+  const plan = {
+    id: 'm-cross-layer',
+    sessionId: 'sess-cross',
+    objective: 'End-to-end regression',
+    phase: 'planning',
+    approved: false,
+    generation: 1,
+    epoch: 1,
+    jobs: new Set(),
+    pendingReview: { candidatePlanHash: planHash, status: 'resumable', proposal: { title: 'P', summary: 'S' } },
+  }
+  const orch = orchMod.createPlanningOrchestrator({
+    ports: {
+      now: () => Date.UTC(2026, 11, 15, 12, 0, 0),
+      persist: () => {},
+      isCurrentPlan: () => true,
+      getPlan: () => plan,
+      safeConfigSnapshot: () => ({}),
+      cwdOf: () => '/tmp',
+    },
+  })
+  orch.recordAdvisoryOutcome({ session: { id: 'sess-cross' } }, plan, rawParsed, {
+    candidatePlanHash: planHash,
+    reportName: 'critic-r1-demo.md',
+    elapsedMs: 1200,
+    incrementLoop: true,
+    persistResult: false,
+  })
+
+  const snap = stateMod.serializePlan(plan, { now: () => 5000 })
+  const hydrated = stateMod.hydratePlan(snap, { now: () => 6000 })
+  const lastAdv = hydrated.planningStats.lastAdvisory
+  assert.equal(lastAdv.reportName, 'critic-r1-demo.md')
+  assert.deepEqual(lastAdv.strengths, ['Deterministic gate execution', 'Clean additive v4 persistence'])
+  assert.equal(lastAdv.gapsToAdd[0].missingItem, 'No corrupted snapshot fallback check')
+  assert.equal(lastAdv.gapsToAdd[0].suggestedAddition, 'Add malformed snapshot test case')
+  assert.equal(lastAdv.adjustmentsAndTradeoffs[0].target, 'M1')
+  assert.equal(lastAdv.adjustmentsAndTradeoffs[0].proposedAlternative, 'Preserve structured objects end-to-end')
+  assert.equal(lastAdv.risks[0].category, 'delivery')
+  assert.equal(lastAdv.risks[0].severity, 'medium')
+
+  const wire = projectionMod.buildMissionWireView(hydrated)
+  const wireAdv = wire.planningStats.lastAdvisory
+  assert.equal(JSON.stringify(wire).includes('[object Object]'), false, 'wire projection must never stringify objects into [object Object]')
+  assert.equal(wireAdv.reportName, 'critic-r1-demo.md')
+  assert.equal(wireAdv.gapsToAdd[0].missingItem, 'No corrupted snapshot fallback check')
+  assert.equal(wire.pendingReview.advisory.topGaps[0].suggestedAddition, 'Add malformed snapshot test case')
+  assert.equal(wire.pendingReview.advisory.topTradeoffs[0].proposedAlternative, 'Preserve structured objects end-to-end')
+  assert.equal(wire.pendingReview.advisory.topRisks[0].severity, 'medium')
+
+  const md = planReviewMod.buildPlanReviewMarkdown({
+    title: 'Cross-Layer Plan',
+    objective: plan.objective,
+    summary: 'Summary',
+    tasks: [{ id: 't1', subject: 's', description: 'd', milestoneId: 'M1', mode: 'readonly', blockedBy: [], writeScopes: [] }],
+    lastAdvisory: lastAdv,
+    live: {
+      lead: { provider: 'p', model: 'lead' },
+      worker: { provider: 'p', model: 'worker' },
+      validator: { provider: 'p', model: 'val' },
+      workerPoolConfigured: false,
+      maxWorkers: 2,
+      maxValidationRounds: 3,
+      advisorMode: 'advisory',
+    },
+    displayNames: {},
+  })
+  assert.match(md, /Điểm mạnh \/ Lựa chọn tốt \(Strengths\)/)
+  assert.match(md, /Deterministic gate execution/)
+  assert.match(md, /No corrupted snapshot fallback check/)
+  assert.match(md, /Preserve structured objects end-to-end/)
+  assert.match(md, /Split UI changes into M2/)
+
+  // 3. buildValidatorPrompt lists `findings` and ADR-0014 P2_EDGE_NOTE PASS_WITH_NOTES rule
+  const vPrompt = planReviewMod.buildValidatorPrompt({
+    objective: 'Check findings guidance',
+    tasks: [{ id: 't1', subject: 's', mode: 'readonly', status: 'completed', blockedBy: [] }],
+    validationContract: [{ id: 'A1', description: 'pass', verifier: 'scrutiny', required: true }],
+  }, { inlineReport: 'All good.' })
+  assert.match(vPrompt, /findings/)
+  assert.match(vPrompt, /P0_CONTRACT/)
+  assert.match(vPrompt, /P2_EDGE_NOTE/)
+})
