@@ -222,6 +222,37 @@ function parseMissionProjectionView(value) {
       for (const key of ['activeExhausted', 'activeCumulative']) {
         if (budget[key] !== undefined && typeof budget[key] !== 'boolean') cleanCopy()[key] = false
       }
+      if (budget.activeKinds !== undefined) {
+        if (!isPlainObject(budget.activeKinds)) {
+          delete cleanCopy().activeKinds
+        } else {
+          const cleanKinds = {}
+          let kindsDirty = false
+          for (const k of ['scrutiny', 'user_testing']) {
+            const entry = budget.activeKinds[k]
+            if (entry === undefined) continue
+            if (!isPlainObject(entry)) {
+              kindsDirty = true
+              continue
+            }
+            cleanKinds[k] = {
+              attempts: Number.isInteger(entry.attempts) && entry.attempts >= 0 ? entry.attempts : 0,
+              rounds: Number.isInteger(entry.rounds) && entry.rounds >= 0 ? entry.rounds : 0,
+              max: Number.isInteger(entry.max) && entry.max >= 1 ? entry.max : 3,
+              remaining: Number.isInteger(entry.remaining) && entry.remaining >= 0 ? entry.remaining : 0,
+              exhausted: typeof entry.exhausted === 'boolean' ? entry.exhausted : false,
+            }
+            if (cleanKinds[k].attempts !== entry.attempts
+              || cleanKinds[k].rounds !== entry.rounds
+              || cleanKinds[k].max !== entry.max
+              || cleanKinds[k].remaining !== entry.remaining
+              || cleanKinds[k].exhausted !== entry.exhausted) {
+              kindsDirty = true
+            }
+          }
+          if (kindsDirty) cleanCopy().activeKinds = cleanKinds
+        }
+      }
       if (clean) ensureCopy().validationBudget = clean
     }
   }

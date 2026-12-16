@@ -58,6 +58,8 @@ import {
 import * as contractMod from './contract.js'
 import {
   DEFAULT_MILESTONE_ID,
+  MISSION_BUDGET_KEY,
+  VALIDATION_BUDGET_KINDS,
   appendFixTasks,
   assertionSummary,
   collectApprovedWriteScopes,
@@ -66,6 +68,7 @@ import {
   evaluateFinalAcceptance,
   clearValidationBudgetBlocked,
   findScopesOutsideApproved,
+  neededValidationKindsForKey,
   sanitizeWriteScopes,
   setValidationBudgetCeiling,
   isMilestoneDispatchable,
@@ -1865,23 +1868,24 @@ export function createController(
           }
 
           const finalizeValidator = ({ verdict, blockers, notes, summaryText, assertionResults }) => {
+            const hmrBudgetKey = typeof job.budgetKey === 'string' && job.budgetKey
+              ? job.budgetKey
+              : validationBudgetKey({
+                scope: plan.validationBudget?.scope,
+                milestoneId: job.milestoneId ?? null,
+                cumulative: Boolean(job.cumulativeRound) || !job.milestoneId,
+              })
             if (verdict !== 'ERROR') {
               plan.roundsUsed = (plan.roundsUsed ?? 0) + 1
               plan.validationAttempts = plan.roundsUsed
-              // Keep the durable per-bucket budget in step with the global
+              // Keep the durable per-bucket/per-kind budget in step with the global
               // counters after an HMR survival settlement; otherwise the bucket
               // would look unspent and hand out a fresh round on the next call.
               const maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
               recordValidationBudgetRound(
                 plan,
-                typeof job.budgetKey === 'string' && job.budgetKey
-                  ? job.budgetKey
-                  : validationBudgetKey({
-                    scope: plan.validationBudget?.scope,
-                    milestoneId: job.milestoneId ?? null,
-                    cumulative: Boolean(job.cumulativeRound) || !job.milestoneId,
-                  }),
-                { defaultMax: maxRounds },
+                hmrBudgetKey,
+                { defaultMax: maxRounds, kind: validatorKind },
               )
             }
             const planHash = plan.planHash ?? null
@@ -1973,6 +1977,11 @@ export function createController(
               )
             }
             if (job.survivedHmr && rootIsLive(agent)) {
+              const targetRec = job.milestoneId ? plan.milestoneValidations?.[job.milestoneId] : plan.cumulativeValidation
+              const targetValidated = targetRec?.status === 'validated'
+              const pendingKinds = !targetValidated && plan.validationMode !== 'single'
+                ? neededValidationKindsForKey(plan, hmrBudgetKey)
+                : []
               enqueueLeadWake(agent, plan, {
                 role: job.role,
                 name: job.name,
@@ -1982,6 +1991,10 @@ export function createController(
                 blockers,
                 notes,
                 verdict: plan.lastValidation?.verdict ?? verdict,
+                milestoneId: job.milestoneId ?? null,
+                milestoneValidated: Boolean(targetValidated),
+                validationMode: plan.validationMode ?? 'dual',
+                pendingValidatorKinds: pendingKinds,
               }, { immediate: true })
             }
           }
@@ -2880,14 +2893,21 @@ export function createController(
     const attemptsRun = plan.attemptsRun ?? roundsUsed
     const maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
     const budgetScope = plan.validationBudget?.scope === 'mission' ? 'mission' : 'milestone'
-    const milestoneLines = milestonesProgress.map(milestone =>
-      `- ${milestone.id} [${milestone.status}] ${milestone.completed}/${milestone.total} — ${milestone.title}`
-      + `${milestone.scrutiny?.verdict ? ` scrutiny=${milestone.scrutiny.verdict}` : ''}`
-      + `${milestone.userTesting?.verdict ? ` user_testing=${milestone.userTesting.verdict}` : ''}`
-      + `${Number.isInteger(milestone.attempts) || Number.isInteger(milestone.maxAttempts)
-        ? ` budget=${Math.max(Number(milestone.attempts ?? 0), Number(milestone.rounds ?? 0))}/${Number(milestone.maxAttempts ?? maxRounds)}`
-        : ''}`
-      + `${milestone.budgetExhausted ? ' BUDGET-EXHAUSTED' : ''}`)
+    const isDualMode = plan.validationMode !== 'single'
+    const milestoneLines = milestonesProgress.map(milestone => {
+      const sBudget = milestone.scrutinyBudget
+      const utBudget = milestone.userTestingBudget
+      const budgetText = isDualMode && sBudget && utBudget
+        ? ` budget=S:${Math.max(sBudget.attempts, sBudget.rounds)}/${sBudget.max},UT:${Math.max(utBudget.attempts, utBudget.rounds)}/${utBudget.max}`
+        : (Number.isInteger(milestone.attempts) || Number.isInteger(milestone.maxAttempts)
+          ? ` budget=${Math.max(Number(milestone.attempts ?? 0), Number(milestone.rounds ?? 0))}/${Number(milestone.maxAttempts ?? maxRounds)}`
+          : '')
+      return `- ${milestone.id} [${milestone.status}] ${milestone.completed}/${milestone.total} — ${milestone.title}`
+        + ` scrutiny=${milestone.scrutiny?.verdict || 'pending'}`
+        + (isDualMode ? ` user_testing=${milestone.userTesting?.verdict || (milestone.userTesting?.skipped ? 'skipped' : 'pending')}` : '')
+        + budgetText
+        + `${milestone.budgetExhausted ? ' BUDGET-EXHAUSTED' : ''}`
+    })
     const summaryById = new Map(assertionSummary(plan).map(item => [item.id, item]))
     const failedAssertions = requiredAssertionsFor(plan).filter(assertion => {
       const status = summaryById.get(assertion.id)?.status
@@ -2901,23 +2921,41 @@ export function createController(
     const passedCurrent = plan.validatedCycle === plan.validationCycle
       && isPassingVerdict(plan.lastValidation?.verdict)
       && !plan.lastValidationDiagnostic
-    // Budget is per bucket: comparing the global counters against maxRounds would
-    // announce exhaustion while the live milestone still has rounds left.
+    // Budget is per bucket/kind: comparing the global counters against maxRounds
+    // would announce exhaustion while the live milestone/kind still has rounds left.
     const budgetTarget = currentValidationBudgetTarget(plan)
-    const budgetView = validationBudgetState(plan, budgetTarget.key, { defaultMax: maxRounds })
+    const budgetKey = budgetScope === 'mission' ? MISSION_BUDGET_KEY : budgetTarget.key
+    const budgetView = validationBudgetState(plan, budgetKey, { defaultMax: maxRounds })
+    const budgetExhaustedNow = isValidationBudgetExhausted(plan, { defaultMax: maxRounds })
+    const sView = budgetView.kinds?.scrutiny
+    const utView = budgetView.kinds?.user_testing
     const budgetUsed = Math.max(budgetView.attempts, budgetView.rounds)
+    const perKindBudgetSummary = isDualMode && sView && utView
+      ? `S:${Math.max(sView.attempts, sView.rounds)}/${sView.max}, UT:${Math.max(utView.attempts, utView.rounds)}/${utView.max}`
+      : `${budgetUsed}/${budgetView.max}`
     const budgetLabel = budgetScope === 'mission'
       ? 'toàn Mission'
       : (budgetTarget.cumulative ? 'vòng nghiệm thu cuối' : `milestone ${budgetTarget.milestoneId}`)
     const reportBit = plan.lastValidation?.reportName ? ` · biên bản: reports/${plan.lastValidation.reportName}` : ''
     const validationLine = plan.lastValidation
-      ? `Validator gần nhất (${plan.lastValidation.validatorName}): verdict=${plan.lastValidation.verdict}${plan.lastValidationDiagnostic ? ' [allow_unmerged diagnostic — không thể seal thường]' : ''}${reportBit} (ngân sách ${budgetLabel}: ${budgetUsed}/${budgetView.max} · tổng toàn Mission: ${roundsUsed} vòng/${attemptsRun} lượt, cycle=${plan.lastValidation.cycle}/${plan.validationCycle})`
-      : `Validator: chưa chạy cho chu kỳ hiện tại (ngân sách ${budgetLabel}: ${budgetUsed}/${budgetView.max} · tổng toàn Mission: ${roundsUsed} vòng/${attemptsRun} lượt)`
-    const limitAlert = !passedCurrent && budgetView.exhausted && plan.jobs.size === 0
+      ? `Validator gần nhất (${plan.lastValidation.validatorName}): verdict=${plan.lastValidation.verdict}${plan.lastValidationDiagnostic ? ' [allow_unmerged diagnostic — không thể seal thường]' : ''}${reportBit} (ngân sách ${budgetLabel}: ${perKindBudgetSummary} · tổng toàn Mission: ${roundsUsed} vòng/${attemptsRun} lượt, cycle=${plan.lastValidation.cycle}/${plan.validationCycle})`
+      : `Validator: chưa chạy cho chu kỳ hiện tại (ngân sách ${budgetLabel}: ${perKindBudgetSummary} · tổng toàn Mission: ${roundsUsed} vòng/${attemptsRun} lượt)`
+    const activeTargetProgress = !budgetTarget.cumulative
+      ? milestonesProgress.find(m => m.id === budgetTarget.milestoneId)
+      : null
+    const pendingDualHint = plan.phase !== 'planning'
+      && isDualMode
+      && activeTargetProgress
+      && !activeTargetProgress.unlocked
+      && activeTargetProgress.scrutiny?.passed === true
+      && activeTargetProgress.userTesting?.passed !== true
+      ? `⚠️ Milestone ${activeTargetProgress.id} mới qua Scrutiny (chưa qua User Testing): chế độ dual chưa cho phép gọi mission_complete — hãy gọi mission_validate({ milestone_id: "${activeTargetProgress.id}", validator_kind: "user_testing" }) trước khi đóng.`
+      : null
+    const limitAlert = !passedCurrent && budgetExhaustedNow && plan.jobs.size === 0
       ? `⚠️ ĐÃ DÙNG HẾT NGÂN SÁCH KIỂM ĐỊNH ${budgetScope === 'mission'
         ? 'toàn Mission'
         : `của ${budgetTarget.cumulative ? 'vòng nghiệm thu cuối' : `milestone ${budgetTarget.milestoneId}`}`} `
-        + `(${budgetUsed}/${budgetView.max} lượt): hãy gọi mission_complete ngay để mở thẻ xin quyết định của người dùng (không gọi mission_validate thêm).`
+        + `(${perKindBudgetSummary}): hãy gọi mission_complete ngay để mở thẻ xin quyết định của người dùng (không gọi mission_validate thêm).`
       : null
     const goalGuardRes = checkGoalResumeGuard({ plan, action: 'turn' })
     const blockedLine = plan.blockedReason
@@ -3003,7 +3041,7 @@ export function createController(
       ? `Tasks (${plan.tasks.length}):\n${taskLines.join('\n')}`
       : (isPlanningPhase ? null : 'Tasks: chưa có task nào')
     return [
-      `<mission-state id="${plan.id}" phase="${plan.phase}" planningDepth="${planningDepth}" paused="${plan.paused}" platform="${platform}" gitState="${gitState}" fsFallbackActive="${fsFallbackActive}" maxWorkers="${maxWorkers}" runningJobs="${plan.jobs.size}" runningWorkers="${runningWorkers}" runningValidators="${runningValidators}" stoppingUnconfirmed="${stoppingUnconfirmed}" roundsUsed="${roundsUsed}" attemptsRun="${attemptsRun}" maxValidationRounds="${maxRounds}" validationBudgetScope="${budgetScope}" budgetUsed="${Math.max(budgetView.attempts, budgetView.rounds)}" budgetMax="${budgetView.max}" budgetExhausted="${budgetView.exhausted}">`,
+      `<mission-state id="${plan.id}" phase="${plan.phase}" planningDepth="${planningDepth}" paused="${plan.paused}" platform="${platform}" gitState="${gitState}" fsFallbackActive="${fsFallbackActive}" maxWorkers="${maxWorkers}" runningJobs="${plan.jobs.size}" runningWorkers="${runningWorkers}" runningValidators="${runningValidators}" stoppingUnconfirmed="${stoppingUnconfirmed}" roundsUsed="${roundsUsed}" attemptsRun="${attemptsRun}" maxValidationRounds="${maxRounds}" validationMode="${isDualMode ? 'dual' : 'single'}" validationBudgetScope="${budgetScope}" budgetUsed="${budgetUsed}" budgetMax="${budgetView.max}" budgetExhausted="${budgetExhaustedNow}">`,
       `Mục tiêu: ${objectiveLine}`,
       envLine,
       fingerprintLine,
@@ -3017,6 +3055,7 @@ export function createController(
       milestoneLines.length ? `Milestones (${milestoneLines.length}):\n${milestoneLines.join('\n')}` : null,
       assertionLine,
       isPlanningPhase ? null : validationLine,
+      pendingDualHint,
       retryWarmHint,
       integrationLine,
       blockedTasksAlert,
@@ -3949,12 +3988,32 @@ export function createController(
         const attemptsRun = plan.attemptsRun ?? roundsUsed
         const maxRounds = plan.maxValidationRounds ?? defaultMaxValidationRounds
         const budgetTarget = currentValidationBudgetTarget(plan)
-        const budgetView = validationBudgetState(plan, budgetTarget.key, { defaultMax: maxRounds })
-        const budgetLabel = budgetView.scope === 'milestone'
+        const budgetScope = plan.validationBudget?.scope === 'mission' ? 'mission' : 'milestone'
+        const isDualMode = plan.validationMode !== 'single'
+        const resolveExhaustedKindsForKey = key => {
+          if (!isDualMode) return ['scrutiny']
+          const needed = neededValidationKindsForKey(plan, key)
+          const list = needed.filter(k => validationBudgetState(plan, key, { defaultMax: maxRounds, kind: k }).exhausted)
+          if (list.length > 0) return list
+          return VALIDATION_BUDGET_KINDS.filter(k => validationBudgetState(plan, key, { defaultMax: maxRounds, kind: k }).exhausted)
+        }
+        const primaryKey = budgetScope === 'mission' ? MISSION_BUDGET_KEY : budgetTarget.key
+        const blockedKey = plan.validationBudget?.blockedBucket ?? null
+        const blockedKind = plan.validationBudget?.blockedKind ?? null
+        const targetKeyForCalc = blockedKey && blockedKind ? blockedKey : primaryKey
+        const exhaustedKinds = blockedKey === targetKeyForCalc && blockedKind
+          ? [blockedKind]
+          : resolveExhaustedKindsForKey(targetKeyForCalc)
+        const primaryKind = exhaustedKinds[0] ?? (isDualMode ? null : 'scrutiny')
+        const budgetView = primaryKind
+          ? validationBudgetState(plan, targetKeyForCalc, { defaultMax: maxRounds, kind: primaryKind })
+          : validationBudgetState(plan, targetKeyForCalc, { defaultMax: maxRounds })
+        const budgetLabel = budgetScope === 'milestone'
           ? `${budgetTarget.cumulative ? 'vòng nghiệm thu cuối' : `milestone ${budgetTarget.milestoneId}`}`
           : 'toàn Mission'
+        const kindTag = isDualMode && primaryKind ? ` (${primaryKind})` : ''
         const budgetUsed = Math.max(budgetView.attempts, budgetView.rounds)
-        // Absolute next ceiling: never lower an already-granted bucket, never
+        // Absolute next ceiling: never lower an already-granted bucket/kind, never
         // hand out +N rounds because the plan ceiling drifted upward.
         const nextCeiling = Math.max(budgetView.max, budgetView.attempts, budgetView.rounds) + 1
         if (!isValidationBudgetExhausted(plan, { defaultMax: maxRounds })) {
@@ -3964,7 +4023,7 @@ export function createController(
             : ''
           throw new Error(
             `Chưa qua cổng kiểm định Validator cho chu kỳ hiện tại (trạng thái: ${currentVerdict}, `
-            + `ngân sách ${budgetLabel} ${budgetUsed}/${budgetView.max}, tổng ${roundsUsed} vòng/${attemptsRun} lượt).${diagnosticNote} `
+            + `ngân sách ${budgetLabel}${kindTag} ${budgetUsed}/${budgetView.max}, tổng ${roundsUsed} vòng/${attemptsRun} lượt).${diagnosticNote} `
             + 'Bắt buộc gọi mission_validate và đạt PASS hoặc PASS_WITH_NOTES trước khi gọi mission_complete.',
           )
         }
@@ -3976,11 +4035,11 @@ export function createController(
               agent,
               plan,
               'validation-limit-reached',
-              `Mission đã dùng hết ngân sách ${budgetLabel} ${budgetUsed}/${budgetView.max} lượt kiểm định và không có thẻ tương tác WebUI; cần /mission clear thủ công.`,
+              `Mission đã dùng hết ngân sách ${budgetLabel}${kindTag} ${budgetUsed}/${budgetView.max} lượt kiểm định và không có thẻ tương tác WebUI; cần /mission clear thủ công.`,
             )
           }
           throw new Error(
-            `Đã dùng hết ngân sách ${budgetLabel} ${budgetUsed}/${budgetView.max} lượt kiểm định (trạng thái gần nhất: ${plan.lastValidation?.verdict ?? 'RETRY'}) `
+            `Đã dùng hết ngân sách ${budgetLabel}${kindTag} ${budgetUsed}/${budgetView.max} lượt kiểm định (trạng thái gần nhất: ${plan.lastValidation?.verdict ?? 'RETRY'}) `
             + 'nhưng không có thẻ tương tác WebUI (userQuestions) để xin quyết định người dùng. Dùng /mission clear nếu muốn đóng thủ công.',
           )
         }
@@ -3992,7 +4051,7 @@ export function createController(
             agent,
             plan,
             'validation-limit-reached',
-            `Mission đã dùng hết ngân sách ${budgetLabel} ${budgetUsed}/${budgetView.max} lượt kiểm định; đang chờ người dùng quyết định trên thẻ escalation.`,
+            `Mission đã dùng hết ngân sách ${budgetLabel}${kindTag} ${budgetUsed}/${budgetView.max} lượt kiểm định; đang chờ người dùng quyết định trên thẻ escalation.`,
           )
         }
 
@@ -4012,7 +4071,7 @@ export function createController(
             questions: [{
               id: ESCALATE_QUESTION_ID,
               header: 'Quyết định cổng kiểm định Mission',
-              question: `Mission đã dùng hết ngân sách ${budgetLabel} ${budgetUsed}/${budgetView.max} lượt kiểm định `
+              question: `Mission đã dùng hết ngân sách ${budgetLabel}${kindTag} ${budgetUsed}/${budgetView.max} lượt kiểm định `
                 + `(tổng ${roundsUsed} vòng có verdict/${attemptsRun} lượt) mà Validator chưa trả PASS${incompleteHint}. Anh muốn xử lý thế nào?`,
               detail: `${buildEscalationMarkdown({ plan, summary })}${incompleteDetail}`,
               options: [
@@ -4158,16 +4217,33 @@ export function createController(
 
         if (isExtend) {
           const target = currentValidationBudgetTarget(plan)
-          const blockedKey = plan.validationBudget?.blockedBucket ?? null
-          // Raise whichever bucket actually refused the last attempt, not just
-          // the default target, and keep the plan ceiling monotonic so the grant
-          // is exactly one more round for the bucket that ran out.
-          setValidationBudgetCeiling(plan, target.key, nextCeiling, { defaultMax: maxRounds })
-          if (blockedKey && blockedKey !== target.key) {
-            setValidationBudgetCeiling(plan, blockedKey, nextCeiling, { defaultMax: maxRounds })
+          const extendPrimaryKey = budgetScope === 'mission' ? MISSION_BUDGET_KEY : target.key
+          const primaryKinds = resolveExhaustedKindsForKey(extendPrimaryKey)
+          for (const k of (primaryKinds.length > 0 ? primaryKinds : [null])) {
+            if (k && isDualMode) {
+              const ks = validationBudgetState(plan, extendPrimaryKey, { defaultMax: maxRounds, kind: k })
+              setValidationBudgetCeiling(plan, extendPrimaryKey, Math.max(ks.max, ks.attempts, ks.rounds) + 1, { defaultMax: maxRounds, kind: k })
+            } else {
+              setValidationBudgetCeiling(plan, extendPrimaryKey, nextCeiling, { defaultMax: maxRounds })
+            }
           }
-          plan.maxValidationRounds = Math.max(maxRounds, nextCeiling)
-          clearValidationBudgetBlocked(plan, { defaultMax: plan.maxValidationRounds })
+          if (blockedKey && (blockedKey !== extendPrimaryKey || (blockedKind && !primaryKinds.includes(blockedKind)))) {
+            const extraKinds = blockedKind ? [blockedKind] : resolveExhaustedKindsForKey(blockedKey)
+            for (const k of (extraKinds.length > 0 ? extraKinds : [null])) {
+              if (k && isDualMode) {
+                const ks = validationBudgetState(plan, blockedKey, { defaultMax: maxRounds, kind: k })
+                setValidationBudgetCeiling(plan, blockedKey, Math.max(ks.max, ks.attempts, ks.rounds) + 1, { defaultMax: maxRounds, kind: k })
+              } else {
+                setValidationBudgetCeiling(plan, blockedKey, nextCeiling, { defaultMax: maxRounds })
+              }
+            }
+          }
+          // In single mode (or legacy flat escalation), mirror onto plan.maxValidationRounds;
+          // in dual mode, keep per-kind ceilings isolated so sibling kinds/milestones stay at defaultMax.
+          if (!isDualMode) {
+            plan.maxValidationRounds = Math.max(maxRounds, nextCeiling)
+          }
+          clearValidationBudgetBlocked(plan, { defaultMax: plan.maxValidationRounds ?? maxRounds })
           persist(agent, plan)
           syncGoalResume(agent, plan)
           const customNote = String(item?.custom ?? '').trim()
@@ -4177,7 +4253,7 @@ export function createController(
             validator_verdict: plan.lastValidation?.verdict ?? 'RETRY',
             removed_worktrees: 0,
             kept_worktrees: 0,
-            message: `Người dùng chọn cấp thêm 1 vòng kiểm định (trần mới ${nextCeiling} lượt cho ${budgetLabel}).${noteSuffix} Hãy khắc phục đúng các blocker rồi gọi lại mission_validate.`,
+            message: `Người dùng chọn cấp thêm 1 vòng kiểm định (trần mới ${nextCeiling} lượt cho ${budgetLabel}${kindTag}).${noteSuffix} Hãy khắc phục đúng các blocker rồi gọi lại mission_validate.`,
           }
         }
 

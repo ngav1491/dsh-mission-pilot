@@ -1220,6 +1220,14 @@ export function createSessionLifecycle(deps) {
         } else if (ev.reportName) {
           lines.push(`  Biên bản đầy đủ: reports/${ev.reportName}`)
         }
+        if ((ev.verdict === 'PASS' || ev.verdict === 'PASS_WITH_NOTES')
+          && Array.isArray(ev.pendingValidatorKinds)
+          && ev.pendingValidatorKinds.length > 0) {
+          lines.push(
+            `  → Chưa thể gọi mission_complete: chế độ ${ev.validationMode || 'dual'} vẫn cần ${ev.pendingValidatorKinds.join(', ')} cho ${ev.milestoneId || 'milestone'} `
+            + `(hãy gọi \`mission_validate\` với \`validator_kind: "${ev.pendingValidatorKinds[0]}"\`).`,
+          )
+        }
         if (ev.verdict === 'RETRY') {
           lines.push('  → Gợi ý Warm Retry: các task đã completed thuộc milestone bị RETRY có thể chạy lại trực tiếp bằng `mission_dispatch({ task_ids: [...], retry_notes })` (tự nạp ngữ cảnh worktree/diff/blockers), hoặc dùng `mission_add_fix_tasks` để thêm fix task.')
         }

@@ -1388,6 +1388,7 @@ function normalizeMilestoneValidationRecord(raw) {
       at: Number.isFinite(value.at) ? value.at : null,
       headSha: typeof value.headSha === 'string' ? value.headSha : null,
       planHash: typeof value.planHash === 'string' ? value.planHash : null,
+      ...(typeof value.snapshotSha256 === 'string' && value.snapshotSha256 ? { snapshotSha256: value.snapshotSha256 } : {}),
       ...(typeof value.error === 'string' ? { error: value.error.slice(0, 2_000) } : {}),
     }
     : null)
@@ -1431,6 +1432,15 @@ const MAX_VALIDATION_BUDGET_BUCKETS = 66
  * for legacy snapshots that predate the budget block, so a reload can never
  * hand an in-flight Mission a fresh allowance.
  */
+function normalizeValidationBudgetKindEntry(raw) {
+  if (!isPlainObject(raw)) return null
+  return {
+    attempts: Number.isInteger(raw.attempts) && raw.attempts >= 0 ? raw.attempts : 0,
+    rounds: Number.isInteger(raw.rounds) && raw.rounds >= 0 ? raw.rounds : 0,
+    ...(Number.isInteger(raw.max) && raw.max >= 1 ? { max: raw.max } : {}),
+  }
+}
+
 function normalizeValidationBudgetState(raw, { maxRounds, seedAttempts = 0, seedRounds = 0 } = {}) {
   const fallbackMax = Number.isInteger(maxRounds) && maxRounds >= 1 ? maxRounds : DEFAULT_MAX_VALIDATION_ROUNDS
   const source = isPlainObject(raw) ? raw : {}
@@ -1438,10 +1448,19 @@ function normalizeValidationBudgetState(raw, { maxRounds, seedAttempts = 0, seed
   if (isPlainObject(source.buckets)) {
     for (const [key, entry] of Object.entries(source.buckets).slice(0, MAX_VALIDATION_BUDGET_BUCKETS)) {
       if (!isPlainObject(entry) || typeof key !== 'string' || !key) continue
+      let cleanKinds
+      if (isPlainObject(entry.kinds)) {
+        cleanKinds = {}
+        for (const k of ['scrutiny', 'user_testing']) {
+          const normalized = normalizeValidationBudgetKindEntry(entry.kinds[k])
+          if (normalized) cleanKinds[k] = normalized
+        }
+      }
       buckets[key] = {
         attempts: Number.isInteger(entry.attempts) && entry.attempts >= 0 ? entry.attempts : 0,
         rounds: Number.isInteger(entry.rounds) && entry.rounds >= 0 ? entry.rounds : 0,
         ...(Number.isInteger(entry.max) && entry.max >= 1 ? { max: entry.max } : {}),
+        ...(cleanKinds && Object.keys(cleanKinds).length > 0 ? { kinds: cleanKinds } : {}),
       }
     }
   }
@@ -1452,6 +1471,9 @@ function normalizeValidationBudgetState(raw, { maxRounds, seedAttempts = 0, seed
     // re-approved.
     buckets.__mission__ = { attempts: seedAttempts, rounds: seedRounds }
   }
+  const blockedKind = source.blockedKind === 'scrutiny' || source.blockedKind === 'user_testing'
+    ? source.blockedKind
+    : null
   return {
     scope: VALIDATION_BUDGET_SCOPES.includes(source.scope)
       ? source.scope
@@ -1461,6 +1483,7 @@ function normalizeValidationBudgetState(raw, { maxRounds, seedAttempts = 0, seed
     // ADR-0001: preserve refused bucket across persist/reload so escalation
     // never wedges between mission_validate and mission_complete.
     blockedBucket: typeof source.blockedBucket === 'string' && source.blockedBucket ? source.blockedBucket : null,
+    ...(blockedKind ? { blockedKind } : {}),
     updatedAt: Number.isFinite(source.updatedAt) ? source.updatedAt : null,
   }
 }

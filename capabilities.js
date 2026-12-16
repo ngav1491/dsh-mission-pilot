@@ -864,6 +864,7 @@ export function buildRoleAllowlist(role, {
     case 'validator_scrutiny':
       return finalize(expandToolAllowlist({
         groups: ['core-read', 'mnemon-read'],
+        extraTools: ['structured_output'],
         catalog,
         readonly: true,
       }).allow, { hideGitWhenNotReady: true })
@@ -877,7 +878,7 @@ export function buildRoleAllowlist(role, {
       // `MISSION_READONLY_DENIED`.
       return finalize(expandToolAllowlist({
         groups: ['core-read', 'mnemon-read'],
-        extraTools: allowShell === false ? [] : ['bash', 'pwsh', 'bash_persistent', 'pwsh_persistent'],
+        extraTools: allowShell === false ? ['structured_output'] : ['structured_output', 'bash', 'pwsh', 'bash_persistent', 'pwsh_persistent'],
         catalog,
         readonly: allowShell === false,
       }).allow, { hideGitWhenNotReady: true })
@@ -1065,6 +1066,8 @@ const CORE_KEPT_SECTION_PREFIXES = [
   'mission:',
   'deployment:',
   'structured',
+  'tool:structured_output',
+  'tool:structured-output',
   'subagent:',
   'working-directory',
   'sandbox',

@@ -15,16 +15,19 @@ import { makeSubagentName, MAX_DISPATCH_PROMPT_CHARS } from './dispatch.js'
 import { MAX_REPORT_FILE_BYTES, assertReportPathContained } from './guard.js'
 import {
   DEFAULT_MILESTONE_ID,
+  VALIDATION_BUDGET_KINDS,
   assertionsFor,
   defaultValidationMilestoneId,
   clearValidationBudgetBlocked,
   ensureValidationBudget,
+  isValidationBudgetExhausted,
   markValidationBudgetBlocked,
   evaluateFinalAcceptance,
   isMilestoneRecordUnlocked,
   isMilestoneValidOnHead,
   isTaskResolved,
   milestoneOf,
+  neededValidationKindsForKey,
   recordCumulativeValidation,
   recordMilestoneValidation,
   recordValidationBudgetRound,
@@ -1684,16 +1687,29 @@ export async function computeValidationDeltaContext({
   repoPath = null,
   isGitReady = false,
   budgetKey = null,
+  kind = null,
   gitDiffFn = null,
 } = {}) {
   const key = budgetKey || (isCumulativeRound ? '__final__' : (milestoneId ?? DEFAULT_MILESTONE_ID))
-  const priorLedger = plan?.blockerLedgers?.[key]
-    ?? (plan?.blockerLedger && (plan.blockerLedger.milestoneId ?? null) === (milestoneId ?? null) ? plan.blockerLedger : null)
+  const normalizedKind = kind === 'scrutiny' || kind === 'user_testing' ? kind : null
+  const kindKey = normalizedKind ? `${key}:${normalizedKind}` : null
+  const hasOtherKindLedger = normalizedKind === 'user_testing'
+    && Boolean(plan?.blockerLedgers?.[`${key}:scrutiny`])
+  const fallbackRootLedger = !hasOtherKindLedger
+    && plan?.blockerLedger
+    && (plan.blockerLedger.milestoneId ?? null) === (milestoneId ?? null)
+    && (!normalizedKind || !plan.blockerLedger.kind || plan.blockerLedger.kind === normalizedKind)
+    ? plan.blockerLedger
+    : null
+  const priorLedger = (kindKey ? plan?.blockerLedgers?.[kindKey] : null)
+    ?? (!hasOtherKindLedger ? plan?.blockerLedgers?.[key] : null)
+    ?? fallbackRootLedger
   let prevHeadSha = priorLedger?.headSha ?? null
   if (!prevHeadSha && Array.isArray(plan?.validationHistory)) {
     for (let i = plan.validationHistory.length - 1; i >= 0; i--) {
       const h = plan.validationHistory[i]
       if (!h || h.verdict === 'ERROR' || h.kind === 'host_gate' || h.validatorKind === 'host_gate') continue
+      if (normalizedKind && h.validatorKind && h.validatorKind !== normalizedKind) continue
       if (milestoneId && h.milestoneId && h.milestoneId !== milestoneId) continue
       if (typeof h.headSha === 'string' && h.headSha) {
         prevHeadSha = h.headSha
@@ -1705,7 +1721,9 @@ export async function computeValidationDeltaContext({
   const scopeMilestoneId = isCumulativeRound ? null : milestoneId
   const contract = plan ? assertionsFor(plan, { milestoneId: scopeMilestoneId }) : []
   const latestMap = plan ? latestAssertionStatuses(plan) : new Map()
-  const roundNumber = priorLedger ? (priorLedger.round + 1) : ((plan?.roundsUsed ?? 0) + 1)
+  const roundNumber = priorLedger
+    ? (priorLedger.round + 1)
+    : (prevHeadSha ? ((plan?.roundsUsed ?? 0) + 1) : 1)
 
   let changedFiles = []
   let diffStat = ''
@@ -1802,6 +1820,8 @@ export function buildDeltaAuditPromptSection({
   ]
   if (Array.isArray(deltaContext.changedFiles) && deltaContext.changedFiles.length > 0) {
     lines.push(`- Changed files in fix diff (${deltaContext.changedFiles.length}): ${deltaContext.changedFiles.slice(0, 40).map(f => `\`${f}\``).join(', ')}`)
+  } else if (deltaContext.prevHeadSha && deltaContext.currentHeadSha && deltaContext.prevHeadSha === deltaContext.currentHeadSha) {
+    lines.push('- Read-only / report-only delta (HEAD unchanged): verify closure of prior blockers in the updated candidate report.')
   }
   if (deltaContext.diffStat) {
     lines.push(`- Diff stat:\n\`\`\`\n${clipText(deltaContext.diffStat, 1_400)}\n\`\`\``)
@@ -2099,8 +2119,9 @@ export function createValidatorRunner(svc) {
           throw new Error(`Chưa thể kiểm định milestone ${targetMilestoneId}: còn ${incomplete.length} task chưa hoàn tất (${incomplete.map(t => `${t.id}:${t.status}`).join(', ')}).`)
         }
       }
-      // Budget gate runs against the concrete target so a per-milestone allowance
-      // never borrows rounds from a milestone that already validated.
+      // Budget key is resolved upfront; per-kind pre-flight exhaustion check runs
+      // right after `kindPlan` is known so independent dual-kind budgets
+      // (Scrutiny vs User Testing) never block each other.
       ensureValidationBudget(plan, { maxRounds, now })
       budgetKey = validationBudgetKey({
         scope: plan.validationBudget?.scope,
@@ -2108,18 +2129,6 @@ export function createValidatorRunner(svc) {
         cumulative: requestedCumulative || !targetMilestoneId,
       })
       budgetState = validationBudgetState(plan, budgetKey, { defaultMax: maxRounds })
-      if (budgetState.exhausted) {
-        markValidationBudgetBlocked(plan, budgetKey, { defaultMax: maxRounds })
-        const scopeLabel = budgetState.scope === 'milestone'
-          ? `milestone ${targetMilestoneId ?? '(final validation)'}`
-          : 'toàn Mission'
-        const reason =
-          `Đã dùng hết ngân sách kiểm định cho ${scopeLabel}: ${Math.max(budgetState.attempts, budgetState.rounds)}/${budgetState.max} lượt `
-          + `(roundsUsed=${budgetState.rounds}, attemptsRun=${budgetState.attempts}). `
-          + 'Mọi verdict ERROR/timeout đều tính vào trần này. Hãy gọi mission_complete ngay để hiển thị thẻ quyết định cho người dùng chọn "Chấp nhận & Đóng Mission (kèm cảnh báo)" hoặc "Chạy thêm 1 vòng kiểm định".'
-        notifyBudgetExhausted(plan, reason, agent)
-        throw new Error(reason)
-      }
       plan.validatingStarting = true
       startGen = plan.generation
       cycleAtStart = plan.validationCycle
@@ -2175,6 +2184,37 @@ export function createValidatorRunner(svc) {
         },
       }
       plan.validationMode = routes.mode
+
+      // Per-kind pre-flight budget check: only refuse if a requested validator
+      // kind has already spent its independent budget on this target bucket.
+      const exhaustedKinds = []
+      for (const k of kindPlan.kinds) {
+        const ks = validationBudgetState(plan, budgetKey, { defaultMax: maxRounds, kind: k })
+        if (ks.exhausted) exhaustedKinds.push({ kind: k, state: ks })
+      }
+      if (exhaustedKinds.length > 0) {
+        const firstEx = exhaustedKinds[0]
+        await withPlanLock(sessionId, async () => {
+          markValidationBudgetBlocked(plan, budgetKey, { defaultMax: maxRounds, kind: firstEx.kind })
+          await persist(agent, plan)
+        })
+        const scopeLabel = firstEx.state.scope === 'milestone'
+          ? `milestone ${targetMilestoneId ?? '(final validation)'}`
+          : 'toàn Mission'
+        const kindDetails = kindPlan.kinds
+          .map(k => {
+            const st = validationBudgetState(plan, budgetKey, { defaultMax: maxRounds, kind: k })
+            return `${k}=${Math.max(st.attempts, st.rounds)}/${st.max}`
+          })
+          .join(', ')
+        const reason =
+          `Đã dùng hết ngân sách kiểm định cho ${scopeLabel} (${firstEx.kind} `
+          + `${Math.max(firstEx.state.attempts, firstEx.state.rounds)}/${firstEx.state.max} lượt`
+          + `${kindPlan.mode === 'dual' ? `; ${kindDetails}` : ''}). `
+          + 'Mọi verdict ERROR/timeout đều tính vào trần này. Hãy gọi mission_complete ngay để hiển thị thẻ quyết định cho người dùng chọn "Chấp nhận & Đóng Mission (kèm cảnh báo)" hoặc "Chạy thêm 1 vòng kiểm định".'
+        notifyBudgetExhausted(plan, reason, agent)
+        throw new Error(reason)
+      }
 
       const rootCwd = cwdOf(agent)
       if (!isAbsolute(rootCwd ?? '')) throw new Error('Không xác định được thư mục làm việc của Lead.')
@@ -2430,34 +2470,10 @@ export function createValidatorRunner(svc) {
         }
       }
 
-      // P0-5: reserve exactly ONE attempt per `mission_validate` round. Both
-      // Scrutiny and User Testing run inside that attempt, so the budget still
-      // means N full dual rounds before escalation. Reservation is per budget
-      // bucket (milestone or mission, depending on `validationBudgetScope`).
-      await withPlanLock(sessionId, async () => {
-        if (isClosed() || !rootIsLive(agent) || !isCurrentPlan(agent, plan) || plan.generation !== startGen
-          || plan.phase === 'completed' || plan.paused) {
-          throw new Error('Mission đã đóng hoặc tạm dừng trước khi đặt trước lượt kiểm định.')
-        }
-        const reserved = reserveValidationAttempt(plan, budgetKey, { defaultMax: maxRounds })
-        if (!reserved.ok) {
-          markValidationBudgetBlocked(plan, budgetKey, { defaultMax: maxRounds })
-          budgetState = validationBudgetState(plan, budgetKey, { defaultMax: maxRounds })
-          const reason =
-            `Đã dùng hết ngân sách kiểm định ${budgetState.scope === 'milestone' ? `của ${budgetKey === '__final__' ? 'vòng nghiệm thu cuối' : budgetKey}` : 'toàn Mission'} `
-            + `${Math.max(reserved.attempts, reserved.rounds)}/${reserved.max} lượt; không thể khởi chạy thêm Validator. `
-            + 'Hãy gọi mission_complete để mở thẻ quyết định của người dùng.'
-          notifyBudgetExhausted(plan, reason, agent)
-          throw new Error(reason)
-        }
-        clearValidationBudgetBlocked(plan, { defaultMax: maxRounds })
-        const currentRounds = plan.roundsUsed ?? plan.validationAttempts ?? 0
-        plan.attemptsRun = Math.max(plan.attemptsRun ?? currentRounds, currentRounds) + 1
-        attemptAtStart = plan.attemptsRun
-        budgetState = validationBudgetState(plan, budgetKey, { defaultMax: maxRounds })
-        plan.lastValidationDiagnostic = Boolean(allowUnmerged)
-        await persist(agent, plan)
-      })
+      // Per-kind ADR-0001 attempt reservation now occurs inside `startKind(kind)`
+      // on `retryIndex === 0` (AFTER Host Gate passes), so Scrutiny fast-fails
+      // leave `user_testing` at 0/3 and Host Gate failures burn 0 attempts.
+      let roundAttemptCounted = false
       roundsUsed = plan.roundsUsed ?? plan.validationAttempts ?? roundsUsed
       nextRound = roundsUsed + 1
 
@@ -2489,7 +2505,20 @@ export function createValidatorRunner(svc) {
       const milestone = targetMilestoneId ? milestoneOf(plan, targetMilestoneId) : null
       const contractAssertions = requiredAssertionsFor(plan, { milestoneId: assertionScopeMilestoneId })
       const sameModelAsWorker = Boolean(live.validatorSameAsWorker)
-      const deltaContext = await computeValidationDeltaContext({
+      const deltaByKind = {}
+      for (const k of kindPlan.kinds) {
+        deltaByKind[k] = await computeValidationDeltaContext({
+          plan,
+          milestoneId: targetMilestoneId,
+          isCumulativeRound,
+          currentHeadSha: validationTarget.headSha ?? null,
+          repoPath: validatorCwd,
+          isGitReady,
+          budgetKey,
+          kind: k,
+        })
+      }
+      const deltaContext = deltaByKind.scrutiny ?? deltaByKind[kindPlan.kinds[0]] ?? await computeValidationDeltaContext({
         plan,
         milestoneId: targetMilestoneId,
         isCumulativeRound,
@@ -2502,10 +2531,6 @@ export function createValidatorRunner(svc) {
       const hostGatePromptSection = conciseHostGate.status === 'pass'
         ? formatHostGatePromptSection(conciseHostGate, { artifactsDir })
         : ''
-      const deltaAuditPromptSection = buildDeltaAuditPromptSection({
-        round: nextRound,
-        deltaContext,
-      })
       const basePrompt = buildValidatorPrompt(
         plan,
         {
@@ -2543,7 +2568,9 @@ export function createValidatorRunner(svc) {
               + `${assertion.verifyHint ? `\n  verify hint: ${assertion.verifyHint}` : ''}`),
             'Return `assertion_results` = [{ id, status: "pass" | "fail" | "blocked", evidence }] with concrete observed evidence (file:line, command, exit code/output) for every required assertion. Missing/duplicate/unknown IDs, empty or tautological evidence (such as "ok"/"pass" or echoing the assertion description), or any required fail/blocked assertion under a passing verdict are rejected fail-closed.',
           ].join('\n')
-          : '\nThis mission/milestone declares no assertions for this validator; return `assertion_results: []` and still record concrete verification evidence in summary and `adversarial_checks`.'
+          : (kind === 'user_testing' && !integrationWorktree
+            ? '\nThis read-only/proposal milestone declares no `user_testing` runtime assertions; return `assertion_results: []`, focus your falsification on concrete consumer/API/contract correctness (routes, schemas, error handling, compatibility with real code/types), route minor wording or style suggestions to `findings[]` with `severity: "P2_EDGE_NOTE"` (notes[]), and reserve `RETRY` strictly for concrete P0_CONTRACT or P1_REGRESSION defects backed by file:line evidence.'
+            : '\nThis mission/milestone declares no assertions for this validator; return `assertion_results: []` and still record concrete verification evidence in summary and `adversarial_checks`.')
         const fsToolsLabel = fsInspectActive
           ? '`mission_fs_inspect`, `read`, `glob`, `grep`'
           : '`read`, `glob`, `grep` (only `{ pattern, path?, include? }`)'
@@ -2647,8 +2674,13 @@ export function createValidatorRunner(svc) {
         const hostGateBlock = hostGatePromptSection && !basePrompt.includes('HOST PRE-VALIDATION GATE')
           ? hostGatePromptSection
           : ''
-        const deltaBlock = kind === 'scrutiny' && deltaAuditPromptSection && !basePrompt.includes('DELTA AUDIT & BLOCKER-CLOSURE')
-          ? deltaAuditPromptSection
+        const kindDelta = deltaByKind[kind] ?? deltaContext
+        const kindDeltaPromptSection = buildDeltaAuditPromptSection({
+          round: kindDelta?.priorLedger ? (kindDelta.roundNumber ?? nextRound) : (kindDelta?.isDeltaRound ? nextRound : 1),
+          deltaContext: kindDelta,
+        })
+        const deltaBlock = kindDeltaPromptSection && !basePrompt.includes('DELTA AUDIT & BLOCKER-CLOSURE')
+          ? kindDeltaPromptSection
           : ''
         const maxPromptChars = Number.isSafeInteger(live.maxDispatchPromptChars) && live.maxDispatchPromptChars >= 16_000
           ? live.maxDispatchPromptChars
@@ -2721,6 +2753,7 @@ export function createValidatorRunner(svc) {
           at: now(),
           headSha: validationTarget.headSha ?? null,
           planHash: plan.planHash ?? null,
+          ...(snapshotSha256 ? { snapshotSha256 } : {}),
           summary: outcome.summaryText ?? '',
           skipped: Boolean(outcome.skipped),
           error: outcome.error ?? null,
@@ -2884,13 +2917,14 @@ export function createValidatorRunner(svc) {
             at: now(),
           })
           const verdictRoundConsumed = combined.verdict !== 'ERROR'
-          // ERROR/timeout consumes the attempt (reserved before spawn) but not a
-          // verdict round; RETRY/PASS_WITH_NOTES/PASS each count as one round.
+          // ERROR/timeout consumes the attempt (reserved per kind before spawn)
+          // while non-ERROR verdicts count a verdict round per kind in settleKind
+          // and advance global `roundsUsed` once per round here.
           if (verdictRoundConsumed) {
             plan.roundsUsed = (plan.roundsUsed ?? 0) + 1
             plan.validationAttempts = plan.roundsUsed
             if (budgetKey) {
-              budgetState = recordValidationBudgetRound(plan, budgetKey, { defaultMax: maxRounds })
+              budgetState = validationBudgetState(plan, budgetKey, { defaultMax: maxRounds })
             }
           }
           const record = targetMilestoneId ? plan.milestoneValidations?.[targetMilestoneId] : null
@@ -2925,8 +2959,31 @@ export function createValidatorRunner(svc) {
           const combinedKinds = activeKinds
           const assertionResultsForReport = mergeSideAssertions()
 
-          // Blocker Ledger & Scope Drift Detection (NEVER corrupt on ERROR).
-          const ledgerKey = budgetKey || (isCumulativeRound ? '__final__' : (targetMilestoneId ?? DEFAULT_MILESTONE_ID))
+          // Per-kind & combined Blocker Ledger + Scope Drift Detection (NEVER corrupt on ERROR).
+          const ledgerBaseKey = budgetKey || (isCumulativeRound ? '__final__' : (targetMilestoneId ?? DEFAULT_MILESTONE_ID))
+          if (verdictRoundConsumed) {
+            if (!isPlainObject(plan.blockerLedgers)) plan.blockerLedgers = {}
+            for (const kind of activeKinds) {
+              const outcomeForKind = roundState.results[kind]
+              if (!outcomeForKind || outcomeForKind.verdict === 'ERROR') continue
+              const kindDelta = deltaByKind[kind] ?? deltaContext
+              const kindLedger = updateBlockerLedger(kindDelta?.priorLedger ?? null, {
+                round: kindDelta?.roundNumber ?? plan.roundsUsed,
+                milestoneId: targetMilestoneId,
+                headSha: validationTarget.headSha ?? null,
+                prevHeadSha: kindDelta?.prevHeadSha ?? null,
+                verdict: outcomeForKind.verdict,
+                findings: Array.isArray(outcomeForKind.findings) ? outcomeForKind.findings : [],
+                blockers: Array.isArray(outcomeForKind.blockers) ? outcomeForKind.blockers : [],
+                contractAssertions,
+                touchedFiles: kindDelta?.changedFiles ?? [],
+                baselineScopes: kindDelta?.baselineScopes ?? [],
+                now,
+              })
+              kindLedger.kind = kind
+              plan.blockerLedgers[`${ledgerBaseKey}:${kind}`] = kindLedger
+            }
+          }
           const nextLedger = verdictRoundConsumed
             ? updateBlockerLedger(deltaContext.priorLedger, {
               round: plan.roundsUsed,
@@ -2944,7 +3001,7 @@ export function createValidatorRunner(svc) {
             : deltaContext.priorLedger
           if (verdictRoundConsumed && nextLedger) {
             if (!isPlainObject(plan.blockerLedgers)) plan.blockerLedgers = {}
-            plan.blockerLedgers[ledgerKey] = nextLedger
+            plan.blockerLedgers[ledgerBaseKey] = nextLedger
             plan.blockerLedger = nextLedger
           }
           const scopeDriftWarning = Boolean(verdictRoundConsumed && nextLedger?.scopeDriftWarning)
@@ -3048,6 +3105,12 @@ export function createValidatorRunner(svc) {
           const validatorReportPath = reportName && artifactsFor(sessionId)?.reportsDir
             ? join(artifactsFor(sessionId).reportsDir, reportName)
             : null
+          const neededAfter = budgetKey
+            ? neededValidationKindsForKey(plan, budgetKey)
+            : []
+          const pendingValidatorKinds = !(milestoneValidated && cumulativeValidated)
+            ? neededAfter
+            : []
           enqueueLeadWake(agent, plan, {
             role: 'validator',
             name: plan.lastValidation.validatorName,
@@ -3059,19 +3122,34 @@ export function createValidatorRunner(svc) {
             notes: plan.lastValidation.notes,
             milestoneId: targetMilestoneId,
             validatorKinds: Object.keys(roundState.results),
+            milestoneValidated: Boolean(milestoneValidated && cumulativeValidated),
+            validationMode: plan.validationMode ?? roundState.mode,
+            pendingValidatorKinds,
             ...(scopeDriftWarning ? { scope_drift_warning: true, scopeDriftReasons } : {}),
             ...(reportName ? { reportName } : {}),
             ...(validatorReportPath ? { reportPath: validatorReportPath } : {}),
           }, { immediate: true })
-          const postBudget = budgetKey
-            ? validationBudgetState(plan, budgetKey, { defaultMax: maxRounds })
-            : null
-          if (!allPassed && postBudget?.exhausted) {
-            const scopeLabel = postBudget.scope === 'milestone'
+          const postExhausted = !allPassed && isValidationBudgetExhausted(plan, { defaultMax: maxRounds })
+          if (postExhausted) {
+            const postBudget = budgetKey
+              ? validationBudgetState(plan, budgetKey, { defaultMax: maxRounds })
+              : null
+            const scopeLabel = postBudget?.scope === 'milestone'
               ? `của ${postBudget.key === '__final__' ? 'vòng nghiệm thu cuối' : postBudget.key}`
               : 'toàn Mission'
+            const perKindSummary = kindPlan.mode === 'dual' && budgetKey
+              ? VALIDATION_BUDGET_KINDS
+                .map(k => {
+                  const ks = validationBudgetState(plan, budgetKey, { defaultMax: maxRounds, kind: k })
+                  return `${k} ${Math.max(ks.attempts, ks.rounds)}/${ks.max}`
+                })
+                .join(', ')
+              : null
+            const countSummary = perKindSummary
+              ? `(${perKindSummary})`
+              : (postBudget ? `${Math.max(postBudget.attempts, postBudget.rounds)}/${postBudget.max} lượt` : '')
             const exhaustedReason =
-              `Đã dùng hết ngân sách kiểm định ${scopeLabel} ${Math.max(postBudget.attempts, postBudget.rounds)}/${postBudget.max} lượt `
+              `Đã dùng hết ngân sách kiểm định ${scopeLabel} ${countSummary} `
               + `(verdict=${combined.verdict}); cần gọi mission_complete để mở thẻ quyết định của người dùng.`
             notifyBudgetExhausted(plan, exhaustedReason, agent)
           }
@@ -3087,6 +3165,9 @@ export function createValidatorRunner(svc) {
         if (roundState.finalized || roundState.results[kind]) return
         roundState.results[kind] = outcome
         recordKind(kind, outcome)
+        if (shouldConsumeVerdictRound(outcome) && budgetKey) {
+          budgetState = recordValidationBudgetRound(plan, budgetKey, { defaultMax: maxRounds, kind })
+        }
         roundState.transitions.push({
           stage: kind,
           status: outcome.deferredToUserTesting
@@ -3308,6 +3389,35 @@ export function createValidatorRunner(svc) {
         }
         if (kindStartedAt[kind] === undefined) kindStartedAt[kind] = now()
         const retryIndex = kindTransientRetries[kind] ?? 0
+        if (retryIndex === 0 && budgetKey) {
+          await withPlanLock(sessionId, async () => {
+            if (isClosed() || !rootIsLive(agent) || !isCurrentPlan(agent, plan) || plan.generation !== startGen
+              || plan.phase === 'completed' || plan.paused) {
+              throw new Error('Mission đã đóng hoặc tạm dừng trước khi đặt trước lượt kiểm định.')
+            }
+            const reserved = reserveValidationAttempt(plan, budgetKey, { defaultMax: maxRounds, kind })
+            if (!reserved.ok) {
+              markValidationBudgetBlocked(plan, budgetKey, { defaultMax: maxRounds, kind })
+              const kindSt = validationBudgetState(plan, budgetKey, { defaultMax: maxRounds, kind })
+              const reason =
+                `Đã dùng hết ngân sách kiểm định ${kindSt.scope === 'milestone' ? `của ${budgetKey === '__final__' ? 'vòng nghiệm thu cuối' : budgetKey}` : 'toàn Mission'} `
+                + `(${kind} ${Math.max(reserved.attempts, reserved.rounds)}/${reserved.max} lượt); không thể khởi chạy thêm Validator. `
+                + 'Hãy gọi mission_complete để mở thẻ quyết định của người dùng.'
+              notifyBudgetExhausted(plan, reason, agent)
+              throw new Error(reason)
+            }
+            clearValidationBudgetBlocked(plan, { defaultMax: maxRounds })
+            if (!roundAttemptCounted) {
+              const currentRounds = plan.roundsUsed ?? plan.validationAttempts ?? 0
+              plan.attemptsRun = Math.max(plan.attemptsRun ?? currentRounds, currentRounds) + 1
+              attemptAtStart = plan.attemptsRun
+              roundAttemptCounted = true
+            }
+            budgetState = validationBudgetState(plan, budgetKey, { defaultMax: maxRounds })
+            plan.lastValidationDiagnostic = Boolean(allowUnmerged)
+            await persist(agent, plan)
+          })
+        }
         const route = kind === 'user_testing' ? kindPlan.routes.user_testing : kindPlan.routes.scrutiny
         const kindCwd = validatorCwd
         const userTestingIsolated = kind === 'user_testing' && validationTarget.source === 'integration'
@@ -3715,13 +3825,26 @@ export function createValidatorRunner(svc) {
           ? `milestone ${targetMilestoneId} (kiểm định tích lũy ${milestonesAtRun.map(m => m.id).join(', ')})`
           : `kiểm định tích lũy toàn bộ Mission (${milestonesAtRun.map(m => m.id).join(', ')})`)
         : `milestone ${targetMilestoneId}`
-      const budgetAttemptsNow = budgetState ? budgetState.attempts : attemptAtStart
-      const budgetRoundsNow = budgetState ? budgetState.rounds : roundsUsed
+      const firstKindKey = kindPlan.kinds[0]
+      const activeKindBudget = budgetKey
+        ? validationBudgetState(plan, budgetKey, { defaultMax: maxRounds, kind: firstKindKey })
+        : null
+      const siblingKindBudget = kindPlan.mode === 'dual' && budgetKey
+        ? validationBudgetState(plan, budgetKey, {
+          defaultMax: maxRounds,
+          kind: firstKindKey === 'scrutiny' ? 'user_testing' : 'scrutiny',
+        })
+        : null
+      const budgetAttemptsNow = activeKindBudget ? activeKindBudget.attempts : attemptAtStart
+      const budgetRoundsNow = activeKindBudget ? activeKindBudget.rounds : roundsUsed
       const budgetUsedNow = Math.max(budgetAttemptsNow, budgetRoundsNow)
-      const budgetMaxNow = budgetState ? budgetState.max : maxRounds
+      const budgetMaxNow = activeKindBudget ? activeKindBudget.max : maxRounds
+      const dualDetail = kindPlan.mode === 'dual' && activeKindBudget && siblingKindBudget
+        ? ` [S:${firstKindKey === 'scrutiny' ? `${Math.max(activeKindBudget.attempts, activeKindBudget.rounds)}/${activeKindBudget.max}` : `${Math.max(siblingKindBudget.attempts, siblingKindBudget.rounds)}/${siblingKindBudget.max}`}, UT:${firstKindKey === 'user_testing' ? `${Math.max(activeKindBudget.attempts, activeKindBudget.rounds)}/${activeKindBudget.max}` : `${Math.max(siblingKindBudget.attempts, siblingKindBudget.rounds)}/${siblingKindBudget.max}`}]`
+        : ''
       const budgetSummaryText = budgetState?.scope === 'milestone'
-        ? `ngân sách ${targetLabel}: lượt ${budgetAttemptsNow}/${budgetMaxNow}, đã có ${budgetRoundsNow}/${budgetMaxNow} vòng verdict · tổng toàn Mission: ${attemptAtStart} lượt/${roundsUsed} vòng`
-        : `lượt ${attemptAtStart}/${maxRounds}, đã có ${roundsUsed}/${maxRounds} vòng verdict cho ${targetLabel}`
+        ? `ngân sách ${targetLabel}: ${firstKindKey} lượt ${budgetAttemptsNow}/${budgetMaxNow}, đã có ${budgetRoundsNow}/${budgetMaxNow} vòng verdict${dualDetail} · tổng toàn Mission: ${attemptAtStart} lượt/${roundsUsed} vòng`
+        : `lượt ${attemptAtStart}/${maxRounds}, đã có ${roundsUsed}/${maxRounds} vòng verdict cho ${targetLabel}${dualDetail}`
       return {
         validator_name: firstJob?.name ?? 'validator',
         model: kindPlan.kinds.map(kind => formatRoute(kindPlan.routes[kind])).join(' + '),

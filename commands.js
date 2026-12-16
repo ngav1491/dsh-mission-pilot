@@ -384,16 +384,25 @@ export function createCommands(svc) {
   /** Per-milestone budget usage lines for `/mission` and `/mission status`. */
   function validationBudgetLines(plan, fallbackMax) {
     const scope = plan?.validationBudget?.scope === 'mission' ? 'mission' : 'milestone'
+    const isDual = plan?.validationMode !== 'single'
     if (scope === 'mission') {
       const view = validationBudgetState(plan, MISSION_BUDGET_KEY, { defaultMax: fallbackMax })
-      return [`Ngân sách kiểm định: toàn Mission ${Math.max(view.attempts, view.rounds)}/${view.max} lượt`]
+      const kindText = isDual && view.kinds
+        ? ` [S:${Math.max(view.kinds.scrutiny.attempts, view.kinds.scrutiny.rounds)}/${view.kinds.scrutiny.max}, UT:${Math.max(view.kinds.user_testing.attempts, view.kinds.user_testing.rounds)}/${view.kinds.user_testing.max}]`
+        : ''
+      return [`Ngân sách kiểm định: toàn Mission ${Math.max(view.attempts, view.rounds)}/${view.max} lượt${kindText}`]
     }
     const lines = []
     for (const milestone of milestoneProgress(plan)) {
       const used = Math.max(Number(milestone.attempts ?? 0), Number(milestone.rounds ?? 0))
       const max = Number(milestone.maxAttempts ?? fallbackMax)
-      if (used === 0 && milestone.status === 'pending') continue
-      lines.push(`  • Ngân sách ${milestone.id}: ${used}/${max}${milestone.budgetExhausted ? ' — ĐÃ HẾT (cần escalation)' : ''}`)
+      const s = milestone.scrutinyBudget
+      const ut = milestone.userTestingBudget
+      if (used === 0 && (!s || s.attempts === 0) && (!ut || ut.attempts === 0) && milestone.status === 'pending') continue
+      const kindText = isDual && s && ut
+        ? `S:${Math.max(s.attempts, s.rounds)}/${s.max}, UT:${Math.max(ut.attempts, ut.rounds)}/${ut.max}`
+        : `${used}/${max}`
+      lines.push(`  • Ngân sách ${milestone.id}: ${kindText}${milestone.budgetExhausted ? ' — ĐÃ HẾT (cần escalation)' : ''}`)
     }
     return lines.length > 0 ? ['Ngân sách kiểm định theo milestone:', ...lines] : []
   }

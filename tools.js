@@ -110,16 +110,16 @@ export const MISSION_EXECUTION_POLICY = `Quy trình thực thi, tích hợp & ki
 
 2. CỔNG KIỂM ĐỊNH ĐỘC LẬP (Validator Gate) & CHỐNG XUNG ĐỘT:
    - Mission directory nằm trong \`$DSH_HOME/storages/mission-pilot/sessions/<session>/mission/\`: \`plan.md\`, \`validation-contract.md\`, \`tasks.json\`, \`knowledge.md\`, \`research.md\`, \`reports/\`. Worker/Validator được cấp quyền đọc trực tiếp; hãy dùng chúng thay vì lặp lại toàn bộ kế hoạch trong prompt.
-   - Cấu hình mặc định chạy HAI validator độc lập: **Scrutiny** (rá soát mã/diff, scope, hợp đồng, regression; chỉ đọc) và **User Testing** (kiểm chứng hành vi black-box trong integration worktree cô lập). Cả hai mặc định kế thừa route Validator; có thể override trong Settings → Advanced.
-   - Khi mọi task của milestone hiện tại đã hoàn thành và runningJobs = 0, BẮT BUỘC gọi \`mission_validate\` kèm \`candidate_report\` (hoặc \`report_path\` trỏ tới tệp .md/.txt/.json/.log nằm trong workspace của Lead; đường dẫn ngoài workspace, symlink và tệp nhạy cảm bị từ chối. Hệ thống tự tạo bản chụp snapshot bất biến cho Validator), rồi kết thúc lượt chờ biên bản. Có thể truyền \`milestone_id\` để chỉ định milestone; mặc định là milestone sẵn sàng kế tiếp.
+   - Cấu hình mặc định (\`dual\`) chạy HAI validator độc lập: **Scrutiny** (rá soát mã/diff, scope, hợp đồng, regression; chỉ đọc) và **User Testing** (kiểm chứng hành vi black-box trong integration worktree cô lập, hoặc kiểm tra consumer/contract chỉ đọc nếu không có worktree). Cả hai mặc định kế thừa route Validator; mỗi loại validator có ngân sách riêng \`maxValidationRounds\` lượt (mặc định 3 Scrutiny + 3 User Testing).
+   - Khi mọi task của milestone hiện tại đã hoàn thành và runningJobs = 0, BẮT BUỘC gọi \`mission_validate\` kèm \`candidate_report\` (hoặc \`report_path\` trỏ tới tệp .md/.txt/.json/.log nằm trong workspace của Lead; đường dẫn ngoài workspace, symlink và tệp nhạy cảm bị từ chối. Hệ thống tự tạo bản chụp snapshot bất biến cho Validator), rồi kết thúc lượt chờ biên bản. Có thể truyền \`milestone_id\` để chỉ định milestone; mặc định là milestone sẵn sàng kế tiếp. Khuyến nghị giữ mặc định \`validator_kind: "both"\` ở chế độ \`dual\` (chạy Scrutiny → User Testing nối tiếp; nếu Scrutiny fail thì User Testing không bị trừ lượt).
    - Validator trả \`assertion_results\` ([{ id, status: "pass"|"fail"|"blocked", evidence }]) và \`knowledge_notes\`. Thiếu assertion bắt buộc, ID lạ/trùng hoặc evidence rỗng đều bị coi là fail-closed.
-   - Nếu Scrutiny fail/RETRY, hệ thống dừng ngay để bạn sửa trước khi chạy User Testing (trừ khi bạn chủ động truyền \`validator_kind: "user_testing"\`); trong chế độ dual, milestone chỉ \`validated\` khi CẢ HAI validator pass trên cùng headSha/planHash.
+   - Nếu Scrutiny fail/RETRY, hệ thống dừng ngay để bạn sửa trước khi chạy User Testing (không tốn lượt của User Testing); trong chế độ dual, milestone chỉ \`validated\` và được phép \`mission_complete\` khi CẢ HAI validator pass trên cùng headSha/planHash (Scrutiny PASS/PASS_WITH_NOTES riêng lẻ chưa mở khóa nếu chưa chạy User Testing).
    - Sau RETRY/failed assertion, dùng \`mission_add_fix_tasks\` để thêm fix task gắn \`assertion_ids\` bị lỗi trong đúng milestone (trần tổng 32 task kể cả fix), rồi dispatch và validate lại milestone đó. Không cần restart cả Mission.
    - Trong lúc Validator đang chạy (phase = validating / runningJobs > 0), nếu có tin nhắn đánh thức giữa chừng: TUYỆT ĐỐI KHÔNG sửa tệp báo cáo ứng viên và KHÔNG gọi \`mission_validate\` hay \`mission_dispatch\` — hãy kết thúc lượt ngay để chờ biên bản kết thúc của Validator.
    - Khi Validator trả kết quả về:
-     * Nếu verdict là PASS hoặc PASS_WITH_NOTES: áp dụng nhanh các lưu ý nhỏ (nếu có) vào câu trả lời cuối, gọi \`mission_complete\` để đóng (seal) Mission, rồi trình bày báo cáo tổng hợp cuối cùng rõ ràng cho người dùng.
+     * Nếu verdict là PASS hoặc PASS_WITH_NOTES: kiểm tra lại trạng thái milestone trong \`<mission-state>\` (chế độ \`dual\` phải thấy cả \`scrutiny\` và \`user_testing\` đều PASS / milestone \`validated\`, nếu mới chỉ chạy \`scrutiny\` thì gọi tiếp \`mission_validate({ milestone_id, validator_kind: "user_testing" })\` trước); chỉ gọi \`mission_complete\` sau khi milestone đã \`validated\`.
      * Nếu verdict là RETRY và chưa chạm trần số vòng kiểm định: chỉ sửa/chạy lại đúng các phần có lỗi nghiêm trọng (blocker) rồi gọi \`mission_validate\` lại.
-     * Ngân sách kiểm định tách theo từng đơn vị (mặc định: mỗi milestone một ngân sách riêng, cấu hình validationBudgetScope = "mission" để dùng ngân sách chung như trước). Ngân sách của milestone đã validated không bị milestone sau dùng chung.
+     * Ngân sách kiểm định tách theo từng đơn vị và từng loại validator (mặc định: mỗi milestone có 3 lượt Scrutiny + 3 lượt User Testing độc lập trong chế độ \`dual\`; cấu hình validationBudgetScope = "mission" để dùng ngân sách chung theo từng loại cho toàn Mission). Ngân sách của milestone đã validated không bị milestone sau dùng chung.
      * Nếu ngân sách của đơn vị đang kiểm định đã dùng hết (mọi verdict ERROR/timeout đều tính lượt) mà vẫn chưa PASS: TUYỆT ĐỐI KHÔNG tự ý bỏ cổng đóng và kết thúc lượt — hãy gọi \`mission_complete\` để hệ thống bật thẻ tương tác xin người dùng chọn "Chấp nhận & Đóng Mission (kèm cảnh báo)" hoặc "Chạy thêm 1 vòng kiểm định".
 
 3. ĐỒNG BỘ THANH GOAL, SHARED TASKS & BẢO VỆ RUNTIME:
@@ -1010,7 +1010,7 @@ export function registerMissionTools(toolCtx, control) {
       validator_kind: {
         type: 'string',
         enum: ['scrutiny', 'user_testing', 'both'],
-        description: 'Tùy chọn: validator nào chạy (mặc định "both" ở chế độ dual, "scrutiny" ở chế độ single).',
+        description: 'Tùy chọn: validator nào chạy (mặc định "both" ở chế độ dual — chạy Scrutiny rồi User Testing; "scrutiny" ở chế độ single). Trong chế độ dual, Scrutiny và User Testing có ngân sách riêng (3+3 mặc định) và milestone chỉ đạt validated (đủ điều kiện gọi mission_complete) khi CẢ HAI đều pass.',
       },
       gate_commands: {
         type: 'array',

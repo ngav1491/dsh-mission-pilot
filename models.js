@@ -310,7 +310,7 @@ export const Config = z.object({
     .description('Số ngày lưu giữ tệp trạng thái Mission đã hoàn thành trước khi tự động dọn dẹp (0–365 ngày, mặc định 14; đặt 0 để tắt).').volatile(),
   maxValidationRounds: z.natural().min(MIN_VALIDATION_ROUNDS).max(MAX_VALIDATION_ROUNDS)
     .default(DEFAULT_MAX_VALIDATION_ROUNDS)
-    .description('Ngân sách số vòng kiểm định cho mỗi đơn vị ngân sách (1–12, mặc định 3). Mỗi vòng dual vẫn chỉ tính một lượt dù chạy hai validator.')
+    .description('Ngân sách số vòng kiểm định cho mỗi đơn vị ngân sách (1–12, mặc định 3). Trong chế độ dual, Scrutiny và User Testing mỗi loại có riêng trần này (mặc định 3 Scrutiny + 3 User Testing).')
     .volatile(),
   validationBudgetScope: z.union([z.const('milestone'), z.const('mission')])
     .default(DEFAULT_VALIDATION_BUDGET_SCOPE)

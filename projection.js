@@ -930,7 +930,10 @@ export function buildMissionWireView(plan, {
       const scope = plan.validationBudget?.scope === 'mission' ? 'mission' : 'milestone'
       const max = Number.isInteger(plan.maxValidationRounds) ? plan.maxValidationRounds : maxValidationRounds
       const target = currentValidationBudgetTarget(plan)
-      const active = validationBudgetState(plan, target.key, { defaultMax: max })
+      const activeKey = scope === 'mission' ? '__mission__' : target.key
+      const active = validationBudgetState(plan, activeKey, { defaultMax: max })
+      const s = active.kinds?.scrutiny ?? null
+      const ut = active.kinds?.user_testing ?? null
       return {
         scope,
         maxRounds: max,
@@ -946,6 +949,24 @@ export function buildMissionWireView(plan, {
         activeAttempts: active.attempts,
         activeMax: active.max,
         activeExhausted: active.exhausted,
+        ...(s && ut ? {
+          activeKinds: {
+            scrutiny: {
+              attempts: s.attempts,
+              rounds: s.rounds,
+              max: s.max,
+              remaining: s.remaining,
+              exhausted: s.exhausted,
+            },
+            user_testing: {
+              attempts: ut.attempts,
+              rounds: ut.rounds,
+              max: ut.max,
+              remaining: ut.remaining,
+              exhausted: ut.exhausted,
+            },
+          },
+        } : {}),
       }
     })(),
     scrutinyValidation: plan.scrutinyValidation ?? null,

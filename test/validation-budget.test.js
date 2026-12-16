@@ -274,3 +274,88 @@ test('an in-flight validator keeps its budget bucket across persistence (HMR set
   assert.equal(validationBudgetState(hydrated, FINAL_BUDGET_KEY).attempts, 1)
   assert.equal(validationBudgetState(hydrated, 'M1').attempts, 0)
 })
+
+test('ADR-0015 per-kind validation budget: dual gives independent 3+3, fixes user_testing projection, and keeps legacy inheritance safe', () => {
+  const plan = makePlan({
+    validationMode: 'dual',
+    milestones: [{ id: 'M1', title: 'One', order: 0, status: 'active' }],
+    milestoneValidations: {},
+    tasks: [
+      { id: 't1', subject: 'T1', description: 'Task one', milestoneId: 'M1', status: 'completed', mode: 'readonly', blockedBy: [], writeScopes: [], assertionIds: [] },
+    ],
+  })
+  ensureValidationBudget(plan, { maxRounds: 3, scope: 'milestone' })
+
+  // Replay session-2710ae22: R1 scrutiny RETRY, R2 scrutiny PASS_WITH_NOTES, R3 user_testing RETRY.
+  assert.equal(reserveValidationAttempt(plan, 'M1', { defaultMax: 3, kind: 'scrutiny' }).ok, true)
+  recordValidationBudgetRound(plan, 'M1', { defaultMax: 3, kind: 'scrutiny' })
+  assert.equal(reserveValidationAttempt(plan, 'M1', { defaultMax: 3, kind: 'scrutiny' }).ok, true)
+  recordValidationBudgetRound(plan, 'M1', { defaultMax: 3, kind: 'scrutiny' })
+  plan.milestoneValidations.M1 = {
+    status: 'pending',
+    unlocked: false,
+    scrutiny: { verdict: 'PASS_WITH_NOTES', passed: true, headSha: null, planHash: 'hash-1' },
+    user_testing: null,
+    assertionResults: [],
+  }
+  assert.equal(validationBudgetState(plan, 'M1', { kind: 'user_testing' }).attempts, 0)
+  assert.equal(reserveValidationAttempt(plan, 'M1', { defaultMax: 3, kind: 'user_testing' }).ok, true)
+  recordValidationBudgetRound(plan, 'M1', { defaultMax: 3, kind: 'user_testing' })
+  plan.milestoneValidations.M1.user_testing = { verdict: 'RETRY', passed: false, headSha: null, planHash: 'hash-1' }
+
+  const sState = validationBudgetState(plan, 'M1', { defaultMax: 3, kind: 'scrutiny' })
+  const utState = validationBudgetState(plan, 'M1', { defaultMax: 3, kind: 'user_testing' })
+  assert.equal(sState.attempts, 2)
+  assert.equal(utState.attempts, 1)
+  assert.equal(utState.remaining, 2)
+  assert.equal(isValidationBudgetExhausted(plan, { defaultMax: 3 }), false)
+
+  // milestoneProgress fixes snake_case user_testing lookup and projects per-kind budgets.
+  const prog = milestoneProgress(plan)[0]
+  assert.equal(prog.userTesting?.verdict, 'RETRY')
+  assert.equal(prog.scrutinyBudget.attempts, 2)
+  assert.equal(prog.userTestingBudget.attempts, 1)
+  assert.equal(prog.budgetExhausted, false)
+
+  // If scrutiny hits 3/3 and passes while user_testing is 1/3, milestone is NOT exhausted;
+  // if user_testing then hits 3/3, escalating user_testing raises ONLY user_testing to 4 (scrutiny stays 3).
+  assert.equal(reserveValidationAttempt(plan, 'M1', { defaultMax: 3, kind: 'scrutiny' }).ok, true)
+  recordValidationBudgetRound(plan, 'M1', { defaultMax: 3, kind: 'scrutiny' })
+  assert.equal(isValidationBudgetExhausted(plan, { defaultMax: 3 }), false)
+
+  assert.equal(reserveValidationAttempt(plan, 'M1', { defaultMax: 3, kind: 'user_testing' }).ok, true)
+  recordValidationBudgetRound(plan, 'M1', { defaultMax: 3, kind: 'user_testing' })
+  assert.equal(reserveValidationAttempt(plan, 'M1', { defaultMax: 3, kind: 'user_testing' }).ok, true)
+  recordValidationBudgetRound(plan, 'M1', { defaultMax: 3, kind: 'user_testing' })
+  assert.equal(isValidationBudgetExhausted(plan, { defaultMax: 3 }), true)
+
+  setValidationBudgetCeiling(plan, 'M1', 4, { defaultMax: 3, kind: 'user_testing' })
+  assert.equal(validationBudgetState(plan, 'M1', { defaultMax: 3, kind: 'user_testing' }).max, 4)
+  assert.equal(validationBudgetState(plan, 'M1', { defaultMax: 3, kind: 'scrutiny' }).max, 3)
+  assert.equal(isValidationBudgetExhausted(plan, { defaultMax: 3 }), false)
+
+  // Legacy flat bucket without .kinds inherits spent counts on upgrade (zero free rounds).
+  const legacyPlan = makePlan({
+    validationMode: 'dual',
+    milestones: [{ id: 'M1', title: 'One', order: 0, status: 'active' }],
+    milestoneValidations: {},
+    validationBudget: {
+      scope: 'milestone',
+      maxRounds: 3,
+      buckets: { M1: { attempts: 3, rounds: 3 } },
+      blockedBucket: null,
+    },
+  })
+  assert.equal(validationBudgetState(legacyPlan, 'M1', { defaultMax: 3, kind: 'user_testing' }).exhausted, true)
+  assert.equal(isValidationBudgetExhausted(legacyPlan, { defaultMax: 3 }), true)
+
+  // State serialize/hydrate round-trips per-kind buckets and blockedKind cleanly.
+  markValidationBudgetBlocked(plan, 'M1', { defaultMax: 3, kind: 'scrutiny' })
+  const snap = serializePlan(plan, { now: () => 1 })
+  assert.equal(snap.validationBudget.blockedKind, 'scrutiny')
+  assert.equal(snap.validationBudget.buckets.M1.kinds.scrutiny.attempts, 3)
+  assert.equal(snap.validationBudget.buckets.M1.kinds.user_testing.max, 4)
+  const hydrated = hydratePlan(snap, { now: () => 1 })
+  assert.equal(hydrated.validationBudget.blockedKind, 'scrutiny')
+  assert.equal(hydrated.validationBudget.buckets.M1.kinds.user_testing.max, 4)
+})

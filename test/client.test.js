@@ -1275,7 +1275,7 @@ test('WebUI slots, MissionDock, MissionBoardTab, commandUi.decorate, session bad
   const dispose = mod.apply(ctx)
   assert.ok(injectedStyle && injectedStyle.textContent.includes(':focus-visible'), 'focus-visible CSS must be injected')
 
-  // Verify all 6 slots registered.
+  // Verify all 7 slots registered.
   for (const name of [
     'plugins.row.config',
     'conversation.input.dock',
@@ -1283,6 +1283,7 @@ test('WebUI slots, MissionDock, MissionBoardTab, commandUi.decorate, session bad
     'sidebar.right.pane.tab.title',
     'conversation.session.header.actions',
     'sidebar.session.row.leading',
+    'conversation.chat.turnTail',
   ]) {
     assert.ok(registeredSlots.has(name), `slot ${name} must be registered`)
   }
@@ -1408,7 +1409,7 @@ test('WebUI slots, MissionDock, MissionBoardTab, commandUi.decorate, session bad
   assert.equal(decoratedCommand, null)
   assert.equal(injectedStyle, null)
   assert.ok(ctx.disposed.includes('locale:missionPilot'))
-  assert.equal(slotDisposed.length, 8)
+  assert.equal(slotDisposed.length, 9)
 })
 
 test('apply(ctx) degrades gracefully when optional services are absent', () => {
@@ -2548,7 +2549,7 @@ test('MissionForm renders the validation-budget controls, the session allowlist 
   // Budget section reflects the stored values and explains the active scope.
   assert.ok(text.includes('Validation budget'))
   assert.ok(text.includes('Rounds per budget unit'))
-  assert.ok(text.includes('The whole Mission shares 4 validation rounds.'))
+  assert.ok(text.includes('The whole Mission shares 4 Scrutiny + 4 User Testing rounds in dual mode (4 total in single mode).'))
 
   // Session allowlist banner lists the authorized routes from the Host probe and
   // keeps the session record distinct from the profile setting.
@@ -7344,4 +7345,177 @@ test('0.6.1 Settlement & Validation UI: tasks[].salvageable, hostGate (+ .log ar
   assert.ok(textOf(d2).includes('2 uncommitted file(s)'))
   assert.ok(textOf(d2).includes('Out-of-scope paths in timed-out diff'))
   board.unmount()
+})
+
+test('ADR-0015 conversation.chat.turnTail renders Plan Advisor / Critic / Validator structured_output outside Completed-in fold and strictly excludes foreign subagents', () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const {
+    MissionStructuredOutputTail,
+    extractStructuredOutputFromToolBlocks,
+    extractTurnStructuredOutput,
+    classifyMissionStructuredOutput,
+  } = mod.__internals
+  const ctx = createMockCtx({ localeActive: 'en' })
+
+  const validatorJson = JSON.stringify({
+    verdict: 'RETRY',
+    summary: 'Found breaking **DSH API** bug.',
+    blockers: ['Domain name has hyphen'],
+    notes: ['Consider updating doc wording'],
+    findings: [{ id: 'F-1', assertion_id: 'DSH-001', severity: 'P0_CONTRACT', file_line: 'src/backend.ts:10', message: 'UNIT_NAME_RE fails' }],
+    assertion_results: [{ id: 'DSH-001', status: 'fail', evidence: 'src/backend.ts:10 rejects hyphens' }],
+    adversarial_checks: ['Checked UNIT_NAME_RE regex directly'],
+    knowledge_notes: ['Use underscore in domain names'],
+  })
+  const advisorJson = JSON.stringify({
+    verdict: 'APPROVE_WITH_NOTES',
+    summary: 'Solid architecture with two sizing notes.',
+    confidence: 'high',
+    stance: 'SUGGEST_IMPROVEMENTS',
+    lenses_applied: ['technical', 'delivery'],
+    strengths: ['Clean worktree isolation'],
+    critical_findings: [],
+    gaps_to_add: [{ area: 'tests', missing_item: 'Add edge case test', impact: 'high', suggested_addition: 'Cover empty input' }],
+    risks: [{ category: 'delivery', severity: 'medium', risk: 'Large M1 scope', mitigation: 'Split M1 into 2 milestones' }],
+    adjustments_and_tradeoffs: [],
+    recommendations: [{ category: 'sizing', target: 'M1', action: 'Split docs out', rationale: 'Faster convergence', priority: 'should' }],
+    recommended_resources: [],
+    challenge_questions: ['What happens on HMR reload?'],
+    warnings: ['Verify node_modules junction on Windows'],
+    open_questions: [],
+    verified_paths: ['src/backend.ts:10'],
+  })
+  const criticJson = JSON.stringify({
+    verdict: 'REVISE',
+    summary: 'Missing caller update.',
+    verified_paths: ['src/caller.js'],
+    critical_findings: [{ area: 'contracts', message: 'Old signature called', evidence: 'src/caller.js:22' }],
+    warnings: ['Check timeout'],
+    open_questions: ['Should this be sync?'],
+  })
+
+  // 1. Strict scoping rejects foreign / non-Mission labels, error tool results, and malformed JSON.
+  assert.equal(classifyMissionStructuredOutput(validatorJson, 'Research Helper'), null)
+  assert.equal(classifyMissionStructuredOutput('{bad json', 'Mission · validator · scrutiny'), null)
+  assert.equal(
+    extractStructuredOutputFromToolBlocks([
+      { root: { kind: 'tool-result', isError: true, name: 'structured_output', call: { name: 'structured_output', argsRaw: validatorJson }, subCalls: [] } },
+    ]),
+    null,
+  )
+
+  // 2. turnDataSource path for Mission Validator (User Testing) + clickable file_line + extras & Raw JSON toggles.
+  const openedFiles = []
+  const turnSource = {
+    subscribe: () => () => {},
+    getSnapshot: () => [
+      {
+        root: {
+          kind: 'tool-result',
+          isError: false,
+          name: 'structured_output',
+          call: { name: 'structured_output', argsRaw: validatorJson },
+          subCalls: [],
+        },
+      },
+    ],
+  }
+  const useChatLive = selector => selector({
+    nodes: {
+      turnDataSource: (turnNo, kind) => (turnNo === 1 && kind === 'tool-call' ? turnSource : { subscribe: () => () => {}, getSnapshot: () => [] }),
+    },
+  })
+  const valView = mount(MissionStructuredOutputTail, {
+    ctx,
+    turn: { turn: 1 },
+    sessionId: 'child-ut-1',
+    openFile: (path, opts) => openedFiles.push({ path, opts }),
+    useChat: useChatLive,
+    useProjection: key => (key === 'subagent' ? { mode: 'one-shot', label: 'Mission · validator · user_testing' } : null),
+  })
+  const valText = textOf(valView.tree)
+  assert.ok(valText.includes('Validator · User Testing'))
+  assert.ok(valText.includes('RETRY'))
+  assert.ok(valText.includes('Domain name has hyphen'))
+  assert.ok(valText.includes('UNIT_NAME_RE fails'))
+  assert.ok(valText.includes('DSH-001'))
+  const fileBtn = findAll(valView.tree, n => n.type === 'button' && textOf(n) === 'src/backend.ts:10')[0]
+  assert.ok(fileBtn)
+  fileBtn.props.onClick()
+  assert.deepEqual(JSON.parse(JSON.stringify(openedFiles[0])), { path: 'src/backend.ts', opts: { line: 10 } })
+  findAll(valView.tree, n => n.props?.['data-mission-turn-tail-extra-toggle'] !== undefined)[0].props.onClick()
+  findAll(valView.tree, n => n.props?.['data-mission-turn-tail-raw-toggle'] !== undefined)[0].props.onClick()
+  valView.rerender()
+  assert.ok(textOf(valView.tree).includes('Checked UNIT_NAME_RE regex directly'))
+  assert.ok(findAll(valView.tree, n => n.props?.['data-mission-turn-tail-raw'] !== undefined).length === 1)
+  valView.unmount()
+
+  // 3. Snapshot fallback path for Plan Advisor + Legacy Plan Critic (including PTC subCalls).
+  const fallbackSnap = {
+    locations: { getTurn: tno => (tno === 2 ? ['n-ptc'] : []) },
+    nodes: {
+      get: k => (k === 'n-ptc' ? {
+        kind: 'tool-call',
+        data: {
+          root: {
+            kind: 'tool-result',
+            isError: false,
+            name: 'run_code',
+            call: { name: 'run_code', argsRaw: '{}' },
+            subCalls: [
+              { kind: 'tool-result', isError: false, name: 'structured_output', call: { name: 'structured_output', argsRaw: advisorJson }, subCalls: [] },
+            ],
+          },
+        },
+      } : undefined),
+    },
+  }
+  assert.equal(extractTurnStructuredOutput(fallbackSnap, 2), advisorJson)
+  const advView = mount(MissionStructuredOutputTail, {
+    ctx,
+    turn: { turn: 2 },
+    sessionId: 'child-adv-1',
+    useChat: selector => selector(fallbackSnap),
+    useSessions: selector => selector({ byId: { 'child-adv-1': { projectionValues: { subagent: { label: 'Mission · planning_advisor' } } } } }),
+  })
+  const advText = textOf(advView.tree)
+  assert.ok(advText.includes('Plan Advisor'))
+  assert.ok(advText.includes('APPROVE_WITH_NOTES'))
+  assert.ok(advText.includes('Clean worktree isolation'))
+  assert.ok(advText.includes('Add edge case test'))
+  assert.ok(advText.includes('What happens on HMR reload?'))
+  advView.unmount()
+
+  const criticSnap = {
+    locations: { getTurn: () => ['n1'] },
+    nodes: {
+      get: () => ({
+        kind: 'tool-call',
+        data: { root: { kind: 'tool-result', isError: false, name: 'structured_output', call: { name: 'structured_output', argsRaw: criticJson }, subCalls: [] } },
+      }),
+    },
+  }
+  const criticView = mount(MissionStructuredOutputTail, {
+    ctx,
+    turn: 1,
+    sessionId: 'child-critic-1',
+    useChat: selector => selector(criticSnap),
+    useProjection: key => (key === 'subagent' ? { label: 'Mission · planning_critic' } : null),
+  })
+  assert.ok(textOf(criticView.tree).includes('Plan Critic'))
+  assert.ok(textOf(criticView.tree).includes('REVISE'))
+  assert.ok(textOf(criticView.tree).includes('Old signature called'))
+  criticView.unmount()
+
+  // Foreign subagent renders nothing.
+  const foreignView = mount(MissionStructuredOutputTail, {
+    ctx,
+    turn: 1,
+    sessionId: 'child-foreign',
+    useChat: selector => selector(criticSnap),
+    useProjection: key => (key === 'subagent' ? { label: 'Other Plugin Subagent' } : null),
+  })
+  assert.equal(foreignView.tree, null)
+  foreignView.unmount()
 })

@@ -808,6 +808,7 @@ export function isMilestoneDispatchable(plan, milestoneId) {
 // ---------------------------------------------------------------------------
 
 export const VALIDATION_BUDGET_SCOPES = Object.freeze(['milestone', 'mission'])
+export const VALIDATION_BUDGET_KINDS = Object.freeze(['scrutiny', 'user_testing'])
 /** Budget bucket used by the cumulative final validation (all milestones unlocked). */
 export const FINAL_BUDGET_KEY = '__final__'
 /** Budget bucket used when the scope is mission-wide. */
@@ -815,6 +816,87 @@ export const MISSION_BUDGET_KEY = '__mission__'
 
 function positiveInt(value, fallback) {
   return Number.isInteger(value) && value >= 1 ? value : fallback
+}
+
+function normalizeBudgetKind(kind) {
+  if (kind === 'single' || kind === 'scrutiny') return 'scrutiny'
+  if (kind === 'user_testing') return 'user_testing'
+  return null
+}
+
+function normalizeBudgetCounterEntry(raw) {
+  if (!isPlainObject(raw)) return null
+  return {
+    attempts: Number.isInteger(raw.attempts) && raw.attempts >= 0 ? raw.attempts : 0,
+    rounds: Number.isInteger(raw.rounds) && raw.rounds >= 0 ? raw.rounds : 0,
+    ...(Number.isInteger(raw.max) && raw.max >= 1 ? { max: raw.max } : {}),
+  }
+}
+
+function ensureBucketKinds(bucket, existingBucket) {
+  if (isPlainObject(bucket.kinds)) return bucket.kinds
+  const seedFromExisting = isPlainObject(existingBucket) && !isPlainObject(existingBucket.kinds)
+  const kinds = {}
+  if (seedFromExisting) {
+    for (const k of VALIDATION_BUDGET_KINDS) {
+      kinds[k] = {
+        attempts: Number.isInteger(existingBucket.attempts) && existingBucket.attempts >= 0 ? existingBucket.attempts : 0,
+        rounds: Number.isInteger(existingBucket.rounds) && existingBucket.rounds >= 0 ? existingBucket.rounds : 0,
+        ...(Number.isInteger(existingBucket.max) && existingBucket.max >= 1 ? { max: existingBucket.max } : {}),
+      }
+    }
+  }
+  bucket.kinds = kinds
+  return kinds
+}
+
+function syncAggregateBucketCounters(bucket) {
+  if (!isPlainObject(bucket) || !isPlainObject(bucket.kinds)) return
+  let maxAttempts = 0
+  let maxRounds = 0
+  for (const k of VALIDATION_BUDGET_KINDS) {
+    const entry = bucket.kinds[k]
+    if (!isPlainObject(entry)) continue
+    if (Number.isInteger(entry.attempts) && entry.attempts > maxAttempts) maxAttempts = entry.attempts
+    if (Number.isInteger(entry.rounds) && entry.rounds > maxRounds) maxRounds = entry.rounds
+  }
+  bucket.attempts = maxAttempts
+  bucket.rounds = maxRounds
+}
+
+/**
+ * Determine which validator kinds still need a passing receipt on `key`
+ * under the current plan (`single` -> ['scrutiny']; `dual` -> unpassed kinds).
+ */
+export function neededValidationKindsForKey(plan, key) {
+  if (plan?.validationMode === 'single') return ['scrutiny']
+  let record = null
+  if (key === FINAL_BUDGET_KEY) {
+    record = isPlainObject(plan?.cumulativeValidation) ? plan.cumulativeValidation : null
+  } else if (key === MISSION_BUDGET_KEY) {
+    const target = currentValidationBudgetTarget(plan)
+    record = target.cumulative
+      ? (isPlainObject(plan?.cumulativeValidation) ? plan.cumulativeValidation : null)
+      : milestoneValidationRecord(plan, target.milestoneId)
+  } else {
+    record = milestoneValidationRecord(plan, key)
+  }
+  if (!record) return [...VALIDATION_BUDGET_KINDS]
+  if (record.status === 'validated' && (!plan?.planHash || (record.validatedPlanHash ?? null) === plan.planHash)) {
+    const activeHead = plan?.integration?.headSha ?? null
+    if (!activeHead || (record.validatedHeadSha ?? null) === activeHead) return []
+  }
+  const planHash = plan?.planHash ?? null
+  const activeHead = plan?.integration?.headSha ?? null
+  const needed = []
+  for (const k of VALIDATION_BUDGET_KINDS) {
+    const side = record[k]
+    const passed = side?.passed === true
+      && (!planHash || (side.planHash ?? null) === planHash)
+      && (!activeHead || (side.headSha ?? null) === activeHead)
+    if (!passed) needed.push(k)
+  }
+  return needed
 }
 
 /**
@@ -834,12 +916,22 @@ export function ensureValidationBudget(plan, {
   const clean = {}
   for (const [key, entry] of Object.entries(buckets)) {
     if (!isPlainObject(entry)) continue
+    let cleanKinds
+    if (isPlainObject(entry.kinds)) {
+      cleanKinds = {}
+      for (const k of VALIDATION_BUDGET_KINDS) {
+        const normalized = normalizeBudgetCounterEntry(entry.kinds[k])
+        if (normalized) cleanKinds[k] = normalized
+      }
+    }
     clean[key] = {
       attempts: Number.isInteger(entry.attempts) && entry.attempts >= 0 ? entry.attempts : 0,
       rounds: Number.isInteger(entry.rounds) && entry.rounds >= 0 ? entry.rounds : 0,
       ...(Number.isInteger(entry.max) && entry.max >= 1 ? { max: entry.max } : {}),
+      ...(cleanKinds && Object.keys(cleanKinds).length > 0 ? { kinds: cleanKinds } : {}),
     }
   }
+  const normalizedBlockedKind = normalizeBudgetKind(existing.blockedKind)
   const budget = {
     scope: VALIDATION_BUDGET_SCOPES.includes(existing.scope) ? existing.scope : normalizedScope,
     maxRounds: positiveInt(existing.maxRounds, normalizedMax),
@@ -850,6 +942,7 @@ export function ensureValidationBudget(plan, {
     blockedBucket: typeof existing.blockedBucket === 'string' && existing.blockedBucket
       ? existing.blockedBucket
       : null,
+    ...(normalizedBlockedKind ? { blockedKind: normalizedBlockedKind } : {}),
     updatedAt: Number.isFinite(existing.updatedAt) ? existing.updatedAt : now(),
   }
   if (plan && typeof plan === 'object') plan.validationBudget = budget
@@ -864,19 +957,52 @@ export function validationBudgetKey({ scope = 'milestone', milestoneId = null, c
 }
 
 /**
- * Read-only budget view for one bucket. `max` is resolved from the bucket (an
- * escalation can raise a single bucket), then the plan, then the caller default.
+ * Read-only budget view for one bucket (or one validator kind within that bucket).
+ * `max` is resolved from the kind entry, then the bucket, then the plan, then the caller default.
  */
-export function validationBudgetState(plan, key, { defaultMax = 3 } = {}) {
+export function validationBudgetState(plan, key, { defaultMax = 3, kind = null } = {}) {
   const budget = isPlainObject(plan?.validationBudget) ? plan.validationBudget : {}
   const buckets = isPlainObject(budget.buckets) ? budget.buckets : {}
   const bucket = isPlainObject(buckets[key]) ? buckets[key] : null
-  // Legacy plans (pre-v4 snapshots or hand-built fixtures) carry only the global
-  // counters. Until a scoped bucket exists, those counters ARE the budget, so an
-  // upgrade can never hand a stuck Mission a fresh allowance.
+  const scope = VALIDATION_BUDGET_SCOPES.includes(budget.scope) ? budget.scope : 'milestone'
   const legacy = !bucket && Object.keys(buckets).length === 0
   const legacyAttempts = Number.isInteger(plan?.attemptsRun) && plan.attemptsRun >= 0 ? plan.attemptsRun : 0
   const legacyRounds = Number.isInteger(plan?.roundsUsed) && plan.roundsUsed >= 0 ? plan.roundsUsed : 0
+  const planOrBudgetMax = positiveInt(plan?.maxValidationRounds, positiveInt(budget.maxRounds, defaultMax))
+  const normalizedKind = normalizeBudgetKind(kind)
+
+  if (normalizedKind) {
+    const hasKindsMap = isPlainObject(bucket?.kinds)
+    const kindEntry = hasKindsMap && isPlainObject(bucket.kinds[normalizedKind])
+      ? bucket.kinds[normalizedKind]
+      : null
+    const attempts = kindEntry && Number.isInteger(kindEntry.attempts) && kindEntry.attempts >= 0
+      ? kindEntry.attempts
+      : (hasKindsMap
+        ? 0
+        : (Number.isInteger(bucket?.attempts) && bucket.attempts >= 0
+          ? bucket.attempts
+          : (legacy ? legacyAttempts : 0)))
+    const rounds = kindEntry && Number.isInteger(kindEntry.rounds) && kindEntry.rounds >= 0
+      ? kindEntry.rounds
+      : (hasKindsMap
+        ? 0
+        : (Number.isInteger(bucket?.rounds) && bucket.rounds >= 0
+          ? bucket.rounds
+          : (legacy ? legacyRounds : 0)))
+    const max = positiveInt(kindEntry?.max, positiveInt(bucket?.max, planOrBudgetMax))
+    return {
+      scope,
+      key,
+      kind: normalizedKind,
+      attempts,
+      rounds,
+      max,
+      remaining: Math.max(0, max - Math.max(attempts, rounds)),
+      exhausted: attempts >= max || rounds >= max,
+    }
+  }
+
   const attempts = Number.isInteger(bucket?.attempts) && bucket.attempts >= 0
     ? bucket.attempts
     : (legacy ? legacyAttempts : 0)
@@ -886,30 +1012,68 @@ export function validationBudgetState(plan, key, { defaultMax = 3 } = {}) {
   // Precedence: a bucket-level grant (escalation "+1 round") wins, then the
   // plan-level ceiling (the long-standing `maxValidationRounds` knob), then the
   // budget block and finally the caller default.
-  const max = positiveInt(
-    bucket?.max,
-    positiveInt(plan?.maxValidationRounds, positiveInt(budget.maxRounds, defaultMax)),
-  )
+  const max = positiveInt(bucket?.max, planOrBudgetMax)
+  const kinds = {
+    scrutiny: validationBudgetState(plan, key, { defaultMax, kind: 'scrutiny' }),
+    user_testing: validationBudgetState(plan, key, { defaultMax, kind: 'user_testing' }),
+  }
+  let exhausted
+  if (isPlainObject(bucket?.kinds)) {
+    const needed = neededValidationKindsForKey(plan, key)
+    if (needed.length > 0) {
+      exhausted = needed.some(k => kinds[k].exhausted)
+    } else {
+      exhausted = plan?.validationMode === 'single'
+        ? kinds.scrutiny.exhausted
+        : (kinds.scrutiny.exhausted && kinds.user_testing.exhausted)
+    }
+  } else {
+    exhausted = attempts >= max || rounds >= max
+  }
   return {
-    scope: VALIDATION_BUDGET_SCOPES.includes(budget.scope) ? budget.scope : 'milestone',
+    scope,
     key,
     attempts,
     rounds,
     max,
     remaining: Math.max(0, max - Math.max(attempts, rounds)),
-    exhausted: attempts >= max || rounds >= max,
+    exhausted,
+    kinds,
   }
 }
 
 /**
- * Reserve exactly one validation attempt in the bucket. Reservation is
- * write-ahead (persisted before spawning) so a crash never refunds a round.
+ * Reserve exactly one validation attempt in the bucket (or kind sub-bucket).
+ * Reservation is write-ahead (persisted before spawning) so a crash never refunds a round.
  * @returns {{ok: boolean, max: number, attempts: number, rounds: number}}
  */
-export function reserveValidationAttempt(plan, key, { defaultMax = 3 } = {}) {
+export function reserveValidationAttempt(plan, key, { defaultMax = 3, kind = null } = {}) {
   const budget = ensureValidationBudget(plan, { maxRounds: defaultMax })
-  const state = validationBudgetState(plan, key, { defaultMax })
+  const normalizedKind = normalizeBudgetKind(kind)
+  const state = validationBudgetState(plan, key, { defaultMax, kind: normalizedKind })
   if (state.exhausted) return { ok: false, max: state.max, attempts: state.attempts, rounds: state.rounds }
+
+  if (normalizedKind) {
+    const existingBucket = isPlainObject(budget.buckets[key]) ? budget.buckets[key] : null
+    const bucket = existingBucket ?? { attempts: 0, rounds: 0 }
+    const kinds = ensureBucketKinds(bucket, existingBucket)
+    const prevEntry = isPlainObject(kinds[normalizedKind]) ? kinds[normalizedKind] : {}
+    kinds[normalizedKind] = {
+      attempts: state.attempts + 1,
+      rounds: state.rounds,
+      ...(Number.isInteger(prevEntry.max) && prevEntry.max >= 1 ? { max: prevEntry.max } : {}),
+    }
+    syncAggregateBucketCounters(bucket)
+    budget.buckets[key] = bucket
+    budget.updatedAt = Date.now()
+    return {
+      ok: true,
+      max: state.max,
+      attempts: kinds[normalizedKind].attempts,
+      rounds: kinds[normalizedKind].rounds,
+    }
+  }
+
   const bucket = budget.buckets[key] ?? { attempts: 0, rounds: 0 }
   bucket.attempts = state.attempts + 1
   bucket.rounds = state.rounds
@@ -919,9 +1083,33 @@ export function reserveValidationAttempt(plan, key, { defaultMax = 3 } = {}) {
 }
 
 /** Count one completed verdict round (ERROR/timeout consumes an attempt only). */
-export function recordValidationBudgetRound(plan, key, { defaultMax = 3 } = {}) {
+export function recordValidationBudgetRound(plan, key, { defaultMax = 3, kind = null } = {}) {
   const budget = ensureValidationBudget(plan, { maxRounds: defaultMax })
-  const state = validationBudgetState(plan, key, { defaultMax })
+  const normalizedKind = normalizeBudgetKind(kind)
+  const state = validationBudgetState(plan, key, { defaultMax, kind: normalizedKind })
+
+  if (normalizedKind) {
+    const existingBucket = isPlainObject(budget.buckets[key]) ? budget.buckets[key] : null
+    const bucket = existingBucket ?? { attempts: state.attempts, rounds: state.rounds }
+    const kinds = ensureBucketKinds(bucket, existingBucket)
+    const prevEntry = isPlainObject(kinds[normalizedKind]) ? kinds[normalizedKind] : {}
+    kinds[normalizedKind] = {
+      attempts: state.attempts,
+      rounds: state.rounds + 1,
+      ...(Number.isInteger(prevEntry.max) && prevEntry.max >= 1 ? { max: prevEntry.max } : {}),
+    }
+    syncAggregateBucketCounters(bucket)
+    // Never pin the ceiling here: an implicit copy would freeze today's
+    // `maxValidationRounds` into the bucket and silently defeat a later grant.
+    budget.buckets[key] = bucket
+    budget.updatedAt = Date.now()
+    return {
+      max: prevEntry.max ?? bucket.max,
+      attempts: kinds[normalizedKind].attempts,
+      rounds: kinds[normalizedKind].rounds,
+    }
+  }
+
   const bucket = budget.buckets[key] ?? { attempts: state.attempts, rounds: state.rounds }
   bucket.attempts = state.attempts
   bucket.rounds = state.rounds + 1
@@ -932,32 +1120,77 @@ export function recordValidationBudgetRound(plan, key, { defaultMax = 3 } = {}) 
   return { max: bucket.max, attempts: bucket.attempts, rounds: bucket.rounds }
 }
 
-/** Grant exactly one extra round to a bucket (or to every bucket for `all`). */
-export function extendValidationBudget(plan, key, { defaultMax = 3, all = false } = {}) {
+/** Grant exactly one extra round to a bucket/kind (or to every bucket for `all`). */
+export function extendValidationBudget(plan, key, { defaultMax = 3, all = false, kind = null } = {}) {
   const budget = ensureValidationBudget(plan, { maxRounds: defaultMax })
+  const normalizedKind = normalizeBudgetKind(kind)
   if (all) {
     budget.maxRounds = positiveInt(budget.maxRounds, defaultMax) + 1
     for (const bucket of Object.values(budget.buckets)) {
-      if (isPlainObject(bucket)) bucket.max = positiveInt(bucket.max, budget.maxRounds - 1) + 1
+      if (!isPlainObject(bucket)) continue
+      bucket.max = positiveInt(bucket.max, budget.maxRounds - 1) + 1
+      if (isPlainObject(bucket.kinds)) {
+        for (const k of VALIDATION_BUDGET_KINDS) {
+          if (isPlainObject(bucket.kinds[k])) {
+            bucket.kinds[k].max = positiveInt(bucket.kinds[k].max, budget.maxRounds - 1) + 1
+          }
+        }
+      }
     }
+  } else if (normalizedKind) {
+    const state = validationBudgetState(plan, key, { defaultMax, kind: normalizedKind })
+    const existingBucket = isPlainObject(budget.buckets[key]) ? budget.buckets[key] : null
+    const bucket = existingBucket ?? { attempts: state.attempts, rounds: state.rounds }
+    const kinds = ensureBucketKinds(bucket, existingBucket)
+    kinds[normalizedKind] = {
+      attempts: state.attempts,
+      rounds: state.rounds,
+      max: state.max + 1,
+    }
+    syncAggregateBucketCounters(bucket)
+    budget.buckets[key] = bucket
   } else {
     const state = validationBudgetState(plan, key, { defaultMax })
     const bucket = budget.buckets[key] ?? { attempts: state.attempts, rounds: state.rounds }
     bucket.attempts = state.attempts
     bucket.rounds = state.rounds
     bucket.max = state.max + 1
+    if (isPlainObject(bucket.kinds)) {
+      for (const k of VALIDATION_BUDGET_KINDS) {
+        if (isPlainObject(bucket.kinds[k])) {
+          bucket.kinds[k].max = Math.max(positiveInt(bucket.kinds[k].max, state.max), bucket.max)
+        }
+      }
+    }
     budget.buckets[key] = bucket
   }
   budget.updatedAt = Date.now()
-  return validationBudgetState(plan, key, { defaultMax: budget.maxRounds })
+  return validationBudgetState(plan, key, { defaultMax: budget.maxRounds, kind: normalizedKind })
 }
 
 /**
- * Pin one bucket's ceiling to an absolute value (used by the escalation card,
- * which grants exactly one extra round to the bucket that ran out).
+ * Pin one bucket's (or kind's) ceiling to an absolute value (used by the
+ * escalation card, which grants exactly one extra round to the bucket/kind that ran out).
  */
-export function setValidationBudgetCeiling(plan, key, ceiling, { defaultMax = 3 } = {}) {
+export function setValidationBudgetCeiling(plan, key, ceiling, { defaultMax = 3, kind = null } = {}) {
   const budget = ensureValidationBudget(plan, { maxRounds: defaultMax })
+  const normalizedKind = normalizeBudgetKind(kind)
+  if (normalizedKind) {
+    const state = validationBudgetState(plan, key, { defaultMax, kind: normalizedKind })
+    const max = positiveInt(ceiling, state.max)
+    const existingBucket = isPlainObject(budget.buckets[key]) ? budget.buckets[key] : null
+    const bucket = existingBucket ?? { attempts: state.attempts, rounds: state.rounds }
+    const kinds = ensureBucketKinds(bucket, existingBucket)
+    kinds[normalizedKind] = {
+      attempts: state.attempts,
+      rounds: state.rounds,
+      max,
+    }
+    syncAggregateBucketCounters(bucket)
+    budget.buckets[key] = bucket
+    budget.updatedAt = Date.now()
+    return validationBudgetState(plan, key, { defaultMax, kind: normalizedKind })
+  }
   const state = validationBudgetState(plan, key, { defaultMax })
   const max = positiveInt(ceiling, state.max)
   budget.maxRounds = Math.max(positiveInt(budget.maxRounds, defaultMax), max)
@@ -965,6 +1198,13 @@ export function setValidationBudgetCeiling(plan, key, ceiling, { defaultMax = 3 
   bucket.attempts = state.attempts
   bucket.rounds = state.rounds
   bucket.max = max
+  if (isPlainObject(bucket.kinds)) {
+    for (const k of VALIDATION_BUDGET_KINDS) {
+      if (isPlainObject(bucket.kinds[k])) {
+        bucket.kinds[k].max = Math.max(positiveInt(bucket.kinds[k].max, state.max), max)
+      }
+    }
+  }
   budget.buckets[key] = bucket
   budget.updatedAt = Date.now()
   return validationBudgetState(plan, key, { defaultMax: max })
@@ -985,13 +1225,16 @@ export function currentValidationBudgetTarget(plan) {
 }
 
 /**
- * Record that a bucket refused an attempt, so the escalation card can offer a
- * decision instead of leaving the Mission wedged. Cleared on any successful
- * reservation, ceiling grant, or completion.
+ * Record that a bucket (and optional kind) refused an attempt, so the
+ * escalation card can offer a decision instead of leaving the Mission wedged.
+ * Cleared on any successful reservation, ceiling grant, or completion.
  */
-export function markValidationBudgetBlocked(plan, key, { defaultMax = 3 } = {}) {
+export function markValidationBudgetBlocked(plan, key, { defaultMax = 3, kind = null } = {}) {
   const budget = ensureValidationBudget(plan, { maxRounds: defaultMax })
   budget.blockedBucket = typeof key === 'string' && key ? key : null
+  const normalizedKind = normalizeBudgetKind(kind)
+  if (normalizedKind) budget.blockedKind = normalizedKind
+  else delete budget.blockedKind
   budget.updatedAt = Date.now()
   return budget.blockedBucket
 }
@@ -999,26 +1242,48 @@ export function markValidationBudgetBlocked(plan, key, { defaultMax = 3 } = {}) 
 export function clearValidationBudgetBlocked(plan, { defaultMax = 3 } = {}) {
   const budget = ensureValidationBudget(plan, { maxRounds: defaultMax })
   budget.blockedBucket = null
+  delete budget.blockedKind
   budget.updatedAt = Date.now()
 }
 
 /**
- * True when the Mission cannot make validation progress: the bucket the next
- * `mission_validate` would draw from is spent, or a bucket that already refused
- * an attempt is spent (explicit re-validation of an earlier milestone).
+ * True when the Mission cannot make validation progress: a still-needed kind on
+ * the active bucket is spent, or the blocked bucket/kind that refused an attempt
+ * is spent (explicit re-validation of an earlier milestone).
  */
 export function isValidationBudgetExhausted(plan, { defaultMax = 3 } = {}) {
   const budget = ensureValidationBudget(plan, { maxRounds: defaultMax })
-  if (budget.scope === 'mission') {
-    const state = validationBudgetState(plan, MISSION_BUDGET_KEY, { defaultMax })
-    const globalAttempts = Number.isInteger(plan?.attemptsRun) ? plan.attemptsRun : 0
-    const globalRounds = Number.isInteger(plan?.roundsUsed) ? plan.roundsUsed : 0
-    return state.exhausted || globalAttempts >= state.max || globalRounds >= state.max
+  const checkTargetKey = (targetKey, preferredKind = null) => {
+    if (preferredKind) {
+      return validationBudgetState(plan, targetKey, { defaultMax, kind: preferredKind }).exhausted
+    }
+    const bucket = isPlainObject(budget.buckets?.[targetKey]) ? budget.buckets[targetKey] : null
+    const hasPerKind = isPlainObject(bucket?.kinds)
+    const needed = neededValidationKindsForKey(plan, targetKey)
+    if (needed.some(k => validationBudgetState(plan, targetKey, { defaultMax, kind: k }).exhausted)) {
+      return true
+    }
+    if (!hasPerKind && targetKey === MISSION_BUDGET_KEY) {
+      const state = validationBudgetState(plan, MISSION_BUDGET_KEY, { defaultMax })
+      const globalAttempts = Number.isInteger(plan?.attemptsRun) ? plan.attemptsRun : 0
+      const globalRounds = Number.isInteger(plan?.roundsUsed) ? plan.roundsUsed : 0
+      return state.exhausted || globalAttempts >= state.max || globalRounds >= state.max
+    }
+    return false
   }
-  const target = currentValidationBudgetTarget(plan)
-  if (validationBudgetState(plan, target.key, { defaultMax }).exhausted) return true
+  const primaryKey = budget.scope === 'mission'
+    ? MISSION_BUDGET_KEY
+    : currentValidationBudgetTarget(plan).key
+  if (checkTargetKey(primaryKey)) return true
   const blocked = budget.blockedBucket
   if (!blocked) return false
+  if (budget.blockedKind) {
+    return validationBudgetState(plan, blocked, { defaultMax, kind: budget.blockedKind }).exhausted
+  }
+  const blockedEntry = isPlainObject(budget.buckets?.[blocked]) ? budget.buckets[blocked] : null
+  if (isPlainObject(blockedEntry?.kinds)) {
+    return VALIDATION_BUDGET_KINDS.some(k => validationBudgetState(plan, blocked, { defaultMax, kind: k }).exhausted)
+  }
   return validationBudgetState(plan, blocked, { defaultMax }).exhausted
 }
 
@@ -1087,12 +1352,24 @@ export function milestoneProgress(plan) {
       validatedAt: record?.validatedAt ?? null,
       validatedHeadSha: record?.validatedHeadSha ?? null,
       scrutiny: record?.scrutiny ?? null,
-      userTesting: record?.userTesting ?? null,
+      userTesting: record?.user_testing ?? record?.userTesting ?? null,
       assertionResults: Array.isArray(record?.assertionResults) ? record.assertionResults : [],
       attempts: budgetState.attempts,
       rounds: budgetState.rounds,
       maxAttempts: budgetState.max,
       budgetExhausted: budgetState.exhausted,
+      scrutinyBudget: {
+        attempts: budgetState.kinds.scrutiny.attempts,
+        rounds: budgetState.kinds.scrutiny.rounds,
+        max: budgetState.kinds.scrutiny.max,
+        exhausted: budgetState.kinds.scrutiny.exhausted,
+      },
+      userTestingBudget: {
+        attempts: budgetState.kinds.user_testing.attempts,
+        rounds: budgetState.kinds.user_testing.rounds,
+        max: budgetState.kinds.user_testing.max,
+        exhausted: budgetState.kinds.user_testing.exhausted,
+      },
     }
   })
 }
@@ -1354,6 +1631,7 @@ function buildValidationRecord(previous, plan, {
   at = Date.now(),
   headSha = null,
   planHash = null,
+  snapshotSha256 = null,
   summary = '',
   skipped = false,
   error = null,
@@ -1368,6 +1646,7 @@ function buildValidationRecord(previous, plan, {
     at,
     headSha,
     planHash,
+    ...(typeof snapshotSha256 === 'string' && snapshotSha256 ? { snapshotSha256 } : {}),
     ...(error ? { error: String(error).slice(0, 2_000) } : {}),
   }
   const requiredKinds = plan?.validationMode === 'single' ? ['scrutiny'] : ['scrutiny', 'user_testing']

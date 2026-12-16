@@ -313,6 +313,9 @@ test('discoverCapabilitiesCatalog, tools.restrict() intersection, system-prompt/
     assert.equal(shouldKeepPromptSection('mnemon', { allowMnemon: false }), false)
     assert.equal(shouldKeepPromptSection('mnemon:snapshot-history', { allowMnemon: false }), false)
     assert.equal(shouldKeepPromptSection('mnemon', { allowMnemon: true }), true)
+    // Verify DSH structured_output instruction sections are preserved for outputSchema subagents.
+    assert.equal(shouldKeepPromptSection('tool:structured_output', { allowToolSet: new Set(['read']) }), true)
+    assert.equal(shouldKeepPromptSection('tool:structured-output', { allowToolSet: new Set(['read']) }), true)
 
     // Disposing isolation restores ALL global tools cleanly!
     disposeIsolation()

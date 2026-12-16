@@ -971,13 +971,17 @@ export function buildEscalationMarkdown({ plan, summary }) {
   const attemptsRun = plan.attemptsRun ?? roundsUsed
   const maxRounds = plan.maxValidationRounds ?? 3
   const target = currentValidationBudgetTarget(plan)
-  const budget = validationBudgetState(plan, target.key, { defaultMax: maxRounds })
+  const budgetKey = plan?.validationBudget?.scope === 'mission' ? '__mission__' : target.key
+  const budget = validationBudgetState(plan, budgetKey, { defaultMax: maxRounds })
   const budgetLabel = budget.scope === 'milestone'
     ? (target.cumulative ? 'vòng nghiệm thu cuối' : `milestone ${target.milestoneId}`)
     : 'toàn Mission'
+  const perKindBit = plan?.validationMode !== 'single' && budget.kinds
+    ? ` (Scrutiny ${Math.max(budget.kinds.scrutiny.attempts, budget.kinds.scrutiny.rounds)}/${budget.kinds.scrutiny.max}, User Testing ${Math.max(budget.kinds.user_testing.attempts, budget.kinds.user_testing.rounds)}/${budget.kinds.user_testing.max})`
+    : ''
   return [
     `# Mission đã dùng hết ngân sách kiểm định ${budgetLabel} `
-      + `(${Math.max(budget.attempts, budget.rounds)}/${budget.max} lượt; tổng ${roundsUsed} vòng/${attemptsRun} lượt có verdict)`,
+      + `(${Math.max(budget.attempts, budget.rounds)}/${budget.max} lượt${perKindBit}; tổng ${roundsUsed} vòng/${attemptsRun} lượt có verdict)`,
     '',
     `**Mục tiêu:** ${plan.title || plan.objective}`,
     `**Trạng thái kiểm định gần nhất (@${validatorName}):** \`${verdict}\``,

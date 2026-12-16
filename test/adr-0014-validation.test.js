@@ -1170,3 +1170,136 @@ test('validation.js: resolveHostGateCommands precedence, canHandoffScrutinyToUse
     rmSync(baseDir, { recursive: true, force: true })
   }
 })
+
+test('ADR-0015 validation: split validator_kind does not double-bill, fail-fast scrutiny leaves user_testing at 0/3, and user_testing gets isolated Delta Audit', async () => {
+  const { base, repoDir, stateDir } = makeTempGitRepo('adr0015-split-budget-')
+  try {
+    let mode = 'scrutiny_retry'
+    const prompts = []
+    const wakes = []
+    const h = createRunnerHarness({
+      repoDir,
+      stateDir,
+      configOverrides: { validatorMode: 'dual' },
+      planOverrides: {
+        validationMode: 'dual',
+        tasks: [
+          {
+            id: 't1',
+            subject: 'Readonly proposal',
+            description: 'Proposal task',
+            milestoneId: 'M1',
+            status: 'completed',
+            mode: 'readonly',
+            blockedBy: [],
+            writeScopes: [],
+            assertionIds: ['S1'],
+          },
+        ],
+        validationContract: [
+          { id: 'S1', milestoneId: 'M1', description: 'Check S1', verifier: 'scrutiny', required: true },
+        ],
+        worktrees: {},
+      },
+      onDispatch: async spec => {
+        prompts.push({ label: spec.label, prompt: spec.prompt })
+        if (mode === 'scrutiny_retry') {
+          return {
+            stopReason: 'completed',
+            structured: {
+              verdict: 'RETRY',
+              summary: 'S1 failed',
+              blockers: ['S1 blocker'],
+              notes: [],
+              findings: [{ id: 'F-1', assertion_id: 'S1', severity: 'P0_CONTRACT', file_line: 'app.js:1', message: 'S1 broken' }],
+              assertion_results: [{ id: 'S1', status: 'fail', evidence: 'app.js:1 broken' }],
+              adversarial_checks: ['Checked app.js'],
+              knowledge_notes: [],
+            },
+          }
+        }
+        if (mode === 'scrutiny_pass') {
+          return {
+            stopReason: 'completed',
+            structured: {
+              verdict: 'PASS_WITH_NOTES',
+              summary: 'S1 fixed',
+              blockers: [],
+              notes: ['minor note'],
+              findings: [],
+              assertion_results: [{ id: 'S1', status: 'pass', evidence: 'app.js:1 fixed' }],
+              adversarial_checks: ['Re-checked app.js'],
+              knowledge_notes: [],
+            },
+          }
+        }
+        if (mode === 'ut_retry') {
+          return {
+            stopReason: 'completed',
+            structured: {
+              verdict: 'RETRY',
+              summary: 'UT found API contract bug',
+              blockers: ['Bad route pattern'],
+              notes: [],
+              findings: [{ id: 'F-UT1', assertion_id: '', severity: 'P0_CONTRACT', file_line: 'app.js:1', message: 'Bad route pattern' }],
+              assertion_results: [],
+              adversarial_checks: ['Checked route host contract'],
+              knowledge_notes: [],
+            },
+          }
+        }
+        return {
+          stopReason: 'completed',
+          structured: {
+            verdict: 'PASS',
+            summary: 'UT verified fix',
+            blockers: [],
+            notes: [],
+            findings: [],
+            assertion_results: [],
+            adversarial_checks: ['Verified route pattern fix'],
+            knowledge_notes: [],
+          },
+        }
+      },
+    })
+    // Capture wakes by wrapping enqueueLeadWake? Let's inspect blockerLedgers & budgets directly via runner.
+    // Round 1: Scrutiny RETRY -> S=1/3, UT=0/3
+    await h.runner.runValidator(h.agent, { candidateReport: 'v1', validatorKind: 'scrutiny' }, new AbortController().signal)
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(h.plan.validationBudget.buckets.M1.kinds.scrutiny.attempts, 1)
+    assert.equal(h.plan.validationBudget.buckets.M1.kinds.user_testing, undefined)
+
+    // Round 2: Scrutiny PASS_WITH_NOTES -> S=2/3, UT=0/3 (M1 still pending)
+    mode = 'scrutiny_pass'
+    await h.runner.runValidator(h.agent, { candidateReport: 'v2', validatorKind: 'scrutiny' }, new AbortController().signal)
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(h.plan.validationBudget.buckets.M1.kinds.scrutiny.attempts, 2)
+    assert.equal(h.plan.milestoneValidations.M1.status, 'pending')
+
+    // Round 3: First User Testing RETRY -> must NOT receive Scrutiny's Delta Audit on UT Round 1!
+    mode = 'ut_retry'
+    await h.runner.runValidator(h.agent, { candidateReport: 'v2', validatorKind: 'user_testing' }, new AbortController().signal)
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(h.plan.validationBudget.buckets.M1.kinds.user_testing.attempts, 1)
+    assert.equal(h.plan.validationBudget.buckets.M1.kinds.scrutiny.attempts, 2)
+    const utR1Prompt = prompts.at(-1)
+    assert.match(utR1Prompt.label, /user_testing/)
+    assert.doesNotMatch(utR1Prompt.prompt, /DELTA AUDIT & BLOCKER-CLOSURE MODE/)
+    assert.match(utR1Prompt.prompt, /reserve `RETRY` strictly for concrete P0_CONTRACT or P1_REGRESSION defects/)
+
+    // Round 4: Second User Testing PASS -> UT Round 2 receives its own Delta Audit + HEAD unchanged guidance!
+    mode = 'ut_pass'
+    await h.runner.runValidator(h.agent, { candidateReport: 'v3', validatorKind: 'user_testing' }, new AbortController().signal)
+    await new Promise(resolve => setTimeout(resolve, 30))
+    const utR2Prompt = prompts.at(-1)
+    assert.match(utR2Prompt.prompt, /DELTA AUDIT & BLOCKER-CLOSURE MODE \(ROUND 2\)/)
+    assert.match(utR2Prompt.prompt, /Read-only \/ report-only delta \(HEAD unchanged\)/)
+    assert.match(utR2Prompt.prompt, /Bad route pattern/)
+    assert.equal(h.plan.milestoneValidations.M1.status, 'validated')
+    assert.equal(h.plan.validationBudget.buckets.M1.kinds.user_testing.attempts, 2)
+    void wakes
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})

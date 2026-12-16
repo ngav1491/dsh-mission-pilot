@@ -220,6 +220,15 @@
           inject: () => ({ sessions: sessionsOf() }),
         }, props => h(MissionSessionBadge, { ...props, ctx })))
 
+        // 5. Render Plan Advisor / Critic / Validator `structured_output` outside "Completed in" fold.
+        addSlot(ctx, disposers, 'conversation.chat.turnTail', () => ctx.slots.register({
+          name: 'conversation.chat.turnTail',
+          id: 'mission-structured-output',
+          order: 20,
+          locale: NS,
+          inject: () => ({ sessions: sessionsOf() }),
+        }, props => h(MissionStructuredOutputTail, { ...props, ctx })))
+
         let disposed = false
         const disposeAll = () => {
           if (disposed) return
@@ -372,6 +381,10 @@
         MissionBoardTabTitle,
         MissionHeaderAction,
         MissionSessionBadge,
+        MissionStructuredOutputTail,
+        extractStructuredOutputFromToolBlocks,
+        extractTurnStructuredOutput,
+        classifyMissionStructuredOutput,
         openMissionBoard,
         executeMissionCommand,
         resolveRemoteCommands,
