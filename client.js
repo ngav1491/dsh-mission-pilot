@@ -1011,6 +1011,24 @@ window.__ModuleLoader__.load({
       'turnTail.hideExtras': 'Hide checks & notes',
       'turnTail.showVerifiedPaths': 'Show verified paths ({count})',
       'turnTail.hideVerifiedPaths': 'Hide verified paths',
+      'dock.validationDual': 'S {sUsed}/{sMax} · UT {utUsed}/{utMax}',
+      'dock.validationDualTooltip': 'Active budget ({target}): Scrutiny {sUsed}/{sMax}, User Testing {utUsed}/{utMax}; Mission totals: {used} round(s), {attempts} attempt(s) ({failed} errored).',
+      'board.milestoneBudgetDual': 'S {sUsed}/{sMax} · UT {utUsed}/{utMax}',
+      'board.viewKanban': 'Kanban',
+      'board.viewKanbanAria': 'Toggle Kanban board view for tasks',
+      'board.kanbanCol.pending': 'Pending',
+      'board.kanbanCol.running': 'Running',
+      'board.kanbanCol.problems': 'Problems',
+      'board.kanbanCol.done': 'Done',
+      'board.kanbanEmptyCol': 'Empty',
+      'board.kanbanChat': 'Chat',
+      'board.progressSummary': '{done}/{total} done ({pct}%)',
+      'board.progressAria': 'Mission task progress: {pct}% complete',
+      'board.stepperAria': 'Mission workflow stage',
+      'board.milestoneStripAria': 'Milestone progress overview',
+      'board.milestoneChipTooltip': '{id} — {title} ({done}/{total} tasks) · Click to filter tasks',
+      'board.dualValPending': 'Awaiting run',
+      'board.dualValSkipped': 'Skipped',
     })
 
     const DICT_VI = Object.freeze({
@@ -1843,6 +1861,24 @@ window.__ModuleLoader__.load({
       'turnTail.hideExtras': 'Ẩn kiểm tra & ghi chú',
       'turnTail.showVerifiedPaths': 'Hiện đường dẫn đã kiểm chứng ({count})',
       'turnTail.hideVerifiedPaths': 'Ẩn đường dẫn đã kiểm chứng',
+      'dock.validationDual': 'S {sUsed}/{sMax} · UT {utUsed}/{utMax}',
+      'dock.validationDualTooltip': 'Ngân sách hiện tại ({target}): Scrutiny {sUsed}/{sMax}, User Testing {utUsed}/{utMax}; Tổng mission: {used} lượt, {attempts} lần chạy ({failed} lỗi).',
+      'board.milestoneBudgetDual': 'S {sUsed}/{sMax} · UT {utUsed}/{utMax}',
+      'board.viewKanban': 'Kanban',
+      'board.viewKanbanAria': 'Bật/tắt chế độ xem Kanban cho các task',
+      'board.kanbanCol.pending': 'Chờ xử lý',
+      'board.kanbanCol.running': 'Đang chạy',
+      'board.kanbanCol.problems': 'Sự cố',
+      'board.kanbanCol.done': 'Hoàn tất',
+      'board.kanbanEmptyCol': 'Trống',
+      'board.kanbanChat': 'Chat',
+      'board.progressSummary': '{done}/{total} xong ({pct}%)',
+      'board.progressAria': 'Tiến độ task của Mission: hoàn thành {pct}%',
+      'board.stepperAria': 'Giai đoạn quy trình Mission',
+      'board.milestoneStripAria': 'Tổng quan tiến độ Milestone',
+      'board.milestoneChipTooltip': '{id} — {title} ({done}/{total} task) · Nhấn để lọc task',
+      'board.dualValPending': 'Chờ chạy',
+      'board.dualValSkipped': 'Bỏ qua',
     })
 
     const DICTS = Object.freeze({ en: DICT_EN, vi: DICT_VI })
@@ -2083,6 +2119,82 @@ window.__ModuleLoader__.load({
       '.mp-tail-card {',
       '  margin-top: 8px;',
       '}',
+      '.mp-kanban-board {',
+      '  display: flex;',
+      '  gap: 8px;',
+      '  overflow-x: auto;',
+      '  overflow-y: hidden;',
+      '  padding-bottom: 4px;',
+      '  overscroll-behavior-x: contain;',
+      '  min-width: 0;',
+      '}',
+      '.mp-kanban-col {',
+      '  flex: 0 0 212px;',
+      '  min-width: 192px;',
+      '  display: flex;',
+      '  flex-direction: column;',
+      '  gap: 6px;',
+      '  padding: 8px;',
+      '  border-radius: 8px;',
+      '  border: 1px solid var(--dsw-alias-border-l1);',
+      '  background: var(--dsw-alias-bg-layer-1);',
+      '  min-height: 88px;',
+      '  max-height: 440px;',
+      '}',
+      '.mp-kanban-col-list {',
+      '  list-style: none;',
+      '  margin: 0;',
+      '  padding: 0;',
+      '  display: flex;',
+      '  flex-direction: column;',
+      '  gap: 6px;',
+      '  overflow-y: auto;',
+      '  overscroll-behavior: contain;',
+      '  min-height: 0;',
+      '  flex: 1 1 auto;',
+      '}',
+      '@container (min-width: 780px) {',
+      '  .mp-kanban-board {',
+      '    display: grid;',
+      '    grid-template-columns: repeat(4, minmax(0, 1fr));',
+      '    overflow-x: hidden;',
+      '  }',
+      '  .mp-kanban-col {',
+      '    flex: initial;',
+      '    min-width: 0;',
+      '  }',
+      '}',
+      '.mp-progress-track {',
+      '  display: flex;',
+      '  width: 100%;',
+      '  height: 5px;',
+      '  border-radius: 999px;',
+      '  overflow: hidden;',
+      '  background: var(--dsw-alias-bg-layer-3);',
+      '}',
+      '.mp-progress-track-thin {',
+      '  height: 3px;',
+      '}',
+      '.mp-stepper {',
+      '  display: flex;',
+      '  align-items: center;',
+      '  gap: 4px;',
+      '  flex-wrap: wrap;',
+      '}',
+      '.mp-milestone-strip {',
+      '  display: flex;',
+      '  align-items: center;',
+      '  gap: 6px;',
+      '  overflow-x: auto;',
+      '  padding-bottom: 2px;',
+      '  min-width: 0;',
+      '}',
+      '.mp-dual-val-grid {',
+      '  display: grid;',
+      '  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));',
+      '  gap: 6px;',
+      '  min-width: 0;',
+      '}',
     ].join('\n')
 
     function injectStyles() {
@@ -2201,6 +2313,21 @@ window.__ModuleLoader__.load({
       tailList: { margin: 0, paddingLeft: '16px', display: 'flex', flexDirection: 'column', gap: '4px' },
       tailItem: { display: 'flex', flexDirection: 'column', gap: '3px', padding: '4px 0' },
       tailPre: { margin: 0, padding: '8px 10px', borderRadius: '6px', border: '1px solid var(--dsw-alias-border-l1)', background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-primary)', fontSize: '11px', lineHeight: '16px', fontFamily: 'monospace', whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: '340px', overflowY: 'auto' },
+      kanbanColHeader: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', paddingBottom: '4px', borderBottom: '1px solid var(--dsw-alias-border-l1)', flexShrink: 0 },
+      kanbanCard: { display: 'flex', flexDirection: 'column', gap: '4px', padding: '8px', borderRadius: '7px', border: '1px solid var(--dsw-alias-border-l1)', background: 'var(--dsw-alias-bg-layer-2)', minWidth: 0, cursor: 'pointer' },
+      kanbanEmpty: { margin: 0, padding: '10px 4px', textAlign: 'center', fontSize: '11px', color: 'var(--dsw-alias-label-tertiary)' },
+      progressSegDone: { background: 'var(--dsw-alias-state-success-primary)', height: '100%', transition: 'width 160ms ease' },
+      progressSegRunning: { background: 'var(--dsw-alias-state-business-primary)', height: '100%', transition: 'width 160ms ease' },
+      progressSegProblem: { background: 'var(--dsw-alias-state-error-primary)', height: '100%', transition: 'width 160ms ease' },
+      stepPill: { display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '1px 7px', borderRadius: '999px', fontSize: '11px', lineHeight: '16px', fontWeight: 500, whiteSpace: 'nowrap', background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-tertiary)', border: '1px solid var(--dsw-alias-border-l1)' },
+      stepPillDone: { background: 'var(--dsw-alias-state-success-tertiary)', color: 'var(--dsw-alias-state-success-primary)', borderColor: 'transparent' },
+      stepPillActive: { background: 'var(--dsw-alias-state-business-tertiary)', color: 'var(--dsw-alias-state-business-primary)', borderColor: 'var(--dsw-alias-state-business-primary)' },
+      stepPillWarn: { background: 'var(--dsw-alias-state-warn-tertiary)', color: 'var(--dsw-alias-state-warn-label)', borderColor: 'transparent' },
+      stepPillError: { background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-state-error-primary)', borderColor: 'var(--dsw-alias-state-error-primary)' },
+      stepConnector: { color: 'var(--dsw-alias-label-tertiary)', fontSize: '10px', userSelect: 'none' },
+      milestoneChip: { display: 'inline-flex', alignItems: 'center', gap: '5px', padding: '2px 8px', borderRadius: '999px', fontSize: '11px', lineHeight: '16px', fontWeight: 500, whiteSpace: 'nowrap', flexShrink: 0, cursor: 'pointer', border: '1px solid var(--dsw-alias-border-l1)', background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-primary)' },
+      milestoneChipActive: { borderColor: 'var(--dsw-alias-state-business-primary)', background: 'var(--dsw-alias-state-business-tertiary)', color: 'var(--dsw-alias-state-business-primary)' },
+      dualValCard: { display: 'flex', flexDirection: 'column', gap: '4px', padding: '7px 9px', borderRadius: '7px', border: '1px solid var(--dsw-alias-border-l1)', background: 'var(--dsw-alias-bg-layer-2)', minWidth: 0 },
     }
 
     function readRoute(value, role) {
@@ -5099,6 +5226,54 @@ window.__ModuleLoader__.load({
       return list
     }
 
+    function partitionKanbanTasks(tasks) {
+      const list = Array.isArray(tasks) ? tasks : []
+      const columns = { pending: [], running: [], problems: [], done: [] }
+      for (const task of list) {
+        if (!task || typeof task !== 'object') continue
+        if (isProblemTask(task)) columns.problems.push(task)
+        else if (task.status === 'in_progress') columns.running.push(task)
+        else if (task.status === 'completed') columns.done.push(task)
+        else columns.pending.push(task)
+      }
+      return columns
+    }
+
+    function computeTaskProgressSegments(tasks) {
+      const cols = partitionKanbanTasks(tasks)
+      const done = cols.done.length
+      const running = cols.running.length
+      const problems = cols.problems.length
+      const pending = cols.pending.length
+      const total = done + running + problems + pending
+      if (total <= 0) {
+        return { total: 0, done: 0, running: 0, problems: 0, pending: 0, pct: 0, donePct: 0, runningPct: 0, problemsPct: 0 }
+      }
+      const round2 = value => Math.round(value * 100) / 100
+      const pct = Math.round((done / total) * 100)
+      const donePct = Math.min(100, round2((done / total) * 100))
+      const runningPct = Math.max(0, Math.min(round2(100 - donePct), round2((running / total) * 100)))
+      const problemsPct = Math.max(0, Math.min(round2(100 - donePct - runningPct), round2((problems / total) * 100)))
+      return { total, done, running, problems, pending, pct, donePct, runningPct, problemsPct }
+    }
+
+    function computeMissionPhaseSteps(mission) {
+      const stageIds = ['planning', 'executing', 'validating', 'completed']
+      const rawPhase = typeof mission?.phase === 'string' ? mission.phase : 'planning'
+      const currentIdx = stageIds.indexOf(rawPhase) >= 0 ? stageIds.indexOf(rawPhase) : 0
+      const hasBlocked = Boolean(mission?.blockedReason || mission?.stoppingUnconfirmed)
+      const isPaused = Boolean(mission?.paused)
+      return stageIds.map((id, idx) => {
+        if (idx < currentIdx) return { id, state: 'done' }
+        if (idx === currentIdx) {
+          if (hasBlocked) return { id, state: 'blocked' }
+          if (isPaused) return { id, state: 'paused' }
+          return { id, state: id === 'completed' ? 'done' : 'active' }
+        }
+        return { id, state: 'pending' }
+      })
+    }
+
     function taskSecondaryText(task, t) {
       if (!task || typeof task !== 'object') return null
       const parts = []
@@ -5413,7 +5588,39 @@ window.__ModuleLoader__.load({
 
       const displayUsed = budgetScope === 'milestone' ? activeUsed : roundsUsed
       const displayMax = budgetScope === 'milestone' ? activeMax : maxValidationRounds
-      const validationLabel = `${t('dock.validation', { used: displayUsed, max: displayMax })} · ${scopeLabel}`
+
+      const normalizeKindBucket = raw => {
+        if (!raw || typeof raw !== 'object') return null
+        const kMax = posInt(raw.max, activeMax)
+        const kAttempts = nonNegInt(raw.attempts, 0)
+        const kRounds = nonNegInt(raw.rounds, 0)
+        const kRemaining = typeof raw.remaining === 'number' && Number.isFinite(raw.remaining)
+          ? Math.max(0, Math.trunc(raw.remaining))
+          : Math.max(0, kMax - Math.max(kAttempts, kRounds))
+        return {
+          attempts: kAttempts,
+          rounds: kRounds,
+          max: kMax,
+          remaining: kRemaining,
+          exhausted: raw.exhausted === true || kAttempts >= kMax || kRounds >= kMax,
+        }
+      }
+      const isDualMode = mission?.validationMode !== 'single'
+      const rawKinds = vb?.activeKinds && typeof vb.activeKinds === 'object' ? vb.activeKinds : null
+      const scrutinyBudget = isDualMode ? normalizeKindBucket(rawKinds?.scrutiny) : null
+      const userTestingBudget = isDualMode ? normalizeKindBucket(rawKinds?.user_testing) : null
+      const dualLabel = scrutinyBudget && userTestingBudget
+        ? t('dock.validationDual', {
+          sUsed: Math.max(scrutinyBudget.attempts, scrutinyBudget.rounds),
+          sMax: scrutinyBudget.max,
+          utUsed: Math.max(userTestingBudget.attempts, userTestingBudget.rounds),
+          utMax: userTestingBudget.max,
+        })
+        : null
+
+      const validationLabel = dualLabel
+        ? `${dualLabel} · ${scopeLabel}`
+        : `${t('dock.validation', { used: displayUsed, max: displayMax })} · ${scopeLabel}`
 
       const targetLabel = vb?.activeCumulative
         ? t('dock.budgetTargetFinal')
@@ -5421,23 +5628,34 @@ window.__ModuleLoader__.load({
           ? vb.activeMilestoneId
           : t('dock.budgetScopeMilestone'))
 
-      const tooltip = budgetScope === 'milestone' && hasActiveBucket
-        ? t('dock.validationMilestoneTooltip', {
-          activeUsed,
-          activeMax,
+      const tooltip = dualLabel
+        ? t('dock.validationDualTooltip', {
           target: targetLabel,
+          sUsed: Math.max(scrutinyBudget.attempts, scrutinyBudget.rounds),
+          sMax: scrutinyBudget.max,
+          utUsed: Math.max(userTestingBudget.attempts, userTestingBudget.rounds),
+          utMax: userTestingBudget.max,
           used: roundsUsed,
           attempts: attemptsRun,
           failed: failedAttempts,
         })
-        : (hasAttemptMismatch
-          ? t('dock.validationTooltip', {
+        : (budgetScope === 'milestone' && hasActiveBucket
+          ? t('dock.validationMilestoneTooltip', {
+            activeUsed,
+            activeMax,
+            target: targetLabel,
             used: roundsUsed,
-            max: maxValidationRounds,
             attempts: attemptsRun,
             failed: failedAttempts,
           })
-          : undefined)
+          : (hasAttemptMismatch
+            ? t('dock.validationTooltip', {
+              used: roundsUsed,
+              max: maxValidationRounds,
+              attempts: attemptsRun,
+              failed: failedAttempts,
+            })
+            : undefined))
 
       const attemptsTone = budgetScope === 'milestone'
         ? (activeExhausted ? S.pillError : S.pillWarn)
@@ -5452,6 +5670,9 @@ window.__ModuleLoader__.load({
         activeUsed,
         activeMax,
         activeExhausted,
+        dualLabel,
+        scrutinyBudget,
+        userTestingBudget,
         validationLabel,
         failedAttempts,
         hasAttemptMismatch,
@@ -5643,6 +5864,7 @@ window.__ModuleLoader__.load({
       const runningResearch = Number(mission.runningResearch ?? 0)
       const runningCritics = Number(mission.runningCritics ?? 0)
       const val = validationMeta(mission, t)
+      const progress = computeTaskProgressSegments(tasks)
       const keptCount = Number(mission.keptWorktreesCount ?? 0)
       const stalledCount = missionStalledCount(liveActivity)
       const blockedTasksCount = missionBlockedTasksCount(mission)
@@ -5791,7 +6013,11 @@ window.__ModuleLoader__.load({
           runningCritics > 0
             ? h('span', { style: { ...S.pill, ...S.pillActive, ...S.dockPill }, 'data-mission-dock-critics': String(runningCritics) }, t('dock.critics', { running: runningCritics }))
             : null,
-          h('span', { style: { ...S.pill, ...S.dockPill }, title: val.tooltip }, val.validationLabel),
+          h('span', {
+            style: { ...S.pill, ...S.dockPill },
+            'data-mission-dock-budget-mode': val.dualLabel ? 'dual' : 'legacy',
+            title: val.tooltip,
+          }, val.validationLabel),
           val.hasAttemptMismatch
             ? h('span', {
               style: { ...S.pill, ...val.attemptsTone, ...S.dockPill },
@@ -5805,6 +6031,28 @@ window.__ModuleLoader__.load({
           keptCount > 0
             ? h('span', { style: { ...S.pill, ...S.pillWarn, ...S.dockPill } }, t('board.keptWorktrees', { count: keptCount }))
             : null),
+        total > 0
+          ? h('div', {
+            className: 'mp-progress-track mp-progress-track-thin',
+            style: { flexShrink: 0 },
+            'data-mission-dock-progress': '',
+            role: 'progressbar',
+            'aria-valuenow': progress.pct,
+            'aria-valuemin': 0,
+            'aria-valuemax': 100,
+            'aria-label': t('board.progressAria', { pct: progress.pct }),
+            title: t('board.progressSummary', { done: progress.done, total: progress.total, pct: progress.pct }),
+          },
+            progress.donePct > 0
+              ? h('div', { 'data-mission-progress-seg': 'done', style: { ...S.progressSegDone, width: `${progress.donePct}%` } })
+              : null,
+            progress.runningPct > 0
+              ? h('div', { 'data-mission-progress-seg': 'running', style: { ...S.progressSegRunning, width: `${progress.runningPct}%` } })
+              : null,
+            progress.problemsPct > 0
+              ? h('div', { 'data-mission-progress-seg': 'problems', style: { ...S.progressSegProblem, width: `${progress.problemsPct}%` } })
+              : null)
+          : null,
         blockedText
           ? h('p', { style: { ...S.warnNotice, padding: '4px 8px', fontSize: '11px', flexShrink: 0 }, role: 'alert', 'data-mission-dock-blocked': '' }, t('dock.blocked', { reason: blockedText }))
           : null,
@@ -9079,6 +9327,7 @@ window.__ModuleLoader__.load({
         return hit?.view === 'plan' || hit?.view === 'models' ? hit.view : 'board'
       })
       const [taskFilter, setTaskFilter] = React.useState('all')
+      const [taskViewMode, setTaskViewMode] = React.useState('list')
       const [milestoneFilter, setMilestoneFilter] = React.useState('all')
       const [groupByMilestone, setGroupByMilestone] = React.useState(null)
       const [searchQuery, setSearchQuery] = React.useState('')
@@ -9109,6 +9358,7 @@ window.__ModuleLoader__.load({
         lastResetKeyRef.current = resetKey
         setActionError(null)
         setTaskFilter('all')
+        setTaskViewMode('list')
         setMilestoneFilter('all')
         setGroupByMilestone(null)
         setSearchQuery('')
@@ -9363,6 +9613,8 @@ window.__ModuleLoader__.load({
       const shouldGroupByMilestone = groupByMilestone !== null
         ? groupByMilestone
         : (milestones.length > 1 && milestoneFilter === 'all')
+      const phaseSteps = computeMissionPhaseSteps(mission)
+      const taskProgress = computeTaskProgressSegments(tasks)
 
       const blockers = Array.isArray(mission.lastValidation?.blockers)
         ? mission.lastValidation.blockers.map(item => String(item ?? '').trim()).filter(Boolean)
@@ -9610,6 +9862,118 @@ window.__ModuleLoader__.load({
             h('ul', { style: S.taskList }, ...group.tasks.map(renderTaskCard)))))
       }
 
+      const KANBAN_COLUMNS = [
+        { key: 'pending', dotColor: 'var(--dsw-alias-label-tertiary)' },
+        { key: 'running', dotColor: 'var(--dsw-alias-state-business-primary)' },
+        { key: 'problems', dotColor: 'var(--dsw-alias-state-error-primary)' },
+        { key: 'done', dotColor: 'var(--dsw-alias-state-success-primary)' },
+      ]
+
+      const renderKanbanCard = (task, colKey) => {
+        const persona = formatPersonaBadge(task)
+        const integration = taskIntegrationBadge(task, t)
+        const isSelected = selectedTaskId === task.id
+        const isHighlighted = hoveredTaskId === task.id || Boolean(hoveredAssertionTaskIds?.has(task.id))
+        const openDetail = () => {
+          rescue.clear()
+          setSelectedTaskId(cur => (cur === task.id ? null : task.id))
+        }
+        return h('li', {
+          key: `kb-${task.id}`,
+          role: 'button',
+          tabIndex: 0,
+          className: 'mp-control mp-interactive-card',
+          'data-mission-kanban-card': task.id,
+          'data-mission-task-card': task.id,
+          'data-selected': isSelected ? 'true' : undefined,
+          'data-highlighted': isHighlighted ? 'true' : undefined,
+          'aria-expanded': isSelected,
+          style: S.kanbanCard,
+          onClick: openDetail,
+          onMouseEnter: () => setHoveredTaskId(task.id),
+          onMouseLeave: () => setHoveredTaskId(cur => (cur === task.id ? null : cur)),
+          onKeyDown: event => {
+            if (event?.key === 'Enter' || event?.key === ' ') {
+              event.preventDefault?.()
+              openDetail()
+            }
+          },
+        },
+          h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '4px', minWidth: 0 } },
+            h('strong', { style: { fontSize: '11px', lineHeight: '15px', overflowWrap: 'anywhere' } }, `${task.id} — ${task.subject || ''}`),
+            colKey === 'problems'
+              ? h('span', { style: { ...taskStatusStyle(task.status), flexShrink: 0 } },
+                task.status === 'blocked' && task.blockInfo?.reasonCode
+                  ? blockReasonLabel(task.blockInfo.reasonCode, t)
+                  : taskStatusLabel(task.status, t))
+              : null),
+          h('div', { style: { ...S.row, gap: '4px' } },
+            task.milestoneId ? h('span', { style: S.pill }, String(task.milestoneId)) : null,
+            h('span', { style: S.pill }, String(task.mode || 'readonly')),
+            persona
+              ? h('span', {
+                style: { ...S.pill, ...S.pillActive },
+                title: persona.title,
+                'data-mission-persona-badge': persona.slug || persona.label,
+              }, persona.text)
+              : null,
+            integration ? h('span', { style: integration.style, title: integration.title || '' }, integration.label) : null,
+            task.workerName ? h('span', { style: S.pill }, `@${task.workerName}`) : null,
+            h(ElapsedTime, { task, active: runningActive, style: S.pill })),
+          (task.childId || task.reportName)
+            ? h('div', { style: { ...S.row, gap: '4px' } },
+              task.childId
+                ? h('button', {
+                  type: 'button',
+                  className: 'mp-control',
+                  style: S.buttonCompact,
+                  'data-mission-kanban-chat': task.id,
+                  onClick: event => {
+                    event?.stopPropagation?.()
+                    handleOpenSubagent(task.childId, 'one-shot')
+                  },
+                }, t('board.kanbanChat'))
+                : null,
+              task.reportName
+                ? h('button', {
+                  type: 'button',
+                  className: 'mp-control',
+                  style: S.buttonCompact,
+                  disabled: typeof onOpenArtifact !== 'function' && !sessionId,
+                  title: task.reportName,
+                  onClick: event => {
+                    event?.stopPropagation?.()
+                    handleOpenArtifact('report', task.reportName, tabInfo)
+                  },
+                }, t('board.taskReport'))
+                : null)
+            : null)
+      }
+
+      const renderTaskKanban = () => {
+        if (filteredTasks.length === 0) {
+          return renderTaskList()
+        }
+        const cols = partitionKanbanTasks(filteredTasks)
+        return h('div', { className: 'mp-kanban-board', 'data-mission-task-kanban': '' },
+          ...KANBAN_COLUMNS.map(col => {
+            const items = cols[col.key] || []
+            return h('div', {
+              key: col.key,
+              className: 'mp-kanban-col',
+              'data-mission-kanban-col': col.key,
+            },
+              h('div', { style: S.kanbanColHeader },
+                h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px', minWidth: 0 } },
+                  h('span', { style: { ...S.dot, background: col.dotColor } }),
+                  h('span', { style: { fontSize: '11px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } }, t(`board.kanbanCol.${col.key}`))),
+                h('span', { style: S.pill }, String(items.length))),
+              items.length === 0
+                ? h('p', { style: S.kanbanEmpty }, t('board.kanbanEmptyCol'))
+                : h('ul', { className: 'mp-kanban-col-list' }, ...items.map(task => renderKanbanCard(task, col.key))))
+          }))
+      }
+
       const planTabLabel = Number.isInteger(mission.planVersion) && mission.planVersion > 0
         ? t('board.viewPlanVersion', { version: mission.planVersion })
         : t('board.viewPlan')
@@ -9679,6 +10043,105 @@ window.__ModuleLoader__.load({
           mission.objective
             ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, `${t('board.objective')}: ${mission.objective}`)
             : null,
+          h('div', {
+            className: 'mp-stepper',
+            'data-mission-phase-stepper': '',
+            role: 'list',
+            'aria-label': t('board.stepperAria'),
+          },
+            ...phaseSteps.flatMap((step, idx) => {
+              const stepStyle = step.state === 'done'
+                ? { ...S.stepPill, ...S.stepPillDone }
+                : step.state === 'active'
+                  ? { ...S.stepPill, ...S.stepPillActive }
+                  : step.state === 'paused'
+                    ? { ...S.stepPill, ...S.stepPillWarn }
+                    : step.state === 'blocked'
+                      ? { ...S.stepPill, ...S.stepPillError }
+                      : S.stepPill
+              const stepLabel = step.state === 'done' ? `✓ ${t(`phase.${step.id}`)}` : t(`phase.${step.id}`)
+              const node = h('span', {
+                key: `step-${step.id}`,
+                role: 'listitem',
+                style: stepStyle,
+                'data-mission-phase-step': step.id,
+                'data-mission-phase-state': step.state,
+                'aria-current': (step.state === 'active' || step.state === 'paused' || step.state === 'blocked') ? 'step' : undefined,
+              }, stepLabel)
+              return idx > 0
+                ? [h('span', { key: `sep-${step.id}`, style: S.stepConnector, 'aria-hidden': 'true' }, '›'), node]
+                : [node]
+            })),
+          taskProgress.total > 0
+            ? h('div', {
+              style: { display: 'flex', flexDirection: 'column', gap: '3px', minWidth: 0 },
+              'data-mission-board-progress': '',
+            },
+              h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap', fontSize: '11px', color: 'var(--dsw-alias-label-secondary)' } },
+                h('span', null, t('board.progressSummary', { done: taskProgress.done, total: taskProgress.total, pct: taskProgress.pct })),
+                (taskProgress.running > 0 || taskProgress.problems > 0)
+                  ? h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
+                    taskProgress.running > 0
+                      ? h('span', { style: { color: 'var(--dsw-alias-state-business-primary)', fontWeight: 500 } },
+                        `${t('board.kanbanCol.running')}: ${taskProgress.running}`)
+                      : null,
+                    taskProgress.problems > 0
+                      ? h('span', { style: { color: 'var(--dsw-alias-state-error-primary)', fontWeight: 500 } },
+                        `${t('board.kanbanCol.problems')}: ${taskProgress.problems}`)
+                      : null)
+                  : null),
+              h('div', {
+                className: 'mp-progress-track',
+                role: 'progressbar',
+                'aria-valuenow': taskProgress.pct,
+                'aria-valuemin': 0,
+                'aria-valuemax': 100,
+                'aria-label': t('board.progressAria', { pct: taskProgress.pct }),
+              },
+                taskProgress.donePct > 0
+                  ? h('div', { 'data-mission-progress-seg': 'done', style: { ...S.progressSegDone, width: `${taskProgress.donePct}%` } })
+                  : null,
+                taskProgress.runningPct > 0
+                  ? h('div', { 'data-mission-progress-seg': 'running', style: { ...S.progressSegRunning, width: `${taskProgress.runningPct}%` } })
+                  : null,
+                taskProgress.problemsPct > 0
+                  ? h('div', { 'data-mission-progress-seg': 'problems', style: { ...S.progressSegProblem, width: `${taskProgress.problemsPct}%` } })
+                  : null))
+            : null,
+          milestones.length > 0
+            ? h('div', {
+              className: 'mp-milestone-strip',
+              'data-mission-milestone-strip': '',
+              'aria-label': t('board.milestoneStripAria'),
+            },
+              ...milestones.map(ms => {
+                const isSelected = milestoneFilter === ms.id
+                const msDone = Number(ms.completed ?? 0)
+                const msTotal = Number(ms.total ?? 0)
+                const msDotColor = ms.status === 'validated'
+                  ? 'var(--dsw-alias-state-success-primary)'
+                  : ms.status === 'failed'
+                    ? 'var(--dsw-alias-state-error-primary)'
+                    : ms.status === 'active'
+                      ? 'var(--dsw-alias-state-business-primary)'
+                      : 'var(--dsw-alias-label-tertiary)'
+                return h('button', {
+                  key: `ms-chip-${ms.id}`,
+                  type: 'button',
+                  className: 'mp-control',
+                  'data-mission-milestone-chip': ms.id,
+                  'aria-pressed': isSelected,
+                  title: t('board.milestoneChipTooltip', { id: ms.id, title: ms.title || '', done: msDone, total: msTotal }),
+                  style: isSelected ? { ...S.milestoneChip, ...S.milestoneChipActive } : S.milestoneChip,
+                  onClick: () => {
+                    rescue.clear()
+                    setMilestoneFilter(cur => (cur === ms.id ? 'all' : ms.id))
+                  },
+                },
+                  h('span', { style: { ...S.dot, background: msDotColor } }),
+                  h('span', null, `${ms.id} (${msDone}/${msTotal})`))
+              }))
+            : null,
           h('div', { style: S.row },
             h('span', { style: S.pill }, t('dock.tasks', { done, total })),
             blockedTasksCount > 0
@@ -9711,7 +10174,7 @@ window.__ModuleLoader__.load({
                 'data-mission-board-clarification': '',
               }, t('dock.awaitingClarification'))
               : null,
-            h('span', { style: S.pill, title: val.tooltip }, val.validationLabel),
+            h('span', { style: S.pill, 'data-mission-board-budget-mode': val.dualLabel ? 'dual' : 'legacy', title: val.tooltip }, val.validationLabel),
             val.hasAttemptMismatch
               ? h('span', {
                 style: { ...S.pill, ...val.attemptsTone },
@@ -9981,6 +10444,19 @@ window.__ModuleLoader__.load({
                         const toggleMsFilter = () => {
                           setMilestoneFilter(cur => (cur === milestone.id ? 'all' : milestone.id))
                         }
+                        const msDone = Number(milestone.completed ?? 0)
+                        const msTotal = Number(milestone.total ?? 0)
+                        const msPct = msTotal > 0 ? Math.min(100, Math.round((msDone / msTotal) * 100)) : 0
+                        const msScrutiny = milestone.scrutinyBudget && typeof milestone.scrutinyBudget === 'object' ? milestone.scrutinyBudget : null
+                        const msUserTesting = milestone.userTestingBudget && typeof milestone.userTestingBudget === 'object' ? milestone.userTestingBudget : null
+                        const msDualBudgetText = msScrutiny && msUserTesting && mission.validationMode !== 'single'
+                          ? t('board.milestoneBudgetDual', {
+                            sUsed: Math.max(Number(msScrutiny.attempts ?? 0), Number(msScrutiny.rounds ?? 0)),
+                            sMax: Number(msScrutiny.max ?? msMaxAttempts ?? 3),
+                            utUsed: Math.max(Number(msUserTesting.attempts ?? 0), Number(msUserTesting.rounds ?? 0)),
+                            utMax: Number(msUserTesting.max ?? msMaxAttempts ?? 3),
+                          })
+                          : null
                         return h('li', {
                           key: milestone.id,
                           role: 'button',
@@ -10005,11 +10481,22 @@ window.__ModuleLoader__.load({
                           milestone.description
                             ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, milestone.description)
                             : null,
+                          msTotal > 0
+                            ? h('div', {
+                              className: 'mp-progress-track mp-progress-track-thin',
+                              'data-mission-milestone-progress': milestone.id,
+                            },
+                              msPct > 0
+                                ? h('div', { style: { ...S.progressSegDone, width: `${msPct}%` } })
+                                : null)
+                            : null,
                           h('div', { style: S.row },
-                            h('span', { style: S.pill }, t('board.milestoneTasks', { done: Number(milestone.completed ?? 0), total: Number(milestone.total ?? 0) })),
-                            typeof msMaxAttempts === 'number' && Number.isInteger(msMaxAttempts) && msMaxAttempts >= 1
-                              ? h('span', { style: S.pill }, t('board.milestoneBudget', { attempts: msAttempts, max: msMaxAttempts }))
-                              : null,
+                            h('span', { style: S.pill }, t('board.milestoneTasks', { done: msDone, total: msTotal })),
+                            msDualBudgetText
+                              ? h('span', { style: S.pill, 'data-mission-milestone-budget': 'dual' }, msDualBudgetText)
+                              : (typeof msMaxAttempts === 'number' && Number.isInteger(msMaxAttempts) && msMaxAttempts >= 1
+                                ? h('span', { style: S.pill }, t('board.milestoneBudget', { attempts: msAttempts, max: msMaxAttempts }))
+                                : null),
                             milestone.budgetExhausted
                               ? h('span', { style: { ...S.pill, ...S.pillWarn } }, t('board.milestoneBudgetExhausted'))
                               : null,
@@ -10115,7 +10602,21 @@ window.__ModuleLoader__.load({
                             rescue.clear()
                             setTaskFilter(key)
                           },
-                        }, `${label} (${count})`))),
+                        }, `${label} (${count})`)),
+                        h('button', {
+                          type: 'button',
+                          className: 'mp-control',
+                          'data-mission-task-view-toggle': 'kanban',
+                          'aria-pressed': taskViewMode === 'kanban',
+                          'aria-label': t('board.viewKanbanAria'),
+                          style: taskViewMode === 'kanban'
+                            ? { ...S.buttonCompact, ...S.dockBtnAccent, marginLeft: 'auto' }
+                            : { ...S.buttonCompact, marginLeft: 'auto' },
+                          onClick: () => {
+                            rescue.clear()
+                            setTaskViewMode(cur => (cur === 'kanban' ? 'list' : 'kanban'))
+                          },
+                        }, t('board.viewKanban'))),
                       h('div', { style: S.row },
                         h('input', {
                           type: 'search',
@@ -10127,7 +10628,7 @@ window.__ModuleLoader__.load({
                           value: searchQuery,
                           onChange: event => setSearchQuery(event?.target?.value ?? ''),
                         }),
-                        milestones.length > 0
+                        milestones.length > 0 && taskViewMode === 'list'
                           ? h('button', {
                             type: 'button',
                             className: 'mp-control',
@@ -10157,7 +10658,7 @@ window.__ModuleLoader__.load({
                             onClick: () => setMilestoneFilter(cur => (cur === ms.id ? 'all' : ms.id)),
                           }, ms.id)))
                         : null,
-                      renderTaskList())),
+                      taskViewMode === 'kanban' ? renderTaskKanban() : renderTaskList())),
                 h(BoardSection, {
                   id: 'validation',
                   sessionId,
@@ -10211,11 +10712,55 @@ window.__ModuleLoader__.load({
                           }, `${t('board.validator.userTesting')} · ${t('agents.inspectChat')}`)
                           : null),
                       mission.scrutinyValidation || mission.userTestingValidation
-                        ? h('div', { style: S.row },
-                          h('span', { style: verdictPillStyle(mission.scrutinyValidation?.verdict) },
-                            `${t('board.validator.scrutiny')}: ${mission.scrutinyValidation?.verdict || t('board.validator.pending')}`),
-                          h('span', { style: verdictPillStyle(mission.userTestingValidation?.verdict) },
-                            `${t('board.validator.userTesting')}: ${mission.userTestingValidation?.verdict || (mission.userTestingValidation?.skipped ? t('board.validator.skipped') : t('board.validator.pending'))}`))
+                        ? (() => {
+                          const sv = mission.scrutinyValidation && typeof mission.scrutinyValidation === 'object'
+                            ? mission.scrutinyValidation
+                            : null
+                          const ut = mission.userTestingValidation && typeof mission.userTestingValidation === 'object'
+                            ? mission.userTestingValidation
+                            : null
+                          const sChildId = sv?.childId || mission.lastValidation.childIds?.scrutiny || null
+                          const utChildId = ut?.childId || mission.lastValidation.childIds?.userTesting || null
+                          const sDur = formatWireDuration(sv?.durationMs)
+                          const utDur = formatWireDuration(ut?.durationMs)
+                          return h('div', { className: 'mp-dual-val-grid', 'data-mission-dual-validator-strip': '' },
+                            h('div', { style: S.dualValCard, 'data-mission-dual-val-card': 'scrutiny' },
+                              h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                                h('span', { style: verdictPillStyle(sv?.verdict) },
+                                  `${t('board.validator.scrutiny')}: ${sv?.verdict || t('board.validator.pending')}`),
+                                sChildId
+                                  ? h('button', {
+                                    type: 'button',
+                                    className: 'mp-control',
+                                    style: S.buttonCompact,
+                                    'data-mission-dual-val-chat': 'scrutiny',
+                                    onClick: () => { handleOpenSubagent(sChildId, 'one-shot') },
+                                  }, t('agents.inspectChat'))
+                                  : null),
+                              sv?.summary || sDur || sv?.validatorName
+                                ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } },
+                                  [sv?.validatorName ? `@${sv.validatorName}` : null, sDur, sv?.summary || null].filter(Boolean).join(' · '))
+                                : h('p', { style: S.note }, t('board.dualValPending'))),
+                            h('div', { style: S.dualValCard, 'data-mission-dual-val-card': 'user_testing' },
+                              h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                                h('span', { style: verdictPillStyle(ut?.verdict) },
+                                  `${t('board.validator.userTesting')}: ${ut?.verdict || (ut?.skipped ? t('board.validator.skipped') : t('board.validator.pending'))}`),
+                                utChildId
+                                  ? h('button', {
+                                    type: 'button',
+                                    className: 'mp-control',
+                                    style: S.buttonCompact,
+                                    'data-mission-dual-val-chat': 'user_testing',
+                                    onClick: () => { handleOpenSubagent(utChildId, 'one-shot') },
+                                  }, t('agents.inspectChat'))
+                                  : null),
+                              ut?.skipped
+                                ? h('p', { style: S.note }, t('board.dualValSkipped'))
+                                : (ut?.summary || utDur || ut?.validatorName
+                                  ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } },
+                                    [ut?.validatorName ? `@${ut.validatorName}` : null, utDur, ut?.summary || null].filter(Boolean).join(' · '))
+                                  : h('p', { style: S.note }, t('board.dualValPending')))))
+                        })()
                         : null,
                       sameModelWarn
                         ? h('p', {
@@ -11460,6 +12005,9 @@ window.__ModuleLoader__.load({
         isAwaitingClarification,
         isProblemTask,
         filterMissionTasks,
+        partitionKanbanTasks,
+        computeTaskProgressSegments,
+        computeMissionPhaseSteps,
         taskSecondaryText,
         resolveTaskDurationMs,
         validationMeta,

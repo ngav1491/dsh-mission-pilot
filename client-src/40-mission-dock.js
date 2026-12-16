@@ -178,6 +178,7 @@
       const runningResearch = Number(mission.runningResearch ?? 0)
       const runningCritics = Number(mission.runningCritics ?? 0)
       const val = validationMeta(mission, t)
+      const progress = computeTaskProgressSegments(tasks)
       const keptCount = Number(mission.keptWorktreesCount ?? 0)
       const stalledCount = missionStalledCount(liveActivity)
       const blockedTasksCount = missionBlockedTasksCount(mission)
@@ -326,7 +327,11 @@
           runningCritics > 0
             ? h('span', { style: { ...S.pill, ...S.pillActive, ...S.dockPill }, 'data-mission-dock-critics': String(runningCritics) }, t('dock.critics', { running: runningCritics }))
             : null,
-          h('span', { style: { ...S.pill, ...S.dockPill }, title: val.tooltip }, val.validationLabel),
+          h('span', {
+            style: { ...S.pill, ...S.dockPill },
+            'data-mission-dock-budget-mode': val.dualLabel ? 'dual' : 'legacy',
+            title: val.tooltip,
+          }, val.validationLabel),
           val.hasAttemptMismatch
             ? h('span', {
               style: { ...S.pill, ...val.attemptsTone, ...S.dockPill },
@@ -340,6 +345,28 @@
           keptCount > 0
             ? h('span', { style: { ...S.pill, ...S.pillWarn, ...S.dockPill } }, t('board.keptWorktrees', { count: keptCount }))
             : null),
+        total > 0
+          ? h('div', {
+            className: 'mp-progress-track mp-progress-track-thin',
+            style: { flexShrink: 0 },
+            'data-mission-dock-progress': '',
+            role: 'progressbar',
+            'aria-valuenow': progress.pct,
+            'aria-valuemin': 0,
+            'aria-valuemax': 100,
+            'aria-label': t('board.progressAria', { pct: progress.pct }),
+            title: t('board.progressSummary', { done: progress.done, total: progress.total, pct: progress.pct }),
+          },
+            progress.donePct > 0
+              ? h('div', { 'data-mission-progress-seg': 'done', style: { ...S.progressSegDone, width: `${progress.donePct}%` } })
+              : null,
+            progress.runningPct > 0
+              ? h('div', { 'data-mission-progress-seg': 'running', style: { ...S.progressSegRunning, width: `${progress.runningPct}%` } })
+              : null,
+            progress.problemsPct > 0
+              ? h('div', { 'data-mission-progress-seg': 'problems', style: { ...S.progressSegProblem, width: `${progress.problemsPct}%` } })
+              : null)
+          : null,
         blockedText
           ? h('p', { style: { ...S.warnNotice, padding: '4px 8px', fontSize: '11px', flexShrink: 0 }, role: 'alert', 'data-mission-dock-blocked': '' }, t('dock.blocked', { reason: blockedText }))
           : null,

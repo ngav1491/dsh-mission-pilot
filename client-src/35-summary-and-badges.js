@@ -586,6 +586,54 @@
       return list
     }
 
+    function partitionKanbanTasks(tasks) {
+      const list = Array.isArray(tasks) ? tasks : []
+      const columns = { pending: [], running: [], problems: [], done: [] }
+      for (const task of list) {
+        if (!task || typeof task !== 'object') continue
+        if (isProblemTask(task)) columns.problems.push(task)
+        else if (task.status === 'in_progress') columns.running.push(task)
+        else if (task.status === 'completed') columns.done.push(task)
+        else columns.pending.push(task)
+      }
+      return columns
+    }
+
+    function computeTaskProgressSegments(tasks) {
+      const cols = partitionKanbanTasks(tasks)
+      const done = cols.done.length
+      const running = cols.running.length
+      const problems = cols.problems.length
+      const pending = cols.pending.length
+      const total = done + running + problems + pending
+      if (total <= 0) {
+        return { total: 0, done: 0, running: 0, problems: 0, pending: 0, pct: 0, donePct: 0, runningPct: 0, problemsPct: 0 }
+      }
+      const round2 = value => Math.round(value * 100) / 100
+      const pct = Math.round((done / total) * 100)
+      const donePct = Math.min(100, round2((done / total) * 100))
+      const runningPct = Math.max(0, Math.min(round2(100 - donePct), round2((running / total) * 100)))
+      const problemsPct = Math.max(0, Math.min(round2(100 - donePct - runningPct), round2((problems / total) * 100)))
+      return { total, done, running, problems, pending, pct, donePct, runningPct, problemsPct }
+    }
+
+    function computeMissionPhaseSteps(mission) {
+      const stageIds = ['planning', 'executing', 'validating', 'completed']
+      const rawPhase = typeof mission?.phase === 'string' ? mission.phase : 'planning'
+      const currentIdx = stageIds.indexOf(rawPhase) >= 0 ? stageIds.indexOf(rawPhase) : 0
+      const hasBlocked = Boolean(mission?.blockedReason || mission?.stoppingUnconfirmed)
+      const isPaused = Boolean(mission?.paused)
+      return stageIds.map((id, idx) => {
+        if (idx < currentIdx) return { id, state: 'done' }
+        if (idx === currentIdx) {
+          if (hasBlocked) return { id, state: 'blocked' }
+          if (isPaused) return { id, state: 'paused' }
+          return { id, state: id === 'completed' ? 'done' : 'active' }
+        }
+        return { id, state: 'pending' }
+      })
+    }
+
     function taskSecondaryText(task, t) {
       if (!task || typeof task !== 'object') return null
       const parts = []
@@ -900,7 +948,39 @@
 
       const displayUsed = budgetScope === 'milestone' ? activeUsed : roundsUsed
       const displayMax = budgetScope === 'milestone' ? activeMax : maxValidationRounds
-      const validationLabel = `${t('dock.validation', { used: displayUsed, max: displayMax })} · ${scopeLabel}`
+
+      const normalizeKindBucket = raw => {
+        if (!raw || typeof raw !== 'object') return null
+        const kMax = posInt(raw.max, activeMax)
+        const kAttempts = nonNegInt(raw.attempts, 0)
+        const kRounds = nonNegInt(raw.rounds, 0)
+        const kRemaining = typeof raw.remaining === 'number' && Number.isFinite(raw.remaining)
+          ? Math.max(0, Math.trunc(raw.remaining))
+          : Math.max(0, kMax - Math.max(kAttempts, kRounds))
+        return {
+          attempts: kAttempts,
+          rounds: kRounds,
+          max: kMax,
+          remaining: kRemaining,
+          exhausted: raw.exhausted === true || kAttempts >= kMax || kRounds >= kMax,
+        }
+      }
+      const isDualMode = mission?.validationMode !== 'single'
+      const rawKinds = vb?.activeKinds && typeof vb.activeKinds === 'object' ? vb.activeKinds : null
+      const scrutinyBudget = isDualMode ? normalizeKindBucket(rawKinds?.scrutiny) : null
+      const userTestingBudget = isDualMode ? normalizeKindBucket(rawKinds?.user_testing) : null
+      const dualLabel = scrutinyBudget && userTestingBudget
+        ? t('dock.validationDual', {
+          sUsed: Math.max(scrutinyBudget.attempts, scrutinyBudget.rounds),
+          sMax: scrutinyBudget.max,
+          utUsed: Math.max(userTestingBudget.attempts, userTestingBudget.rounds),
+          utMax: userTestingBudget.max,
+        })
+        : null
+
+      const validationLabel = dualLabel
+        ? `${dualLabel} · ${scopeLabel}`
+        : `${t('dock.validation', { used: displayUsed, max: displayMax })} · ${scopeLabel}`
 
       const targetLabel = vb?.activeCumulative
         ? t('dock.budgetTargetFinal')
@@ -908,23 +988,34 @@
           ? vb.activeMilestoneId
           : t('dock.budgetScopeMilestone'))
 
-      const tooltip = budgetScope === 'milestone' && hasActiveBucket
-        ? t('dock.validationMilestoneTooltip', {
-          activeUsed,
-          activeMax,
+      const tooltip = dualLabel
+        ? t('dock.validationDualTooltip', {
           target: targetLabel,
+          sUsed: Math.max(scrutinyBudget.attempts, scrutinyBudget.rounds),
+          sMax: scrutinyBudget.max,
+          utUsed: Math.max(userTestingBudget.attempts, userTestingBudget.rounds),
+          utMax: userTestingBudget.max,
           used: roundsUsed,
           attempts: attemptsRun,
           failed: failedAttempts,
         })
-        : (hasAttemptMismatch
-          ? t('dock.validationTooltip', {
+        : (budgetScope === 'milestone' && hasActiveBucket
+          ? t('dock.validationMilestoneTooltip', {
+            activeUsed,
+            activeMax,
+            target: targetLabel,
             used: roundsUsed,
-            max: maxValidationRounds,
             attempts: attemptsRun,
             failed: failedAttempts,
           })
-          : undefined)
+          : (hasAttemptMismatch
+            ? t('dock.validationTooltip', {
+              used: roundsUsed,
+              max: maxValidationRounds,
+              attempts: attemptsRun,
+              failed: failedAttempts,
+            })
+            : undefined))
 
       const attemptsTone = budgetScope === 'milestone'
         ? (activeExhausted ? S.pillError : S.pillWarn)
@@ -939,6 +1030,9 @@
         activeUsed,
         activeMax,
         activeExhausted,
+        dualLabel,
+        scrutinyBudget,
+        userTestingBudget,
         validationLabel,
         failedAttempts,
         hasAttemptMismatch,

@@ -7519,3 +7519,192 @@ test('ADR-0015 conversation.chat.turnTail renders Plan Advisor / Critic / Valida
   assert.equal(foreignView.tree, null)
   foreignView.unmount()
 })
+
+test('MissionBoardTab & MissionDock: additive Kanban view, progress stepper/bars, milestone strip, per-kind dual budgets, and dual-validator cards', () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const {
+    MissionBoardTab,
+    MissionDock,
+    partitionKanbanTasks,
+    computeTaskProgressSegments,
+    computeMissionPhaseSteps,
+  } = mod.__internals
+
+  // 1. Pure helpers: mutually exclusive Kanban columns, progress segments, and 4-stage phase steps.
+  const sampleTasks = [
+    { id: 't1', subject: 'Schema', status: 'completed', milestoneId: 'M1' },
+    { id: 't2', subject: 'Conflict done', status: 'completed', integrationStatus: 'conflict', milestoneId: 'M1' },
+    { id: 't3', subject: 'Running API', status: 'in_progress', milestoneId: 'M1', childId: 'child-t3' },
+    { id: 't4', subject: 'Blocked auth', status: 'blocked', milestoneId: 'M2', blockInfo: { reasonCode: 'missing_scope' } },
+    { id: 't5', subject: 'Pending UI', status: 'pending', milestoneId: 'M2' },
+  ]
+  const cols = partitionKanbanTasks(sampleTasks)
+  assert.deepEqual(Array.from(cols.done, x => x.id), ['t1'])
+  assert.deepEqual(Array.from(cols.problems, x => x.id), ['t2', 't4'])
+  assert.deepEqual(Array.from(cols.running, x => x.id), ['t3'])
+  assert.deepEqual(Array.from(cols.pending, x => x.id), ['t5'])
+
+  const segs = computeTaskProgressSegments(sampleTasks)
+  assert.equal(segs.total, 5)
+  assert.equal(segs.done, 1)
+  assert.equal(segs.running, 1)
+  assert.equal(segs.problems, 2)
+  assert.equal(segs.pending, 1)
+  assert.equal(segs.pct, 20)
+  assert.ok(segs.donePct + segs.runningPct + segs.problemsPct <= 100)
+
+  const valSteps = computeMissionPhaseSteps({ phase: 'validating', paused: false })
+  assert.deepEqual(Array.from(valSteps, s => `${s.id}:${s.state}`), [
+    'planning:done',
+    'executing:done',
+    'validating:active',
+    'completed:pending',
+  ])
+  const completedSteps = computeMissionPhaseSteps({ phase: 'completed', paused: false })
+  assert.equal(completedSteps[3].state, 'done')
+
+  // 2. Dual-kind budgets in MissionDock + slim segmented progress bar.
+  const dualMission = {
+    id: 'm-ux',
+    title: 'Upgrade Mission Board UX',
+    objective: 'Add Kanban + progress visibility',
+    phase: 'validating',
+    paused: false,
+    approved: true,
+    validationMode: 'dual',
+    maxWorkers: 3,
+    runningWorkers: 1,
+    runningValidators: 1,
+    roundsUsed: 2,
+    attemptsRun: 2,
+    maxValidationRounds: 3,
+    validationBudget: {
+      scope: 'milestone',
+      rounds: 2,
+      used: 2,
+      maxRounds: 3,
+      activeUsed: 2,
+      activeMax: 3,
+      activeMilestoneId: 'M1',
+      activeKinds: {
+        scrutiny: { attempts: 2, rounds: 2, max: 3, remaining: 1, exhausted: false },
+        user_testing: { attempts: 1, rounds: 1, max: 3, remaining: 2, exhausted: false },
+      },
+    },
+    milestones: [
+      {
+        id: 'M1', title: 'Core API', status: 'active', total: 3, completed: 1,
+        attempts: 2, maxAttempts: 3,
+        scrutiny: { verdict: 'PASS_WITH_NOTES' }, userTesting: { verdict: 'RETRY' },
+        scrutinyBudget: { attempts: 2, rounds: 2, max: 3, exhausted: false },
+        userTestingBudget: { attempts: 1, rounds: 1, max: 3, exhausted: false },
+      },
+      {
+        id: 'M2', title: 'UI Polish', status: 'pending', total: 2, completed: 0,
+        attempts: 0, maxAttempts: 3,
+        scrutiny: { verdict: null }, userTesting: { verdict: null },
+        scrutinyBudget: { attempts: 0, rounds: 0, max: 3, exhausted: false },
+        userTestingBudget: { attempts: 0, rounds: 0, max: 3, exhausted: false },
+      },
+    ],
+    tasks: sampleTasks,
+    lastValidation: {
+      validatorName: 'mv-ut-1',
+      verdict: 'RETRY',
+      summary: 'Need tighter input validation',
+      milestoneId: 'M1',
+      childIds: { scrutiny: 'child-scr-1', userTesting: 'child-ut-1' },
+    },
+    scrutinyValidation: { verdict: 'PASS_WITH_NOTES', summary: 'Static checks green', durationMs: 18_000, validatorName: 'mv-scr-1' },
+    userTestingValidation: { verdict: 'RETRY', summary: 'Form rejects hyphen', durationMs: 24_000, validatorName: 'mv-ut-1' },
+    activeJobs: [],
+  }
+
+  const ctx = createMockCtx({ localeActive: 'en', form: createMockForm({}, 1) })
+  const dockView = mount(MissionDock, { ctx, sessionId: 'sess-ux', useProjection: key => (key === 'mission' ? dualMission : null) })
+  assert.ok(textOf(dockView.tree).includes('S 2/3 · UT 1/3 · per milestone'))
+  assert.ok(findAll(dockView.tree, n => n.props?.['data-mission-dock-progress'] !== undefined).length === 1)
+  dockView.unmount()
+
+  // 3. MissionBoardTab: header stepper, progress bar, clickable milestone strip (keeping Milestones collapsed!), dual validator cards, and Kanban toggle.
+  const openedSubagents = []
+  const boardView = mount(MissionBoardTab, {
+    ctx,
+    sessionId: 'sess-ux',
+    useProjection: key => (key === 'mission' ? dualMission : null),
+    onOpenSubagent: (childId, tabInfo, mode) => {
+      openedSubagents.push({ childId, mode })
+      return true
+    },
+  })
+
+  const sectionToggle = id => findAll(boardView.tree, n => n.type === 'button' && n.props?.['data-mission-board-toggle'] === id)[0]
+  assert.equal(sectionToggle('milestones').props['aria-expanded'], false)
+
+  // Stepper, board progress, milestone strip, per-kind header badge, dual validator cards.
+  assert.equal(findAll(boardView.tree, n => n.props?.['data-mission-phase-stepper'] !== undefined).length, 1)
+  const boardProgress = findAll(boardView.tree, n => n.props?.['data-mission-board-progress'] !== undefined)[0]
+  assert.ok(boardProgress && textOf(boardProgress).includes('1/5 done (20%)'))
+  const m1Chip = findAll(boardView.tree, n => n.type === 'button' && n.props?.['data-mission-milestone-chip'] === 'M1')[0]
+  const m2Chip = findAll(boardView.tree, n => n.type === 'button' && n.props?.['data-mission-milestone-chip'] === 'M2')[0]
+  assert.ok(m1Chip && textOf(m1Chip).includes('M1 (1/3)'))
+  assert.ok(m2Chip && textOf(m2Chip).includes('M2 (0/2)'))
+  assert.ok(textOf(boardView.tree).includes('S 2/3 · UT 1/3 · per milestone'))
+  assert.equal(findAll(boardView.tree, n => n.props?.['data-mission-dual-validator-strip'] !== undefined).length, 1)
+  const scrChatBtn = findAll(boardView.tree, n => n.type === 'button' && n.props?.['data-mission-dual-val-chat'] === 'scrutiny')[0]
+  assert.ok(scrChatBtn)
+  scrChatBtn.props.onClick()
+  assert.equal(openedSubagents.at(-1).childId, 'child-scr-1')
+
+  // All 5 filter pills remain present alongside additive Kanban toggle.
+  for (const key of ['all', 'running', 'pending', 'done', 'problems']) {
+    assert.equal(findAll(boardView.tree, n => n.type === 'button' && n.props?.['data-mission-task-filter'] === key).length, 1)
+  }
+  const kanbanToggle = findAll(boardView.tree, n => n.type === 'button' && n.props?.['data-mission-task-view-toggle'] === 'kanban')[0]
+  assert.ok(kanbanToggle)
+  assert.equal(kanbanToggle.props['aria-pressed'], false)
+  kanbanToggle.props.onClick()
+  boardView.rerender()
+
+  const kanbanToggleAfter = findAll(boardView.tree, n => n.type === 'button' && n.props?.['data-mission-task-view-toggle'] === 'kanban')[0]
+  assert.equal(kanbanToggleAfter.props['aria-pressed'], true)
+  for (const colKey of ['pending', 'running', 'problems', 'done']) {
+    const col = findAll(boardView.tree, n => n.props?.['data-mission-kanban-col'] === colKey)[0]
+    assert.ok(col, `Kanban column ${colKey} must render`)
+  }
+  const doneCol = findAll(boardView.tree, n => n.props?.['data-mission-kanban-col'] === 'done')[0]
+  assert.ok(textOf(doneCol).includes('t1 — Schema'))
+  const probCol = findAll(boardView.tree, n => n.props?.['data-mission-kanban-col'] === 'problems')[0]
+  assert.ok(textOf(probCol).includes('t4 — Blocked auth'))
+
+  // Clicking Chat inside a Kanban card calls onOpenSubagent without opening the TaskDetailDrawer.
+  let stopCalled = false
+  const t3ChatBtn = findAll(boardView.tree, n => n.type === 'button' && n.props?.['data-mission-kanban-chat'] === 't3')[0]
+  assert.ok(t3ChatBtn)
+  t3ChatBtn.props.onClick({ stopPropagation: () => { stopCalled = true } })
+  boardView.rerender()
+  assert.equal(stopCalled, true)
+  assert.equal(openedSubagents.at(-1).childId, 'child-t3')
+  assert.equal(findAll(boardView.tree, n => n.props?.['data-mission-task-drawer'] !== undefined).length, 0)
+
+  // Clicking the Kanban card itself opens TaskDetailDrawer; clicking milestone chip M1 filters Kanban cards.
+  const t3Card = findAll(boardView.tree, n => n.props?.['data-mission-kanban-card'] === 't3')[0]
+  assert.ok(t3Card)
+  t3Card.props.onClick()
+  boardView.rerender()
+  assert.equal(findAll(boardView.tree, n => n.props?.['data-mission-task-drawer'] !== undefined).length, 1)
+
+  m2Chip.props.onClick()
+  boardView.rerender()
+  assert.equal(findAll(boardView.tree, n => n.props?.['data-mission-kanban-card'] === 't3').length, 0)
+  assert.equal(findAll(boardView.tree, n => n.props?.['data-mission-kanban-card'] === 't5').length, 1)
+
+  // Clear M2 filter and expand Milestones section to verify milestone-level progress bar + dual budget badge.
+  m2Chip.props.onClick()
+  sectionToggle('milestones').props.onClick()
+  boardView.rerender()
+  assert.equal(findAll(boardView.tree, n => n.props?.['data-mission-milestone-progress'] === 'M1').length, 1)
+  assert.ok(textOf(boardView.tree).includes('S 2/3 · UT 1/3'))
+  boardView.unmount()
+})
