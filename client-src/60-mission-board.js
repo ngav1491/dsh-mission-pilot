@@ -22,6 +22,7 @@
       const [hoveredTaskId, setHoveredTaskId] = React.useState(null)
       const [hoveredAssertionId, setHoveredAssertionId] = React.useState(null)
       const [showAllHistory, setShowAllHistory] = React.useState(false)
+      const [objectiveExpanded, setObjectiveExpanded] = React.useState(false)
       const [dismissedEnvKey, setDismissedEnvKey] = React.useState(null)
       const [sectionsOpen, setSectionsOpen] = React.useState(() => ({
         agents: true,
@@ -53,6 +54,7 @@
         setHoveredTaskId(null)
         setHoveredAssertionId(null)
         setShowAllHistory(false)
+        setObjectiveExpanded(false)
         setDismissedEnvKey(null)
         const hit = consumeMissionBoardView(sessionId)
         setActiveView(hit?.view === 'plan' || hit?.view === 'models' || hit?.view === 'cockpit' ? hit.view : 'board')
@@ -822,7 +824,30 @@
               h('span', { style: phasePillStyle(mission), role: 'status', 'aria-live': 'polite' }, missionPhaseText(mission, t)))),
           ...(effectiveView === 'cockpit' ? [] : [
           mission.objective
-            ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, `${t('board.objective')}: ${mission.objective}`)
+            ? (() => {
+              const objStr = String(mission.objective).trim()
+              const objLong = objStr.length > 90 || objStr.includes('\n')
+              return h('div', {
+                className: 'mp-objective-box',
+                'data-mission-board-objective': objectiveExpanded ? 'expanded' : 'clamped',
+              },
+                h('p', {
+                  className: 'mp-objective-text',
+                  'data-clamped': (objLong && !objectiveExpanded) ? 'true' : 'false',
+                  'data-expanded': (objLong && objectiveExpanded) ? 'true' : 'false',
+                  title: objLong && !objectiveExpanded ? objStr : undefined,
+                }, `${t('board.objective')}: ${objStr}`),
+                objLong
+                  ? h('button', {
+                    type: 'button',
+                    className: 'mp-control mp-objective-toggle',
+                    'aria-expanded': objectiveExpanded,
+                    'aria-label': t('cockpit.objectiveToggleAria'),
+                    'data-mission-board-toggle-objective': objectiveExpanded ? 'expanded' : 'collapsed',
+                    onClick: () => setObjectiveExpanded(cur => !cur),
+                  }, objectiveExpanded ? `${t('cockpit.objectiveShowLess')} ▴` : `${t('cockpit.objectiveShowMore')} ▾`)
+                  : null)
+            })()
             : null,
           h('div', {
             className: 'mp-stepper',

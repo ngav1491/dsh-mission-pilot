@@ -1046,6 +1046,13 @@ window.__ModuleLoader__.load({
       'cockpit.backToChat': 'Back to Chat',
       'cockpit.openSidebarBoard': 'Sidebar Board',
       'cockpit.openModelsDoctor': 'Models & Doctor',
+      'cockpit.headerCollapse': 'Collapse header details to give charts more space',
+      'cockpit.headerExpand': 'Expand header details and objective',
+      'cockpit.headerCollapseShort': '▴ Compact',
+      'cockpit.headerExpandShort': '▾ Details',
+      'cockpit.objectiveShowMore': 'Show more',
+      'cockpit.objectiveShowLess': 'Collapse',
+      'cockpit.objectiveToggleAria': 'Toggle full mission objective',
       'cockpit.subviewAria': 'Mission Control sections',
       'cockpit.subview.overview': 'Overview',
       'cockpit.subview.topology': 'Topology',
@@ -2102,6 +2109,13 @@ window.__ModuleLoader__.load({
       'cockpit.backToChat': 'Quay lại Chat',
       'cockpit.openSidebarBoard': 'Bảng thanh bên',
       'cockpit.openModelsDoctor': 'Models & Doctor',
+      'cockpit.headerCollapse': 'Thu gọn phần thông tin đầu trang để mở rộng không gian biểu đồ',
+      'cockpit.headerExpand': 'Mở rộng thông tin đầu trang và mục tiêu yêu cầu',
+      'cockpit.headerCollapseShort': '▴ Thu gọn',
+      'cockpit.headerExpandShort': '▾ Chi tiết',
+      'cockpit.objectiveShowMore': 'Xem thêm',
+      'cockpit.objectiveShowLess': 'Thu gọn',
+      'cockpit.objectiveToggleAria': 'Thu gọn hoặc mở rộng toàn bộ mục tiêu Mission',
       'cockpit.subviewAria': 'Các mục của Mission Control',
       'cockpit.subview.overview': 'Tổng quan',
       'cockpit.subview.topology': 'Sơ đồ Agent',
@@ -2646,6 +2660,62 @@ window.__ModuleLoader__.load({
       '  border-bottom: 1px solid var(--dsw-alias-border-l1);',
       '  background: var(--dsw-alias-bg-layer-1);',
       '  min-width: 0;',
+      '}',
+      '.mp-cockpit-header[data-collapsed="true"] {',
+      '  padding: 7px 16px;',
+      '  gap: 6px;',
+      '}',
+      '.mp-cockpit-header[data-collapsed="true"] .mp-cockpit-title {',
+      '  font-size: 13px;',
+      '  line-height: 18px;',
+      '  max-width: 340px;',
+      '  white-space: nowrap;',
+      '  overflow: hidden;',
+      '  text-overflow: ellipsis;',
+      '}',
+      '.mp-objective-box {',
+      '  display: flex;',
+      '  align-items: flex-start;',
+      '  justify-content: space-between;',
+      '  gap: 8px;',
+      '  min-width: 0;',
+      '}',
+      '.mp-objective-text {',
+      '  margin: 0;',
+      '  flex: 1 1 auto;',
+      '  min-width: 0;',
+      '  font-size: 12px;',
+      '  line-height: 17px;',
+      '  color: var(--dsw-alias-label-secondary);',
+      '  overflow-wrap: anywhere;',
+      '}',
+      '.mp-objective-text[data-clamped="true"] {',
+      '  display: -webkit-box;',
+      '  -webkit-line-clamp: 1;',
+      '  -webkit-box-orient: vertical;',
+      '  overflow: hidden;',
+      '}',
+      '.mp-objective-text[data-expanded="true"] {',
+      '  max-height: 140px;',
+      '  overflow-y: auto;',
+      '  overscroll-behavior: contain;',
+      '  padding-right: 4px;',
+      '}',
+      '.mp-objective-toggle {',
+      '  flex: 0 0 auto;',
+      '  padding: 2px 7px;',
+      '  font-size: 11px;',
+      '  line-height: 16px;',
+      '  border-radius: 5px;',
+      '  border: 1px solid var(--dsw-alias-border-l2);',
+      '  background: var(--dsw-alias-bg-layer-2);',
+      '  color: var(--dsw-alias-label-secondary);',
+      '  cursor: pointer;',
+      '  white-space: nowrap;',
+      '}',
+      '.mp-objective-toggle:hover {',
+      '  background: var(--dsw-alias-interactive-bg-hover);',
+      '  color: var(--dsw-alias-label-primary);',
       '}',
       '.mp-cockpit-header-top {',
       '  display: flex;',
@@ -10324,6 +10394,7 @@ window.__ModuleLoader__.load({
       const [hoveredTaskId, setHoveredTaskId] = React.useState(null)
       const [hoveredAssertionId, setHoveredAssertionId] = React.useState(null)
       const [showAllHistory, setShowAllHistory] = React.useState(false)
+      const [objectiveExpanded, setObjectiveExpanded] = React.useState(false)
       const [dismissedEnvKey, setDismissedEnvKey] = React.useState(null)
       const [sectionsOpen, setSectionsOpen] = React.useState(() => ({
         agents: true,
@@ -10355,6 +10426,7 @@ window.__ModuleLoader__.load({
         setHoveredTaskId(null)
         setHoveredAssertionId(null)
         setShowAllHistory(false)
+        setObjectiveExpanded(false)
         setDismissedEnvKey(null)
         const hit = consumeMissionBoardView(sessionId)
         setActiveView(hit?.view === 'plan' || hit?.view === 'models' || hit?.view === 'cockpit' ? hit.view : 'board')
@@ -11124,7 +11196,30 @@ window.__ModuleLoader__.load({
               h('span', { style: phasePillStyle(mission), role: 'status', 'aria-live': 'polite' }, missionPhaseText(mission, t)))),
           ...(effectiveView === 'cockpit' ? [] : [
           mission.objective
-            ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, `${t('board.objective')}: ${mission.objective}`)
+            ? (() => {
+              const objStr = String(mission.objective).trim()
+              const objLong = objStr.length > 90 || objStr.includes('\n')
+              return h('div', {
+                className: 'mp-objective-box',
+                'data-mission-board-objective': objectiveExpanded ? 'expanded' : 'clamped',
+              },
+                h('p', {
+                  className: 'mp-objective-text',
+                  'data-clamped': (objLong && !objectiveExpanded) ? 'true' : 'false',
+                  'data-expanded': (objLong && objectiveExpanded) ? 'true' : 'false',
+                  title: objLong && !objectiveExpanded ? objStr : undefined,
+                }, `${t('board.objective')}: ${objStr}`),
+                objLong
+                  ? h('button', {
+                    type: 'button',
+                    className: 'mp-control mp-objective-toggle',
+                    'aria-expanded': objectiveExpanded,
+                    'aria-label': t('cockpit.objectiveToggleAria'),
+                    'data-mission-board-toggle-objective': objectiveExpanded ? 'expanded' : 'collapsed',
+                    onClick: () => setObjectiveExpanded(cur => !cur),
+                  }, objectiveExpanded ? `${t('cockpit.objectiveShowLess')} ▴` : `${t('cockpit.objectiveShowMore')} ▾`)
+                  : null)
+            })()
             : null,
           h('div', {
             className: 'mp-stepper',
@@ -19287,6 +19382,8 @@ window.__ModuleLoader__.load({
       const [searchQuery, setSearchQuery] = React.useState('')
       const [pending, setPending] = React.useState(false)
       const [actionError, setActionError] = React.useState(null)
+      const [headerCollapsed, setHeaderCollapsed] = React.useState(false)
+      const [objectiveExpanded, setObjectiveExpanded] = React.useState(false)
       const rescue = useRescueConfirm(mission)
       const missionId = mission?.id ?? null
       const lastResetKeyRef = React.useRef(`${sessionId ?? ''}:${missionId ?? ''}`)
@@ -19302,6 +19399,8 @@ window.__ModuleLoader__.load({
         setMilestoneFilter('all')
         setSearchQuery('')
         setActiveSubView('overview')
+        setHeaderCollapsed(false)
+        setObjectiveExpanded(false)
       }, [missionId, sessionId])
 
       // Honor one-shot DSH conversation.view focus requests (e.g. subview or task:<id>).
@@ -19783,17 +19882,44 @@ window.__ModuleLoader__.load({
             renderGanttSection()))
       }
 
+      const objectiveStr = typeof mission.objective === 'string' ? mission.objective.trim() : ''
+      const objectiveIsLong = Boolean(objectiveStr && (objectiveStr.length > 100 || objectiveStr.includes('\n')))
+
+      const renderSubviewTabs = () => h('div', {
+        style: S.segmented,
+        role: 'tablist',
+        'aria-label': t('cockpit.subviewAria'),
+        'data-mission-cockpit-subtabs': '',
+      },
+        ...COCKPIT_SUBVIEWS.map(subId => h('button', {
+          key: subId,
+          type: 'button',
+          role: 'tab',
+          className: 'mp-control',
+          'aria-selected': activeSubView === subId,
+          'data-mission-cockpit-tab': subId,
+          style: activeSubView === subId ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
+          onClick: () => setActiveSubView(subId),
+        }, t(`cockpit.subview.${subId}`))))
+
       return h('div', {
         className: 'mp-cockpit-root',
         ...composerOverlayProp,
         'data-mission-cockpit': 'active',
         'data-mission-cockpit-subview': activeSubView,
+        'data-mission-cockpit-header-collapsed': headerCollapsed ? 'true' : 'false',
         'aria-busy': pending,
       },
-        h('div', { className: 'mp-cockpit-header' },
+        h('div', {
+          className: 'mp-cockpit-header',
+          'data-collapsed': headerCollapsed ? 'true' : 'false',
+        },
           h('div', { className: 'mp-cockpit-header-top' },
             h('div', { className: 'mp-cockpit-title-block' },
-              h('h2', { className: 'mp-cockpit-title' }, mission.title || t('cockpit.title')),
+              h('h2', {
+                className: 'mp-cockpit-title',
+                title: mission.title || t('cockpit.title'),
+              }, mission.title || t('cockpit.title')),
               h('span', { style: phasePillStyle(mission), role: 'status', 'aria-live': 'polite' }, missionPhaseText(mission, t)),
               stalledCount > 0
                 ? h('span', { style: { ...S.pill, ...S.pillError }, 'data-mission-cockpit-stalled': String(stalledCount) },
@@ -19802,6 +19928,7 @@ window.__ModuleLoader__.load({
               taskProgress.total > 0
                 ? h('span', { style: S.pill }, t('board.progressSummary', { done: taskProgress.done, total: taskProgress.total, pct: taskProgress.pct }))
                 : null),
+            headerCollapsed ? renderSubviewTabs() : null,
             h('div', { className: 'mp-cockpit-actions' },
               !isCompleted
                 ? h('button', {
@@ -19844,56 +19971,75 @@ window.__ModuleLoader__.load({
                 style: S.buttonCompact,
                 'data-mission-cockpit-open-board': '',
                 onClick: handleOpenSidebarBoard,
-              }, t('cockpit.openSidebarBoard')))),
-          mission.objective
-            ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, `${t('board.objective')}: ${mission.objective}`)
-            : null,
-          h('div', { className: 'mp-cockpit-header-bottom' },
-            h('div', {
-              className: 'mp-stepper',
-              'data-mission-cockpit-stepper': '',
-              role: 'list',
-              'aria-label': t('board.stepperAria'),
-            },
-              ...phaseSteps.flatMap((step, idx) => {
-                const stepStyle = step.state === 'done'
-                  ? { ...S.stepPill, ...S.stepPillDone }
-                  : step.state === 'active'
-                    ? { ...S.stepPill, ...S.stepPillActive }
-                    : step.state === 'paused'
-                      ? { ...S.stepPill, ...S.stepPillWarn }
-                      : step.state === 'blocked'
-                        ? { ...S.stepPill, ...S.stepPillError }
-                        : S.stepPill
-                const stepLabel = step.state === 'done' ? `✓ ${t(`phase.${step.id}`)}` : t(`phase.${step.id}`)
-                const node = h('span', {
-                  key: `ck-step-${step.id}`,
-                  role: 'listitem',
-                  style: stepStyle,
-                  'data-mission-phase-step': step.id,
-                  'data-mission-phase-state': step.state,
-                  'aria-current': (step.state === 'active' || step.state === 'paused' || step.state === 'blocked') ? 'step' : undefined,
-                }, stepLabel)
-                return idx > 0
-                  ? [h('span', { key: `ck-sep-${step.id}`, style: S.stepConnector, 'aria-hidden': 'true' }, '›'), node]
-                  : [node]
-              })),
-            h('div', {
-              style: S.segmented,
-              role: 'tablist',
-              'aria-label': t('cockpit.subviewAria'),
-              'data-mission-cockpit-subtabs': '',
-            },
-              ...COCKPIT_SUBVIEWS.map(subId => h('button', {
-                key: subId,
+              }, t('cockpit.openSidebarBoard')),
+              h('button', {
                 type: 'button',
-                role: 'tab',
                 className: 'mp-control',
-                'aria-selected': activeSubView === subId,
-                'data-mission-cockpit-tab': subId,
-                style: activeSubView === subId ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
-                onClick: () => setActiveSubView(subId),
-              }, t(`cockpit.subview.${subId}`))))),
+                style: headerCollapsed
+                  ? { ...S.buttonCompact, background: 'var(--dsw-alias-state-business-tertiary)', color: 'var(--dsw-alias-state-business-primary)', borderColor: 'var(--dsw-alias-state-business-primary)' }
+                  : S.buttonCompact,
+                title: headerCollapsed ? t('cockpit.headerExpand') : t('cockpit.headerCollapse'),
+                'aria-label': headerCollapsed ? t('cockpit.headerExpand') : t('cockpit.headerCollapse'),
+                'aria-expanded': !headerCollapsed,
+                'aria-pressed': headerCollapsed,
+                'data-mission-cockpit-toggle-header': headerCollapsed ? 'collapsed' : 'expanded',
+                onClick: () => setHeaderCollapsed(cur => !cur),
+              }, headerCollapsed ? t('cockpit.headerExpandShort') : t('cockpit.headerCollapseShort')))),
+          !headerCollapsed && objectiveStr
+            ? h('div', {
+              className: 'mp-objective-box',
+              'data-mission-cockpit-objective': objectiveExpanded ? 'expanded' : 'clamped',
+            },
+              h('p', {
+                className: 'mp-objective-text',
+                'data-clamped': (objectiveIsLong && !objectiveExpanded) ? 'true' : 'false',
+                'data-expanded': (objectiveIsLong && objectiveExpanded) ? 'true' : 'false',
+                title: objectiveIsLong && !objectiveExpanded ? objectiveStr : undefined,
+              }, `${t('board.objective')}: ${objectiveStr}`),
+              objectiveIsLong
+                ? h('button', {
+                  type: 'button',
+                  className: 'mp-control mp-objective-toggle',
+                  'aria-expanded': objectiveExpanded,
+                  'aria-label': t('cockpit.objectiveToggleAria'),
+                  'data-mission-cockpit-toggle-objective': objectiveExpanded ? 'expanded' : 'collapsed',
+                  onClick: () => setObjectiveExpanded(cur => !cur),
+                }, objectiveExpanded ? `${t('cockpit.objectiveShowLess')} ▴` : `${t('cockpit.objectiveShowMore')} ▾`)
+                : null)
+            : null,
+          !headerCollapsed
+            ? h('div', { className: 'mp-cockpit-header-bottom' },
+              h('div', {
+                className: 'mp-stepper',
+                'data-mission-cockpit-stepper': '',
+                role: 'list',
+                'aria-label': t('board.stepperAria'),
+              },
+                ...phaseSteps.flatMap((step, idx) => {
+                  const stepStyle = step.state === 'done'
+                    ? { ...S.stepPill, ...S.stepPillDone }
+                    : step.state === 'active'
+                      ? { ...S.stepPill, ...S.stepPillActive }
+                      : step.state === 'paused'
+                        ? { ...S.stepPill, ...S.stepPillWarn }
+                        : step.state === 'blocked'
+                          ? { ...S.stepPill, ...S.stepPillError }
+                          : S.stepPill
+                  const stepLabel = step.state === 'done' ? `✓ ${t(`phase.${step.id}`)}` : t(`phase.${step.id}`)
+                  const node = h('span', {
+                    key: `ck-step-${step.id}`,
+                    role: 'listitem',
+                    style: stepStyle,
+                    'data-mission-phase-step': step.id,
+                    'data-mission-phase-state': step.state,
+                    'aria-current': (step.state === 'active' || step.state === 'paused' || step.state === 'blocked') ? 'step' : undefined,
+                  }, stepLabel)
+                  return idx > 0
+                    ? [h('span', { key: `ck-sep-${step.id}`, style: S.stepConnector, 'aria-hidden': 'true' }, '›'), node]
+                    : [node]
+                })),
+              renderSubviewTabs())
+            : null,
           blockedText
             ? h('p', { style: S.error, role: 'alert' }, t('dock.blocked', { reason: blockedText }))
             : null,

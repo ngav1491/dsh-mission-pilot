@@ -8473,3 +8473,87 @@ test('Responsive flow viewport: multi-screen Auto-Fit, adaptive multi-column Wor
   assert.equal(pickedDagTasks.at(-1), 't3')
   dagView.unmount()
 })
+
+test('Collapsible long Objective and Header Compact toggle keep Cockpit & Board charts unobstructed', () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { MissionControlView, MissionBoardTab, DICT_EN, DICT_VI } = mod.__internals
+  const ctx = createMockCtx()
+  assert.deepEqual(Object.keys(DICT_EN).sort(), Object.keys(DICT_VI).sort())
+
+  const longObjective = 'Hãy phân tích toàn bộ codebase hiện có, sau đó đề xuất phương án chi tiết để chuyển chức năng liên quan thành plugin cho dsh, thay thế cách sử dụng mcp hoặc cli call hiện tại và trình bày rõ kiến trúc từng bước.'
+  const mission = {
+    id: 'm-long-obj',
+    title: 'Kiến trúc plugin DSH',
+    objective: longObjective,
+    phase: 'executing',
+    approved: true,
+    maxWorkers: 2,
+    runningWorkers: 0,
+    tasks: [{ id: 't1', subject: 'Analyze', status: 'completed', mode: 'readonly', milestoneId: 'M1' }],
+    milestones: [{ id: 'M1', title: 'Core', status: 'validated', total: 1, completed: 1 }],
+    validationContract: [],
+    activeJobs: [],
+  }
+
+  // 1. MissionControlView: long objective starts clamped (1-line), expands/collapses, and header minimize hides objective+stepper while keeping subview tabs.
+  const cockpitView = mount(MissionControlView, {
+    ctx,
+    sessionId: 's-long-obj',
+    missionFace: createObservable(mission),
+  })
+  assert.equal(cockpitView.tree.props['data-mission-cockpit-header-collapsed'], 'false')
+  const objTextInit = findAll(cockpitView.tree, n => n.type === 'p' && n.props?.className === 'mp-objective-text')[0]
+  assert.ok(objTextInit)
+  assert.equal(objTextInit.props['data-clamped'], 'true', 'long objective must default to 1-line clamped')
+  assert.equal(objTextInit.props['data-expanded'], 'false')
+
+  const objToggle = findAll(cockpitView.tree, n => n.type === 'button' && n.props?.['data-mission-cockpit-toggle-objective'] === 'collapsed')[0]
+  assert.ok(objToggle)
+  assert.equal(objToggle.props.type, 'button')
+  objToggle.props.onClick()
+  cockpitView.rerender()
+  const objTextExp = findAll(cockpitView.tree, n => n.type === 'p' && n.props?.className === 'mp-objective-text')[0]
+  assert.equal(objTextExp.props['data-clamped'], 'false')
+  assert.equal(objTextExp.props['data-expanded'], 'true')
+
+  // Collapse entire header -> hides objective & stepper, preserves subview tabs for navigation.
+  const headerToggle = findAll(cockpitView.tree, n => n.type === 'button' && n.props?.['data-mission-cockpit-toggle-header'] === 'expanded')[0]
+  assert.ok(headerToggle)
+  assert.equal(headerToggle.props.type, 'button')
+  headerToggle.props.onClick()
+  cockpitView.rerender()
+  assert.equal(cockpitView.tree.props['data-mission-cockpit-header-collapsed'], 'true')
+  assert.equal(findAll(cockpitView.tree, n => n.props?.['data-mission-cockpit-objective'] !== undefined).length, 0)
+  assert.equal(findAll(cockpitView.tree, n => n.props?.['data-mission-cockpit-stepper'] !== undefined).length, 0)
+  const topoTabWhileCollapsed = findAll(cockpitView.tree, n => n.type === 'button' && n.props?.['data-mission-cockpit-tab'] === 'topology')[0]
+  assert.ok(topoTabWhileCollapsed, 'subview tabs must stay reachable when header is collapsed')
+  topoTabWhileCollapsed.props.onClick()
+  cockpitView.rerender()
+  assert.equal(cockpitView.tree.props['data-mission-cockpit-subview'], 'topology')
+
+  // Expand header back restores objective & stepper.
+  const headerExpand = findAll(cockpitView.tree, n => n.type === 'button' && n.props?.['data-mission-cockpit-toggle-header'] === 'collapsed')[0]
+  headerExpand.props.onClick()
+  cockpitView.rerender()
+  assert.equal(cockpitView.tree.props['data-mission-cockpit-header-collapsed'], 'false')
+  assert.equal(findAll(cockpitView.tree, n => n.props?.['data-mission-cockpit-stepper'] !== undefined).length, 1)
+  cockpitView.unmount()
+
+  // 2. MissionBoardTab: long objective also defaults to 1-line clamped and toggles cleanly.
+  const boardView = mount(MissionBoardTab, {
+    ctx,
+    sessionId: 's-long-obj',
+    useProjection: key => (key === 'mission' ? mission : null),
+  })
+  const boardObjText = findAll(boardView.tree, n => n.type === 'p' && n.props?.className === 'mp-objective-text')[0]
+  assert.ok(boardObjText)
+  assert.equal(boardObjText.props['data-clamped'], 'true')
+  const boardObjBtn = findAll(boardView.tree, n => n.type === 'button' && n.props?.['data-mission-board-toggle-objective'] === 'collapsed')[0]
+  assert.ok(boardObjBtn)
+  assert.equal(boardObjBtn.props.type, 'button')
+  boardObjBtn.props.onClick()
+  boardView.rerender()
+  assert.equal(findAll(boardView.tree, n => n.type === 'p' && n.props?.className === 'mp-objective-text')[0].props['data-expanded'], 'true')
+  boardView.unmount()
+})
