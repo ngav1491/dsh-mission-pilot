@@ -444,9 +444,10 @@
               })))
       }
 
-      const renderTopologySection = () => (typeof MissionTopologyGraph === 'function'
+      const renderTopologySection = (defaultExpanded = false) => (typeof MissionTopologyGraph === 'function'
         ? h('div', { className: 'mp-cockpit-section', 'data-mission-cockpit-section': 'topology' },
           h(MissionTopologyGraph, {
+            key: `topo-${defaultExpanded ? 'expanded' : 'standard'}`,
             mission,
             liveActivity,
             hoveredTaskId,
@@ -456,6 +457,7 @@
             onOpenSubagent: handleOpenSubagent,
             onRescue: handleRescue,
             pending,
+            defaultExpanded,
             t,
           }))
         : null)
@@ -506,7 +508,7 @@
       const renderSubViewContent = () => {
         if (activeSubView === 'topology') {
           return h('div', { className: 'mp-cockpit-stack' },
-            renderTopologySection(),
+            renderTopologySection(true),
             typeof ActiveAgentsStrip === 'function'
               ? h('section', { className: 'mp-cockpit-panel', 'data-mission-cockpit-section': 'active-agents' },
                 h('div', { className: 'mp-cockpit-panel-head' },

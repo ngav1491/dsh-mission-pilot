@@ -1180,6 +1180,22 @@ window.__ModuleLoader__.load({
       'cockpit.topology.eventKind.escalation': 'Escalate',
       'cockpit.topology.eventKind.guard_denial': 'Guard',
       'cockpit.topology.eventKind.advisory': 'Advisor',
+      'cockpit.topology.allFlowsActive': 'All flows ({total})',
+      'cockpit.topology.showAllFlows': 'Show all ({shown}/{total})',
+      'cockpit.topology.toggleAllFlowsTitle': 'Toggle between all task flows and compact priority view',
+      'cockpit.topology.workerPoolFrame': 'Worker Pool · {count} flows',
+      'cockpit.flow.zoomControlsAria': 'Flow zoom and viewport controls',
+      'cockpit.flow.zoomOut': 'Zoom out',
+      'cockpit.flow.zoomIn': 'Zoom in',
+      'cockpit.flow.zoomFit': 'Fit',
+      'cockpit.flow.zoomFitTitle': 'Auto-fit entire diagram to viewport',
+      'cockpit.flow.zoomFitValue': 'Fit · {pct}%',
+      'cockpit.flow.zoomReset': '100%',
+      'cockpit.flow.zoomResetTitle': 'Reset zoom to 100% actual size',
+      'cockpit.flow.expand': 'Expand',
+      'cockpit.flow.collapse': 'Compact view',
+      'cockpit.flow.expandTitle': 'Toggle taller diagram viewport',
+      'cockpit.flow.panHint': 'Drag to pan · Ctrl+scroll to zoom',
       'cockpit.dag.title': 'Task Dependency DAG & Critical Path',
       'cockpit.dag.empty': 'No mission tasks yet. Once the plan defines tasks and milestones, their dependency DAG and critical path appear here.',
       'cockpit.dag.svgAria': 'Mission task dependency graph grouped by milestone',
@@ -2220,6 +2236,22 @@ window.__ModuleLoader__.load({
       'cockpit.topology.eventKind.escalation': 'Leo thang',
       'cockpit.topology.eventKind.guard_denial': 'Chặn bảo vệ',
       'cockpit.topology.eventKind.advisory': 'Cố vấn',
+      'cockpit.topology.allFlowsActive': 'Đủ luồng ({total})',
+      'cockpit.topology.showAllFlows': 'Hiện tất cả ({shown}/{total})',
+      'cockpit.topology.toggleAllFlowsTitle': 'Chuyển giữa hiển thị toàn bộ luồng tác vụ và chế độ rút gọn',
+      'cockpit.topology.workerPoolFrame': 'Nhóm Worker · {count} luồng',
+      'cockpit.flow.zoomControlsAria': 'Điều khiển thu phóng và khung nhìn sơ đồ',
+      'cockpit.flow.zoomOut': 'Thu nhỏ',
+      'cockpit.flow.zoomIn': 'Phóng to',
+      'cockpit.flow.zoomFit': 'Vừa khung',
+      'cockpit.flow.zoomFitTitle': 'Tự động căn vừa toàn bộ sơ đồ vào khung nhìn',
+      'cockpit.flow.zoomFitValue': 'Vừa · {pct}%',
+      'cockpit.flow.zoomReset': '100%',
+      'cockpit.flow.zoomResetTitle': 'Đặt lại tỷ lệ phóng 100% kích thước thật',
+      'cockpit.flow.expand': 'Mở rộng',
+      'cockpit.flow.collapse': 'Thu gọn khung',
+      'cockpit.flow.expandTitle': 'Bật/tắt khung sơ đồ cao hơn',
+      'cockpit.flow.panHint': 'Kéo để di chuyển · Ctrl+cuộn để thu phóng',
       'cockpit.dag.title': 'Đồ thị phụ thuộc DAG & Đường găng',
       'cockpit.dag.empty': 'Chưa có tác vụ nào. Khi kế hoạch định nghĩa tác vụ và cột mốc, đồ thị DAG và đường găng sẽ hiển thị tại đây.',
       'cockpit.dag.svgAria': 'Đồ thị phụ thuộc tác vụ theo cột mốc',
@@ -2684,7 +2716,7 @@ window.__ModuleLoader__.load({
       '  gap: 14px;',
       '  min-width: 0;',
       '}',
-      '@container (min-width: 980px) {',
+      '@container (min-width: 1440px) {',
       '  .mp-cockpit-grid {',
       '    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);',
       '    align-items: start;',
@@ -2752,16 +2784,137 @@ window.__ModuleLoader__.load({
       '}',
       '.mp-topo-svg-scroll, .mp-topology-svg-wrap, .mp-topo-canvas-wrap {',
       '  width: 100%;',
-      '  overflow-x: auto;',
-      '  overflow-y: hidden;',
+      '  overflow: auto;',
+      '  overscroll-behavior: contain;',
       '  border-radius: 8px;',
       '  border: 1px solid var(--dsw-alias-border-l1);',
       '  background: var(--dsw-alias-bg-layer-1);',
       '}',
       '.mp-topo-svg {',
       '  display: block;',
+      '  flex: 0 0 auto;',
+      '}',
+      '.mp-flow-shell {',
+      '  display: flex;',
+      '  flex-direction: column;',
+      '  gap: 6px;',
+      '  min-width: 0;',
+      '}',
+      '.mp-flow-toolbar {',
+      '  display: flex;',
+      '  align-items: center;',
+      '  justify-content: space-between;',
+      '  gap: 8px;',
+      '  flex-wrap: wrap;',
+      '  min-width: 0;',
+      '}',
+      '.mp-flow-toolbar-group {',
+      '  display: inline-flex;',
+      '  align-items: center;',
+      '  gap: 4px;',
+      '  flex-wrap: wrap;',
+      '  min-width: 0;',
+      '}',
+      '.mp-flow-zoom-group {',
+      '  display: inline-flex;',
+      '  align-items: center;',
+      '  gap: 2px;',
+      '  padding: 2px;',
+      '  border-radius: 7px;',
+      '  border: 1px solid var(--dsw-alias-border-l2);',
+      '  background: var(--dsw-alias-bg-layer-2);',
+      '}',
+      '.mp-flow-zoom-btn {',
+      '  display: inline-flex;',
+      '  align-items: center;',
+      '  justify-content: center;',
+      '  min-width: 24px;',
+      '  height: 22px;',
+      '  padding: 0 6px;',
+      '  border: none;',
+      '  border-radius: 5px;',
+      '  background: transparent;',
+      '  color: var(--dsw-alias-label-secondary);',
+      '  font-size: 11px;',
+      '  font-weight: 600;',
+      '  line-height: 1;',
+      '  cursor: pointer;',
+      '  white-space: nowrap;',
+      '  transition: background-color 110ms ease, color 110ms ease;',
+      '}',
+      '.mp-flow-zoom-btn:hover:not(:disabled) {',
+      '  background: var(--dsw-alias-interactive-bg-hover);',
+      '  color: var(--dsw-alias-label-primary);',
+      '}',
+      '.mp-flow-zoom-btn[aria-pressed="true"] {',
+      '  background: var(--dsw-alias-state-business-tertiary);',
+      '  color: var(--dsw-alias-state-business-primary);',
+      '}',
+      '.mp-flow-zoom-btn:disabled {',
+      '  opacity: 0.42;',
+      '  cursor: not-allowed;',
+      '}',
+      '.mp-flow-zoom-readout {',
+      '  display: inline-flex;',
+      '  align-items: center;',
+      '  justify-content: center;',
+      '  min-width: 56px;',
+      '  padding: 0 6px;',
+      '  font-size: 10.5px;',
+      '  font-weight: 600;',
+      '  font-variant-numeric: tabular-nums;',
+      '  color: var(--dsw-alias-label-primary);',
+      '  white-space: nowrap;',
+      '}',
+      '.mp-flow-hint {',
+      '  font-size: 10.5px;',
+      '  color: var(--dsw-alias-label-tertiary);',
+      '  white-space: nowrap;',
+      '}',
+      '.mp-flow-viewport {',
+      '  position: relative;',
       '  width: 100%;',
-      '  height: auto;',
+      '  height: clamp(290px, 52vh, 560px);',
+      '  min-height: 240px;',
+      '  overflow: auto;',
+      '  overscroll-behavior: contain;',
+      '  border-radius: 8px;',
+      '  border: 1px solid var(--dsw-alias-border-l1);',
+      '  background: var(--dsw-alias-bg-layer-1);',
+      '  box-sizing: border-box;',
+      '}',
+      '.mp-flow-viewport[data-expanded="true"] {',
+      '  height: clamp(440px, 76vh, 920px);',
+      '}',
+      '.mp-flow-viewport[data-pannable="true"] {',
+      '  cursor: grab;',
+      '}',
+      '.mp-flow-viewport[data-panning="true"] {',
+      '  cursor: grabbing;',
+      '  user-select: none;',
+      '}',
+      '.mp-flow-stage {',
+      '  box-sizing: border-box;',
+      '  min-width: 100%;',
+      '  min-height: 100%;',
+      '  padding: 8px;',
+      '  display: flex;',
+      '}',
+      '.mp-flow-svg-frame {',
+      '  margin: auto;',
+      '  flex: 0 0 auto;',
+      '  display: block;',
+      '}',
+      '@container (max-width: 560px) {',
+      '  .mp-flow-viewport {',
+      '    height: clamp(240px, 44vh, 400px);',
+      '  }',
+      '  .mp-flow-viewport[data-expanded="true"] {',
+      '    height: clamp(340px, 68vh, 660px);',
+      '  }',
+      '  .mp-flow-hint {',
+      '    display: none;',
+      '  }',
       '}',
       '.mp-topo-edge-flow {',
       '  stroke-dasharray: 6 6;',
@@ -2831,8 +2984,8 @@ window.__ModuleLoader__.load({
       '}',
       '.mp-dag-scroll {',
       '  width: 100%;',
-      '  overflow-x: auto;',
-      '  overflow-y: hidden;',
+      '  overflow: auto;',
+      '  overscroll-behavior: contain;',
       '  border-radius: 8px;',
       '  border: 1px solid var(--dsw-alias-border-l1);',
       '  background: var(--dsw-alias-bg-layer-1);',
@@ -11964,16 +12117,22 @@ window.__ModuleLoader__.load({
       return h('span', null, t('board.tabTitle', { done, total }))
     }
 
-    const TOPO_WIDTH = 920
-    const TOPO_CONTENT_TOP = 42
+    const TOPO_WIDTH = 964
+    const TOPO_CONTENT_TOP = 44
     const TOPO_COL1_X = 20
-    const TOPO_COL1_W = 184
-    const TOPO_COL2_X = 256
-    const TOPO_COL2_W = 232
-    const TOPO_COL3_X = 538
-    const TOPO_COL3_W = 160
-    const TOPO_COL4_X = 746
-    const TOPO_COL4_W = 154
+    const TOPO_COL1_W = 188
+    const TOPO_COL_GAP_12 = 54
+    const TOPO_COL2_X = TOPO_COL1_X + TOPO_COL1_W + TOPO_COL_GAP_12
+    const TOPO_COL2_W = 244
+    const TOPO_COL_GAP_23 = 54
+    const TOPO_COL3_W = 166
+    const TOPO_COL_GAP_34 = 50
+    const TOPO_COL4_W = 164
+    const TOPO_PAD_RIGHT = 24
+    const TOPO_POOL_PAD_X = 14
+    const TOPO_POOL_PAD_Y = 14
+    const TOPO_POOL_GAP_X = 12
+    const TOPO_POOL_GAP_Y = 10
     const TOPO_AGENT_H = 62
     const TOPO_AGENT_GAP = 12
     const TOPO_HUB_H = 124
@@ -11981,8 +12140,298 @@ window.__ModuleLoader__.load({
     const TOPO_VAL_GAP = 24
     const TOPO_RECENT_EVENT_PULSE_MS = 15_000
     const TOPO_MAX_EXEC_NODES = 6
+    const TOPO_SINGLE_COL_LIMIT = 8
     const TOPO_WRAPUP_RING_R = 9
     const TOPO_WRAPUP_RING_C = 2 * Math.PI * TOPO_WRAPUP_RING_R
+
+    const FLOW_ZOOM_MIN = 0.25
+    const FLOW_ZOOM_MAX = 2.5
+    const FLOW_ZOOM_STEP = 0.15
+    const FLOW_FIT_MAX_SCALE = 1.2
+
+    function clampFlowZoom(value) {
+      const n = Number(value)
+      if (!Number.isFinite(n) || n <= 0) return 1
+      return Math.round(Math.min(FLOW_ZOOM_MAX, Math.max(FLOW_ZOOM_MIN, n)) * 1000) / 1000
+    }
+
+    function computeFlowFitScale(contentWidth, contentHeight, viewportWidth, viewportHeight, options = null) {
+      const cw = Number(contentWidth)
+      const ch = Number(contentHeight)
+      if (!Number.isFinite(cw) || cw <= 0 || !Number.isFinite(ch) || ch <= 0) return 1
+      const padX = Number.isFinite(Number(options?.paddingX)) ? Number(options.paddingX) : 20
+      const padY = Number.isFinite(Number(options?.paddingY)) ? Number(options.paddingY) : 20
+      const maxFitScale = Number.isFinite(Number(options?.maxFitScale)) && Number(options.maxFitScale) > 0
+        ? Math.min(FLOW_ZOOM_MAX, Number(options.maxFitScale))
+        : FLOW_FIT_MAX_SCALE
+      const minScale = Number.isFinite(Number(options?.minScale)) && Number(options.minScale) > 0
+        ? Math.max(FLOW_ZOOM_MIN, Number(options.minScale))
+        : FLOW_ZOOM_MIN
+      const vw = Number(viewportWidth)
+      const vh = Number(viewportHeight)
+      const scaleX = Number.isFinite(vw) && vw > 0
+        ? Math.max(120, vw - padX) / cw
+        : maxFitScale
+      const scaleY = Number.isFinite(vh) && vh > 0
+        ? Math.max(120, vh - padY) / ch
+        : maxFitScale
+      const raw = Math.min(scaleX, scaleY, maxFitScale)
+      return clampFlowZoom(Math.max(minScale, raw))
+    }
+
+    function FlowViewport({
+      contentWidth,
+      contentHeight,
+      ariaLabel,
+      dataAttr = 'flow',
+      extraControls = null,
+      defaultExpanded = false,
+      renderContent = null,
+      children,
+      t,
+    }) {
+      const viewportRef = React.useRef(null)
+      const panRef = React.useRef({ active: false, startX: 0, startY: 0, scrollLeft: 0, scrollTop: 0 })
+      const scaleRef = React.useRef(1)
+      const [zoomMode, setZoomMode] = React.useState('fit')
+      const [manualZoom, setManualZoom] = React.useState(1)
+      const [expanded, setExpanded] = React.useState(Boolean(defaultExpanded))
+      const [isPanning, setIsPanning] = React.useState(false)
+      const [measuredSize, setMeasuredSize] = React.useState({ width: 0, height: 0 })
+
+      React.useEffect(() => {
+        const el = viewportRef.current
+        if (!el) return undefined
+        const measure = () => {
+          const nextW = Math.round(Number(el.clientWidth) || 0)
+          const nextH = Math.round(Number(el.clientHeight) || 0)
+          if (nextW <= 0 && nextH <= 0) return
+          setMeasuredSize(prev => (
+            Math.abs(prev.width - nextW) < 2 && Math.abs(prev.height - nextH) < 2
+              ? prev
+              : { width: nextW, height: nextH }
+          ))
+        }
+        measure()
+        let observer = null
+        if (typeof ResizeObserver === 'function') {
+          try {
+            observer = new ResizeObserver(measure)
+            observer.observe(el)
+          } catch {
+            observer = null
+          }
+        }
+        const hasWin = typeof window !== 'undefined' && typeof window.addEventListener === 'function'
+        if (hasWin) window.addEventListener('resize', measure)
+        const handleNativeWheel = event => {
+          if (!event || (!event.ctrlKey && !event.metaKey)) return
+          event.preventDefault?.()
+          const delta = (event.deltaY ?? 0) < 0 ? 0.12 : -0.12
+          const next = clampFlowZoom((scaleRef.current || 1) + delta)
+          setZoomMode('manual')
+          setManualZoom(next)
+        }
+        const hasElListen = typeof el.addEventListener === 'function'
+        if (hasElListen) el.addEventListener('wheel', handleNativeWheel, { passive: false })
+        return () => {
+          try { observer?.disconnect?.() } catch { /* ignore */ }
+          if (hasWin) window.removeEventListener('resize', measure)
+          if (hasElListen) el.removeEventListener('wheel', handleNativeWheel)
+        }
+      }, [expanded])
+
+      React.useEffect(() => {
+        if (!isPanning) return undefined
+        if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined
+        const handleMove = event => {
+          const pan = panRef.current
+          const el = viewportRef.current
+          if (!pan.active || !el) return
+          const dx = (event?.clientX ?? pan.startX) - pan.startX
+          const dy = (event?.clientY ?? pan.startY) - pan.startY
+          el.scrollLeft = Math.max(0, pan.scrollLeft - dx)
+          el.scrollTop = Math.max(0, pan.scrollTop - dy)
+        }
+        const handleUp = () => {
+          panRef.current.active = false
+          setIsPanning(false)
+        }
+        window.addEventListener('mousemove', handleMove)
+        window.addEventListener('mouseup', handleUp)
+        window.addEventListener('blur', handleUp)
+        return () => {
+          window.removeEventListener('mousemove', handleMove)
+          window.removeEventListener('mouseup', handleUp)
+          window.removeEventListener('blur', handleUp)
+        }
+      }, [isPanning])
+
+      const effectiveViewportW = measuredSize.width > 0 ? measuredSize.width : 980
+      const effectiveViewportH = measuredSize.height > 0 ? measuredSize.height : (expanded ? 760 : 500)
+      const fitScale = computeFlowFitScale(contentWidth, contentHeight, effectiveViewportW, effectiveViewportH, {
+        maxFitScale: expanded ? 1.35 : FLOW_FIT_MAX_SCALE,
+      })
+      const scale = zoomMode === 'fit' ? fitScale : clampFlowZoom(manualZoom)
+      scaleRef.current = scale
+      const zoomPct = Math.round(scale * 100)
+      const scaledWidth = Math.max(1, Math.round(contentWidth * scale))
+      const scaledHeight = Math.max(1, Math.round(contentHeight * scale))
+      const isPannable = scaledWidth > (effectiveViewportW - 18) || scaledHeight > (effectiveViewportH - 18)
+
+      const stepZoom = delta => {
+        const snapped = Math.round((scale + delta) * 20) / 20
+        setZoomMode('manual')
+        setManualZoom(clampFlowZoom(snapped))
+      }
+
+      const handleFit = () => {
+        setZoomMode('fit')
+        const el = viewportRef.current
+        if (el) {
+          el.scrollLeft = 0
+          el.scrollTop = 0
+        }
+      }
+
+      const handleReset100 = () => {
+        setZoomMode('manual')
+        setManualZoom(1)
+      }
+
+      const handleMouseDown = event => {
+        if (!event || event.button !== 0) return
+        if (event.target?.closest?.('[role="button"], button, a, input, select, textarea')) return
+        const el = viewportRef.current
+        if (!el) return
+        const canScroll = isPannable
+          || el.scrollWidth > el.clientWidth + 2
+          || el.scrollHeight > el.clientHeight + 2
+        if (!canScroll) return
+        panRef.current = {
+          active: true,
+          startX: event.clientX ?? 0,
+          startY: event.clientY ?? 0,
+          scrollLeft: el.scrollLeft ?? 0,
+          scrollTop: el.scrollTop ?? 0,
+        }
+        setIsPanning(true)
+      }
+
+      const handleKeyDown = event => {
+        if (!event || event.target?.closest?.('input, textarea, select')) return
+        if (event.key === '+' || event.key === '=') {
+          event.preventDefault?.()
+          stepZoom(FLOW_ZOOM_STEP)
+        } else if (event.key === '-' || event.key === '_') {
+          event.preventDefault?.()
+          stepZoom(-FLOW_ZOOM_STEP)
+        } else if (event.key === '0') {
+          event.preventDefault?.()
+          handleFit()
+        }
+      }
+
+      const readoutText = zoomMode === 'fit'
+        ? topoT(t, 'cockpit.flow.zoomFitValue', { pct: zoomPct }, 'Fit · {pct}%')
+        : `${zoomPct}%`
+
+      return h('div', {
+        className: 'mp-flow-shell',
+        'data-mission-flow-shell': dataAttr,
+      },
+        h('div', {
+          className: 'mp-flow-toolbar',
+          role: 'toolbar',
+          'aria-label': topoT(t, 'cockpit.flow.zoomControlsAria', null, 'Flow zoom and viewport controls'),
+          'data-mission-flow-zoom-controls': dataAttr,
+        },
+          h('div', { className: 'mp-flow-toolbar-group' },
+            extraControls || null,
+            h('span', { className: 'mp-flow-hint' },
+              topoT(t, 'cockpit.flow.panHint', null, 'Drag to pan · Ctrl+scroll to zoom'))),
+          h('div', { className: 'mp-flow-toolbar-group' },
+            h('div', { className: 'mp-flow-zoom-group' },
+              h('button', {
+                type: 'button',
+                className: 'mp-control mp-flow-zoom-btn',
+                disabled: scale <= FLOW_ZOOM_MIN + 0.001,
+                title: topoT(t, 'cockpit.flow.zoomOut', null, 'Zoom out'),
+                'aria-label': topoT(t, 'cockpit.flow.zoomOut', null, 'Zoom out'),
+                'data-mission-flow-zoom-out': dataAttr,
+                onClick: () => stepZoom(-FLOW_ZOOM_STEP),
+              }, '−'),
+              h('span', {
+                className: 'mp-flow-zoom-readout',
+                role: 'status',
+                'data-mission-flow-zoom-value': String(zoomPct),
+                'data-mission-flow-zoom-mode': zoomMode,
+              }, readoutText),
+              h('button', {
+                type: 'button',
+                className: 'mp-control mp-flow-zoom-btn',
+                disabled: scale >= FLOW_ZOOM_MAX - 0.001,
+                title: topoT(t, 'cockpit.flow.zoomIn', null, 'Zoom in'),
+                'aria-label': topoT(t, 'cockpit.flow.zoomIn', null, 'Zoom in'),
+                'data-mission-flow-zoom-in': dataAttr,
+                onClick: () => stepZoom(FLOW_ZOOM_STEP),
+              }, '+'),
+              h('button', {
+                type: 'button',
+                className: 'mp-control mp-flow-zoom-btn',
+                'aria-pressed': zoomMode === 'fit',
+                title: topoT(t, 'cockpit.flow.zoomFitTitle', null, 'Auto-fit entire diagram to viewport'),
+                'data-mission-flow-zoom-fit': dataAttr,
+                onClick: handleFit,
+              }, topoT(t, 'cockpit.flow.zoomFit', null, 'Fit')),
+              h('button', {
+                type: 'button',
+                className: 'mp-control mp-flow-zoom-btn',
+                'aria-pressed': zoomMode === 'manual' && zoomPct === 100,
+                title: topoT(t, 'cockpit.flow.zoomResetTitle', null, 'Reset zoom to 100% actual size'),
+                'data-mission-flow-zoom-reset': dataAttr,
+                onClick: handleReset100,
+              }, topoT(t, 'cockpit.flow.zoomReset', null, '100%'))),
+            h('button', {
+              type: 'button',
+              className: 'mp-control mp-flow-zoom-btn',
+              style: {
+                border: '1px solid var(--dsw-alias-border-l2)',
+                background: expanded ? 'var(--dsw-alias-state-business-tertiary)' : 'var(--dsw-alias-bg-layer-2)',
+                color: expanded ? 'var(--dsw-alias-state-business-primary)' : 'var(--dsw-alias-label-secondary)',
+                height: '26px',
+                padding: '0 8px',
+              },
+              'aria-pressed': expanded,
+              title: topoT(t, 'cockpit.flow.expandTitle', null, 'Toggle taller diagram viewport'),
+              'data-mission-flow-expand': dataAttr,
+              onClick: () => setExpanded(cur => !cur),
+            }, expanded
+              ? topoT(t, 'cockpit.flow.collapse', null, 'Compact view')
+              : topoT(t, 'cockpit.flow.expand', null, 'Expand')))),
+        h('div', {
+          ref: viewportRef,
+          className: 'mp-flow-viewport',
+          tabIndex: 0,
+          role: 'region',
+          'aria-label': ariaLabel || undefined,
+          'data-mission-flow-viewport': dataAttr,
+          'data-expanded': expanded ? 'true' : 'false',
+          'data-pannable': isPannable ? 'true' : 'false',
+          'data-panning': isPanning ? 'true' : 'false',
+          onMouseDown: handleMouseDown,
+          onKeyDown: handleKeyDown,
+        },
+          h('div', {
+            className: 'mp-flow-stage',
+            'data-mission-flow-stage': dataAttr,
+          },
+            typeof renderContent === 'function'
+              ? renderContent({ scale, zoomPct, scaledWidth, scaledHeight, zoomMode, expanded })
+              : (typeof children === 'function'
+                ? children({ scale, zoomPct, scaledWidth, scaledHeight, zoomMode, expanded })
+                : children))))
+    }
 
     const TOPO_ADVISOR_ROLES = new Set(['planning_advisor', 'plan_advisor', 'advise', 'planning_critic'])
     const TOPO_PLANNING_SCOUTS = Object.freeze([
@@ -12247,7 +12696,9 @@ window.__ModuleLoader__.load({
         const kind = ev.kind
         const entityMatch = Boolean(
           (edge.taskId && ev.taskId && edge.taskId === ev.taskId)
-          || (edge.childId && ev.childId && edge.childId === ev.childId),
+          || (edge.childId && ev.childId && edge.childId === ev.childId)
+          || (Array.isArray(edge.taskIds) && ev.taskId && edge.taskIds.includes(ev.taskId))
+          || (Array.isArray(edge.childIds) && ev.childId && edge.childIds.includes(ev.childId)),
         )
         const endpointMatch = matchesEventEndpoint(ev.from, fromNode) && matchesEventEndpoint(ev.to, toNode)
         if (endpointMatch) return true
@@ -12287,7 +12738,7 @@ window.__ModuleLoader__.load({
       return false
     }
 
-    function prioritizeExecutionNodes(activeJobs, tasks) {
+    function prioritizeExecutionNodes(activeJobs, tasks, maxNodes = Infinity) {
       const workerJobs = activeJobs.filter(job => {
         const role = String(job?.role || 'worker')
         return role !== 'validator' && role !== 'research' && !TOPO_ADVISOR_ROLES.has(role)
@@ -12329,7 +12780,8 @@ window.__ModuleLoader__.load({
         return a.idx - b.idx
       })
 
-      const targetCount = Math.max(entries.length, TOPO_MAX_EXEC_NODES)
+      const hasLimit = Number.isFinite(maxNodes) && maxNodes > 0
+      const targetCount = hasLimit ? Math.max(entries.length, Math.floor(maxNodes)) : Infinity
       for (const item of remainingTasks) {
         if (entries.length >= targetCount) break
         entries.push(item)
@@ -12337,8 +12789,13 @@ window.__ModuleLoader__.load({
       return entries
     }
 
-    function buildMissionTopologyModel(mission, liveActivity, nowMs = Date.now()) {
+    function buildMissionTopologyModel(mission, liveActivity, nowMs = Date.now(), options = null) {
       const ts = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now()
+      const compact = Boolean(options?.compact)
+      const explicitMax = Number(options?.maxExecNodes)
+      const maxExecNodes = Number.isFinite(explicitMax) && explicitMax > 0
+        ? Math.floor(explicitMax)
+        : (compact ? TOPO_MAX_EXEC_NODES : Infinity)
       const phase = typeof mission?.phase === 'string' && mission.phase ? mission.phase : 'planning'
       const isPlanning = phase === 'planning'
       const activeJobs = mergeActiveJobs(mission, liveActivity)
@@ -12500,7 +12957,7 @@ window.__ModuleLoader__.load({
           rescueTarget: activeAdvisor?.runId || activeAdvisor?.childId || activeAdvisor?.name || null,
         })
       } else {
-        const execItems = prioritizeExecutionNodes(activeJobs, tasks)
+        const execItems = prioritizeExecutionNodes(activeJobs, tasks, maxExecNodes)
         if (execItems.length === 0) {
           col2Raw.push({
             id: 'worker-standby',
@@ -12603,25 +13060,72 @@ window.__ModuleLoader__.load({
         }
       }
 
-      // 2. Vertical geometry
-      const col2TotalH = col2Raw.length * TOPO_AGENT_H + Math.max(0, col2Raw.length - 1) * TOPO_AGENT_GAP
+      // 2. Adaptive horizontal & vertical geometry (1-col direct flow for <=8; 2/3/4-col Worker Pool for 9+)
+      const col2SubCols = isPlanning || col2Raw.length <= TOPO_SINGLE_COL_LIMIT
+        ? 1
+        : (col2Raw.length <= 18 ? 2 : (col2Raw.length <= 36 ? 3 : 4))
+      const col2CardW = col2SubCols === 1
+        ? TOPO_COL2_W
+        : (col2SubCols === 2 ? 228 : 212)
+      const col2Rows = col2SubCols === 1
+        ? col2Raw.length
+        : Math.ceil(col2Raw.length / col2SubCols)
+      const col2AreaW = col2SubCols === 1
+        ? TOPO_COL2_W
+        : (TOPO_POOL_PAD_X * 2 + col2SubCols * col2CardW + (col2SubCols - 1) * TOPO_POOL_GAP_X)
+      const col2TotalH = col2SubCols === 1
+        ? (col2Raw.length * TOPO_AGENT_H + Math.max(0, col2Raw.length - 1) * TOPO_AGENT_GAP)
+        : (TOPO_POOL_PAD_Y * 2 + col2Rows * TOPO_AGENT_H + Math.max(0, col2Rows - 1) * TOPO_POOL_GAP_Y)
+
+      const col3X = TOPO_COL2_X + col2AreaW + TOPO_COL_GAP_23
+      const col4X = col3X + TOPO_COL3_W + TOPO_COL_GAP_34
+      const totalWidth = col4X + TOPO_COL4_W + TOPO_PAD_RIGHT
+
       const col4TotalH = 3 * TOPO_VAL_H + 2 * TOPO_VAL_GAP
       const innerHeight = Math.max(col2TotalH, col4TotalH, 270)
       const contentBottom = TOPO_CONTENT_TOP + innerHeight
-      const feedbackChannelY = contentBottom + 28
-      const height = feedbackChannelY + 24
+      const feedbackChannelY = contentBottom + 32
+      const height = feedbackChannelY + 28
 
       // Position Column 2 nodes centered vertically inside innerHeight
       const col2StartY = TOPO_CONTENT_TOP + Math.round((innerHeight - col2TotalH) / 2)
+      const poolFrame = col2SubCols >= 2
+        ? {
+          x: TOPO_COL2_X,
+          y: col2StartY,
+          w: col2AreaW,
+          h: col2TotalH,
+          subCols: col2SubCols,
+          rows: col2Rows,
+          count: col2Raw.length,
+        }
+        : null
       const col2Nodes = col2Raw.map((item, idx) => {
-        const y = col2StartY + idx * (TOPO_AGENT_H + TOPO_AGENT_GAP)
+        if (col2SubCols === 1) {
+          const y = col2StartY + idx * (TOPO_AGENT_H + TOPO_AGENT_GAP)
+          return {
+            ...item,
+            x: TOPO_COL2_X,
+            y,
+            w: col2CardW,
+            h: TOPO_AGENT_H,
+            cx: TOPO_COL2_X + Math.round(col2CardW / 2),
+            cy: y + Math.round(TOPO_AGENT_H / 2),
+          }
+        }
+        const row = Math.floor(idx / col2SubCols)
+        const subCol = idx % col2SubCols
+        const x = TOPO_COL2_X + TOPO_POOL_PAD_X + subCol * (col2CardW + TOPO_POOL_GAP_X)
+        const y = col2StartY + TOPO_POOL_PAD_Y + row * (TOPO_AGENT_H + TOPO_POOL_GAP_Y)
         return {
           ...item,
-          x: TOPO_COL2_X,
+          poolRow: row,
+          poolCol: subCol,
+          x,
           y,
-          w: TOPO_COL2_W,
+          w: col2CardW,
           h: TOPO_AGENT_H,
-          cx: TOPO_COL2_X + Math.round(TOPO_COL2_W / 2),
+          cx: x + Math.round(col2CardW / 2),
           cy: y + Math.round(TOPO_AGENT_H / 2),
         }
       })
@@ -12690,11 +13194,11 @@ window.__ModuleLoader__.load({
           id: 'plan-review',
           column: 3,
           kind: 'plan_review',
-          x: TOPO_COL3_X,
+          x: col3X,
           y: col3Y,
           w: TOPO_COL3_W,
           h: TOPO_HUB_H,
-          cx: TOPO_COL3_X + Math.round(TOPO_COL3_W / 2),
+          cx: col3X + Math.round(TOPO_COL3_W / 2),
           cy: col3Y + Math.round(TOPO_HUB_H / 2),
           titleKey: 'cockpit.topology.planReviewTitle',
           titleFallback: 'Plan Review Card',
@@ -12741,11 +13245,11 @@ window.__ModuleLoader__.load({
           id: 'integration',
           column: 3,
           kind: 'integration',
-          x: TOPO_COL3_X,
+          x: col3X,
           y: col3Y,
           w: TOPO_COL3_W,
           h: TOPO_HUB_H,
-          cx: TOPO_COL3_X + Math.round(TOPO_COL3_W / 2),
+          cx: col3X + Math.round(TOPO_COL3_W / 2),
           cy: col3Y + Math.round(TOPO_HUB_H / 2),
           titleKey: 'cockpit.topology.integrationTitle',
           titleFallback: 'Integration Hub',
@@ -12799,11 +13303,11 @@ window.__ModuleLoader__.load({
         id: 'val-host-gate',
         column: 4,
         kind: 'host_gate',
-        x: TOPO_COL4_X,
+        x: col4X,
         y: valStartY,
         w: TOPO_COL4_W,
         h: TOPO_VAL_H,
-        cx: TOPO_COL4_X + Math.round(TOPO_COL4_W / 2),
+        cx: col4X + Math.round(TOPO_COL4_W / 2),
         cy: valStartY + Math.round(TOPO_VAL_H / 2),
         titleKey: 'cockpit.topology.hostGate',
         titleFallback: 'Host Gate',
@@ -12852,11 +13356,11 @@ window.__ModuleLoader__.load({
         id: 'val-scrutiny',
         column: 4,
         kind: 'scrutiny',
-        x: TOPO_COL4_X,
+        x: col4X,
         y: valStartY + TOPO_VAL_H + TOPO_VAL_GAP,
         w: TOPO_COL4_W,
         h: TOPO_VAL_H,
-        cx: TOPO_COL4_X + Math.round(TOPO_COL4_W / 2),
+        cx: col4X + Math.round(TOPO_COL4_W / 2),
         cy: valStartY + TOPO_VAL_H + TOPO_VAL_GAP + Math.round(TOPO_VAL_H / 2),
         titleKey: 'cockpit.topology.scrutiny',
         titleFallback: 'Scrutiny',
@@ -12912,11 +13416,11 @@ window.__ModuleLoader__.load({
         id: 'val-user-testing',
         column: 4,
         kind: 'user_testing',
-        x: TOPO_COL4_X,
+        x: col4X,
         y: valStartY + 2 * (TOPO_VAL_H + TOPO_VAL_GAP),
         w: TOPO_COL4_W,
         h: TOPO_VAL_H,
-        cx: TOPO_COL4_X + Math.round(TOPO_COL4_W / 2),
+        cx: col4X + Math.round(TOPO_COL4_W / 2),
         cy: valStartY + 2 * (TOPO_VAL_H + TOPO_VAL_GAP) + Math.round(TOPO_VAL_H / 2),
         titleKey: 'cockpit.topology.userTesting',
         titleFallback: 'User Testing',
@@ -12972,45 +13476,94 @@ window.__ModuleLoader__.load({
         })
       }
 
-      // Col 1 (Lead) -> Col 2 (Agents/Workers)
-      for (const target of col2Nodes) {
-        const targetRunning = Boolean(target.isRunning)
-        const active = targetRunning || target.health === 'warn' || target.health === 'stalled' || target.health === 'wrapup' || target.health === 'done'
-        const tone = healthToTone(target.health)
-        pushEdge({
-          id: `e-lead-${target.id}`,
-          from: leadNode.id,
-          to: target.id,
-          path: topoCubicHorizontalPath(leadNode.x + leadNode.w, leadNode.cy, target.x - 3, target.cy),
-          kind: 'dispatch',
-          active,
-          pulsing: targetRunning,
-          tone,
-          taskId: target.taskId,
-          childId: target.childId,
-        })
-      }
+      // Col 1 (Lead) -> Col 2 (Agents/Workers) and Col 2 -> Col 3 (Integration Hub / Plan Review)
+      if (col2SubCols === 1 || !poolFrame) {
+        for (const target of col2Nodes) {
+          const targetRunning = Boolean(target.isRunning)
+          const active = targetRunning || target.health === 'warn' || target.health === 'stalled' || target.health === 'wrapup' || target.health === 'done'
+          const tone = healthToTone(target.health)
+          pushEdge({
+            id: `e-lead-${target.id}`,
+            from: leadNode.id,
+            to: target.id,
+            path: topoCubicHorizontalPath(leadNode.x + leadNode.w, leadNode.cy, target.x - 3, target.cy),
+            kind: 'dispatch',
+            active,
+            pulsing: targetRunning,
+            tone,
+            taskId: target.taskId,
+            childId: target.childId,
+          })
+        }
 
-      // Col 2 (Agents/Workers) -> Col 3 (Integration Hub / Plan Review)
-      for (const source of col2Nodes) {
-        const isDoneOrIntegrated = source.health === 'done' || source.integrationStatus === 'integrated'
-        const isProblem = source.integrationStatus === 'conflict' || source.integrationStatus === 'out_of_scope' || source.health === 'error'
-        const active = Boolean(source.isRunning || isDoneOrIntegrated || isProblem)
-        const tone = isProblem
-          ? (source.integrationStatus === 'conflict' ? 'warn' : 'error')
-          : (source.isRunning ? 'active' : (isDoneOrIntegrated ? 'done' : 'idle'))
-        pushEdge({
-          id: `e-${source.id}-${col3Node.id}`,
-          from: source.id,
-          to: col3Node.id,
-          path: topoCubicHorizontalPath(source.x + source.w, source.cy, col3Node.x - 3, col3Node.cy),
-          kind: isPlanning ? 'review' : 'integrate',
-          active,
-          pulsing: Boolean(source.isRunning),
-          tone,
-          taskId: source.taskId,
-          childId: source.childId,
-        })
+        for (const source of col2Nodes) {
+          const isDoneOrIntegrated = source.health === 'done' || source.integrationStatus === 'integrated'
+          const isProblem = source.integrationStatus === 'conflict' || source.integrationStatus === 'out_of_scope' || source.health === 'error'
+          const active = Boolean(source.isRunning || isDoneOrIntegrated || isProblem)
+          const tone = isProblem
+            ? (source.integrationStatus === 'conflict' ? 'warn' : 'error')
+            : (source.isRunning ? 'active' : (isDoneOrIntegrated ? 'done' : 'idle'))
+          pushEdge({
+            id: `e-${source.id}-${col3Node.id}`,
+            from: source.id,
+            to: col3Node.id,
+            path: topoCubicHorizontalPath(source.x + source.w, source.cy, col3Node.x - 3, col3Node.cy),
+            kind: isPlanning ? 'review' : 'integrate',
+            active,
+            pulsing: Boolean(source.isRunning),
+            tone,
+            taskId: source.taskId,
+            childId: source.childId,
+          })
+        }
+      } else {
+        for (let r = 0; r < poolFrame.rows; r++) {
+          const rowNodes = col2Nodes.slice(r * col2SubCols, (r + 1) * col2SubCols)
+          if (rowNodes.length === 0) continue
+          const rowCy = rowNodes[0].cy
+          const rowTaskIds = rowNodes.map(n => n.taskId).filter(Boolean)
+          const rowChildIds = rowNodes.map(n => n.childId).filter(Boolean)
+          const anyRunning = rowNodes.some(n => n.isRunning)
+          const anyError = rowNodes.some(n => n.health === 'stalled' || n.health === 'error')
+          const anyWarn = rowNodes.some(n => n.health === 'warn' || n.health === 'wrapup')
+          const anyDone = rowNodes.some(n => n.health === 'done')
+          const dispatchTone = anyError ? 'error' : (anyWarn ? 'warn' : (anyRunning ? 'active' : (anyDone ? 'done' : 'idle')))
+          pushEdge({
+            id: `e-lead-pool-row-${r}`,
+            from: leadNode.id,
+            to: rowNodes[0].id,
+            path: topoCubicHorizontalPath(leadNode.x + leadNode.w, leadNode.cy, poolFrame.x - 3, rowCy),
+            kind: 'dispatch',
+            active: anyRunning || anyError || anyWarn || anyDone,
+            pulsing: anyRunning,
+            tone: dispatchTone,
+            taskId: rowTaskIds.length === 1 ? rowTaskIds[0] : null,
+            childId: rowChildIds.length === 1 ? rowChildIds[0] : null,
+            taskIds: rowTaskIds,
+            childIds: rowChildIds,
+          })
+
+          const anyIntegratedOrDone = rowNodes.some(n => n.health === 'done' || n.integrationStatus === 'integrated')
+          const anyConflict = rowNodes.some(n => n.integrationStatus === 'conflict')
+          const anyOutOfScopeOrError = rowNodes.some(n => n.integrationStatus === 'out_of_scope' || n.health === 'error')
+          const integrateTone = anyOutOfScopeOrError
+            ? 'error'
+            : (anyConflict ? 'warn' : (anyRunning ? 'active' : (anyIntegratedOrDone ? 'done' : 'idle')))
+          pushEdge({
+            id: `e-pool-row-${r}-${col3Node.id}`,
+            from: rowNodes[rowNodes.length - 1].id,
+            to: col3Node.id,
+            path: topoCubicHorizontalPath(poolFrame.x + poolFrame.w, rowCy, col3Node.x - 3, col3Node.cy),
+            kind: isPlanning ? 'review' : 'integrate',
+            active: anyRunning || anyIntegratedOrDone || anyConflict || anyOutOfScopeOrError,
+            pulsing: anyRunning,
+            tone: integrateTone,
+            taskId: rowTaskIds.length === 1 ? rowTaskIds[0] : null,
+            childId: rowChildIds.length === 1 ? rowChildIds[0] : null,
+            taskIds: rowTaskIds,
+            childIds: rowChildIds,
+          })
+        }
       }
 
       // Col 3 -> Col 4 (Host Gate)
@@ -13099,15 +13652,31 @@ window.__ModuleLoader__.load({
         ? activeJobs.length
         : col2Nodes.filter(n => n.isRunning).length + (scrutinyNode.isRunning ? 1 : 0) + (userTestingNode.isRunning ? 1 : 0)
 
+      const totalTaskCount = tasks.length
+      const shownTaskCount = col2Nodes.filter(n => n.taskId).length
+      const hiddenTaskCount = isPlanning ? 0 : Math.max(0, totalTaskCount - shownTaskCount)
+
       return {
         phase,
-        width: TOPO_WIDTH,
+        width: totalWidth,
         height,
         nodes,
         edges,
         recentEvents,
         activeCount,
         stalledCount,
+        totalTaskCount,
+        shownTaskCount,
+        hiddenTaskCount,
+        compact,
+        col2SubCols,
+        poolFrame,
+        columnX: {
+          col1: TOPO_COL1_X,
+          col2: TOPO_COL2_X,
+          col3: col3X,
+          col4: col4X,
+        },
       }
     }
 
@@ -13136,35 +13705,39 @@ window.__ModuleLoader__.load({
       onOpenSubagent,
       onRescue,
       pending = false,
+      defaultExpanded = false,
       t,
     }) {
       const idPrefix = usePanelId('mp-topo', mission?.id)
+      const [compactMode, setCompactMode] = React.useState(false)
       const hasLiveJobs = isMissionRunning(mission)
         || (Array.isArray(liveActivity?.activeJobs) && liveActivity.activeJobs.length > 0)
       useLiveTick(hasLiveJobs)
 
       const nowMs = Date.now()
-      const model = buildMissionTopologyModel(mission, liveActivity, nowMs)
+      const model = buildMissionTopologyModel(mission, liveActivity, nowMs, { compact: compactMode })
       const isPlanning = model.phase === 'planning'
-      const totalTasksCount = Array.isArray(mission?.tasks) ? mission.tasks.length : 0
-      const shownCol2Count = model.nodes.filter(n => n.column === 2 && n.taskId).length
+      const totalTasksCount = model.totalTaskCount ?? (Array.isArray(mission?.tasks) ? mission.tasks.length : 0)
+      const shownCol2Count = model.shownTaskCount ?? model.nodes.filter(n => n.column === 2 && n.taskId).length
+      const canToggleAllFlows = !isPlanning && totalTasksCount > TOPO_MAX_EXEC_NODES
 
       const col2Header = isPlanning
         ? topoT(t, 'cockpit.topology.colPlanningAgents', null, 'Planning Agents')
-        : (totalTasksCount > shownCol2Count && shownCol2Count > 0
+        : (totalTasksCount > 0 && (totalTasksCount > shownCol2Count || totalTasksCount > TOPO_MAX_EXEC_NODES)
           ? topoT(t, 'cockpit.topology.colWorkersCount', { shown: shownCol2Count, total: totalTasksCount }, 'Workers & Tasks ({shown}/{total})')
           : topoT(t, 'cockpit.topology.colWorkers', null, 'Workers & Tasks'))
 
+      const colX = model.columnX || { col1: TOPO_COL1_X, col2: TOPO_COL2_X, col3: TOPO_COL2_X + TOPO_COL2_W + TOPO_COL_GAP_23, col4: TOPO_COL2_X + TOPO_COL2_W + TOPO_COL_GAP_23 + TOPO_COL3_W + TOPO_COL_GAP_34 }
       const columnHeaders = [
-        { x: TOPO_COL1_X + 2, text: topoT(t, 'cockpit.topology.colLead', null, 'Lead Architect') },
-        { x: TOPO_COL2_X + 2, text: col2Header },
+        { x: colX.col1 + 2, text: topoT(t, 'cockpit.topology.colLead', null, 'Lead Architect') },
+        { x: colX.col2 + 2, text: col2Header },
         {
-          x: TOPO_COL3_X + 2,
+          x: colX.col3 + 2,
           text: isPlanning
             ? topoT(t, 'cockpit.topology.colPlanReview', null, 'Plan Review')
             : topoT(t, 'cockpit.topology.colIntegration', null, 'Integration Hub'),
         },
-        { x: TOPO_COL4_X + 2, text: topoT(t, 'cockpit.topology.colValidation', null, 'Validation Pipeline') },
+        { x: colX.col4 + 2, text: topoT(t, 'cockpit.topology.colValidation', null, 'Validation Pipeline') },
       ]
 
       const renderSvgPill = (x, y, maxW, text, tone, extraProps = null) => {
@@ -13492,7 +14065,11 @@ window.__ModuleLoader__.load({
         } else {
           // Column 2: Active & Recent Agents / Workers / Scouts / Advisor
           const showMiniChat = Boolean(node.taskId && node.childId && typeof onOpenSubagent === 'function')
-          const titleMax = showMiniChat ? 21 : 25
+          const isCompactCard = node.w < 224
+          const titleMax = isCompactCard
+            ? (showMiniChat ? 17 : 21)
+            : (showMiniChat ? 21 : 25)
+          const subMax = Math.max(20, Math.floor((node.w - 22) / 6.2))
           const subtitleText = node.subtitleKey && !node.subtitle
             ? topoT(t, node.subtitleKey, null, node.subtitleFallback || '')
             : (node.subtitle || node.personaText || node.routeModel || '')
@@ -13562,7 +14139,7 @@ window.__ModuleLoader__.load({
                 y: node.y + 33,
                 fontSize: 9.8,
                 fill: 'var(--dsw-alias-label-secondary)',
-              }, clipTopoText(subtitleText, 31))
+              }, clipTopoText(subtitleText, subMax))
               : null,
             leftPill?.element || null,
             rightPill?.element || null,
@@ -13736,135 +14313,171 @@ window.__ModuleLoader__.load({
             h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
               h('span', { style: { ...S.dot, background: 'var(--dsw-alias-state-success-primary)' } }),
               topoT(t, 'cockpit.topology.legendDone', null, 'Done')))),
-        h('div', {
-          className: 'mp-topo-canvas-wrap',
-          style: {
-            width: '100%',
-            overflowX: 'auto',
-            borderRadius: '8px',
-            border: '1px solid var(--dsw-alias-border-l1)',
-            background: 'var(--dsw-alias-bg-layer-1)',
-          },
+        h(FlowViewport, {
+          contentWidth: model.width,
+          contentHeight: model.height,
+          ariaLabel: topoT(t, 'cockpit.topology.svgAria', null, 'Mission live agent orchestration topology'),
+          dataAttr: 'topology',
+          defaultExpanded,
+          extraControls: canToggleAllFlows
+            ? h('button', {
+              type: 'button',
+              className: 'mp-control mp-flow-zoom-btn',
+              style: {
+                border: '1px solid var(--dsw-alias-border-l2)',
+                background: !compactMode ? 'var(--dsw-alias-state-business-tertiary)' : 'var(--dsw-alias-bg-layer-2)',
+                color: !compactMode ? 'var(--dsw-alias-state-business-primary)' : 'var(--dsw-alias-label-secondary)',
+                height: '26px',
+                padding: '0 8px',
+              },
+              'aria-pressed': !compactMode,
+              'data-mission-topo-show-all': compactMode ? 'compact' : 'all',
+              title: topoT(t, 'cockpit.topology.toggleAllFlowsTitle', null, 'Toggle between all task flows and compact priority view'),
+              onClick: () => setCompactMode(cur => !cur),
+            }, compactMode
+              ? topoT(t, 'cockpit.topology.showAllFlows', { shown: shownCol2Count, total: totalTasksCount }, 'Show all ({shown}/{total})')
+              : topoT(t, 'cockpit.topology.allFlowsActive', { total: totalTasksCount }, 'All flows ({total})'))
+            : null,
+          t,
+          renderContent: ({ scaledWidth, scaledHeight }) => h('svg', {
+          className: 'mp-topo-svg mp-flow-svg-frame',
+          width: scaledWidth,
+          height: scaledHeight,
+          viewBox: `0 0 ${model.width} ${model.height}`,
+          preserveAspectRatio: 'xMidYMid meet',
+          role: 'img',
+          'aria-label': topoT(t, 'cockpit.topology.svgAria', null, 'Mission live agent orchestration topology'),
+          'data-mission-topology-svg': '',
+          'data-mission-topo-pool-cols': String(model.col2SubCols || 1),
         },
-          h('svg', {
-            className: 'mp-topo-svg',
-            width: '100%',
-            viewBox: `0 0 ${model.width} ${model.height}`,
-            role: 'img',
-            'aria-label': topoT(t, 'cockpit.topology.svgAria', null, 'Mission live agent orchestration topology'),
-            'data-mission-topology-svg': '',
-            style: { display: 'block', width: '100%', minWidth: '680px', height: 'auto' },
-          },
-            h('defs', null,
-              h('pattern', {
-                id: `${idPrefix}-grid`,
-                width: 20,
-                height: 20,
-                patternUnits: 'userSpaceOnUse',
-              },
-                h('circle', {
-                  cx: 2,
-                  cy: 2,
-                  r: 1,
-                  fill: 'var(--dsw-alias-border-l2)',
-                  fillOpacity: 0.45,
-                })),
-              h('filter', {
-                id: `${idPrefix}-glow`,
-                x: '-20%',
-                y: '-20%',
-                width: '140%',
-                height: '140%',
-              },
-                h('feGaussianBlur', { stdDeviation: '2.2', result: 'blur' }),
-                h('feMerge', null,
-                  h('feMergeNode', { in: 'blur' }),
-                  h('feMergeNode', { in: 'SourceGraphic' }))),
-              ...['idle', 'active', 'done', 'warn', 'error'].map(toneKey => {
-                const c = topoToneColors(toneKey)
-                return h('marker', {
-                  key: `mk-${toneKey}`,
-                  id: `${idPrefix}-arrow-${toneKey}`,
-                  viewBox: '0 0 8 7',
-                  refX: 7,
-                  refY: 3.5,
-                  markerWidth: 7,
-                  markerHeight: 6,
-                  orient: 'auto',
-                },
-                  h('path', {
-                    d: 'M 0 0.6 L 7.4 3.5 L 0 6.4 Z',
-                    fill: toneKey === 'idle' ? 'var(--dsw-alias-border-l3)' : c.stroke,
-                  }))
+          h('defs', null,
+            h('pattern', {
+              id: `${idPrefix}-grid`,
+              width: 20,
+              height: 20,
+              patternUnits: 'userSpaceOnUse',
+            },
+              h('circle', {
+                cx: 2,
+                cy: 2,
+                r: 1,
+                fill: 'var(--dsw-alias-border-l2)',
+                fillOpacity: 0.45,
               })),
-            h('rect', {
-              x: 0,
-              y: 0,
-              width: model.width,
-              height: model.height,
-              fill: `url(#${idPrefix}-grid)`,
-            }),
-            ...columnHeaders.map((col, idx) => h('text', {
-              key: `col-hdr-${idx}`,
-              x: col.x,
-              y: 22,
-              fontSize: 10,
-              fontWeight: 700,
-              letterSpacing: '0.04em',
-              fill: 'var(--dsw-alias-label-tertiary)',
-            }, String(col.text || '').toUpperCase())),
-            h('g', { 'data-mission-topo-edges': '' },
-              ...model.edges.map(edge => {
-                const c = topoToneColors(edge.tone)
-                const isTaskHighlight = Boolean(
-                  edge.taskId && ((hoveredTaskId && edge.taskId === hoveredTaskId) || (selectedTaskId && edge.taskId === selectedTaskId)),
-                )
-                const baseStroke = isTaskHighlight
-                  ? 'var(--dsw-alias-state-business-primary)'
-                  : (edge.tone === 'idle' ? 'var(--dsw-alias-border-l3)' : c.stroke)
-                const baseMarker = `url(#${idPrefix}-arrow-${isTaskHighlight ? 'active' : edge.tone})`
-                const labelText = edge.labelKey
-                  ? topoT(t, edge.labelKey, null, edge.labelFallback || '')
-                  : null
-                return h('g', {
-                  key: edge.id,
-                  'data-mission-topo-edge': edge.id,
-                  'data-pulsing': edge.pulsing ? 'true' : undefined,
-                },
-                  h('path', {
+            h('filter', {
+              id: `${idPrefix}-glow`,
+              x: '-20%',
+              y: '-20%',
+              width: '140%',
+              height: '140%',
+            },
+              h('feGaussianBlur', { stdDeviation: '2.2', result: 'blur' }),
+              h('feMerge', null,
+                h('feMergeNode', { in: 'blur' }),
+                h('feMergeNode', { in: 'SourceGraphic' }))),
+            ...['idle', 'active', 'done', 'warn', 'error'].map(toneKey => {
+              const c = topoToneColors(toneKey)
+              return h('marker', {
+                key: `mk-${toneKey}`,
+                id: `${idPrefix}-arrow-${toneKey}`,
+                viewBox: '0 0 8 7',
+                refX: 7,
+                refY: 3.5,
+                markerWidth: 7,
+                markerHeight: 6,
+                orient: 'auto',
+              },
+                h('path', {
+                  d: 'M 0 0.6 L 7.4 3.5 L 0 6.4 Z',
+                  fill: toneKey === 'idle' ? 'var(--dsw-alias-border-l3)' : c.stroke,
+                }))
+            })),
+          h('rect', {
+            x: 0,
+            y: 0,
+            width: model.width,
+            height: model.height,
+            fill: `url(#${idPrefix}-grid)`,
+          }),
+          ...columnHeaders.map((col, idx) => h('text', {
+            key: `col-hdr-${idx}`,
+            x: col.x,
+            y: 22,
+            fontSize: 10,
+            fontWeight: 700,
+            letterSpacing: '0.04em',
+            fill: 'var(--dsw-alias-label-tertiary)',
+          }, String(col.text || '').toUpperCase())),
+          model.poolFrame
+            ? h('g', { 'data-mission-topo-pool-frame': String(model.poolFrame.count) },
+              h('title', null, topoT(t, 'cockpit.topology.workerPoolFrame', { count: model.poolFrame.count }, 'Worker Pool · {count} flows')),
+              h('rect', {
+                x: model.poolFrame.x,
+                y: model.poolFrame.y,
+                width: model.poolFrame.w,
+                height: model.poolFrame.h,
+                rx: 12,
+                fill: 'var(--dsw-alias-bg-layer-2)',
+                fillOpacity: 0.45,
+                stroke: 'var(--dsw-alias-border-l2)',
+                strokeWidth: 1.25,
+                strokeDasharray: '5 4',
+              }))
+            : null,
+          h('g', { 'data-mission-topo-edges': '' },
+            ...model.edges.map(edge => {
+              const c = topoToneColors(edge.tone)
+              const matchesFocus = id => Boolean(
+                id && (edge.taskId === id || (Array.isArray(edge.taskIds) && edge.taskIds.includes(id))),
+              )
+              const isTaskHighlight = matchesFocus(hoveredTaskId) || matchesFocus(selectedTaskId)
+              const baseStroke = isTaskHighlight
+                ? 'var(--dsw-alias-state-business-primary)'
+                : (edge.tone === 'idle' ? 'var(--dsw-alias-border-l3)' : c.stroke)
+              const baseMarker = `url(#${idPrefix}-arrow-${isTaskHighlight ? 'active' : edge.tone})`
+              const labelText = edge.labelKey
+                ? topoT(t, edge.labelKey, null, edge.labelFallback || '')
+                : null
+              return h('g', {
+                key: edge.id,
+                'data-mission-topo-edge': edge.id,
+                'data-pulsing': edge.pulsing ? 'true' : undefined,
+              },
+                h('path', {
+                  d: edge.path,
+                  fill: 'none',
+                  stroke: baseStroke,
+                  strokeWidth: isTaskHighlight ? 2.2 : (edge.active ? 1.7 : 1.25),
+                  strokeOpacity: isTaskHighlight ? 0.95 : (edge.active ? 0.68 : 0.42),
+                  strokeDasharray: (edge.kind === 'validation_handoff' && !edge.active) ? '4 4' : undefined,
+                  markerEnd: baseMarker,
+                }),
+                edge.pulsing
+                  ? h('path', {
+                    className: 'mp-topo-edge-flow',
                     d: edge.path,
                     fill: 'none',
                     stroke: baseStroke,
-                    strokeWidth: isTaskHighlight ? 2.2 : (edge.active ? 1.7 : 1.25),
-                    strokeOpacity: isTaskHighlight ? 0.95 : (edge.active ? 0.68 : 0.42),
-                    strokeDasharray: (edge.kind === 'validation_handoff' && !edge.active) ? '4 4' : undefined,
-                    markerEnd: baseMarker,
-                  }),
-                  edge.pulsing
-                    ? h('path', {
-                      className: 'mp-topo-edge-flow',
-                      d: edge.path,
-                      fill: 'none',
-                      stroke: baseStroke,
-                      strokeWidth: 2.4,
-                      strokeDasharray: '6 8',
-                      strokeLinecap: 'round',
-                      filter: `url(#${idPrefix}-glow)`,
-                    })
-                    : null,
-                  labelText && Number.isFinite(edge.labelX) && Number.isFinite(edge.labelY)
-                    ? h('text', {
-                      x: edge.labelX,
-                      y: edge.labelY,
-                      textAnchor: 'middle',
-                      fontSize: 9,
-                      fontWeight: 600,
-                      fill: edge.active ? baseStroke : 'var(--dsw-alias-label-tertiary)',
-                    }, labelText)
-                    : null)
-              })),
-            h('g', { 'data-mission-topo-nodes': '' },
-              ...model.nodes.map(renderNode)))),
+                    strokeWidth: 2.4,
+                    strokeDasharray: '6 8',
+                    strokeLinecap: 'round',
+                    filter: `url(#${idPrefix}-glow)`,
+                  })
+                  : null,
+                labelText && Number.isFinite(edge.labelX) && Number.isFinite(edge.labelY)
+                  ? h('text', {
+                    x: edge.labelX,
+                    y: edge.labelY,
+                    textAnchor: 'middle',
+                    fontSize: 9,
+                    fontWeight: 600,
+                    fill: edge.active ? baseStroke : 'var(--dsw-alias-label-tertiary)',
+                  }, labelText)
+                  : null)
+            })),
+          h('g', { 'data-mission-topo-nodes': '' },
+            ...model.nodes.map(renderNode))),
+        }),
         showFeed
           ? h('div', {
             className: 'mp-topo-feed',
@@ -14697,27 +15310,22 @@ window.__ModuleLoader__.load({
             renderLegendSwatch('waiting', dagGanttT(t, 'cockpit.dag.legend.waiting', 'Waiting / blockedBy')),
             renderLegendSwatch('superseded', dagGanttT(t, 'cockpit.dag.legend.superseded', 'Superseded / Fix')),
             renderLegendSwatch('warm', dagGanttT(t, 'cockpit.dag.legend.warmRetry', 'Warm Retry')))),
-        h('div', {
-          className: 'mp-dag-scroll',
-          style: {
-            width: '100%',
-            overflowX: 'auto',
-            overflowY: 'hidden',
-            borderRadius: '8px',
-            border: '1px solid var(--dsw-alias-border-l1)',
-            background: 'var(--dsw-alias-bg-layer-2)',
-            minWidth: 0,
-          },
-        },
-          h('svg', {
-            className: 'mp-dag-svg',
+        h(FlowViewport, {
+          contentWidth: layout.width,
+          contentHeight: layout.height,
+          ariaLabel: dagGanttT(t, 'cockpit.dag.svgAria', 'Mission task dependency graph grouped by milestone'),
+          dataAttr: 'dag',
+          t,
+          renderContent: ({ scaledWidth, scaledHeight }) => h('svg', {
+            className: 'mp-dag-svg mp-flow-svg-frame',
             'data-mission-dag-svg': '',
             viewBox: `0 0 ${layout.width} ${layout.height}`,
-            width: layout.width,
-            height: layout.height,
+            preserveAspectRatio: 'xMidYMid meet',
+            width: scaledWidth,
+            height: scaledHeight,
             role: 'img',
             'aria-label': dagGanttT(t, 'cockpit.dag.svgAria', 'Mission task dependency graph grouped by milestone'),
-            style: { display: 'block', minWidth: `${layout.width}px`, height: `${layout.height}px` },
+            style: { display: 'block', flex: '0 0 auto' },
           },
             h('defs', null,
               h('marker', {
@@ -15047,7 +15655,8 @@ window.__ModuleLoader__.load({
                   fontSize: 9.5,
                   fill: 'var(--dsw-alias-label-secondary)',
                 }, clipDagText(metaParts, 28)))
-            }))))
+            })),
+        }))
     }
 
     function timelinePlanningLabel(job) {
@@ -19058,9 +19667,10 @@ window.__ModuleLoader__.load({
               })))
       }
 
-      const renderTopologySection = () => (typeof MissionTopologyGraph === 'function'
+      const renderTopologySection = (defaultExpanded = false) => (typeof MissionTopologyGraph === 'function'
         ? h('div', { className: 'mp-cockpit-section', 'data-mission-cockpit-section': 'topology' },
           h(MissionTopologyGraph, {
+            key: `topo-${defaultExpanded ? 'expanded' : 'standard'}`,
             mission,
             liveActivity,
             hoveredTaskId,
@@ -19070,6 +19680,7 @@ window.__ModuleLoader__.load({
             onOpenSubagent: handleOpenSubagent,
             onRescue: handleRescue,
             pending,
+            defaultExpanded,
             t,
           }))
         : null)
@@ -19120,7 +19731,7 @@ window.__ModuleLoader__.load({
       const renderSubViewContent = () => {
         if (activeSubView === 'topology') {
           return h('div', { className: 'mp-cockpit-stack' },
-            renderTopologySection(),
+            renderTopologySection(true),
             typeof ActiveAgentsStrip === 'function'
               ? h('section', { className: 'mp-cockpit-panel', 'data-mission-cockpit-section': 'active-agents' },
                 h('div', { className: 'mp-cockpit-panel-head' },
@@ -19922,6 +20533,11 @@ window.__ModuleLoader__.load({
         MissionDock,
         MissionBoardTab,
         MissionBoardTabTitle,
+        FLOW_ZOOM_MIN,
+        FLOW_ZOOM_MAX,
+        clampFlowZoom,
+        computeFlowFitScale,
+        FlowViewport,
         buildMissionTopologyModel,
         MissionTopologyGraph,
         computeTaskDagLayout,

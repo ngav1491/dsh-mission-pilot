@@ -670,27 +670,22 @@
             renderLegendSwatch('waiting', dagGanttT(t, 'cockpit.dag.legend.waiting', 'Waiting / blockedBy')),
             renderLegendSwatch('superseded', dagGanttT(t, 'cockpit.dag.legend.superseded', 'Superseded / Fix')),
             renderLegendSwatch('warm', dagGanttT(t, 'cockpit.dag.legend.warmRetry', 'Warm Retry')))),
-        h('div', {
-          className: 'mp-dag-scroll',
-          style: {
-            width: '100%',
-            overflowX: 'auto',
-            overflowY: 'hidden',
-            borderRadius: '8px',
-            border: '1px solid var(--dsw-alias-border-l1)',
-            background: 'var(--dsw-alias-bg-layer-2)',
-            minWidth: 0,
-          },
-        },
-          h('svg', {
-            className: 'mp-dag-svg',
+        h(FlowViewport, {
+          contentWidth: layout.width,
+          contentHeight: layout.height,
+          ariaLabel: dagGanttT(t, 'cockpit.dag.svgAria', 'Mission task dependency graph grouped by milestone'),
+          dataAttr: 'dag',
+          t,
+          renderContent: ({ scaledWidth, scaledHeight }) => h('svg', {
+            className: 'mp-dag-svg mp-flow-svg-frame',
             'data-mission-dag-svg': '',
             viewBox: `0 0 ${layout.width} ${layout.height}`,
-            width: layout.width,
-            height: layout.height,
+            preserveAspectRatio: 'xMidYMid meet',
+            width: scaledWidth,
+            height: scaledHeight,
             role: 'img',
             'aria-label': dagGanttT(t, 'cockpit.dag.svgAria', 'Mission task dependency graph grouped by milestone'),
-            style: { display: 'block', minWidth: `${layout.width}px`, height: `${layout.height}px` },
+            style: { display: 'block', flex: '0 0 auto' },
           },
             h('defs', null,
               h('marker', {
@@ -1020,7 +1015,8 @@
                   fontSize: 9.5,
                   fill: 'var(--dsw-alias-label-secondary)',
                 }, clipDagText(metaParts, 28)))
-            }))))
+            })),
+        }))
     }
 
     function timelinePlanningLabel(job) {

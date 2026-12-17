@@ -8264,3 +8264,212 @@ test('ADR-0016 web regression: openMissionCockpit never crashes on strict Cordis
   assert.equal(dockCockpitOpened, 1)
   dockView.unmount()
 })
+
+test('Responsive flow viewport: multi-screen Auto-Fit, adaptive multi-column Worker Pool (zero lost flows), and interactive Zoom/Fit/100%/Expand for Topology & DAG', () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const {
+    FLOW_ZOOM_MIN,
+    FLOW_ZOOM_MAX,
+    clampFlowZoom,
+    computeFlowFitScale,
+    buildMissionTopologyModel,
+    MissionTopologyGraph,
+    MissionDagGraph,
+    createLocalTranslator,
+    DICT_EN,
+    DICT_VI,
+  } = mod.__internals
+  const t = createLocalTranslator('en')
+
+  // 1. Verify EN/VI parity for all new flow/topology keys.
+  assert.deepEqual(Object.keys(DICT_EN).sort(), Object.keys(DICT_VI).sort())
+
+  // 2. Pure zoom clamp & multi-screen computeFlowFitScale checks.
+  assert.equal(clampFlowZoom(0.05), FLOW_ZOOM_MIN)
+  assert.equal(clampFlowZoom(9.9), FLOW_ZOOM_MAX)
+  assert.equal(clampFlowZoom(NaN), 1)
+
+  const sidebarFit = computeFlowFitScale(964, 566, 380, 360)
+  assert.ok(sidebarFit >= 0.35 && sidebarFit <= 0.42, `narrow sidebar fit should keep all 4 columns visible, got ${sidebarFit}`)
+
+  const laptopFit = computeFlowFitScale(964, 566, 900, 460)
+  assert.ok(laptopFit >= 0.72 && laptopFit <= 0.85, `laptop fit should stay bounded vertically, got ${laptopFit}`)
+
+  const desktop27Fit = computeFlowFitScale(964, 566, 1920, 560)
+  assert.ok(desktop27Fit >= 0.9 && desktop27Fit <= 1.2, `27-inch standard fit must never inflate past 1.2x, got ${desktop27Fit}`)
+
+  const desktop27ExpandedFit = computeFlowFitScale(964, 566, 1920, 860, { maxFitScale: 1.35 })
+  assert.equal(desktop27ExpandedFit, 1.35, 'expanded 27-inch fit caps cleanly at maxFitScale instead of bloating 2x+')
+
+  const largePool27Fit = computeFlowFitScale(1408, 918, 1760, 560)
+  assert.ok(largePool27Fit >= 0.55 && largePool27Fit <= 0.65, `31-flow 3-col pool fits completely on 27-inch viewport, got ${largePool27Fit}`)
+
+  // 3. Adaptive multi-column Worker Pool with 31 tasks: ZERO lost flows, all coords inside viewBox.
+  const nowMs = 1_760_000_000_000
+  const makeTasks = count => Array.from({ length: count }, (_, idx) => ({
+    id: `t${idx + 1}`,
+    subject: `Implement flow segment ${idx + 1}`,
+    status: idx < 2 ? 'in_progress' : (idx < 10 ? 'completed' : (idx === 10 ? 'failed' : 'pending')),
+    mode: idx % 3 === 0 ? 'readonly' : 'worktree',
+    milestoneId: idx < 12 ? 'M1' : 'M2',
+    blockedBy: idx > 0 && idx % 5 === 0 ? [`t${idx}`] : [],
+    workerName: idx < 10 ? `w${(idx % 4) + 1}` : undefined,
+    childId: idx < 2 ? `child-t${idx + 1}` : undefined,
+    integrationStatus: idx < 8 ? 'integrated' : undefined,
+    startedAt: nowMs - (idx + 1) * 30_000,
+    finishedAt: idx >= 2 && idx < 10 ? nowMs - idx * 10_000 : undefined,
+  }))
+
+  const mission31 = {
+    id: 'm-31-flows',
+    title: 'Large Multi-Agent Mission',
+    objective: 'Verify zero lost flows with 31 tasks',
+    phase: 'executing',
+    approved: true,
+    maxWorkers: 4,
+    runningWorkers: 2,
+    tasks: makeTasks(31),
+    milestones: [
+      { id: 'M1', title: 'Core', status: 'active', total: 12, completed: 8 },
+      { id: 'M2', title: 'Expansion', status: 'pending', total: 19, completed: 0 },
+    ],
+    validationContract: [{ id: 'A1', description: 'All flows visible', milestoneId: 'M1', status: 'pending' }],
+    activeJobs: [],
+  }
+  const live31 = {
+    ok: true,
+    timestamp: nowMs,
+    activeJobs: [
+      { runId: 'run-t1', role: 'worker', taskId: 't1', childId: 'child-t1', name: 'w1', state: 'running', startedAt: nowMs - 30_000 },
+      { runId: 'run-t2', role: 'worker', taskId: 't2', childId: 'child-t2', name: 'w2', state: 'running', startedAt: nowMs - 20_000 },
+    ],
+    recentEvents: [
+      { id: 'ev-row2', at: nowMs - 1_500, kind: 'dispatch', from: 'lead', to: 't5', taskId: 't5', label: 'Dispatched t5', status: 'active' },
+    ],
+  }
+
+  const full31 = buildMissionTopologyModel(mission31, live31, nowMs)
+  assert.equal(full31.totalTaskCount, 31)
+  assert.equal(full31.shownTaskCount, 31, 'default topology must show ALL 31 tasks with zero silent truncation')
+  assert.equal(full31.hiddenTaskCount, 0)
+  assert.equal(full31.col2SubCols, 3, '31 tasks should lay out in 3-column widescreen Worker Pool')
+  assert.ok(full31.poolFrame && full31.poolFrame.count === 31 && full31.poolFrame.rows === 11)
+  // Verify every node + 3px halo fits strictly inside [0..width, 0..height].
+  for (const node of full31.nodes) {
+    assert.ok(node.x - 3 >= 0, `node ${node.id} left halo clipped`)
+    assert.ok(node.y - 3 >= 0, `node ${node.id} top halo clipped`)
+    assert.ok(node.x + node.w + 3 <= full31.width, `node ${node.id} right halo clipped (${node.x + node.w + 3} > ${full31.width})`)
+    assert.ok(node.y + node.h + 3 <= full31.height, `node ${node.id} bottom halo clipped (${node.y + node.h + 3} > ${full31.height})`)
+  }
+  // Live event on t5 should pulse its pool dispatch row conduit.
+  assert.ok(full31.edges.some(e => Array.isArray(e.taskIds) && e.taskIds.includes('t5') && e.pulsing === true))
+
+  // 12 tasks -> 2-column pool; 40 tasks -> 4-column pool.
+  const model12 = buildMissionTopologyModel({ ...mission31, tasks: makeTasks(12) }, live31, nowMs)
+  assert.equal(model12.col2SubCols, 2)
+  assert.equal(model12.shownTaskCount, 12)
+  const model40 = buildMissionTopologyModel({ ...mission31, tasks: makeTasks(40) }, live31, nowMs)
+  assert.equal(model40.col2SubCols, 4)
+  assert.equal(model40.shownTaskCount, 40)
+
+  // Compact mode caps to 6 priority flows in 1-column direct Bezier mode.
+  const compact31 = buildMissionTopologyModel(mission31, live31, nowMs, { compact: true })
+  assert.equal(compact31.shownTaskCount, 6)
+  assert.equal(compact31.hiddenTaskCount, 25)
+  assert.equal(compact31.col2SubCols, 1)
+  assert.equal(compact31.poolFrame, null)
+
+  // 4. Interactive Topology zoom, Fit, 100%, Expand, keyboard shortcuts, and All/Compact toggle.
+  const mission15 = { ...mission31, tasks: makeTasks(15) }
+  const topoView = mount(MissionTopologyGraph, {
+    mission: mission15,
+    liveActivity: live31,
+    t,
+  })
+  assert.equal(findAll(topoView.tree, n => n.props?.['data-mission-flow-zoom-controls'] === 'topology').length, 1)
+  assert.equal(findAll(topoView.tree, n => n.props?.['data-mission-topo-pool-frame'] === '15').length, 1)
+  const allButtons = findAll(topoView.tree, n => n.type === 'button')
+  assert.ok(allButtons.length > 0 && allButtons.every(b => b.props.type === 'button'), 'every button must set type="button"')
+
+  const getZoomValue = view => Number(findAll(view.tree, n => n.props?.['data-mission-flow-zoom-value'] !== undefined)[0]?.props?.['data-mission-flow-zoom-value'])
+  const getZoomMode = view => findAll(view.tree, n => n.props?.['data-mission-flow-zoom-mode'] !== undefined)[0]?.props?.['data-mission-flow-zoom-mode']
+  const getTopoSvg = view => findAll(view.tree, n => n.props?.['data-mission-topology-svg'] !== undefined)[0]
+
+  const initialFitPct = getZoomValue(topoView)
+  assert.equal(getZoomMode(topoView), 'fit')
+  assert.ok(initialFitPct >= 25 && initialFitPct <= 120)
+
+  // Zoom in (+) switches to manual mode and grows rendered SVG dimensions.
+  const beforeSvgW = getTopoSvg(topoView).props.width
+  findAll(topoView.tree, n => n.type === 'button' && n.props?.['data-mission-flow-zoom-in'] === 'topology')[0].props.onClick()
+  topoView.rerender()
+  assert.equal(getZoomMode(topoView), 'manual')
+  assert.ok(getZoomValue(topoView) > initialFitPct)
+  assert.ok(getTopoSvg(topoView).props.width > beforeSvgW)
+
+  // Reset 100% sets exact 1:1 native model dimensions.
+  findAll(topoView.tree, n => n.type === 'button' && n.props?.['data-mission-flow-zoom-reset'] === 'topology')[0].props.onClick()
+  topoView.rerender()
+  assert.equal(getZoomValue(topoView), 100)
+  const expected15 = buildMissionTopologyModel(mission15, live31, nowMs)
+  assert.equal(getTopoSvg(topoView).props.width, expected15.width)
+  assert.equal(getTopoSvg(topoView).props.height, expected15.height)
+
+  // Zoom out (-) shrinks below 100%.
+  findAll(topoView.tree, n => n.type === 'button' && n.props?.['data-mission-flow-zoom-out'] === 'topology')[0].props.onClick()
+  topoView.rerender()
+  assert.ok(getZoomValue(topoView) < 100)
+
+  // Fit button restores auto-fit mode.
+  findAll(topoView.tree, n => n.type === 'button' && n.props?.['data-mission-flow-zoom-fit'] === 'topology')[0].props.onClick()
+  topoView.rerender()
+  assert.equal(getZoomMode(topoView), 'fit')
+
+  // Expand button toggles tall viewport and raises fit scale.
+  const viewportBefore = findAll(topoView.tree, n => n.props?.['data-mission-flow-viewport'] === 'topology')[0]
+  assert.equal(viewportBefore.props['data-expanded'], 'false')
+  findAll(topoView.tree, n => n.type === 'button' && n.props?.['data-mission-flow-expand'] === 'topology')[0].props.onClick()
+  topoView.rerender()
+  const viewportAfter = findAll(topoView.tree, n => n.props?.['data-mission-flow-viewport'] === 'topology')[0]
+  assert.equal(viewportAfter.props['data-expanded'], 'true')
+
+  // Keyboard shortcuts (+ / 0) work on viewport.
+  viewportAfter.props.onKeyDown({ key: '+', preventDefault() {} })
+  topoView.rerender()
+  assert.equal(getZoomMode(topoView), 'manual')
+  findAll(topoView.tree, n => n.props?.['data-mission-flow-viewport'] === 'topology')[0].props.onKeyDown({ key: '0', preventDefault() {} })
+  topoView.rerender()
+  assert.equal(getZoomMode(topoView), 'fit')
+
+  // All flows / Compact toggle switches between 15-task 2-col pool and 6-task 1-col view.
+  const toggleBtn = findAll(topoView.tree, n => n.type === 'button' && n.props?.['data-mission-topo-show-all'] !== undefined)[0]
+  assert.equal(toggleBtn.props['data-mission-topo-show-all'], 'all')
+  toggleBtn.props.onClick()
+  topoView.rerender()
+  assert.equal(findAll(topoView.tree, n => n.type === 'button' && n.props?.['data-mission-topo-show-all'] === 'compact').length, 1)
+  assert.equal(getTopoSvg(topoView).props['data-mission-topo-pool-cols'], '1')
+  findAll(topoView.tree, n => n.type === 'button' && n.props?.['data-mission-topo-show-all'] === 'compact')[0].props.onClick()
+  topoView.rerender()
+  assert.equal(getTopoSvg(topoView).props['data-mission-topo-pool-cols'], '2')
+  topoView.unmount()
+
+  // 5. MissionDagGraph exposes matching FlowViewport zoom controls while preserving node selection.
+  const pickedDagTasks = []
+  const dagView = mount(MissionDagGraph, {
+    tasks: mission15.tasks,
+    milestones: mission15.milestones,
+    onSelectTask: id => pickedDagTasks.push(id),
+    t,
+  })
+  assert.equal(findAll(dagView.tree, n => n.props?.['data-mission-flow-zoom-controls'] === 'dag').length, 1)
+  assert.equal(getZoomMode(dagView), 'fit')
+  findAll(dagView.tree, n => n.type === 'button' && n.props?.['data-mission-flow-zoom-reset'] === 'dag')[0].props.onClick()
+  dagView.rerender()
+  assert.equal(getZoomValue(dagView), 100)
+  const dagNode = findAll(dagView.tree, n => n.props?.['data-mission-dag-node'] === 't3')[0]
+  assert.ok(dagNode)
+  dagNode.props.onClick()
+  assert.equal(pickedDagTasks.at(-1), 't3')
+  dagView.unmount()
+})
