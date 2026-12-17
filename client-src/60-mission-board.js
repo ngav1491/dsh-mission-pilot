@@ -11,7 +11,7 @@
       const [actionError, setActionError] = React.useState(null)
       const [activeView, setActiveView] = React.useState(() => {
         const hit = consumeMissionBoardView(sessionId)
-        return hit?.view === 'plan' || hit?.view === 'models' ? hit.view : 'board'
+        return hit?.view === 'plan' || hit?.view === 'models' || hit?.view === 'cockpit' ? hit.view : 'board'
       })
       const [taskFilter, setTaskFilter] = React.useState('all')
       const [taskViewMode, setTaskViewMode] = React.useState('list')
@@ -55,10 +55,10 @@
         setShowAllHistory(false)
         setDismissedEnvKey(null)
         const hit = consumeMissionBoardView(sessionId)
-        setActiveView(hit?.view === 'plan' || hit?.view === 'models' ? hit.view : 'board')
+        setActiveView(hit?.view === 'plan' || hit?.view === 'models' || hit?.view === 'cockpit' ? hit.view : 'board')
       }, [missionId, sessionId])
 
-      // Honor cross-surface navigation intents (e.g. clicking Plan or Models on MissionDock) and consume once.
+      // Honor cross-surface navigation intents (e.g. clicking Plan, Cockpit, or Models on MissionDock) and consume once.
       React.useEffect(() => {
         if (!sessionId || viewIntent.sessionId !== sessionId || !viewIntent.view) return
         const hit = consumeMissionBoardView(sessionId)
@@ -69,6 +69,9 @@
         } else if (hit.view === 'models') {
           setSelectedTaskId(null)
           setActiveView('models')
+        } else if (hit.view === 'cockpit') {
+          setSelectedTaskId(null)
+          setActiveView('cockpit')
         } else if (hit.view === 'board') {
           setActiveView('board')
         }
@@ -170,10 +173,20 @@
         rescue.clear()
         setActionError(null)
         if (typeof onOpenCockpit === 'function') {
-          onOpenCockpit()
+          const handled = onOpenCockpit()
+          if (handled !== false) return
+        }
+        if (activeView === 'cockpit') {
+          setActiveView('board')
           return
         }
-        openMissionCockpit(ctx, t('cockpit.viewTab'))
+        if (openMissionCockpit(ctx, t('cockpit.viewTab'))) {
+          return
+        }
+        // Fallback when the center conversation.view tab strip is hidden (blank session)
+        // or folded into DSH's ViewsMoreMenu on narrower web viewports: render Cockpit inline.
+        setSelectedTaskId(null)
+        setActiveView('cockpit')
       }
 
       const renderWindowControls = () => [
@@ -181,7 +194,8 @@
           key: 'mp-open-cockpit',
           type: 'button',
           className: 'mp-control',
-          style: S.buttonCompact,
+          style: activeView === 'cockpit' ? { ...S.buttonCompact, ...S.dockBtnAccent } : S.buttonCompact,
+          'aria-pressed': activeView === 'cockpit',
           title: t('board.openCockpitAria'),
           'aria-label': t('board.openCockpitAria'),
           'data-mission-open-cockpit': '',
@@ -265,7 +279,9 @@
         }, t('board.quickHistory')))
 
       if (!mission) {
-        const emptyView = activeView === 'models' ? 'models' : 'board'
+        const emptyView = activeView === 'models'
+          ? 'models'
+          : (activeView === 'cockpit' ? 'cockpit' : 'board')
         return h('div', { style: S.boardShell, 'data-mission-board': 'empty', 'data-mission-board-view': emptyView, 'aria-busy': pending },
           h('div', { style: S.boardHeader },
             h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 } },
@@ -291,15 +307,32 @@
                     onClick: () => setActiveView('models'),
                   }, t('board.viewModels'))),
                 ...renderWindowControls()))),
-          h('div', { style: S.boardScroll, 'data-mission-board-scroll': '' },
-            emptyView === 'models'
-              ? h(MissionModelsPanel, { ctx, sessionId, mission: null, workspaceState, t })
-              : h('div', { style: S.boardInner },
-                renderEnvAlertBanner(),
-                h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('board.empty')),
-                h('p', { style: S.note }, t('board.startGuide')),
-                renderQuickActions(),
-                actionError ? h('p', { style: S.error, role: 'alert' }, actionError) : null)))
+          emptyView === 'cockpit'
+            ? h('div', { className: 'mp-board-body', style: S.boardBodyRow },
+              h(MissionControlView, {
+                ctx,
+                sessionId,
+                useProjection,
+                missionFace,
+                sessions: resolvedSessions,
+                liveActivity,
+                embeddedInBoard: true,
+                onRunCommand,
+                onOpenArtifact: handleOpenArtifact,
+                onOpenSubagent: handleOpenSubagent,
+                onOpenBoard: () => setActiveView('board'),
+                onOpenModels: () => setActiveView('models'),
+                t,
+              }))
+            : h('div', { style: S.boardScroll, 'data-mission-board-scroll': '' },
+              emptyView === 'models'
+                ? h(MissionModelsPanel, { ctx, sessionId, mission: null, workspaceState, t })
+                : h('div', { style: S.boardInner },
+                  renderEnvAlertBanner(),
+                  h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('board.empty')),
+                  h('p', { style: S.note }, t('board.startGuide')),
+                  renderQuickActions(),
+                  actionError ? h('p', { style: S.error, role: 'alert' }, actionError) : null)))
       }
 
       const { done, total, tasks } = missionTaskStats(mission)
@@ -340,7 +373,9 @@
       const hasApprovedPlan = Boolean(mission.approved || Number(mission.planVersion ?? 0) > 0)
       const effectiveView = activeView === 'models'
         ? 'models'
-        : (activeView === 'plan' && hasApprovedPlan ? 'plan' : 'board')
+        : activeView === 'cockpit'
+          ? 'cockpit'
+          : (activeView === 'plan' && hasApprovedPlan ? 'plan' : 'board')
       const blockedText = blockedReasonText(mission)
 
       const counts = {
@@ -785,6 +820,7 @@
                 }, '↗')
                 : null,
               h('span', { style: phasePillStyle(mission), role: 'status', 'aria-live': 'polite' }, missionPhaseText(mission, t)))),
+          ...(effectiveView === 'cockpit' ? [] : [
           mission.objective
             ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, `${t('board.objective')}: ${mission.objective}`)
             : null,
@@ -1044,25 +1080,42 @@
                 void run('/mission status')
               },
             }, t('board.status'))),
+          ]),
           actionError ? h('p', { style: S.error, role: 'alert', 'data-mission-board-error': '' }, actionError) : null),
         h('div', { className: 'mp-board-body', style: S.boardBodyRow },
-          h('div', { style: S.boardScroll, 'data-mission-board-scroll': '' },
-            effectiveView === 'models'
-              ? h(MissionModelsPanel, { ctx, sessionId, mission, workspaceState, t })
-              : effectiveView === 'plan'
-                ? h(FinalizedPlanView, {
-                  ctx,
-                  sessionId,
-                  mission,
-                  tabInfo,
-                  onOpenArtifact: handleOpenArtifact,
-                  onInspectTask: id => {
-                    setActiveView('board')
-                    setSelectedTaskId(id)
-                  },
-                  t,
-                })
-                : h('div', { style: S.boardInner },
+          effectiveView === 'cockpit'
+            ? h(MissionControlView, {
+              ctx,
+              sessionId,
+              useProjection,
+              missionFace,
+              sessions: resolvedSessions,
+              liveActivity,
+              embeddedInBoard: true,
+              onRunCommand,
+              onOpenArtifact: handleOpenArtifact,
+              onOpenSubagent: handleOpenSubagent,
+              onOpenBoard: () => setActiveView('board'),
+              onOpenModels: () => setActiveView('models'),
+              t,
+            })
+            : h('div', { style: S.boardScroll, 'data-mission-board-scroll': '' },
+              effectiveView === 'models'
+                ? h(MissionModelsPanel, { ctx, sessionId, mission, workspaceState, t })
+                : effectiveView === 'plan'
+                  ? h(FinalizedPlanView, {
+                    ctx,
+                    sessionId,
+                    mission,
+                    tabInfo,
+                    onOpenArtifact: handleOpenArtifact,
+                    onInspectTask: id => {
+                      setActiveView('board')
+                      setSelectedTaskId(id)
+                    },
+                    t,
+                  })
+                  : h('div', { style: S.boardInner },
                   renderEnvAlertBanner(),
                   isCompleted && mission.finalSummary
                   ? h('section', { style: S.section, 'data-mission-final-summary': '' },

@@ -67,6 +67,16 @@
               }
               return { ok: true }
             },
+            onOpenCockpit: () => {
+              if (openMissionCockpit(ctx, translateFor(ctx, 'cockpit.viewTab'))) {
+                return { ok: true }
+              }
+              requestMissionBoardView(sessionId, 'cockpit')
+              if (!openMissionBoard(ctx, sessionId)) {
+                return executeMissionCommand(ctx, sessionId, '/mission board')
+              }
+              return { ok: true }
+            },
           }),
         }, props => h(MissionDock, { ...props, ctx })))
 
@@ -205,6 +215,16 @@
               requestMissionBoardView(sessionId, 'models')
               if (!openMissionBoard(ctx, sessionId)) {
                 return executeMissionCommand(ctx, sessionId, '/mission models')
+              }
+              return { ok: true }
+            },
+            onOpenCockpit: () => {
+              if (openMissionCockpit(ctx, translateFor(ctx, 'cockpit.viewTab'))) {
+                return { ok: true }
+              }
+              requestMissionBoardView(sessionId, 'cockpit')
+              if (!openMissionBoard(ctx, sessionId)) {
+                return executeMissionCommand(ctx, sessionId, '/mission board')
               }
               return { ok: true }
             },

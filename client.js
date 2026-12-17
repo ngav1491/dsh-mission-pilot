@@ -2591,9 +2591,11 @@ window.__ModuleLoader__.load({
       '}',
       '.mp-cockpit-root {',
       '  position: relative;',
+      '  isolation: isolate;',
       '  display: flex;',
       '  flex-direction: column;',
       '  flex: 1 1 auto;',
+      '  width: 100%;',
       '  height: 100%;',
       '  min-height: 0;',
       '  min-width: 0;',
@@ -6484,7 +6486,7 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function MissionDock({ ctx, sessionId, useProjection, missionFace, sessions, liveActivity: propLiveActivity, onRunCommand, onOpenBoard, onOpenPlan, onOpenModels, t: propT }) {
+    function MissionDock({ ctx, sessionId, useProjection, missionFace, sessions, liveActivity: propLiveActivity, onRunCommand, onOpenBoard, onOpenPlan, onOpenModels, onOpenCockpit, t: propT }) {
       const t = useMissionT(ctx, propT)
       const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
       const pollLive = shouldPollLiveActivity(mission)
@@ -6547,6 +6549,30 @@ window.__ModuleLoader__.load({
       const openBoard = () => {
         rescue.clear()
         requestMissionBoardView(sessionId, 'board')
+        openBoardPane('/mission board')
+      }
+
+      const openCockpit = () => {
+        rescue.clear()
+        if (typeof onOpenCockpit === 'function') {
+          try {
+            const maybe = onOpenCockpit()
+            if (maybe && typeof maybe.then === 'function') {
+              void maybe.then(res => {
+                if (res && res.ok === false) setActionError(res.message || 'Command failed')
+              }).catch(error => {
+                setActionError(error?.message || String(error))
+              })
+            } else if (maybe && maybe.ok === false) {
+              setActionError(maybe.message || 'Command failed')
+            }
+          } catch (error) {
+            setActionError(error?.message || String(error))
+          }
+          return
+        }
+        if (openMissionCockpit(ctx, t('cockpit.viewTab'))) return
+        requestMissionBoardView(sessionId, 'cockpit')
         openBoardPane('/mission board')
       }
 
@@ -6772,6 +6798,16 @@ window.__ModuleLoader__.load({
               title: t('dock.modelsAria'),
               onClick: openModels,
             }, `⚙ ${t('dock.models')}`),
+            h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.dockBtn,
+              disabled: pending,
+              'data-mission-dock-cockpit': '',
+              'aria-label': t('board.openCockpitAria'),
+              title: t('board.openCockpitAria'),
+              onClick: openCockpit,
+            }, t('board.openCockpit')),
             h('button', {
               type: 'button',
               className: 'mp-control',
@@ -10124,7 +10160,7 @@ window.__ModuleLoader__.load({
       const [actionError, setActionError] = React.useState(null)
       const [activeView, setActiveView] = React.useState(() => {
         const hit = consumeMissionBoardView(sessionId)
-        return hit?.view === 'plan' || hit?.view === 'models' ? hit.view : 'board'
+        return hit?.view === 'plan' || hit?.view === 'models' || hit?.view === 'cockpit' ? hit.view : 'board'
       })
       const [taskFilter, setTaskFilter] = React.useState('all')
       const [taskViewMode, setTaskViewMode] = React.useState('list')
@@ -10168,10 +10204,10 @@ window.__ModuleLoader__.load({
         setShowAllHistory(false)
         setDismissedEnvKey(null)
         const hit = consumeMissionBoardView(sessionId)
-        setActiveView(hit?.view === 'plan' || hit?.view === 'models' ? hit.view : 'board')
+        setActiveView(hit?.view === 'plan' || hit?.view === 'models' || hit?.view === 'cockpit' ? hit.view : 'board')
       }, [missionId, sessionId])
 
-      // Honor cross-surface navigation intents (e.g. clicking Plan or Models on MissionDock) and consume once.
+      // Honor cross-surface navigation intents (e.g. clicking Plan, Cockpit, or Models on MissionDock) and consume once.
       React.useEffect(() => {
         if (!sessionId || viewIntent.sessionId !== sessionId || !viewIntent.view) return
         const hit = consumeMissionBoardView(sessionId)
@@ -10182,6 +10218,9 @@ window.__ModuleLoader__.load({
         } else if (hit.view === 'models') {
           setSelectedTaskId(null)
           setActiveView('models')
+        } else if (hit.view === 'cockpit') {
+          setSelectedTaskId(null)
+          setActiveView('cockpit')
         } else if (hit.view === 'board') {
           setActiveView('board')
         }
@@ -10283,10 +10322,20 @@ window.__ModuleLoader__.load({
         rescue.clear()
         setActionError(null)
         if (typeof onOpenCockpit === 'function') {
-          onOpenCockpit()
+          const handled = onOpenCockpit()
+          if (handled !== false) return
+        }
+        if (activeView === 'cockpit') {
+          setActiveView('board')
           return
         }
-        openMissionCockpit(ctx, t('cockpit.viewTab'))
+        if (openMissionCockpit(ctx, t('cockpit.viewTab'))) {
+          return
+        }
+        // Fallback when the center conversation.view tab strip is hidden (blank session)
+        // or folded into DSH's ViewsMoreMenu on narrower web viewports: render Cockpit inline.
+        setSelectedTaskId(null)
+        setActiveView('cockpit')
       }
 
       const renderWindowControls = () => [
@@ -10294,7 +10343,8 @@ window.__ModuleLoader__.load({
           key: 'mp-open-cockpit',
           type: 'button',
           className: 'mp-control',
-          style: S.buttonCompact,
+          style: activeView === 'cockpit' ? { ...S.buttonCompact, ...S.dockBtnAccent } : S.buttonCompact,
+          'aria-pressed': activeView === 'cockpit',
           title: t('board.openCockpitAria'),
           'aria-label': t('board.openCockpitAria'),
           'data-mission-open-cockpit': '',
@@ -10378,7 +10428,9 @@ window.__ModuleLoader__.load({
         }, t('board.quickHistory')))
 
       if (!mission) {
-        const emptyView = activeView === 'models' ? 'models' : 'board'
+        const emptyView = activeView === 'models'
+          ? 'models'
+          : (activeView === 'cockpit' ? 'cockpit' : 'board')
         return h('div', { style: S.boardShell, 'data-mission-board': 'empty', 'data-mission-board-view': emptyView, 'aria-busy': pending },
           h('div', { style: S.boardHeader },
             h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 } },
@@ -10404,15 +10456,32 @@ window.__ModuleLoader__.load({
                     onClick: () => setActiveView('models'),
                   }, t('board.viewModels'))),
                 ...renderWindowControls()))),
-          h('div', { style: S.boardScroll, 'data-mission-board-scroll': '' },
-            emptyView === 'models'
-              ? h(MissionModelsPanel, { ctx, sessionId, mission: null, workspaceState, t })
-              : h('div', { style: S.boardInner },
-                renderEnvAlertBanner(),
-                h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('board.empty')),
-                h('p', { style: S.note }, t('board.startGuide')),
-                renderQuickActions(),
-                actionError ? h('p', { style: S.error, role: 'alert' }, actionError) : null)))
+          emptyView === 'cockpit'
+            ? h('div', { className: 'mp-board-body', style: S.boardBodyRow },
+              h(MissionControlView, {
+                ctx,
+                sessionId,
+                useProjection,
+                missionFace,
+                sessions: resolvedSessions,
+                liveActivity,
+                embeddedInBoard: true,
+                onRunCommand,
+                onOpenArtifact: handleOpenArtifact,
+                onOpenSubagent: handleOpenSubagent,
+                onOpenBoard: () => setActiveView('board'),
+                onOpenModels: () => setActiveView('models'),
+                t,
+              }))
+            : h('div', { style: S.boardScroll, 'data-mission-board-scroll': '' },
+              emptyView === 'models'
+                ? h(MissionModelsPanel, { ctx, sessionId, mission: null, workspaceState, t })
+                : h('div', { style: S.boardInner },
+                  renderEnvAlertBanner(),
+                  h('p', { style: S.note, role: 'status', 'aria-live': 'polite' }, t('board.empty')),
+                  h('p', { style: S.note }, t('board.startGuide')),
+                  renderQuickActions(),
+                  actionError ? h('p', { style: S.error, role: 'alert' }, actionError) : null)))
       }
 
       const { done, total, tasks } = missionTaskStats(mission)
@@ -10453,7 +10522,9 @@ window.__ModuleLoader__.load({
       const hasApprovedPlan = Boolean(mission.approved || Number(mission.planVersion ?? 0) > 0)
       const effectiveView = activeView === 'models'
         ? 'models'
-        : (activeView === 'plan' && hasApprovedPlan ? 'plan' : 'board')
+        : activeView === 'cockpit'
+          ? 'cockpit'
+          : (activeView === 'plan' && hasApprovedPlan ? 'plan' : 'board')
       const blockedText = blockedReasonText(mission)
 
       const counts = {
@@ -10898,6 +10969,7 @@ window.__ModuleLoader__.load({
                 }, '↗')
                 : null,
               h('span', { style: phasePillStyle(mission), role: 'status', 'aria-live': 'polite' }, missionPhaseText(mission, t)))),
+          ...(effectiveView === 'cockpit' ? [] : [
           mission.objective
             ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, `${t('board.objective')}: ${mission.objective}`)
             : null,
@@ -11157,25 +11229,42 @@ window.__ModuleLoader__.load({
                 void run('/mission status')
               },
             }, t('board.status'))),
+          ]),
           actionError ? h('p', { style: S.error, role: 'alert', 'data-mission-board-error': '' }, actionError) : null),
         h('div', { className: 'mp-board-body', style: S.boardBodyRow },
-          h('div', { style: S.boardScroll, 'data-mission-board-scroll': '' },
-            effectiveView === 'models'
-              ? h(MissionModelsPanel, { ctx, sessionId, mission, workspaceState, t })
-              : effectiveView === 'plan'
-                ? h(FinalizedPlanView, {
-                  ctx,
-                  sessionId,
-                  mission,
-                  tabInfo,
-                  onOpenArtifact: handleOpenArtifact,
-                  onInspectTask: id => {
-                    setActiveView('board')
-                    setSelectedTaskId(id)
-                  },
-                  t,
-                })
-                : h('div', { style: S.boardInner },
+          effectiveView === 'cockpit'
+            ? h(MissionControlView, {
+              ctx,
+              sessionId,
+              useProjection,
+              missionFace,
+              sessions: resolvedSessions,
+              liveActivity,
+              embeddedInBoard: true,
+              onRunCommand,
+              onOpenArtifact: handleOpenArtifact,
+              onOpenSubagent: handleOpenSubagent,
+              onOpenBoard: () => setActiveView('board'),
+              onOpenModels: () => setActiveView('models'),
+              t,
+            })
+            : h('div', { style: S.boardScroll, 'data-mission-board-scroll': '' },
+              effectiveView === 'models'
+                ? h(MissionModelsPanel, { ctx, sessionId, mission, workspaceState, t })
+                : effectiveView === 'plan'
+                  ? h(FinalizedPlanView, {
+                    ctx,
+                    sessionId,
+                    mission,
+                    tabInfo,
+                    onOpenArtifact: handleOpenArtifact,
+                    onInspectTask: id => {
+                      setActiveView('board')
+                      setSelectedTaskId(id)
+                    },
+                    t,
+                  })
+                  : h('div', { style: S.boardInner },
                   renderEnvAlertBanner(),
                   isCompleted && mission.finalSummary
                   ? h('section', { style: S.section, 'data-mission-final-summary': '' },
@@ -18526,24 +18615,26 @@ window.__ModuleLoader__.load({
     const COCKPIT_SUBVIEWS = Object.freeze(['overview', 'topology', 'timeline', 'quality', 'kanban'])
 
     function openMissionCockpit(ctx, viewLabel) {
-      if (typeof ctx?.conversation?.selectView === 'function') {
+      const conv = readService(ctx, 'conversation')
+      if (typeof conv?.selectView === 'function') {
         try {
-          ctx.conversation.selectView(COCKPIT_VIEW_ID)
+          conv.selectView(COCKPIT_VIEW_ID)
           return true
         } catch { /* fall through to tab strip lookup */ }
       }
       if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
         try {
-          const candidates = [
-            typeof viewLabel === 'string' ? viewLabel.trim() : '',
-            DICT_EN['cockpit.viewTab'],
-            DICT_VI['cockpit.viewTab'],
-            COCKPIT_VIEW_ID,
-          ].filter(Boolean)
+          const candidates = new Set([
+            typeof viewLabel === 'string' ? viewLabel.trim().toLowerCase() : '',
+            String(DICT_EN['cockpit.viewTab'] || '').trim().toLowerCase(),
+            String(DICT_VI['cockpit.viewTab'] || '').trim().toLowerCase(),
+            COCKPIT_VIEW_ID.toLowerCase(),
+          ].filter(Boolean))
           const tabs = document.querySelectorAll('[data-conversation-tabs] button[role="tab"]')
           for (const btn of tabs) {
-            const label = String(btn?.textContent ?? '').trim()
-            if (label && candidates.includes(label)) {
+            const label = String(btn?.textContent ?? '').trim().toLowerCase()
+            const aria = String(btn?.getAttribute?.('aria-label') ?? '').trim().toLowerCase()
+            if ((label && candidates.has(label)) || (aria && candidates.has(aria))) {
               btn.click?.()
               return true
             }
@@ -18565,6 +18656,7 @@ window.__ModuleLoader__.load({
       missionFace,
       sessions,
       liveActivity: propLiveActivity,
+      embeddedInBoard = false,
       openView,
       viewRequest,
       completeViewRequest,
@@ -18731,7 +18823,7 @@ window.__ModuleLoader__.load({
       const handleBackToChat = () => {
         rescue.clear()
         if (typeof openView === 'function') {
-          openView('chat')
+          openView('chat', '')
         }
       }
 
@@ -18745,14 +18837,15 @@ window.__ModuleLoader__.load({
       }
 
       // Bounded scrollport padding keeps bottom cards clear of DSH's sticky composer card (Rule R8).
-      const cockpitScrollStyle = {
-        paddingBottom: 'calc(var(--dsh-composer-height, 152px) + 28px)',
-      }
+      const cockpitScrollStyle = embeddedInBoard
+        ? { paddingBottom: '20px' }
+        : { paddingBottom: 'calc(var(--dsh-composer-height, 152px) + 28px)' }
+      const composerOverlayProp = embeddedInBoard ? {} : { 'data-conversation-composer-overlay': '' }
 
       if (!mission) {
         return h('div', {
           className: 'mp-cockpit-root',
-          'data-conversation-composer-overlay': '',
+          ...composerOverlayProp,
           'data-mission-cockpit': 'empty',
           'aria-busy': pending,
         },
@@ -18762,7 +18855,7 @@ window.__ModuleLoader__.load({
                 h('h2', { className: 'mp-cockpit-title' }, t('cockpit.title')),
                 h('span', { style: S.pill }, t('cockpit.emptyBadge'))),
               h('div', { className: 'mp-cockpit-actions' },
-                typeof openView === 'function'
+                !embeddedInBoard && typeof openView === 'function'
                   ? h('button', {
                     type: 'button',
                     className: 'mp-control',
@@ -19038,8 +19131,18 @@ window.__ModuleLoader__.load({
                   liveActivity,
                   tokenTotalFor,
                   tabInfo: null,
+                  open: true,
+                  onToggle: () => {},
+                  hoveredTaskId,
+                  selectedTaskId,
+                  onHoverTask: setHoveredTaskId,
+                  onSelectTask: handleSelectTask,
+                  onFilterMilestone: id => {
+                    setMilestoneFilter(id)
+                    setActiveSubView('kanban')
+                  },
+                  onOpenArtifact: handleOpenArtifact,
                   onOpenSubagent: handleOpenSubagent,
-                  onInspectTask: handleSelectTask,
                   onRescue: handleRescue,
                   pending,
                   t,
@@ -19071,7 +19174,7 @@ window.__ModuleLoader__.load({
 
       return h('div', {
         className: 'mp-cockpit-root',
-        'data-conversation-composer-overlay': '',
+        ...composerOverlayProp,
         'data-mission-cockpit': 'active',
         'data-mission-cockpit-subview': activeSubView,
         'aria-busy': pending,
@@ -19115,7 +19218,7 @@ window.__ModuleLoader__.load({
                   onClick: () => handleRescue(),
                 }, rescue.armed ? t('dock.rescueConfirm') : t('dock.rescue'))
                 : null,
-              typeof openView === 'function'
+              !embeddedInBoard && typeof openView === 'function'
                 ? h('button', {
                   type: 'button',
                   className: 'mp-control',
@@ -19449,6 +19552,16 @@ window.__ModuleLoader__.load({
               }
               return { ok: true }
             },
+            onOpenCockpit: () => {
+              if (openMissionCockpit(ctx, translateFor(ctx, 'cockpit.viewTab'))) {
+                return { ok: true }
+              }
+              requestMissionBoardView(sessionId, 'cockpit')
+              if (!openMissionBoard(ctx, sessionId)) {
+                return executeMissionCommand(ctx, sessionId, '/mission board')
+              }
+              return { ok: true }
+            },
           }),
         }, props => h(MissionDock, { ...props, ctx })))
 
@@ -19587,6 +19700,16 @@ window.__ModuleLoader__.load({
               requestMissionBoardView(sessionId, 'models')
               if (!openMissionBoard(ctx, sessionId)) {
                 return executeMissionCommand(ctx, sessionId, '/mission models')
+              }
+              return { ok: true }
+            },
+            onOpenCockpit: () => {
+              if (openMissionCockpit(ctx, translateFor(ctx, 'cockpit.viewTab'))) {
+                return { ok: true }
+              }
+              requestMissionBoardView(sessionId, 'cockpit')
+              if (!openMissionBoard(ctx, sessionId)) {
+                return executeMissionCommand(ctx, sessionId, '/mission board')
               }
               return { ok: true }
             },

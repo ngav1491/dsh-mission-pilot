@@ -1,4 +1,4 @@
-    function MissionDock({ ctx, sessionId, useProjection, missionFace, sessions, liveActivity: propLiveActivity, onRunCommand, onOpenBoard, onOpenPlan, onOpenModels, t: propT }) {
+    function MissionDock({ ctx, sessionId, useProjection, missionFace, sessions, liveActivity: propLiveActivity, onRunCommand, onOpenBoard, onOpenPlan, onOpenModels, onOpenCockpit, t: propT }) {
       const t = useMissionT(ctx, propT)
       const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
       const pollLive = shouldPollLiveActivity(mission)
@@ -61,6 +61,30 @@
       const openBoard = () => {
         rescue.clear()
         requestMissionBoardView(sessionId, 'board')
+        openBoardPane('/mission board')
+      }
+
+      const openCockpit = () => {
+        rescue.clear()
+        if (typeof onOpenCockpit === 'function') {
+          try {
+            const maybe = onOpenCockpit()
+            if (maybe && typeof maybe.then === 'function') {
+              void maybe.then(res => {
+                if (res && res.ok === false) setActionError(res.message || 'Command failed')
+              }).catch(error => {
+                setActionError(error?.message || String(error))
+              })
+            } else if (maybe && maybe.ok === false) {
+              setActionError(maybe.message || 'Command failed')
+            }
+          } catch (error) {
+            setActionError(error?.message || String(error))
+          }
+          return
+        }
+        if (openMissionCockpit(ctx, t('cockpit.viewTab'))) return
+        requestMissionBoardView(sessionId, 'cockpit')
         openBoardPane('/mission board')
       }
 
@@ -286,6 +310,16 @@
               title: t('dock.modelsAria'),
               onClick: openModels,
             }, `⚙ ${t('dock.models')}`),
+            h('button', {
+              type: 'button',
+              className: 'mp-control',
+              style: S.dockBtn,
+              disabled: pending,
+              'data-mission-dock-cockpit': '',
+              'aria-label': t('board.openCockpitAria'),
+              title: t('board.openCockpitAria'),
+              onClick: openCockpit,
+            }, t('board.openCockpit')),
             h('button', {
               type: 'button',
               className: 'mp-control',

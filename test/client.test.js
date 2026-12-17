@@ -8185,3 +8185,82 @@ test('ADR-0016 MissionControlView (conversation.view) handles empty state, bound
   assert.equal(openedViews.at(-1), 'chat')
   cockpitView.unmount()
 })
+
+test('ADR-0016 web regression: openMissionCockpit never crashes on strict Cordis proxy, falls back to inline Cockpit in MissionBoardTab when center tab is unavailable, and MissionDock Cockpit button works', () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const {
+    MissionBoardTab,
+    MissionDock,
+    openMissionCockpit,
+  } = mod.__internals
+
+  // Simulate strict Cordis Context proxy that throws on any un-injected service property access.
+  const injectedSet = new Set(mod.inject)
+  const baseServices = createMockCtx({ localeActive: 'en', form: createMockForm({}, 1) })
+  const strictCordisCtx = new Proxy(baseServices, {
+    get(target, prop, receiver) {
+      if (typeof prop === 'string' && !injectedSet.has(prop) && prop !== 'get' && prop !== 'effect' && prop !== 'inject') {
+        throw new Error(`cannot get property "${prop}" without inject`)
+      }
+      return Reflect.get(target, prop, receiver)
+    },
+  })
+
+  // 1. openMissionCockpit must NOT throw under strict Cordis proxy when 'conversation' is not in mod.inject.
+  assert.equal(openMissionCockpit(strictCordisCtx, 'Mission Control'), false)
+
+  // 2. Clicking Cockpit in MissionBoardTab when center tab strip is absent/folded falls back to inline Cockpit view.
+  const activeMission = {
+    id: 'm-web-cockpit',
+    title: 'Web Cockpit Verification',
+    objective: 'Verify inline fallback and strict Cordis safety',
+    phase: 'executing',
+    approved: true,
+    maxWorkers: 2,
+    runningWorkers: 1,
+    tasks: [
+      { id: 't1', subject: 'Build UI', status: 'in_progress', mode: 'worktree', milestoneId: 'M1', startedAt: Date.now() - 10_000 },
+    ],
+    milestones: [{ id: 'M1', title: 'Core', status: 'active', total: 1, completed: 0 }],
+    validationContract: [{ id: 'A1', description: 'Cockpit opens cleanly', milestoneId: 'M1', status: 'pending' }],
+    activeJobs: [],
+  }
+  const boardView = mount(MissionBoardTab, {
+    ctx: strictCordisCtx,
+    sessionId: 'sess-web-1',
+    useProjection: key => (key === 'mission' ? activeMission : null),
+  })
+  assert.equal(boardView.tree.props['data-mission-board-view'], 'board')
+  const cockpitBtn = findAll(boardView.tree, n => n.type === 'button' && n.props?.['data-mission-open-cockpit'] !== undefined)[0]
+  assert.ok(cockpitBtn)
+  cockpitBtn.props.onClick()
+  boardView.rerender()
+  assert.equal(boardView.tree.props['data-mission-board-view'], 'cockpit')
+  const embeddedCockpit = findAll(boardView.tree, n => n.props?.['data-mission-cockpit'] === 'active')[0]
+  assert.ok(embeddedCockpit, 'inline Cockpit fallback must mount inside MissionBoardTab')
+  assert.equal(embeddedCockpit.props['data-conversation-composer-overlay'], undefined, 'embedded Cockpit must not claim conversation composer overlay')
+
+  // Clicking Cockpit button again toggles back to Board cleanly.
+  const cockpitBtnActive = findAll(boardView.tree, n => n.type === 'button' && n.props?.['data-mission-open-cockpit'] !== undefined)[0]
+  assert.equal(cockpitBtnActive.props['aria-pressed'], true)
+  cockpitBtnActive.props.onClick()
+  boardView.rerender()
+  assert.equal(boardView.tree.props['data-mission-board-view'], 'board')
+  boardView.unmount()
+
+  // 3. MissionDock exposes Cockpit button with type="button" and fires onOpenCockpit.
+  let dockCockpitOpened = 0
+  const dockView = mount(MissionDock, {
+    ctx: strictCordisCtx,
+    sessionId: 'sess-web-1',
+    useProjection: key => (key === 'mission' ? activeMission : null),
+    onOpenCockpit: () => { dockCockpitOpened += 1; return { ok: true } },
+  })
+  const dockCockpitBtn = findAll(dockView.tree, n => n.type === 'button' && n.props?.['data-mission-dock-cockpit'] !== undefined)[0]
+  assert.ok(dockCockpitBtn)
+  assert.equal(dockCockpitBtn.props.type, 'button')
+  dockCockpitBtn.props.onClick()
+  assert.equal(dockCockpitOpened, 1)
+  dockView.unmount()
+})

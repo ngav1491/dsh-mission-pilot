@@ -1,24 +1,26 @@
     const COCKPIT_SUBVIEWS = Object.freeze(['overview', 'topology', 'timeline', 'quality', 'kanban'])
 
     function openMissionCockpit(ctx, viewLabel) {
-      if (typeof ctx?.conversation?.selectView === 'function') {
+      const conv = readService(ctx, 'conversation')
+      if (typeof conv?.selectView === 'function') {
         try {
-          ctx.conversation.selectView(COCKPIT_VIEW_ID)
+          conv.selectView(COCKPIT_VIEW_ID)
           return true
         } catch { /* fall through to tab strip lookup */ }
       }
       if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
         try {
-          const candidates = [
-            typeof viewLabel === 'string' ? viewLabel.trim() : '',
-            DICT_EN['cockpit.viewTab'],
-            DICT_VI['cockpit.viewTab'],
-            COCKPIT_VIEW_ID,
-          ].filter(Boolean)
+          const candidates = new Set([
+            typeof viewLabel === 'string' ? viewLabel.trim().toLowerCase() : '',
+            String(DICT_EN['cockpit.viewTab'] || '').trim().toLowerCase(),
+            String(DICT_VI['cockpit.viewTab'] || '').trim().toLowerCase(),
+            COCKPIT_VIEW_ID.toLowerCase(),
+          ].filter(Boolean))
           const tabs = document.querySelectorAll('[data-conversation-tabs] button[role="tab"]')
           for (const btn of tabs) {
-            const label = String(btn?.textContent ?? '').trim()
-            if (label && candidates.includes(label)) {
+            const label = String(btn?.textContent ?? '').trim().toLowerCase()
+            const aria = String(btn?.getAttribute?.('aria-label') ?? '').trim().toLowerCase()
+            if ((label && candidates.has(label)) || (aria && candidates.has(aria))) {
               btn.click?.()
               return true
             }
@@ -40,6 +42,7 @@
       missionFace,
       sessions,
       liveActivity: propLiveActivity,
+      embeddedInBoard = false,
       openView,
       viewRequest,
       completeViewRequest,
@@ -206,7 +209,7 @@
       const handleBackToChat = () => {
         rescue.clear()
         if (typeof openView === 'function') {
-          openView('chat')
+          openView('chat', '')
         }
       }
 
@@ -220,14 +223,15 @@
       }
 
       // Bounded scrollport padding keeps bottom cards clear of DSH's sticky composer card (Rule R8).
-      const cockpitScrollStyle = {
-        paddingBottom: 'calc(var(--dsh-composer-height, 152px) + 28px)',
-      }
+      const cockpitScrollStyle = embeddedInBoard
+        ? { paddingBottom: '20px' }
+        : { paddingBottom: 'calc(var(--dsh-composer-height, 152px) + 28px)' }
+      const composerOverlayProp = embeddedInBoard ? {} : { 'data-conversation-composer-overlay': '' }
 
       if (!mission) {
         return h('div', {
           className: 'mp-cockpit-root',
-          'data-conversation-composer-overlay': '',
+          ...composerOverlayProp,
           'data-mission-cockpit': 'empty',
           'aria-busy': pending,
         },
@@ -237,7 +241,7 @@
                 h('h2', { className: 'mp-cockpit-title' }, t('cockpit.title')),
                 h('span', { style: S.pill }, t('cockpit.emptyBadge'))),
               h('div', { className: 'mp-cockpit-actions' },
-                typeof openView === 'function'
+                !embeddedInBoard && typeof openView === 'function'
                   ? h('button', {
                     type: 'button',
                     className: 'mp-control',
@@ -513,8 +517,18 @@
                   liveActivity,
                   tokenTotalFor,
                   tabInfo: null,
+                  open: true,
+                  onToggle: () => {},
+                  hoveredTaskId,
+                  selectedTaskId,
+                  onHoverTask: setHoveredTaskId,
+                  onSelectTask: handleSelectTask,
+                  onFilterMilestone: id => {
+                    setMilestoneFilter(id)
+                    setActiveSubView('kanban')
+                  },
+                  onOpenArtifact: handleOpenArtifact,
                   onOpenSubagent: handleOpenSubagent,
-                  onInspectTask: handleSelectTask,
                   onRescue: handleRescue,
                   pending,
                   t,
@@ -546,7 +560,7 @@
 
       return h('div', {
         className: 'mp-cockpit-root',
-        'data-conversation-composer-overlay': '',
+        ...composerOverlayProp,
         'data-mission-cockpit': 'active',
         'data-mission-cockpit-subview': activeSubView,
         'aria-busy': pending,
@@ -590,7 +604,7 @@
                   onClick: () => handleRescue(),
                 }, rescue.armed ? t('dock.rescueConfirm') : t('dock.rescue'))
                 : null,
-              typeof openView === 'function'
+              !embeddedInBoard && typeof openView === 'function'
                 ? h('button', {
                   type: 'button',
                   className: 'mp-control',
