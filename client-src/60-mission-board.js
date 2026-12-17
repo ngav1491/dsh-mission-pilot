@@ -1,4 +1,4 @@
-    function MissionBoardTab({ ctx, sessionId: propSessionId, onOpenArtifact, onOpenSubagent, useProjection, useTabInfo, missionFace, sessions, onRunCommand, t: propT }) {
+    function MissionBoardTab({ ctx, sessionId: propSessionId, onOpenArtifact, onOpenSubagent, onOpenCockpit, useProjection, useTabInfo, missionFace, sessions, onRunCommand, t: propT }) {
       const t = useMissionT(ctx, propT)
       const sessionId = useActiveSessionId(ctx, propSessionId)
       const workspaceId = useActiveWorkspaceId(ctx, sessionId)
@@ -147,6 +147,61 @@
         return ok
       }
 
+      const sidebarRight = readService(ctx, 'sidebarRight')
+      const isFloatingPane = Boolean(tabInfo?.panel?.isFloating)
+      const canFloatPane = !isFloatingPane && Boolean(tabInfo?.tab?.id) && typeof sidebarRight?.float === 'function'
+      const canDockPane = isFloatingPane && Boolean(tabInfo?.panel?.id) && typeof sidebarRight?.dock === 'function'
+
+      const handleToggleFloat = () => {
+        rescue.clear()
+        setActionError(null)
+        try {
+          if (canDockPane) {
+            sidebarRight.dock(tabInfo.panel.id)
+          } else if (canFloatPane) {
+            sidebarRight.float(tabInfo.tab.id)
+          }
+        } catch (error) {
+          setActionError(error?.message || String(error))
+        }
+      }
+
+      const handleOpenCockpit = () => {
+        rescue.clear()
+        setActionError(null)
+        if (typeof onOpenCockpit === 'function') {
+          onOpenCockpit()
+          return
+        }
+        openMissionCockpit(ctx, t('cockpit.viewTab'))
+      }
+
+      const renderWindowControls = () => [
+        h('button', {
+          key: 'mp-open-cockpit',
+          type: 'button',
+          className: 'mp-control',
+          style: S.buttonCompact,
+          title: t('board.openCockpitAria'),
+          'aria-label': t('board.openCockpitAria'),
+          'data-mission-open-cockpit': '',
+          onClick: handleOpenCockpit,
+        }, t('board.openCockpit')),
+        (canFloatPane || canDockPane)
+          ? h('button', {
+            key: 'mp-float-dock',
+            type: 'button',
+            className: 'mp-control',
+            style: S.buttonCompact,
+            title: isFloatingPane ? t('board.dockPanel') : t('board.floatPanel'),
+            'aria-label': isFloatingPane ? t('board.dockPanel') : t('board.floatPanel'),
+            'data-mission-board-float-toggle': isFloatingPane ? 'dock' : 'float',
+            ...(isFloatingPane ? { 'data-mission-board-dock': '' } : { 'data-mission-board-float': '' }),
+            onClick: handleToggleFloat,
+          }, isFloatingPane ? t('board.dockBtn') : t('board.floatBtn'))
+          : null,
+      ]
+
       const wsSessionData = workspaceState.data && (!workspaceState.data.sessionId || workspaceState.data.sessionId === sessionId)
         ? workspaceState.data
         : null
@@ -215,25 +270,27 @@
           h('div', { style: S.boardHeader },
             h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 } },
               h('p', { style: S.title }, t('board.title')),
-              h('div', { style: S.segmented, role: 'tablist', 'aria-label': t('board.title') },
-                h('button', {
-                  type: 'button',
-                  role: 'tab',
-                  className: 'mp-control',
-                  'aria-selected': emptyView === 'board',
-                  'data-mission-board-view-tab': 'board',
-                  style: emptyView === 'board' ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
-                  onClick: () => setActiveView('board'),
-                }, t('board.viewBoard')),
-                h('button', {
-                  type: 'button',
-                  role: 'tab',
-                  className: 'mp-control',
-                  'aria-selected': emptyView === 'models',
-                  'data-mission-board-view-tab': 'models',
-                  style: emptyView === 'models' ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
-                  onClick: () => setActiveView('models'),
-                }, t('board.viewModels'))))),
+              h('div', { style: S.row },
+                h('div', { style: S.segmented, role: 'tablist', 'aria-label': t('board.title') },
+                  h('button', {
+                    type: 'button',
+                    role: 'tab',
+                    className: 'mp-control',
+                    'aria-selected': emptyView === 'board',
+                    'data-mission-board-view-tab': 'board',
+                    style: emptyView === 'board' ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
+                    onClick: () => setActiveView('board'),
+                  }, t('board.viewBoard')),
+                  h('button', {
+                    type: 'button',
+                    role: 'tab',
+                    className: 'mp-control',
+                    'aria-selected': emptyView === 'models',
+                    'data-mission-board-view-tab': 'models',
+                    style: emptyView === 'models' ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
+                    onClick: () => setActiveView('models'),
+                  }, t('board.viewModels'))),
+                ...renderWindowControls()))),
           h('div', { style: S.boardScroll, 'data-mission-board-scroll': '' },
             emptyView === 'models'
               ? h(MissionModelsPanel, { ctx, sessionId, mission: null, workspaceState, t })
@@ -706,6 +763,7 @@
                     setActiveView('models')
                   },
                 }, t('board.viewModels'))),
+              ...renderWindowControls(),
               hasApprovedPlan
                 ? h('button', {
                   type: 'button',

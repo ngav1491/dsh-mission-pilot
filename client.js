@@ -15,6 +15,7 @@ window.__ModuleLoader__.load({
     const NS = 'missionPilot'
     const BOARD_TAB_ID = '@local/dsh-mission-pilot/board'
     const BOARD_TAB_KIND = 'missionBoard'
+    const COCKPIT_VIEW_ID = 'mission-control'
     const ARTIFACT_TAB_ID = '@local/dsh-mission-pilot/artifact'
     const ARTIFACT_TAB_KIND = 'missionArtifact'
     const ARTIFACT_PROTOCOL = 'mission-pilot'
@@ -1029,6 +1030,196 @@ window.__ModuleLoader__.load({
       'board.milestoneChipTooltip': '{id} — {title} ({done}/{total} tasks) · Click to filter tasks',
       'board.dualValPending': 'Awaiting run',
       'board.dualValSkipped': 'Skipped',
+      'board.floatBtn': 'Pop out',
+      'board.dockBtn': 'Dock',
+      'board.floatPanel': 'Pop out Mission Board into a floating panel',
+      'board.dockPanel': 'Dock Mission Board back into the right sidebar',
+      'board.openCockpit': 'Cockpit',
+      'board.openCockpitAria': 'Open full-width Mission Control cockpit view',
+      'cockpit.viewTab': 'Mission Control',
+      'cockpit.title': 'Mission Control',
+      'cockpit.emptyBadge': 'Standby',
+      'cockpit.emptyTitle': 'No Mission is active in this session',
+      'cockpit.emptyDesc': 'Start an orchestrated Mission from Chat to unlock live agent topology, task dependency DAG, execution timeline, and validation convergence analytics.',
+      'cockpit.emptyHintPrefix': 'Run',
+      'cockpit.emptyHintOr': 'or',
+      'cockpit.backToChat': 'Back to Chat',
+      'cockpit.openSidebarBoard': 'Sidebar Board',
+      'cockpit.openModelsDoctor': 'Models & Doctor',
+      'cockpit.subviewAria': 'Mission Control sections',
+      'cockpit.subview.overview': 'Overview',
+      'cockpit.subview.topology': 'Topology',
+      'cockpit.subview.timeline': 'DAG & Timeline',
+      'cockpit.subview.quality': 'Quality & Matrix',
+      'cockpit.subview.kanban': 'Kanban',
+      'cockpit.section.topology': 'Live Agent Topology',
+      'cockpit.section.quality': 'Validation Matrix & Blocker Convergence',
+      'cockpit.section.dag': 'Task Dependency DAG & Critical Path',
+      'cockpit.section.gantt': 'Execution Timeline & Deadlines',
+      'cockpit.kpi.hudAria': 'Mission executive metrics',
+      'cockpit.kpi.completionTitle': 'Completion & Throughput',
+      'cockpit.kpi.tasksDone': '{done}/{total} done',
+      'cockpit.kpi.running': '{count} running',
+      'cockpit.kpi.problems': '{count} issues',
+      'cockpit.kpi.pending': '{count} pending',
+      'cockpit.kpi.activeMilestone': 'Active: {id}',
+      'cockpit.kpi.noTasks': 'No tasks yet',
+      'cockpit.kpi.validationTitle': 'Validation Budget',
+      'cockpit.kpi.scrutiny': 'Scrutiny',
+      'cockpit.kpi.userTesting': 'User Testing',
+      'cockpit.kpi.singleValidation': 'Validation',
+      'cockpit.kpi.exhausted': 'Exhausted',
+      'cockpit.kpi.poolTitle': 'Worker Pool & Host Quota',
+      'cockpit.kpi.slotsUsed': '{active}/{max} slots',
+      'cockpit.kpi.slotsAria': 'Host active subagent slots: {active} of {max}',
+      'cockpit.kpi.modelsLabel': 'Model distribution',
+      'cockpit.kpi.noModels': 'No routed tasks yet',
+      'cockpit.kpi.shieldTitle': 'Context Shield & Security',
+      'cockpit.kpi.groupsActive': '{active} active',
+      'cockpit.kpi.groupsHidden': '{hidden} hidden ({tools} tools)',
+      'cockpit.kpi.savedTokens': '~{tokens} saved',
+      'cockpit.kpi.hostTokensLabel': 'Host tokens',
+      'cockpit.kpi.hostTokensUnavailable': '— (unreported)',
+      'cockpit.kpi.guardClean': '0 denials',
+      'cockpit.kpi.guardDenials': '{count} guard denial(s)',
+      'cockpit.quality.panelAria': 'Mission quality and validation analytics',
+      'cockpit.quality.matrixTitle': 'Assertion × Verifier Matrix',
+      'cockpit.quality.matrixEmpty': 'No validation contract assertions defined yet.',
+      'cockpit.quality.colAssertion': 'Assertion',
+      'cockpit.quality.colWorker': 'Worker',
+      'cockpit.quality.colHostGate': 'Host Gate',
+      'cockpit.quality.colScrutiny': 'Scrutiny',
+      'cockpit.quality.colUserTesting': 'User Test',
+      'cockpit.quality.statusPass': 'Pass',
+      'cockpit.quality.statusFail': 'Fail',
+      'cockpit.quality.statusBlocked': 'Blocked',
+      'cockpit.quality.statusPending': 'Pending',
+      'cockpit.quality.statusSkipped': 'Skipped',
+      'cockpit.quality.statusNa': 'N/A',
+      'cockpit.quality.evidenceLabel': 'Evidence',
+      'cockpit.quality.noEvidence': 'No verification evidence recorded yet.',
+      'cockpit.quality.findingsLabel': 'Findings ({count})',
+      'cockpit.quality.linkedTasksLabel': 'Linked tasks',
+      'cockpit.quality.synthesizedTag': 'synthesized',
+      'cockpit.quality.chartTitle': 'Blocker Convergence',
+      'cockpit.quality.chartEmpty': 'No validation rounds recorded yet. Run validation to track blocker burn-down.',
+      'cockpit.quality.chartAria': 'Blocker convergence burn-down across {count} validation rounds',
+      'cockpit.quality.legendResolved': 'Resolved',
+      'cockpit.quality.legendOpenPersistent': 'Open / Persistent',
+      'cockpit.quality.legendNewBlockers': 'New / Blockers',
+      'cockpit.quality.resolvedTotal': '{count} resolved',
+      'cockpit.quality.openTotal': '{count} open',
+      'cockpit.quality.scopeDriftBadge': 'Scope Drift',
+      'cockpit.topology.heading': 'Live Agent Topology',
+      'cockpit.topology.svgAria': 'Mission live agent orchestration topology',
+      'cockpit.topology.colLead': 'Lead Architect',
+      'cockpit.topology.colPlanningAgents': 'Planning Agents',
+      'cockpit.topology.colWorkers': 'Workers & Tasks',
+      'cockpit.topology.colWorkersCount': 'Workers & Tasks ({shown}/{total})',
+      'cockpit.topology.colPlanReview': 'Plan Review',
+      'cockpit.topology.colIntegration': 'Integration Hub',
+      'cockpit.topology.colValidation': 'Validation Pipeline',
+      'cockpit.topology.leadTitle': 'Lead Architect',
+      'cockpit.topology.leadPaused': 'Paused',
+      'cockpit.topology.leadBlocked': 'Blocked',
+      'cockpit.topology.leadClarification': 'Awaiting clarification',
+      'cockpit.topology.leadReapproval': 'Re-approval needed',
+      'cockpit.topology.leadStandby': 'Standby',
+      'cockpit.topology.scoutCodebase': 'Codebase Scout',
+      'cockpit.topology.scoutWeb': 'Web Researcher',
+      'cockpit.topology.scoutCapabilities': 'Capability Curator',
+      'cockpit.topology.planAdvisor': 'Plan Advisor',
+      'cockpit.topology.workerStandby': 'Worker Pool',
+      'cockpit.topology.workerStandbySub': 'Ready for next wave',
+      'cockpit.topology.planReviewTitle': 'Plan Review Card',
+      'cockpit.topology.planReviewPending': 'Awaiting approval',
+      'cockpit.topology.planReviewApproved': 'Approved · v{version}',
+      'cockpit.topology.planReviewDrafting': 'Drafting · {count} tasks',
+      'cockpit.topology.integrationTitle': 'Integration Hub',
+      'cockpit.topology.integrationCount': '{count} integrated',
+      'cockpit.topology.integrationConflicts': '{count} conflicts',
+      'cockpit.topology.integrationOutOfScope': '{count} out-of-scope',
+      'cockpit.topology.integrationPending': 'Awaiting commits',
+      'cockpit.topology.hostGate': 'Host Gate',
+      'cockpit.topology.scrutiny': 'Scrutiny',
+      'cockpit.topology.userTesting': 'User Testing',
+      'cockpit.topology.handoffBoth': 'both',
+      'cockpit.topology.feedbackLoop': 'verdict → lead',
+      'cockpit.topology.planningFeedback': 'review → lead',
+      'cockpit.topology.activeCount': '{count} active',
+      'cockpit.topology.stalledCount': '{count} stalled',
+      'cockpit.topology.legendActive': 'Active',
+      'cockpit.topology.legendWrapup': 'Wrap-up',
+      'cockpit.topology.legendWarn': 'Warn / Stall',
+      'cockpit.topology.legendDone': 'Done',
+      'cockpit.topology.wrapUpLeft': 'Wrap-up · {time}',
+      'cockpit.topology.idleAge': 'idle {time}',
+      'cockpit.topology.statusIdle': 'Standby',
+      'cockpit.topology.statusSkipped': 'Skipped',
+      'cockpit.topology.statusSingle': 'Single mode',
+      'cockpit.topology.statusRunning': 'Running',
+      'cockpit.topology.statusStalled': 'Stalled',
+      'cockpit.topology.statusSlow': 'Slow',
+      'cockpit.topology.feedAgentsHeading': 'Live & Stalled Agents',
+      'cockpit.topology.feedEventsHeading': 'Live Pulse Feed',
+      'cockpit.topology.actionChat': 'Chat',
+      'cockpit.topology.actionInspect': 'Inspect',
+      'cockpit.topology.actionRescue': 'Rescue',
+      'cockpit.topology.actionRescueAria': 'Rescue {target}',
+      'cockpit.topology.eventJustNow': 'just now',
+      'cockpit.topology.eventAgo': '{time} ago',
+      'cockpit.topology.eventKind.dispatch': 'Dispatch',
+      'cockpit.topology.eventKind.worker_complete': 'Worker Done',
+      'cockpit.topology.eventKind.integration': 'Integration',
+      'cockpit.topology.eventKind.validation_start': 'Validate',
+      'cockpit.topology.eventKind.validation_handoff': 'Handoff',
+      'cockpit.topology.eventKind.validation_verdict': 'Verdict',
+      'cockpit.topology.eventKind.wake': 'Wake',
+      'cockpit.topology.eventKind.wrapup': 'Wrap-up',
+      'cockpit.topology.eventKind.stall': 'Stall',
+      'cockpit.topology.eventKind.escalation': 'Escalate',
+      'cockpit.topology.eventKind.guard_denial': 'Guard',
+      'cockpit.topology.eventKind.advisory': 'Advisor',
+      'cockpit.dag.title': 'Task Dependency DAG & Critical Path',
+      'cockpit.dag.empty': 'No mission tasks yet. Once the plan defines tasks and milestones, their dependency DAG and critical path appear here.',
+      'cockpit.dag.svgAria': 'Mission task dependency graph grouped by milestone',
+      'cockpit.dag.criticalSummary': 'Critical path: {count} task(s)',
+      'cockpit.dag.criticalSummaryWithTime': 'Critical path: {count} task(s) · {duration}',
+      'cockpit.dag.taskCount': '{count} task(s)',
+      'cockpit.dag.legend.critical': 'Critical Path',
+      'cockpit.dag.legend.waiting': 'Waiting / blockedBy',
+      'cockpit.dag.legend.superseded': 'Superseded / Fix',
+      'cockpit.dag.legend.warmRetry': 'Warm Retry',
+      'cockpit.dag.badge.fix': 'FIX',
+      'cockpit.dag.badge.readonly': 'RO',
+      'cockpit.dag.badge.worktree': 'WT',
+      'cockpit.dag.badge.superseded': 'Superseded',
+      'cockpit.dag.badge.warmRetry': 'Warm Retry',
+      'cockpit.dag.nodeAria': 'Task {id}: {subject} ({status})',
+      'cockpit.dag.nodeAriaCritical': 'Task {id}: {subject} ({status}, on critical path)',
+      'cockpit.gantt.title': 'Execution & Validation Timeline',
+      'cockpit.gantt.empty': 'No timestamped agent runs yet. Live planning scouts, workers, and validators will populate this timeline as they run.',
+      'cockpit.gantt.span': 'Span: {duration}',
+      'cockpit.gantt.activeCount': '{count} live',
+      'cockpit.gantt.now': 'Now',
+      'cockpit.gantt.lane.planning': 'Planning',
+      'cockpit.gantt.lane.worker': 'Worker {index}',
+      'cockpit.gantt.lane.validation': 'Validation',
+      'cockpit.gantt.legend.running': 'Running',
+      'cockpit.gantt.legend.done': 'Done / Pass',
+      'cockpit.gantt.legend.wrapUp': 'Wrap-up (T-{lead})',
+      'cockpit.gantt.legend.deadline': 'Deadline',
+      'cockpit.gantt.legend.warmRetry': 'Warm Retry',
+      'cockpit.gantt.marker.wrapUp': 'Soft wrap-up marker (T-{lead})',
+      'cockpit.gantt.marker.deadline': 'Hard deadline ({duration})',
+      'cockpit.gantt.retryBadge': '↻×{count}',
+      'cockpit.gantt.hostGate': 'Host Gate',
+      'cockpit.gantt.scrutiny': 'Scrutiny',
+      'cockpit.gantt.userTesting': 'User Testing',
+      'cockpit.gantt.validator': 'Validator',
+      'cockpit.gantt.scout': 'Scout',
+      'cockpit.gantt.advisor': 'Advisor',
+      'cockpit.gantt.inspectBar': 'Inspect {label}',
     })
 
     const DICT_VI = Object.freeze({
@@ -1879,6 +2070,196 @@ window.__ModuleLoader__.load({
       'board.milestoneChipTooltip': '{id} — {title} ({done}/{total} task) · Nhấn để lọc task',
       'board.dualValPending': 'Chờ chạy',
       'board.dualValSkipped': 'Bỏ qua',
+      'board.floatBtn': 'Tách cửa sổ',
+      'board.dockBtn': 'Gắn lại',
+      'board.floatPanel': 'Tách Bảng Mission thành khung nổi',
+      'board.dockPanel': 'Gắn Bảng Mission trở lại thanh bên phải',
+      'board.openCockpit': 'Cockpit',
+      'board.openCockpitAria': 'Mở giao diện toàn màn hình Mission Control',
+      'cockpit.viewTab': 'Mission Control',
+      'cockpit.title': 'Mission Control',
+      'cockpit.emptyBadge': 'Sẵn sàng',
+      'cockpit.emptyTitle': 'Chưa có Mission nào đang chạy trong phiên này',
+      'cockpit.emptyDesc': 'Hãy bắt đầu một Mission từ khung Chat để mở sơ đồ agent trực tiếp, đồ thị phụ thuộc DAG, dòng thời gian thực thi và phân tích kiểm định.',
+      'cockpit.emptyHintPrefix': 'Chạy',
+      'cockpit.emptyHintOr': 'hoặc',
+      'cockpit.backToChat': 'Quay lại Chat',
+      'cockpit.openSidebarBoard': 'Bảng thanh bên',
+      'cockpit.openModelsDoctor': 'Models & Doctor',
+      'cockpit.subviewAria': 'Các mục của Mission Control',
+      'cockpit.subview.overview': 'Tổng quan',
+      'cockpit.subview.topology': 'Sơ đồ Agent',
+      'cockpit.subview.timeline': 'DAG & Dòng thời gian',
+      'cockpit.subview.quality': 'Chất lượng & Ma trận',
+      'cockpit.subview.kanban': 'Kanban',
+      'cockpit.section.topology': 'Sơ đồ điều phối Agent trực tiếp',
+      'cockpit.section.quality': 'Ma trận kiểm định & Hội tụ lỗi chặn',
+      'cockpit.section.dag': 'Đồ thị phụ thuộc Task & Đường găng',
+      'cockpit.section.gantt': 'Dòng thời gian thực thi & Hạn mức',
+      'cockpit.kpi.hudAria': 'Chỉ số tổng quan Mission',
+      'cockpit.kpi.completionTitle': 'Tiến độ & thông lượng',
+      'cockpit.kpi.tasksDone': '{done}/{total} xong',
+      'cockpit.kpi.running': '{count} đang chạy',
+      'cockpit.kpi.problems': '{count} sự cố',
+      'cockpit.kpi.pending': '{count} chờ',
+      'cockpit.kpi.activeMilestone': 'Hiện tại: {id}',
+      'cockpit.kpi.noTasks': 'Chưa có task',
+      'cockpit.kpi.validationTitle': 'Ngân sách kiểm định',
+      'cockpit.kpi.scrutiny': 'Scrutiny',
+      'cockpit.kpi.userTesting': 'User Testing',
+      'cockpit.kpi.singleValidation': 'Kiểm định',
+      'cockpit.kpi.exhausted': 'Hết lượt',
+      'cockpit.kpi.poolTitle': 'Nhóm Worker & hạn mức Host',
+      'cockpit.kpi.slotsUsed': '{active}/{max} slot',
+      'cockpit.kpi.slotsAria': 'Slot subagent đang chạy trên Host: {active}/{max}',
+      'cockpit.kpi.modelsLabel': 'Phân bổ model',
+      'cockpit.kpi.noModels': 'Chưa có task được gán model',
+      'cockpit.kpi.shieldTitle': 'Lá chắn ngữ cảnh & bảo mật',
+      'cockpit.kpi.groupsActive': '{active} đang mở',
+      'cockpit.kpi.groupsHidden': '{hidden} đã ẩn ({tools} tool)',
+      'cockpit.kpi.savedTokens': 'Tiết kiệm ~{tokens}',
+      'cockpit.kpi.hostTokensLabel': 'Token từ Host',
+      'cockpit.kpi.hostTokensUnavailable': '— (chưa có)',
+      'cockpit.kpi.guardClean': '0 lần chặn',
+      'cockpit.kpi.guardDenials': '{count} lần chặn bảo mật',
+      'cockpit.quality.panelAria': 'Phân tích chất lượng và kiểm định Mission',
+      'cockpit.quality.matrixTitle': 'Ma trận Assertion × Verifier',
+      'cockpit.quality.matrixEmpty': 'Chưa có assertion nào trong hợp đồng kiểm định.',
+      'cockpit.quality.colAssertion': 'Assertion',
+      'cockpit.quality.colWorker': 'Worker',
+      'cockpit.quality.colHostGate': 'Host Gate',
+      'cockpit.quality.colScrutiny': 'Scrutiny',
+      'cockpit.quality.colUserTesting': 'User Test',
+      'cockpit.quality.statusPass': 'Đạt',
+      'cockpit.quality.statusFail': 'Lỗi',
+      'cockpit.quality.statusBlocked': 'Bị chặn',
+      'cockpit.quality.statusPending': 'Chờ',
+      'cockpit.quality.statusSkipped': 'Bỏ qua',
+      'cockpit.quality.statusNa': 'K/A',
+      'cockpit.quality.evidenceLabel': 'Bằng chứng',
+      'cockpit.quality.noEvidence': 'Chưa ghi nhận bằng chứng kiểm chứng.',
+      'cockpit.quality.findingsLabel': 'Phát hiện ({count})',
+      'cockpit.quality.linkedTasksLabel': 'Task liên kết',
+      'cockpit.quality.synthesizedTag': 'tổng hợp',
+      'cockpit.quality.chartTitle': 'Hội tụ lỗi chặn',
+      'cockpit.quality.chartEmpty': 'Chưa có vòng kiểm định nào. Hãy chạy kiểm định để theo dõi xu hướng xử lý lỗi chặn.',
+      'cockpit.quality.chartAria': 'Biểu đồ hội tụ lỗi chặn qua {count} vòng kiểm định',
+      'cockpit.quality.legendResolved': 'Đã xử lý',
+      'cockpit.quality.legendOpenPersistent': 'Mở / Tồn đọng',
+      'cockpit.quality.legendNewBlockers': 'Mới phát sinh',
+      'cockpit.quality.resolvedTotal': '{count} đã xử lý',
+      'cockpit.quality.openTotal': '{count} còn mở',
+      'cockpit.quality.scopeDriftBadge': 'Lệch phạm vi',
+      'cockpit.topology.heading': 'Sơ đồ tác tử trực tiếp',
+      'cockpit.topology.svgAria': 'Sơ đồ điều phối tác tử trực tiếp của Mission',
+      'cockpit.topology.colLead': 'Lead Architect',
+      'cockpit.topology.colPlanningAgents': 'Tác tử lập kế hoạch',
+      'cockpit.topology.colWorkers': 'Worker & Tác vụ',
+      'cockpit.topology.colWorkersCount': 'Worker & Tác vụ ({shown}/{total})',
+      'cockpit.topology.colPlanReview': 'Duyệt kế hoạch',
+      'cockpit.topology.colIntegration': 'Nhánh tích hợp',
+      'cockpit.topology.colValidation': 'Chuỗi kiểm định',
+      'cockpit.topology.leadTitle': 'Lead Architect',
+      'cockpit.topology.leadPaused': 'Tạm dừng',
+      'cockpit.topology.leadBlocked': 'Bị chặn',
+      'cockpit.topology.leadClarification': 'Chờ làm rõ',
+      'cockpit.topology.leadReapproval': 'Cần duyệt lại',
+      'cockpit.topology.leadStandby': 'Chờ lệnh',
+      'cockpit.topology.scoutCodebase': 'Trinh sát mã nguồn',
+      'cockpit.topology.scoutWeb': 'Nghiên cứu web',
+      'cockpit.topology.scoutCapabilities': 'Tuyển chọn năng lực',
+      'cockpit.topology.planAdvisor': 'Cố vấn kế hoạch',
+      'cockpit.topology.workerStandby': 'Nhóm Worker',
+      'cockpit.topology.workerStandbySub': 'Sẵn sàng đợt tiếp theo',
+      'cockpit.topology.planReviewTitle': 'Thẻ duyệt kế hoạch',
+      'cockpit.topology.planReviewPending': 'Chờ phê duyệt',
+      'cockpit.topology.planReviewApproved': 'Đã duyệt · v{version}',
+      'cockpit.topology.planReviewDrafting': 'Đang soạn · {count} tác vụ',
+      'cockpit.topology.integrationTitle': 'Nhánh tích hợp',
+      'cockpit.topology.integrationCount': 'Đã gộp {count}',
+      'cockpit.topology.integrationConflicts': '{count} xung đột',
+      'cockpit.topology.integrationOutOfScope': '{count} ngoài phạm vi',
+      'cockpit.topology.integrationPending': 'Chờ commit',
+      'cockpit.topology.hostGate': 'Cổng Host Gate',
+      'cockpit.topology.scrutiny': 'Thẩm định mã',
+      'cockpit.topology.userTesting': 'Kiểm thử người dùng',
+      'cockpit.topology.handoffBoth': 'tuần tự',
+      'cockpit.topology.feedbackLoop': 'phán quyết → lead',
+      'cockpit.topology.planningFeedback': 'duyệt → lead',
+      'cockpit.topology.activeCount': '{count} đang chạy',
+      'cockpit.topology.stalledCount': '{count} bị treo',
+      'cockpit.topology.legendActive': 'Đang chạy',
+      'cockpit.topology.legendWrapup': 'Sắp hết hạn',
+      'cockpit.topology.legendWarn': 'Cảnh báo / Treo',
+      'cockpit.topology.legendDone': 'Hoàn tất',
+      'cockpit.topology.wrapUpLeft': 'Thu dọn · {time}',
+      'cockpit.topology.idleAge': 'chờ {time}',
+      'cockpit.topology.statusIdle': 'Chờ',
+      'cockpit.topology.statusSkipped': 'Bỏ qua',
+      'cockpit.topology.statusSingle': 'Chế độ đơn',
+      'cockpit.topology.statusRunning': 'Đang chạy',
+      'cockpit.topology.statusStalled': 'Bị treo',
+      'cockpit.topology.statusSlow': 'Chậm',
+      'cockpit.topology.feedAgentsHeading': 'Tác tử đang chạy & bị treo',
+      'cockpit.topology.feedEventsHeading': 'Nhật ký xung trực tiếp',
+      'cockpit.topology.actionChat': 'Chat',
+      'cockpit.topology.actionInspect': 'Chi tiết',
+      'cockpit.topology.actionRescue': 'Giải cứu',
+      'cockpit.topology.actionRescueAria': 'Giải cứu {target}',
+      'cockpit.topology.eventJustNow': 'vừa xong',
+      'cockpit.topology.eventAgo': '{time} trước',
+      'cockpit.topology.eventKind.dispatch': 'Điều phối',
+      'cockpit.topology.eventKind.worker_complete': 'Worker xong',
+      'cockpit.topology.eventKind.integration': 'Tích hợp',
+      'cockpit.topology.eventKind.validation_start': 'Kiểm định',
+      'cockpit.topology.eventKind.validation_handoff': 'Chuyển giao',
+      'cockpit.topology.eventKind.validation_verdict': 'Phán quyết',
+      'cockpit.topology.eventKind.wake': 'Đánh thức',
+      'cockpit.topology.eventKind.wrapup': 'Thu dọn',
+      'cockpit.topology.eventKind.stall': 'Treo',
+      'cockpit.topology.eventKind.escalation': 'Leo thang',
+      'cockpit.topology.eventKind.guard_denial': 'Chặn bảo vệ',
+      'cockpit.topology.eventKind.advisory': 'Cố vấn',
+      'cockpit.dag.title': 'Đồ thị phụ thuộc DAG & Đường găng',
+      'cockpit.dag.empty': 'Chưa có tác vụ nào. Khi kế hoạch định nghĩa tác vụ và cột mốc, đồ thị DAG và đường găng sẽ hiển thị tại đây.',
+      'cockpit.dag.svgAria': 'Đồ thị phụ thuộc tác vụ theo cột mốc',
+      'cockpit.dag.criticalSummary': 'Đường găng: {count} tác vụ',
+      'cockpit.dag.criticalSummaryWithTime': 'Đường găng: {count} tác vụ · {duration}',
+      'cockpit.dag.taskCount': '{count} tác vụ',
+      'cockpit.dag.legend.critical': 'Đường găng',
+      'cockpit.dag.legend.waiting': 'Chờ / phụ thuộc',
+      'cockpit.dag.legend.superseded': 'Thay thế / Sửa lỗi',
+      'cockpit.dag.legend.warmRetry': 'Thử lại ấm',
+      'cockpit.dag.badge.fix': 'SỬA',
+      'cockpit.dag.badge.readonly': 'ĐỌC',
+      'cockpit.dag.badge.worktree': 'WT',
+      'cockpit.dag.badge.superseded': 'Đã thay thế',
+      'cockpit.dag.badge.warmRetry': 'Thử lại ấm',
+      'cockpit.dag.nodeAria': 'Tác vụ {id}: {subject} ({status})',
+      'cockpit.dag.nodeAriaCritical': 'Tác vụ {id}: {subject} ({status}, thuộc đường găng)',
+      'cockpit.gantt.title': 'Dòng thời gian thực thi & xác thực',
+      'cockpit.gantt.empty': 'Chưa có lượt chạy nào có mốc thời gian. Các tác tử lập kế hoạch, worker và validator sẽ hiển thị tại đây khi chạy.',
+      'cockpit.gantt.span': 'Tổng thời lượng: {duration}',
+      'cockpit.gantt.activeCount': '{count} đang chạy',
+      'cockpit.gantt.now': 'Hiện tại',
+      'cockpit.gantt.lane.planning': 'Lập kế hoạch',
+      'cockpit.gantt.lane.worker': 'Worker {index}',
+      'cockpit.gantt.lane.validation': 'Xác thực',
+      'cockpit.gantt.legend.running': 'Đang chạy',
+      'cockpit.gantt.legend.done': 'Hoàn tất / Đạt',
+      'cockpit.gantt.legend.wrapUp': 'Thu dọn (T-{lead})',
+      'cockpit.gantt.legend.deadline': 'Hạn chót',
+      'cockpit.gantt.legend.warmRetry': 'Thử lại ấm',
+      'cockpit.gantt.marker.wrapUp': 'Mốc thu dọn mềm (T-{lead})',
+      'cockpit.gantt.marker.deadline': 'Hạn chót cứng ({duration})',
+      'cockpit.gantt.retryBadge': '↻×{count}',
+      'cockpit.gantt.hostGate': 'Host Gate',
+      'cockpit.gantt.scrutiny': 'Thẩm định mã',
+      'cockpit.gantt.userTesting': 'Kiểm thử người dùng',
+      'cockpit.gantt.validator': 'Kiểm định',
+      'cockpit.gantt.scout': 'Trinh sát',
+      'cockpit.gantt.advisor': 'Cố vấn',
+      'cockpit.gantt.inspectBar': 'Xem {label}',
     })
 
     const DICTS = Object.freeze({ en: DICT_EN, vi: DICT_VI })
@@ -2194,6 +2575,425 @@ window.__ModuleLoader__.load({
       '  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));',
       '  gap: 6px;',
       '  min-width: 0;',
+      '}',
+      '@keyframes mp-dash-flow {',
+      '  from { stroke-dashoffset: 28; }',
+      '  to { stroke-dashoffset: 0; }',
+      '}',
+      '@keyframes mp-pulse-ring {',
+      '  0%, 100% { stroke-opacity: 0.22; stroke-width: 1.5; opacity: 0.78; }',
+      '  50% { stroke-opacity: 0.85; stroke-width: 2.8; opacity: 0.35; }',
+      '}',
+      '@media (prefers-reduced-motion: reduce) {',
+      '  .mp-topo-edge-flow, .mp-topo-halo-active, .mp-topo-halo-warn, .mp-topo-halo-error, .mp-gantt-bar-active {',
+      '    animation: none !important;',
+      '  }',
+      '}',
+      '.mp-cockpit-root {',
+      '  position: relative;',
+      '  display: flex;',
+      '  flex-direction: column;',
+      '  flex: 1 1 auto;',
+      '  height: 100%;',
+      '  min-height: 0;',
+      '  min-width: 0;',
+      '  box-sizing: border-box;',
+      '  overflow: hidden;',
+      '  color: var(--dsw-alias-label-primary);',
+      '  background: var(--dsw-alias-bg-layer-1);',
+      '  font-size: 12px;',
+      '}',
+      '.mp-cockpit-header {',
+      '  flex: 0 0 auto;',
+      '  display: flex;',
+      '  flex-direction: column;',
+      '  gap: 8px;',
+      '  padding: 12px 20px 10px;',
+      '  border-bottom: 1px solid var(--dsw-alias-border-l1);',
+      '  background: var(--dsw-alias-bg-layer-1);',
+      '  min-width: 0;',
+      '}',
+      '.mp-cockpit-header-top {',
+      '  display: flex;',
+      '  align-items: center;',
+      '  justify-content: space-between;',
+      '  gap: 10px;',
+      '  flex-wrap: wrap;',
+      '  min-width: 0;',
+      '}',
+      '.mp-cockpit-header-bottom {',
+      '  display: flex;',
+      '  align-items: center;',
+      '  justify-content: space-between;',
+      '  gap: 10px;',
+      '  flex-wrap: wrap;',
+      '  min-width: 0;',
+      '}',
+      '.mp-cockpit-title-block {',
+      '  display: flex;',
+      '  align-items: center;',
+      '  gap: 8px;',
+      '  flex-wrap: wrap;',
+      '  min-width: 0;',
+      '}',
+      '.mp-cockpit-title {',
+      '  margin: 0;',
+      '  font-size: 15px;',
+      '  line-height: 22px;',
+      '  font-weight: 600;',
+      '  color: var(--dsw-alias-label-primary);',
+      '  overflow-wrap: anywhere;',
+      '}',
+      '.mp-cockpit-actions {',
+      '  display: flex;',
+      '  align-items: center;',
+      '  gap: 6px;',
+      '  flex-wrap: wrap;',
+      '  flex-shrink: 0;',
+      '}',
+      '.mp-cockpit-body-row {',
+      '  position: relative;',
+      '  display: flex;',
+      '  flex: 1 1 auto;',
+      '  min-height: 0;',
+      '  min-width: 0;',
+      '  overflow: hidden;',
+      '  container-type: inline-size;',
+      '}',
+      '.mp-cockpit-scroll {',
+      '  flex: 1 1 auto;',
+      '  min-height: 0;',
+      '  min-width: 0;',
+      '  overflow-y: auto;',
+      '  overflow-x: hidden;',
+      '  overscroll-behavior: contain;',
+      '  box-sizing: border-box;',
+      '  padding: 16px 20px;',
+      '}',
+      '.mp-cockpit-stack {',
+      '  display: flex;',
+      '  flex-direction: column;',
+      '  gap: 14px;',
+      '  min-width: 0;',
+      '}',
+      '.mp-cockpit-grid {',
+      '  display: grid;',
+      '  grid-template-columns: minmax(0, 1fr);',
+      '  gap: 14px;',
+      '  min-width: 0;',
+      '}',
+      '@container (min-width: 980px) {',
+      '  .mp-cockpit-grid {',
+      '    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);',
+      '    align-items: start;',
+      '  }',
+      '}',
+      '.mp-cockpit-hud-wrap {',
+      '  min-width: 0;',
+      '}',
+      '.mp-cockpit-panel {',
+      '  display: flex;',
+      '  flex-direction: column;',
+      '  gap: 10px;',
+      '  padding: 14px;',
+      '  border-radius: 10px;',
+      '  border: 1px solid var(--dsw-alias-border-l1);',
+      '  background: var(--dsw-alias-bg-layer-2);',
+      '  min-width: 0;',
+      '}',
+      '.mp-cockpit-panel-head {',
+      '  display: flex;',
+      '  align-items: center;',
+      '  justify-content: space-between;',
+      '  gap: 8px;',
+      '  flex-wrap: wrap;',
+      '  min-width: 0;',
+      '}',
+      '.mp-cockpit-panel-title {',
+      '  margin: 0;',
+      '  font-size: 13px;',
+      '  font-weight: 600;',
+      '  color: var(--dsw-alias-label-primary);',
+      '}',
+      '.mp-cockpit-empty-card {',
+      '  max-width: 560px;',
+      '  margin: 48px auto 0;',
+      '  padding: 24px;',
+      '  border-radius: 12px;',
+      '  border: 1px solid var(--dsw-alias-border-l2);',
+      '  background: var(--dsw-alias-bg-layer-2);',
+      '  display: flex;',
+      '  flex-direction: column;',
+      '  gap: 10px;',
+      '  text-align: center;',
+      '  align-items: center;',
+      '}',
+      '.mp-cockpit-empty-title {',
+      '  margin: 0;',
+      '  font-size: 15px;',
+      '  font-weight: 600;',
+      '  color: var(--dsw-alias-label-primary);',
+      '}',
+      '.mp-topo-wrap, .mp-topology-wrap, .mp-topo-shell {',
+      '  display: flex;',
+      '  flex-direction: column;',
+      '  gap: 10px;',
+      '  min-width: 0;',
+      '}',
+      '.mp-topo-header {',
+      '  display: flex;',
+      '  align-items: center;',
+      '  justify-content: space-between;',
+      '  gap: 8px;',
+      '  flex-wrap: wrap;',
+      '  min-width: 0;',
+      '}',
+      '.mp-topo-svg-scroll, .mp-topology-svg-wrap, .mp-topo-canvas-wrap {',
+      '  width: 100%;',
+      '  overflow-x: auto;',
+      '  overflow-y: hidden;',
+      '  border-radius: 8px;',
+      '  border: 1px solid var(--dsw-alias-border-l1);',
+      '  background: var(--dsw-alias-bg-layer-1);',
+      '}',
+      '.mp-topo-svg {',
+      '  display: block;',
+      '  width: 100%;',
+      '  height: auto;',
+      '}',
+      '.mp-topo-edge-flow {',
+      '  stroke-dasharray: 6 6;',
+      '  animation: mp-dash-flow 1.1s linear infinite;',
+      '}',
+      '.mp-topo-halo-active {',
+      '  animation: mp-pulse-ring 2.2s ease-in-out infinite;',
+      '}',
+      '.mp-topo-halo-warn {',
+      '  animation: mp-pulse-ring 1.7s ease-in-out infinite;',
+      '}',
+      '.mp-topo-halo-error {',
+      '  animation: mp-pulse-ring 1.15s ease-in-out infinite;',
+      '}',
+      '.mp-topo-node {',
+      '  transition: opacity 120ms ease;',
+      '}',
+      '.mp-topo-node-clickable {',
+      '  cursor: pointer;',
+      '}',
+      '.mp-topo-node-clickable:focus-visible {',
+      '  outline: 2px solid var(--dsw-alias-state-business-primary);',
+      '  outline-offset: 2px;',
+      '}',
+      '@media (hover: hover) {',
+      '  .mp-topo-node-clickable:hover > rect:nth-of-type(2) {',
+      '    stroke: var(--dsw-alias-state-business-primary);',
+      '  }',
+      '}',
+      '.mp-topo-feed {',
+      '  display: flex;',
+      '  flex-direction: column;',
+      '  gap: 6px;',
+      '  padding: 8px 10px;',
+      '  border-radius: 8px;',
+      '  border: 1px solid var(--dsw-alias-border-l1);',
+      '  background: var(--dsw-alias-bg-layer-1);',
+      '  min-width: 0;',
+      '}',
+      '.mp-topo-feed-agents, .mp-topo-feed-events {',
+      '  display: flex;',
+      '  flex-direction: column;',
+      '  gap: 4px;',
+      '  min-width: 0;',
+      '}',
+      '.mp-topo-feed-agent, .mp-topo-feed-event {',
+      '  display: flex;',
+      '  align-items: center;',
+      '  justify-content: space-between;',
+      '  gap: 8px;',
+      '  flex-wrap: wrap;',
+      '  min-width: 0;',
+      '}',
+      '.mp-dag-wrap, .mp-dag-card {',
+      '  display: flex;',
+      '  flex-direction: column;',
+      '  gap: 8px;',
+      '  min-width: 0;',
+      '}',
+      '.mp-dag-legend {',
+      '  display: flex;',
+      '  align-items: center;',
+      '  gap: 10px;',
+      '  flex-wrap: wrap;',
+      '  font-size: 11px;',
+      '  color: var(--dsw-alias-label-secondary);',
+      '}',
+      '.mp-dag-scroll {',
+      '  width: 100%;',
+      '  overflow-x: auto;',
+      '  overflow-y: hidden;',
+      '  border-radius: 8px;',
+      '  border: 1px solid var(--dsw-alias-border-l1);',
+      '  background: var(--dsw-alias-bg-layer-1);',
+      '}',
+      '.mp-dag-edge {',
+      '  transition: opacity 120ms ease, stroke-width 120ms ease;',
+      '}',
+      '.mp-dag-node {',
+      '  cursor: pointer;',
+      '  transition: opacity 120ms ease;',
+      '}',
+      '.mp-dag-node-rect {',
+      '  transition: fill 120ms ease, stroke 120ms ease;',
+      '}',
+      '.mp-dag-node:focus-visible .mp-dag-node-rect {',
+      '  stroke: var(--dsw-alias-state-business-primary);',
+      '  stroke-width: 2;',
+      '}',
+      '@media (hover: hover) {',
+      '  .mp-dag-node:hover .mp-dag-node-rect {',
+      '    fill: var(--dsw-alias-interactive-bg-hover);',
+      '  }',
+      '  .mp-gantt-bar:not(:disabled):hover {',
+      '    filter: brightness(1.06);',
+      '  }',
+      '}',
+      '.mp-gantt-wrap, .mp-gantt-card {',
+      '  display: flex;',
+      '  flex-direction: column;',
+      '  gap: 8px;',
+      '  min-width: 0;',
+      '}',
+      '.mp-gantt-axis {',
+      '  position: relative;',
+      '  height: 20px;',
+      '  border-bottom: 1px solid var(--dsw-alias-border-l1);',
+      '  font-size: 10px;',
+      '  color: var(--dsw-alias-label-tertiary);',
+      '  font-variant-numeric: tabular-nums;',
+      '}',
+      '.mp-gantt-lane {',
+      '  display: grid;',
+      '  grid-template-columns: 110px minmax(0, 1fr);',
+      '  align-items: center;',
+      '  gap: 8px;',
+      '  min-width: 0;',
+      '}',
+      '.mp-gantt-track {',
+      '  position: relative;',
+      '  height: 24px;',
+      '  border-radius: 6px;',
+      '  background: var(--dsw-alias-bg-layer-1);',
+      '  border: 1px solid var(--dsw-alias-border-l1);',
+      '  overflow: hidden;',
+      '}',
+      '.mp-gantt-bar {',
+      '  position: absolute;',
+      '  top: 2px;',
+      '  bottom: 2px;',
+      '  border-radius: 4px;',
+      '  padding: 0 6px;',
+      '  font-size: 10px;',
+      '  line-height: 18px;',
+      '  white-space: nowrap;',
+      '  overflow: hidden;',
+      '  text-overflow: ellipsis;',
+      '  cursor: pointer;',
+      '  transition: width 250ms linear, filter 120ms ease;',
+      '}',
+      '.mp-gantt-bar-live {',
+      '  box-shadow: inset 0 0 0 1px var(--dsw-alias-border-l3);',
+      '}',
+      '.mp-gantt-bar-active {',
+      '  animation: mp-pulse-ring 2.2s ease-in-out infinite;',
+      '}',
+      '@media (prefers-reduced-motion: reduce) {',
+      '  .mp-gantt-bar { transition: none; }',
+      '}',
+      '.mp-kpi-grid {',
+      '  display: grid;',
+      '  grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));',
+      '  gap: 10px;',
+      '  min-width: 0;',
+      '}',
+      '.mp-kpi-card {',
+      '  display: flex;',
+      '  flex-direction: column;',
+      '  gap: 8px;',
+      '  padding: 12px 14px;',
+      '  border-radius: 10px;',
+      '  border: 1px solid var(--dsw-alias-border-l1);',
+      '  background: var(--dsw-alias-bg-layer-2);',
+      '  min-width: 0;',
+      '  transition: border-color 120ms ease;',
+      '}',
+      '.mp-kpi-title {',
+      '  margin: 0;',
+      '  font-size: 11px;',
+      '  font-weight: 600;',
+      '  color: var(--dsw-alias-label-secondary);',
+      '  text-transform: uppercase;',
+      '  letter-spacing: 0.03em;',
+      '}',
+      '.mp-quality-grid {',
+      '  display: grid;',
+      '  grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));',
+      '  gap: 12px;',
+      '  min-width: 0;',
+      '}',
+      '.mp-matrix-wrap, .mp-matrix-table-wrap {',
+      '  display: flex;',
+      '  flex-direction: column;',
+      '  gap: 8px;',
+      '  min-width: 0;',
+      '  overflow-x: auto;',
+      '}',
+      '.mp-matrix-table {',
+      '  width: 100%;',
+      '  border-collapse: collapse;',
+      '  font-size: 11px;',
+      '}',
+      '.mp-matrix-table th, .mp-matrix-table td {',
+      '  padding: 6px 8px;',
+      '  border-bottom: 1px solid var(--dsw-alias-border-l1);',
+      '  text-align: left;',
+      '}',
+      '.mp-matrix-row {',
+      '  transition: border-color 120ms ease, background-color 120ms ease;',
+      '}',
+      '.mp-matrix-cell {',
+      '  display: inline-flex;',
+      '  align-items: center;',
+      '  justify-content: center;',
+      '  min-width: 52px;',
+      '  padding: 2px 6px;',
+      '  border-radius: 999px;',
+      '  font-size: 10px;',
+      '  font-weight: 600;',
+      '  border: 1px solid var(--dsw-alias-border-l1);',
+      '  background: var(--dsw-alias-bg-layer-1);',
+      '  color: var(--dsw-alias-label-secondary);',
+      '  cursor: pointer;',
+      '  transition: background-color 120ms ease, border-color 120ms ease;',
+      '}',
+      '@media (hover: hover) {',
+      '  .mp-kpi-card:hover { border-color: var(--dsw-alias-border-l2); }',
+      '  .mp-matrix-row:hover { border-color: var(--dsw-alias-border-l3); }',
+      '  .mp-matrix-cell:hover { background: var(--dsw-alias-interactive-bg-hover); }',
+      '}',
+      '.mp-chart-wrap, .mp-chart-panel {',
+      '  display: flex;',
+      '  flex-direction: column;',
+      '  gap: 8px;',
+      '  min-width: 0;',
+      '}',
+      '.mp-chart-scroll {',
+      '  width: 100%;',
+      '  overflow-x: auto;',
+      '}',
+      '.mp-chart-svg {',
+      '  width: 100%;',
+      '  height: auto;',
+      '  display: block;',
       '}',
     ].join('\n')
 
@@ -9311,7 +10111,7 @@ window.__ModuleLoader__.load({
         !envAlertFirst ? doctorCard : null)
     }
 
-    function MissionBoardTab({ ctx, sessionId: propSessionId, onOpenArtifact, onOpenSubagent, useProjection, useTabInfo, missionFace, sessions, onRunCommand, t: propT }) {
+    function MissionBoardTab({ ctx, sessionId: propSessionId, onOpenArtifact, onOpenSubagent, onOpenCockpit, useProjection, useTabInfo, missionFace, sessions, onRunCommand, t: propT }) {
       const t = useMissionT(ctx, propT)
       const sessionId = useActiveSessionId(ctx, propSessionId)
       const workspaceId = useActiveWorkspaceId(ctx, sessionId)
@@ -9460,6 +10260,61 @@ window.__ModuleLoader__.load({
         return ok
       }
 
+      const sidebarRight = readService(ctx, 'sidebarRight')
+      const isFloatingPane = Boolean(tabInfo?.panel?.isFloating)
+      const canFloatPane = !isFloatingPane && Boolean(tabInfo?.tab?.id) && typeof sidebarRight?.float === 'function'
+      const canDockPane = isFloatingPane && Boolean(tabInfo?.panel?.id) && typeof sidebarRight?.dock === 'function'
+
+      const handleToggleFloat = () => {
+        rescue.clear()
+        setActionError(null)
+        try {
+          if (canDockPane) {
+            sidebarRight.dock(tabInfo.panel.id)
+          } else if (canFloatPane) {
+            sidebarRight.float(tabInfo.tab.id)
+          }
+        } catch (error) {
+          setActionError(error?.message || String(error))
+        }
+      }
+
+      const handleOpenCockpit = () => {
+        rescue.clear()
+        setActionError(null)
+        if (typeof onOpenCockpit === 'function') {
+          onOpenCockpit()
+          return
+        }
+        openMissionCockpit(ctx, t('cockpit.viewTab'))
+      }
+
+      const renderWindowControls = () => [
+        h('button', {
+          key: 'mp-open-cockpit',
+          type: 'button',
+          className: 'mp-control',
+          style: S.buttonCompact,
+          title: t('board.openCockpitAria'),
+          'aria-label': t('board.openCockpitAria'),
+          'data-mission-open-cockpit': '',
+          onClick: handleOpenCockpit,
+        }, t('board.openCockpit')),
+        (canFloatPane || canDockPane)
+          ? h('button', {
+            key: 'mp-float-dock',
+            type: 'button',
+            className: 'mp-control',
+            style: S.buttonCompact,
+            title: isFloatingPane ? t('board.dockPanel') : t('board.floatPanel'),
+            'aria-label': isFloatingPane ? t('board.dockPanel') : t('board.floatPanel'),
+            'data-mission-board-float-toggle': isFloatingPane ? 'dock' : 'float',
+            ...(isFloatingPane ? { 'data-mission-board-dock': '' } : { 'data-mission-board-float': '' }),
+            onClick: handleToggleFloat,
+          }, isFloatingPane ? t('board.dockBtn') : t('board.floatBtn'))
+          : null,
+      ]
+
       const wsSessionData = workspaceState.data && (!workspaceState.data.sessionId || workspaceState.data.sessionId === sessionId)
         ? workspaceState.data
         : null
@@ -9528,25 +10383,27 @@ window.__ModuleLoader__.load({
           h('div', { style: S.boardHeader },
             h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 } },
               h('p', { style: S.title }, t('board.title')),
-              h('div', { style: S.segmented, role: 'tablist', 'aria-label': t('board.title') },
-                h('button', {
-                  type: 'button',
-                  role: 'tab',
-                  className: 'mp-control',
-                  'aria-selected': emptyView === 'board',
-                  'data-mission-board-view-tab': 'board',
-                  style: emptyView === 'board' ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
-                  onClick: () => setActiveView('board'),
-                }, t('board.viewBoard')),
-                h('button', {
-                  type: 'button',
-                  role: 'tab',
-                  className: 'mp-control',
-                  'aria-selected': emptyView === 'models',
-                  'data-mission-board-view-tab': 'models',
-                  style: emptyView === 'models' ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
-                  onClick: () => setActiveView('models'),
-                }, t('board.viewModels'))))),
+              h('div', { style: S.row },
+                h('div', { style: S.segmented, role: 'tablist', 'aria-label': t('board.title') },
+                  h('button', {
+                    type: 'button',
+                    role: 'tab',
+                    className: 'mp-control',
+                    'aria-selected': emptyView === 'board',
+                    'data-mission-board-view-tab': 'board',
+                    style: emptyView === 'board' ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
+                    onClick: () => setActiveView('board'),
+                  }, t('board.viewBoard')),
+                  h('button', {
+                    type: 'button',
+                    role: 'tab',
+                    className: 'mp-control',
+                    'aria-selected': emptyView === 'models',
+                    'data-mission-board-view-tab': 'models',
+                    style: emptyView === 'models' ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
+                    onClick: () => setActiveView('models'),
+                  }, t('board.viewModels'))),
+                ...renderWindowControls()))),
           h('div', { style: S.boardScroll, 'data-mission-board-scroll': '' },
             emptyView === 'models'
               ? h(MissionModelsPanel, { ctx, sessionId, mission: null, workspaceState, t })
@@ -10019,6 +10876,7 @@ window.__ModuleLoader__.load({
                     setActiveView('models')
                   },
                 }, t('board.viewModels'))),
+              ...renderWindowControls(),
               hasApprovedPlan
                 ? h('button', {
                   type: 'button',
@@ -11017,6 +11875,6155 @@ window.__ModuleLoader__.load({
       return h('span', null, t('board.tabTitle', { done, total }))
     }
 
+    const TOPO_WIDTH = 920
+    const TOPO_CONTENT_TOP = 42
+    const TOPO_COL1_X = 20
+    const TOPO_COL1_W = 184
+    const TOPO_COL2_X = 256
+    const TOPO_COL2_W = 232
+    const TOPO_COL3_X = 538
+    const TOPO_COL3_W = 160
+    const TOPO_COL4_X = 746
+    const TOPO_COL4_W = 154
+    const TOPO_AGENT_H = 62
+    const TOPO_AGENT_GAP = 12
+    const TOPO_HUB_H = 124
+    const TOPO_VAL_H = 74
+    const TOPO_VAL_GAP = 24
+    const TOPO_RECENT_EVENT_PULSE_MS = 15_000
+    const TOPO_MAX_EXEC_NODES = 6
+    const TOPO_WRAPUP_RING_R = 9
+    const TOPO_WRAPUP_RING_C = 2 * Math.PI * TOPO_WRAPUP_RING_R
+
+    const TOPO_ADVISOR_ROLES = new Set(['planning_advisor', 'plan_advisor', 'advise', 'planning_critic'])
+    const TOPO_PLANNING_SCOUTS = Object.freeze([
+      Object.freeze({ role: 'codebase_scout', titleKey: 'cockpit.topology.scoutCodebase', fallback: 'Codebase Scout' }),
+      Object.freeze({ role: 'web_researcher', titleKey: 'cockpit.topology.scoutWeb', fallback: 'Web Researcher' }),
+      Object.freeze({ role: 'capability_curator', titleKey: 'cockpit.topology.scoutCapabilities', fallback: 'Capability Curator' }),
+    ])
+
+    function topoT(t, key, params, fallback) {
+      if (typeof t === 'function') {
+        const value = t(key, params)
+        if (typeof value === 'string' && value && value !== key) return value
+      }
+      return interpolate(fallback, params)
+    }
+
+    function clipTopoText(raw, maxLen) {
+      const text = String(raw ?? '').replace(/\s+/g, ' ').trim()
+      if (!text) return ''
+      if (text.length <= maxLen) return text
+      return `${text.slice(0, Math.max(1, maxLen - 1))}…`
+    }
+
+    function formatTopoBranch(rawBranch, maxLen = 22) {
+      const text = String(rawBranch ?? '').trim()
+      if (!text) return ''
+      if (text.length <= maxLen) return text
+      const parts = text.split('/').filter(Boolean)
+      if (parts.length >= 2) {
+        const tail = parts[parts.length - 1]
+        const head = parts[0]
+        const compact = `${head}/…/${tail}`
+        if (compact.length <= maxLen) return compact
+        return clipTopoText(`…/${tail}`, maxLen)
+      }
+      return clipTopoText(text, maxLen)
+    }
+
+    function formatTopoModel(route) {
+      if (!route) return null
+      if (typeof route === 'string') return clipTopoText(route, 24) || null
+      if (typeof route === 'object') {
+        const model = String(route.model ?? '').trim()
+        const provider = String(route.provider ?? '').trim()
+        if (model) return clipTopoText(model, 24)
+        if (provider) return clipTopoText(provider, 24)
+      }
+      return null
+    }
+
+    function formatTopoToolBadge(currentTool) {
+      const name = typeof currentTool === 'string'
+        ? currentTool.trim()
+        : (typeof currentTool?.name === 'string' ? currentTool.name.trim() : '')
+      if (!name) return null
+      const lower = name.toLowerCase()
+      let icon = '⚙️'
+      if (lower === 'bash' || lower === 'pwsh' || lower.includes('shell') || lower.includes('bash') || lower.includes('pwsh')) {
+        icon = '💻'
+      } else if (lower.includes('edit') || lower.includes('write') || lower.includes('patch') || lower.includes('apply')) {
+        icon = '🛠️'
+      } else if (lower.includes('read') || lower.includes('grep') || lower.includes('glob') || lower.includes('find') || lower.includes('search') || lower === 'ls' || lower === 'view') {
+        icon = '🔍'
+      } else if (lower.includes('web') || lower.includes('fetch') || lower.includes('http')) {
+        icon = '🌐'
+      } else if (lower === 'structured_output') {
+        icon = '📋'
+      }
+      return `${icon} ${clipTopoText(name, 14)}`
+    }
+
+    function computeTopoWrapUp(job, mission, nowMs) {
+      if (!job || typeof job !== 'object') return { progress: null, remainingMs: null }
+      const state = job.state || 'running'
+      if (state !== 'running') return { progress: null, remainingMs: null }
+      const deadlineMs = Number(job.deadlineMs)
+      const startedAt = Number(job.startedAt)
+      if (!Number.isFinite(deadlineMs) || deadlineMs <= 0 || !Number.isFinite(startedAt) || startedAt <= 0) {
+        return { progress: null, remainingMs: null }
+      }
+      const deadlineAt = startedAt + deadlineMs
+      const remainingMs = Math.max(0, deadlineAt - nowMs)
+      const defaultLead = Number(DEFAULTS?.workerSoftWrapUpLeadMs) || 240_000
+      const rawLead = Number(mission?.workerSoftWrapUpLeadMs)
+      const configuredLead = Number.isFinite(rawLead) && rawLead > 0 ? rawLead : defaultLead
+      const windowMs = deadlineMs > configuredLead
+        ? configuredLead
+        : Math.max(30_000, Math.round(deadlineMs * 0.35))
+      if (remainingMs > windowMs) {
+        return { progress: null, remainingMs }
+      }
+      const elapsedInWindow = Math.max(0, windowMs - remainingMs)
+      const progress = Math.min(1, Math.max(0.02, Math.round((elapsedInWindow / windowMs) * 1000) / 1000))
+      return { progress, remainingMs }
+    }
+
+    function deriveJobHealth(job, wrapUpProgress, hasWrapUpEvent = false) {
+      if (!job || typeof job !== 'object') return 'idle'
+      const state = String(job.state || 'running')
+      if (job.stallState === 'stalled' || state === 'stalled') return 'stalled'
+      if (state === 'failed' || state === 'error' || state === 'timeout') return 'error'
+      if (job.stallState === 'warning' || state === 'stopping-unconfirmed' || state === 'stopping' || state === 'retrying' || state === 'blocked') {
+        return 'warn'
+      }
+      if (state === 'running') {
+        if (wrapUpProgress !== null || hasWrapUpEvent) return 'wrapup'
+        return 'active'
+      }
+      if (state === 'completed' || state === 'settled') return 'done'
+      return 'idle'
+    }
+
+    function deriveVerdictHealth(verdict) {
+      if (verdict === 'PASS' || verdict === 'PASS_WITH_NOTES' || verdict === 'APPROVE' || verdict === 'APPROVE_WITH_NOTES') {
+        return 'done'
+      }
+      if (verdict === 'RETRY' || verdict === 'REVISE') return 'warn'
+      if (verdict === 'ERROR' || verdict === 'FAIL') return 'error'
+      return 'idle'
+    }
+
+    function deriveTaskHealth(task) {
+      if (!task || typeof task !== 'object') return 'idle'
+      if (task.status === 'in_progress') return 'active'
+      if (task.status === 'failed' || task.integrationStatus === 'failed' || task.integrationStatus === 'out_of_scope') return 'error'
+      if (task.status === 'blocked' || task.integrationStatus === 'conflict') return 'warn'
+      if (task.status === 'completed') return 'done'
+      return 'idle'
+    }
+
+    function healthToTone(health) {
+      if (health === 'stalled' || health === 'error') return 'error'
+      if (health === 'wrapup' || health === 'warn') return 'warn'
+      if (health === 'active') return 'active'
+      if (health === 'done') return 'done'
+      return 'idle'
+    }
+
+    function topoToneColors(tone) {
+      if (tone === 'error') {
+        return {
+          stroke: 'var(--dsw-alias-state-error-primary)',
+          fill: 'var(--dsw-alias-state-error-primary)',
+          fillOpacity: 0.1,
+          pillBg: 'var(--dsw-alias-state-error-primary)',
+          pillBgOpacity: 0.14,
+          pillText: 'var(--dsw-alias-state-error-primary)',
+          dot: 'var(--dsw-alias-state-error-primary)',
+        }
+      }
+      if (tone === 'warn') {
+        return {
+          stroke: 'var(--dsw-alias-state-warn-label)',
+          fill: 'var(--dsw-alias-state-warn-tertiary)',
+          fillOpacity: 0.65,
+          pillBg: 'var(--dsw-alias-state-warn-tertiary)',
+          pillBgOpacity: 1,
+          pillText: 'var(--dsw-alias-state-warn-label)',
+          dot: 'var(--dsw-alias-state-warn-label)',
+        }
+      }
+      if (tone === 'active') {
+        return {
+          stroke: 'var(--dsw-alias-state-business-primary)',
+          fill: 'var(--dsw-alias-state-business-tertiary)',
+          fillOpacity: 0.45,
+          pillBg: 'var(--dsw-alias-state-business-tertiary)',
+          pillBgOpacity: 1,
+          pillText: 'var(--dsw-alias-state-business-primary)',
+          dot: 'var(--dsw-alias-state-business-primary)',
+        }
+      }
+      if (tone === 'done') {
+        return {
+          stroke: 'var(--dsw-alias-state-success-primary)',
+          fill: 'var(--dsw-alias-state-success-tertiary)',
+          fillOpacity: 0.4,
+          pillBg: 'var(--dsw-alias-state-success-tertiary)',
+          pillBgOpacity: 1,
+          pillText: 'var(--dsw-alias-state-success-primary)',
+          dot: 'var(--dsw-alias-state-success-primary)',
+        }
+      }
+      return {
+        stroke: 'var(--dsw-alias-border-l2)',
+        fill: 'var(--dsw-alias-bg-layer-2)',
+        fillOpacity: 1,
+        pillBg: 'var(--dsw-alias-bg-layer-3)',
+        pillBgOpacity: 1,
+        pillText: 'var(--dsw-alias-label-secondary)',
+        dot: 'var(--dsw-alias-label-tertiary)',
+      }
+    }
+
+    function topoCubicHorizontalPath(x1, y1, x2, y2) {
+      const dx = Math.max(24, Math.round(Math.abs(x2 - x1) * 0.5))
+      return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`
+    }
+
+    function topoVerticalPath(x1, y1, x2, y2) {
+      return `M ${x1} ${y1} L ${x2} ${y2}`
+    }
+
+    function topoReturnBusPath(fromX, fromY, toX, toY, channelY) {
+      const r = 12
+      const yMid = Math.max(channelY, fromY + 18, toY + 18)
+      return [
+        `M ${fromX} ${fromY}`,
+        `L ${fromX} ${yMid - r}`,
+        `Q ${fromX} ${yMid}, ${fromX - r} ${yMid}`,
+        `L ${toX + r} ${yMid}`,
+        `Q ${toX} ${yMid}, ${toX} ${yMid - r}`,
+        `L ${toX} ${toY}`,
+      ].join(' ')
+    }
+
+    function normalizeRecentEvents(liveActivity) {
+      const raw = Array.isArray(liveActivity?.recentEvents) ? liveActivity.recentEvents : []
+      return raw
+        .filter(item => item && typeof item === 'object')
+        .map((item, idx) => ({
+          id: item.id || `evt-${idx}-${item.at ?? 0}`,
+          at: typeof item.at === 'number' && Number.isFinite(item.at) ? item.at : 0,
+          kind: String(item.kind || 'event'),
+          from: item.from ? String(item.from) : null,
+          to: item.to ? String(item.to) : null,
+          label: typeof item.label === 'string' ? item.label : '',
+          status: item.status ? String(item.status) : null,
+          taskId: item.taskId ? String(item.taskId) : null,
+          milestoneId: item.milestoneId ? String(item.milestoneId) : null,
+          childId: item.childId ? String(item.childId) : null,
+        }))
+    }
+
+    function matchesEventEndpoint(rawEndpoint, node) {
+      if (!rawEndpoint || !node) return false
+      const norm = String(rawEndpoint).toLowerCase().replace(/[^a-z0-9_-]/g, '')
+      if (!norm) return false
+      const idNorm = String(node.id || '').toLowerCase().replace(/[^a-z0-9_-]/g, '')
+      if (norm === idNorm) return true
+      if (node.taskId && norm === String(node.taskId).toLowerCase().replace(/[^a-z0-9_-]/g, '')) return true
+      if (node.childId && norm === String(node.childId).toLowerCase().replace(/[^a-z0-9_-]/g, '')) return true
+      if (node.kind === 'lead' && (norm === 'lead' || norm.includes('lead') || norm.includes('architect'))) return true
+      if (node.kind === 'integration' && (norm === 'integration' || norm.includes('integrat'))) return true
+      if (node.kind === 'plan_review' && (norm.includes('review') || norm.includes('plan'))) return true
+      if (node.kind === 'host_gate' && (norm.includes('host_gate') || norm.includes('hostgate') || norm === 'gate')) return true
+      if (node.kind === 'scrutiny' && (norm.includes('scrutiny') || norm === 'validator')) return true
+      if (node.kind === 'user_testing' && (norm.includes('user_testing') || norm.includes('usertesting'))) return true
+      if (node.kind === 'advisor' && (norm.includes('advisor') || norm.includes('critic') || norm === 'advise')) return true
+      if (node.kind === 'research' && node.researchRole && norm.includes(node.researchRole.toLowerCase())) return true
+      if (node.kind === 'research' && norm === 'research') return true
+      if ((node.kind === 'worker' || node.kind === 'task') && node.workerName) {
+        const wNorm = String(node.workerName).toLowerCase().replace(/[^a-z0-9_-]/g, '')
+        if (wNorm && (norm === wNorm || norm.includes(wNorm))) return true
+      }
+      return false
+    }
+
+    function isEdgeMatchedByFreshEvent(edge, fromNode, toNode, freshEvents) {
+      if (!Array.isArray(freshEvents) || freshEvents.length === 0) return false
+      for (const ev of freshEvents) {
+        const kind = ev.kind
+        const entityMatch = Boolean(
+          (edge.taskId && ev.taskId && edge.taskId === ev.taskId)
+          || (edge.childId && ev.childId && edge.childId === ev.childId),
+        )
+        const endpointMatch = matchesEventEndpoint(ev.from, fromNode) && matchesEventEndpoint(ev.to, toNode)
+        if (endpointMatch) return true
+
+        if (edge.kind === 'dispatch') {
+          if ((kind === 'dispatch' || kind === 'wrapup' || kind === 'stall' || kind === 'escalation' || kind === 'guard_denial')
+            && (entityMatch || matchesEventEndpoint(ev.to, toNode) || matchesEventEndpoint(ev.from, toNode))) {
+            return true
+          }
+          if (kind === 'advisory' && toNode?.kind === 'advisor') return true
+        } else if (edge.kind === 'integrate') {
+          if ((kind === 'worker_complete' || kind === 'integration')
+            && (entityMatch || matchesEventEndpoint(ev.from, fromNode))) {
+            return true
+          }
+          if (kind === 'integration' && !ev.taskId && !ev.childId && fromNode?.isRunning) {
+            return true
+          }
+        } else if (edge.kind === 'review') {
+          if (kind === 'advisory' && fromNode?.kind === 'advisor') return true
+          if (kind === 'worker_complete' && (entityMatch || matchesEventEndpoint(ev.from, fromNode))) return true
+        } else if (edge.kind === 'validate_entry') {
+          if (kind === 'validation_start' || kind === 'integration') return true
+        } else if (edge.kind === 'validation_chain') {
+          if (kind === 'validation_start' && (!ev.to || String(ev.to).toLowerCase().includes('scrutiny') || String(ev.to).toLowerCase().includes('validator'))) {
+            return true
+          }
+          if (kind === 'validation_handoff' && matchesEventEndpoint(ev.from, fromNode)) return true
+        } else if (edge.kind === 'validation_handoff') {
+          if (kind === 'validation_handoff') return true
+          if (kind === 'validation_start' && String(ev.to || '').toLowerCase().includes('user')) return true
+        } else if (edge.kind === 'feedback') {
+          if (kind === 'validation_verdict' || kind === 'wake' || kind === 'escalation') return true
+          if (kind === 'advisory' && fromNode?.kind === 'plan_review') return true
+        }
+      }
+      return false
+    }
+
+    function prioritizeExecutionNodes(activeJobs, tasks) {
+      const workerJobs = activeJobs.filter(job => {
+        const role = String(job?.role || 'worker')
+        return role !== 'validator' && role !== 'research' && !TOPO_ADVISOR_ROLES.has(role)
+      })
+      const taskById = new Map()
+      for (const task of tasks) {
+        if (task?.id) taskById.set(task.id, task)
+      }
+
+      const representedTaskIds = new Set()
+      const entries = []
+      for (let i = 0; i < workerJobs.length; i++) {
+        const job = workerJobs[i]
+        const task = job.taskId ? taskById.get(job.taskId) ?? null : null
+        if (task?.id) representedTaskIds.add(task.id)
+        entries.push({ job, task, priority: 0, idx: i })
+      }
+
+      const remainingTasks = tasks
+        .filter(task => task && task.id && !representedTaskIds.has(task.id))
+        .map((task, idx) => {
+          let priority = 4
+          if (task.status === 'in_progress') priority = 1
+          else if (isProblemTask(task)) priority = 2
+          else if (task.status === 'completed') priority = 3
+          const recency = Math.max(
+            Number.isFinite(Number(task.finishedAt)) ? Number(task.finishedAt) : 0,
+            Number.isFinite(Number(task.startedAt)) ? Number(task.startedAt) : 0,
+          )
+          return { job: null, task, priority, recency, idx }
+        })
+
+      remainingTasks.sort((a, b) => {
+        if (a.priority !== b.priority) return a.priority - b.priority
+        if (a.priority === 3) {
+          if (b.recency !== a.recency) return b.recency - a.recency
+          return b.idx - a.idx
+        }
+        return a.idx - b.idx
+      })
+
+      const targetCount = Math.max(entries.length, TOPO_MAX_EXEC_NODES)
+      for (const item of remainingTasks) {
+        if (entries.length >= targetCount) break
+        entries.push(item)
+      }
+      return entries
+    }
+
+    function buildMissionTopologyModel(mission, liveActivity, nowMs = Date.now()) {
+      const ts = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now()
+      const phase = typeof mission?.phase === 'string' && mission.phase ? mission.phase : 'planning'
+      const isPlanning = phase === 'planning'
+      const activeJobs = mergeActiveJobs(mission, liveActivity)
+      const recentJobs = Array.isArray(mission?.recentJobs) ? mission.recentJobs : []
+      const tasks = Array.isArray(mission?.tasks) ? mission.tasks : []
+      const recentEvents = normalizeRecentEvents(liveActivity)
+      const freshEvents = recentEvents.filter(ev => ev.at > 0 && (ts - ev.at) <= TOPO_RECENT_EVENT_PULSE_MS && (ts - ev.at) >= -5_000)
+      const awaitingClarification = isAwaitingClarification(mission, liveActivity)
+      const blockedText = blockedReasonText(mission)
+      const advisoryView = resolveAdvisoryView(mission)
+      const validationHistory = Array.isArray(mission?.validationHistory) ? mission.validationHistory : []
+      const isSingleMode = mission?.validationMode === 'single'
+
+      const hasWrapUpEventFor = (job, task) => freshEvents.some(ev => (
+        ev.kind === 'wrapup'
+        && ((job?.childId && ev.childId === job.childId) || (task?.id && ev.taskId === task.id) || (job?.taskId && ev.taskId === job.taskId))
+      ))
+
+      // 1. Build Column 2 entries (phase-adaptive).
+      const col2Raw = []
+      if (isPlanning) {
+        const usedJobKeys = new Set()
+        const keyOf = j => j?.runId || j?.childId || j?.name || null
+        for (const scout of TOPO_PLANNING_SCOUTS) {
+          const active = activeJobs.find(j => j.role === 'research' && j.researchRole === scout.role) ?? null
+          const recent = !active
+            ? [...recentJobs].reverse().find(j => j.role === 'research' && j.researchRole === scout.role) ?? null
+            : null
+          if (active && keyOf(active)) usedJobKeys.add(keyOf(active))
+          const job = active || recent
+          const wrap = active ? computeTopoWrapUp(active, mission, ts) : { progress: null, remainingMs: null }
+          const health = active
+            ? deriveJobHealth(active, wrap.progress, hasWrapUpEventFor(active, null))
+            : (recent ? deriveJobHealth(recent, null, false) : (mission?.approved ? 'done' : 'idle'))
+          const idleMs = active ? resolveIdleMs(active, ts) : null
+          const idleText = active && idleMs !== null && (idleMs >= 1_000 || active.stallState === 'warning' || active.stallState === 'stalled')
+            ? formatIdleAge(active, ts)
+            : null
+          col2Raw.push({
+            id: `scout-${scout.role}`,
+            column: 2,
+            kind: 'research',
+            researchRole: scout.role,
+            titleKey: scout.titleKey,
+            titleFallback: scout.fallback,
+            title: job?.name ? `@${job.name}` : scout.fallback,
+            subtitle: active
+              ? (formatTopoModel(active.route) || scout.fallback)
+              : (recent ? (recent.error ? clipTopoText(recent.error, 30) : (formatTopoModel(recent.route) || scout.fallback)) : null),
+            badge: active?.stallState === 'stalled' ? 'STALLED' : (active?.stallState === 'warning' ? 'SLOW' : null),
+            health,
+            isRunning: Boolean(active && (active.state === 'running' || !active.state)),
+            currentTool: active ? formatTopoToolBadge(active.currentTool) : null,
+            currentToolTarget: active?.currentTool?.target ? String(active.currentTool.target) : null,
+            wrapUpProgress: wrap.progress,
+            wrapUpRemainingMs: wrap.remainingMs,
+            idleText,
+            childId: job?.childId ?? null,
+            subagentMode: job?.subagentMode || 'one-shot',
+            taskId: null,
+            runId: active?.runId ?? recent?.runId ?? null,
+            routeModel: formatTopoModel(job?.route),
+            personaText: formatPersonaBadge(job)?.text ?? null,
+            workerName: job?.name ?? null,
+            startedAt: job?.startedAt ?? null,
+            deadlineMs: Number(active?.deadlineMs ?? 0) || 0,
+            stallState: active?.stallState ?? null,
+            stallReason: active?.stallReason ?? null,
+            canRescue: Boolean(active),
+            rescueTarget: active?.runId || active?.childId || active?.name || null,
+          })
+        }
+
+        // Extra custom research jobs if any
+        for (const extra of activeJobs) {
+          if (extra.role !== 'research') continue
+          const k = keyOf(extra)
+          if (k && usedJobKeys.has(k)) continue
+          const wrap = computeTopoWrapUp(extra, mission, ts)
+          const health = deriveJobHealth(extra, wrap.progress, hasWrapUpEventFor(extra, null))
+          const idleMs = resolveIdleMs(extra, ts)
+          col2Raw.push({
+            id: `research-${k || col2Raw.length}`,
+            column: 2,
+            kind: 'research',
+            researchRole: extra.researchRole || 'research',
+            title: extra.name ? `@${extra.name}` : 'Research Scout',
+            subtitle: formatTopoModel(extra.route) || extra.researchRole || 'research',
+            badge: null,
+            health,
+            isRunning: extra.state === 'running' || !extra.state,
+            currentTool: formatTopoToolBadge(extra.currentTool),
+            currentToolTarget: extra.currentTool?.target ? String(extra.currentTool.target) : null,
+            wrapUpProgress: wrap.progress,
+            wrapUpRemainingMs: wrap.remainingMs,
+            idleText: idleMs !== null && idleMs >= 1_000 ? formatIdleAge(extra, ts) : null,
+            childId: extra.childId ?? null,
+            subagentMode: extra.subagentMode || 'one-shot',
+            taskId: null,
+            runId: extra.runId ?? null,
+            routeModel: formatTopoModel(extra.route),
+            personaText: formatPersonaBadge(extra)?.text ?? null,
+            workerName: extra.name ?? null,
+            startedAt: extra.startedAt ?? null,
+            deadlineMs: Number(extra.deadlineMs ?? 0) || 0,
+            stallState: extra.stallState ?? null,
+            stallReason: extra.stallReason ?? null,
+            canRescue: true,
+            rescueTarget: extra.runId || extra.childId || extra.name || null,
+          })
+        }
+
+        // Plan Advisor / Critic node
+        const activeAdvisor = activeJobs.find(j => TOPO_ADVISOR_ROLES.has(String(j?.role || ''))) ?? null
+        const recentAdvisor = !activeAdvisor
+          ? [...recentJobs].reverse().find(j => TOPO_ADVISOR_ROLES.has(String(j?.role || ''))) ?? null
+          : null
+        const advJob = activeAdvisor || recentAdvisor
+        const advRunning = Boolean(activeAdvisor || mission?.inFlightAdvisor || mission?.inFlightCritic)
+        const advWrap = activeAdvisor ? computeTopoWrapUp(activeAdvisor, mission, ts) : { progress: null, remainingMs: null }
+        const advHealth = activeAdvisor
+          ? deriveJobHealth(activeAdvisor, advWrap.progress, hasWrapUpEventFor(activeAdvisor, null))
+          : (advRunning
+            ? 'active'
+            : (advisoryView?.verdict
+              ? deriveVerdictHealth(advisoryView.verdict)
+              : (recentAdvisor ? deriveJobHealth(recentAdvisor, null, false) : 'idle')))
+        const advIdleMs = activeAdvisor ? resolveIdleMs(activeAdvisor, ts) : null
+        col2Raw.push({
+          id: 'advisor',
+          column: 2,
+          kind: 'advisor',
+          titleKey: 'cockpit.topology.planAdvisor',
+          titleFallback: 'Plan Advisor',
+          title: activeAdvisor?.name ? `@${activeAdvisor.name}` : 'Plan Advisor',
+          subtitle: advisoryView?.summary
+            ? clipTopoText(advisoryView.summary, 30)
+            : (formatTopoModel(advJob?.route) || (advisoryView?.stance ? String(advisoryView.stance) : null)),
+          badge: advisoryView?.verdict ? String(advisoryView.verdict) : null,
+          health: advHealth,
+          isRunning: advRunning,
+          currentTool: activeAdvisor ? formatTopoToolBadge(activeAdvisor.currentTool) : null,
+          currentToolTarget: activeAdvisor?.currentTool?.target ? String(activeAdvisor.currentTool.target) : null,
+          wrapUpProgress: advWrap.progress,
+          wrapUpRemainingMs: advWrap.remainingMs,
+          idleText: activeAdvisor && advIdleMs !== null && advIdleMs >= 1_000 ? formatIdleAge(activeAdvisor, ts) : null,
+          childId: advJob?.childId ?? null,
+          subagentMode: advJob?.subagentMode || 'one-shot',
+          taskId: null,
+          runId: advJob?.runId ?? null,
+          routeModel: formatTopoModel(advJob?.route),
+          personaText: formatPersonaBadge(advJob)?.text ?? null,
+          workerName: advJob?.name ?? null,
+          startedAt: advJob?.startedAt ?? null,
+          deadlineMs: Number(activeAdvisor?.deadlineMs ?? 0) || 0,
+          stallState: activeAdvisor?.stallState ?? null,
+          stallReason: activeAdvisor?.stallReason ?? null,
+          canRescue: Boolean(activeAdvisor),
+          rescueTarget: activeAdvisor?.runId || activeAdvisor?.childId || activeAdvisor?.name || null,
+        })
+      } else {
+        const execItems = prioritizeExecutionNodes(activeJobs, tasks)
+        if (execItems.length === 0) {
+          col2Raw.push({
+            id: 'worker-standby',
+            column: 2,
+            kind: 'worker',
+            titleKey: 'cockpit.topology.workerStandby',
+            titleFallback: 'Worker Pool',
+            subtitleKey: 'cockpit.topology.workerStandbySub',
+            subtitleFallback: 'Ready for next wave',
+            title: 'Worker Pool',
+            subtitle: 'Ready for next wave',
+            badge: null,
+            health: phase === 'completed' ? 'done' : 'idle',
+            isRunning: false,
+            currentTool: null,
+            currentToolTarget: null,
+            wrapUpProgress: null,
+            wrapUpRemainingMs: null,
+            idleText: null,
+            childId: null,
+            subagentMode: 'one-shot',
+            taskId: null,
+            runId: null,
+            routeModel: null,
+            personaText: null,
+            workerName: null,
+            startedAt: null,
+            deadlineMs: 0,
+            stallState: null,
+            stallReason: null,
+            canRescue: false,
+            rescueTarget: null,
+          })
+        } else {
+          for (let idx = 0; idx < execItems.length; idx++) {
+            const { job, task } = execItems[idx]
+            const isActiveJob = Boolean(job)
+            const wrap = isActiveJob ? computeTopoWrapUp(job, mission, ts) : { progress: null, remainingMs: null }
+            const health = isActiveJob
+              ? deriveJobHealth(job, wrap.progress, hasWrapUpEventFor(job, task))
+              : deriveTaskHealth(task)
+            const idleMs = isActiveJob ? resolveIdleMs(job, ts) : null
+            const idleText = isActiveJob && idleMs !== null && (idleMs >= 1_000 || job.stallState === 'warning' || job.stallState === 'stalled')
+              ? formatIdleAge(job, ts)
+              : null
+            const persona = formatPersonaBadge(job, task?.personaEmoji ?? null) || formatPersonaBadge(task)
+            const workerName = job?.name || task?.workerName || null
+            const routeModel = formatTopoModel(job?.route || task?.route)
+            const nodeId = task?.id
+              ? `task-${task.id}`
+              : `worker-${job?.runId || job?.name || idx}`
+            const titleText = workerName && task?.id
+              ? `@${workerName} · ${task.id}`
+              : (workerName ? `@${workerName}` : (task?.id || `Worker ${idx + 1}`))
+            const subParts = [
+              task?.subject ? clipTopoText(task.subject, 28) : null,
+              !task?.subject && persona ? persona.text : null,
+              !task?.subject && routeModel ? routeModel : null,
+            ].filter(Boolean)
+            let badge = null
+            if (task?.integrationStatus === 'conflict') badge = 'CONFLICT'
+            else if (task?.integrationStatus === 'out_of_scope') badge = 'OUT OF SCOPE'
+            else if (task?.status === 'blocked') badge = 'BLOCKED'
+            else if (task?.status === 'failed') badge = 'FAILED'
+            else if (job?.reusedWorktree) badge = 'Warm Retry'
+            else if (task?.milestoneId) badge = String(task.milestoneId)
+            col2Raw.push({
+              id: nodeId,
+              column: 2,
+              kind: isActiveJob ? 'worker' : 'task',
+              title: titleText,
+              subtitle: subParts[0] || (routeModel || ''),
+              badge,
+              health,
+              isRunning: Boolean(isActiveJob && (job.state === 'running' || !job.state)) || (!isActiveJob && task?.status === 'in_progress'),
+              currentTool: isActiveJob ? formatTopoToolBadge(job.currentTool) : null,
+              currentToolTarget: job?.currentTool?.target ? String(job.currentTool.target) : null,
+              wrapUpProgress: wrap.progress,
+              wrapUpRemainingMs: wrap.remainingMs,
+              idleText,
+              childId: job?.childId ?? task?.childId ?? null,
+              subagentMode: job?.subagentMode || 'one-shot',
+              taskId: task?.id ?? job?.taskId ?? null,
+              runId: job?.runId ?? null,
+              routeModel,
+              personaText: persona?.text ?? null,
+              workerName,
+              integrationStatus: task?.integrationStatus ?? null,
+              taskStatus: task?.status ?? null,
+              startedAt: job?.startedAt ?? task?.startedAt ?? null,
+              deadlineMs: Number(job?.deadlineMs ?? 0) || 0,
+              stallState: job?.stallState ?? null,
+              stallReason: job?.stallReason ?? null,
+              retryAttempt: Number.isInteger(job?.retryAttempt) ? job.retryAttempt : 0,
+              reusedWorktree: Boolean(job?.reusedWorktree),
+              canRescue: Boolean(isActiveJob),
+              rescueTarget: job?.runId || task?.id || job?.childId || null,
+            })
+          }
+        }
+      }
+
+      // 2. Vertical geometry
+      const col2TotalH = col2Raw.length * TOPO_AGENT_H + Math.max(0, col2Raw.length - 1) * TOPO_AGENT_GAP
+      const col4TotalH = 3 * TOPO_VAL_H + 2 * TOPO_VAL_GAP
+      const innerHeight = Math.max(col2TotalH, col4TotalH, 270)
+      const contentBottom = TOPO_CONTENT_TOP + innerHeight
+      const feedbackChannelY = contentBottom + 28
+      const height = feedbackChannelY + 24
+
+      // Position Column 2 nodes centered vertically inside innerHeight
+      const col2StartY = TOPO_CONTENT_TOP + Math.round((innerHeight - col2TotalH) / 2)
+      const col2Nodes = col2Raw.map((item, idx) => {
+        const y = col2StartY + idx * (TOPO_AGENT_H + TOPO_AGENT_GAP)
+        return {
+          ...item,
+          x: TOPO_COL2_X,
+          y,
+          w: TOPO_COL2_W,
+          h: TOPO_AGENT_H,
+          cx: TOPO_COL2_X + Math.round(TOPO_COL2_W / 2),
+          cy: y + Math.round(TOPO_AGENT_H / 2),
+        }
+      })
+
+      // 3. Column 1: Lead Architect node
+      const leadY = TOPO_CONTENT_TOP + Math.round((innerHeight - TOPO_HUB_H) / 2)
+      let leadHealth = 'idle'
+      if (blockedText || mission?.stoppingUnconfirmed || mission?.planningBlockedReason) leadHealth = 'error'
+      else if (mission?.paused || awaitingClarification || mission?.pendingReapproval || mission?.planningState === 'stalled') leadHealth = 'warn'
+      else if (phase === 'completed') leadHealth = 'done'
+      else if (mission) leadHealth = 'active'
+
+      const stats = missionTaskStats(mission)
+      const leadNode = {
+        id: 'lead',
+        column: 1,
+        kind: 'lead',
+        x: TOPO_COL1_X,
+        y: leadY,
+        w: TOPO_COL1_W,
+        h: TOPO_HUB_H,
+        cx: TOPO_COL1_X + Math.round(TOPO_COL1_W / 2),
+        cy: leadY + Math.round(TOPO_HUB_H / 2),
+        titleKey: 'cockpit.topology.leadTitle',
+        titleFallback: 'Lead Architect',
+        title: 'Lead Architect',
+        subtitle: mission?.title ? clipTopoText(mission.title, 22) : (mission?.objective ? clipTopoText(mission.objective, 22) : ''),
+        badge: phase,
+        paused: Boolean(mission?.paused),
+        blocked: Boolean(blockedText || mission?.stoppingUnconfirmed),
+        blockedText: blockedText || null,
+        awaitingClarification,
+        pendingReapproval: Boolean(mission?.pendingReapproval),
+        health: leadHealth,
+        isRunning: leadHealth === 'active',
+        currentTool: null,
+        currentToolTarget: null,
+        wrapUpProgress: null,
+        wrapUpRemainingMs: null,
+        idleText: null,
+        childId: null,
+        subagentMode: 'one-shot',
+        taskId: null,
+        runId: null,
+        routeModel: formatTopoModel(mission?.approvedRoutingSnapshot?.lead),
+        personaText: null,
+        doneTasks: stats.done,
+        totalTasks: stats.total,
+        canRescue: false,
+        rescueTarget: null,
+      }
+
+      // 4. Column 3: Integration Hub OR Plan Review Card
+      const col3Y = TOPO_CONTENT_TOP + Math.round((innerHeight - TOPO_HUB_H) / 2)
+      let col3Node
+      if (isPlanning) {
+        const hasPendingReview = Boolean(mission?.pendingReview)
+        const planReviewHealth = (mission?.planningBlockedReason || mission?.planningState === 'stalled')
+          ? 'error'
+          : (hasPendingReview || mission?.pendingReapproval || awaitingClarification
+            ? 'warn'
+            : (mission?.approved
+              ? 'done'
+              : (col2Nodes.some(n => n.isRunning) ? 'active' : 'idle')))
+        col3Node = {
+          id: 'plan-review',
+          column: 3,
+          kind: 'plan_review',
+          x: TOPO_COL3_X,
+          y: col3Y,
+          w: TOPO_COL3_W,
+          h: TOPO_HUB_H,
+          cx: TOPO_COL3_X + Math.round(TOPO_COL3_W / 2),
+          cy: col3Y + Math.round(TOPO_HUB_H / 2),
+          titleKey: 'cockpit.topology.planReviewTitle',
+          titleFallback: 'Plan Review Card',
+          title: 'Plan Review Card',
+          subtitle: mission?.planHash ? shortCommit(mission.planHash) : (mission?.planVersion ? `v${mission.planVersion}` : ''),
+          badge: hasPendingReview ? 'PENDING' : (mission?.approved ? 'APPROVED' : null),
+          hasPendingReview,
+          approved: Boolean(mission?.approved),
+          planVersion: Number(mission?.planVersion ?? 0) || 0,
+          taskCount: tasks.length,
+          health: planReviewHealth,
+          isRunning: col2Nodes.some(n => n.isRunning),
+          currentTool: null,
+          currentToolTarget: null,
+          wrapUpProgress: null,
+          wrapUpRemainingMs: null,
+          idleText: null,
+          childId: null,
+          subagentMode: 'one-shot',
+          taskId: null,
+          runId: null,
+          routeModel: null,
+          personaText: null,
+          canRescue: false,
+          rescueTarget: null,
+        }
+      } else {
+        const intObj = mission?.integration && typeof mission.integration === 'object' ? mission.integration : null
+        const integratedCount = tasks.filter(item => item?.integrationStatus === 'integrated' || (item?.status === 'completed' && item?.integratedHead)).length
+        const conflictTaskIds = Array.isArray(intObj?.conflictTaskIds) ? intObj.conflictTaskIds.filter(Boolean) : []
+        const taskConflicts = tasks.filter(item => item?.integrationStatus === 'conflict').length
+        const conflictCount = Math.max(conflictTaskIds.length, taskConflicts)
+        const outOfScopeCount = tasks.filter(item => item?.integrationStatus === 'out_of_scope').length
+        const headSha = shortCommit(intObj?.headSha)
+        const branchLabel = formatTopoBranch(intObj?.branch, 20)
+        const hasFreshIntegrationEvent = freshEvents.some(ev => ev.kind === 'integration' || ev.kind === 'worker_complete')
+        let intHealth = 'idle'
+        if (outOfScopeCount > 0) intHealth = 'error'
+        else if (conflictCount > 0) intHealth = 'warn'
+        else if (hasFreshIntegrationEvent) intHealth = 'active'
+        else if (integratedCount > 0 || headSha) intHealth = 'done'
+
+        col3Node = {
+          id: 'integration',
+          column: 3,
+          kind: 'integration',
+          x: TOPO_COL3_X,
+          y: col3Y,
+          w: TOPO_COL3_W,
+          h: TOPO_HUB_H,
+          cx: TOPO_COL3_X + Math.round(TOPO_COL3_W / 2),
+          cy: col3Y + Math.round(TOPO_HUB_H / 2),
+          titleKey: 'cockpit.topology.integrationTitle',
+          titleFallback: 'Integration Hub',
+          title: 'Integration Hub',
+          subtitle: branchLabel || 'integration',
+          headSha,
+          integratedCount,
+          conflictCount,
+          outOfScopeCount,
+          badge: headSha || null,
+          health: intHealth,
+          isRunning: hasFreshIntegrationEvent,
+          currentTool: null,
+          currentToolTarget: null,
+          wrapUpProgress: null,
+          wrapUpRemainingMs: null,
+          idleText: null,
+          childId: null,
+          subagentMode: 'one-shot',
+          taskId: null,
+          runId: null,
+          routeModel: null,
+          personaText: null,
+          canRescue: false,
+          rescueTarget: null,
+        }
+      }
+
+      // 5. Column 4: Validation Pipeline (Host Gate -> Scrutiny -> User Testing)
+      const valStartY = TOPO_CONTENT_TOP + Math.round((innerHeight - col4TotalH) / 2)
+      const activeValidators = activeJobs.filter(j => j?.role === 'validator')
+      const activeScrutiny = activeValidators.find(j => j.validatorKind === 'scrutiny' || !j.validatorKind) ?? null
+      const activeUserTesting = activeValidators.find(j => j.validatorKind === 'user_testing' || j.validatorKind === 'userTesting') ?? null
+
+      const hostGate = mission?.lastValidation?.hostGate && typeof mission.lastValidation.hostGate === 'object'
+        ? mission.lastValidation.hostGate
+        : null
+      const hostGateRunning = Boolean(
+        !isPlanning
+        && (freshEvents.some(ev => ev.kind === 'validation_start' && String(ev.to || '').toLowerCase().includes('host'))
+          || (phase === 'validating' && activeValidators.length === 0 && !hostGate)),
+      )
+      let hostGateHealth = 'idle'
+      if (hostGateRunning) hostGateHealth = 'active'
+      else if (hostGate?.status === 'pass') hostGateHealth = 'done'
+      else if (hostGate?.status === 'fail' || hostGate?.status === 'error') hostGateHealth = 'error'
+      else if (hostGate?.status === 'running') hostGateHealth = 'active'
+      const hostGateDur = hostGate && Number.isFinite(Number(hostGate.durationMs)) ? formatWireDuration(hostGate.durationMs) : null
+
+      const hostGateNode = {
+        id: 'val-host-gate',
+        column: 4,
+        kind: 'host_gate',
+        x: TOPO_COL4_X,
+        y: valStartY,
+        w: TOPO_COL4_W,
+        h: TOPO_VAL_H,
+        cx: TOPO_COL4_X + Math.round(TOPO_COL4_W / 2),
+        cy: valStartY + Math.round(TOPO_VAL_H / 2),
+        titleKey: 'cockpit.topology.hostGate',
+        titleFallback: 'Host Gate',
+        title: 'Host Gate',
+        subtitle: hostGate?.source
+          ? [String(hostGate.source), hostGateDur].filter(Boolean).join(' · ')
+          : (hostGateDur || (hostGate?.summary ? clipTopoText(hostGate.summary, 20) : '')),
+        badge: hostGateRunning ? 'RUNNING' : (hostGate?.status ? String(hostGate.status).toUpperCase() : null),
+        health: hostGateHealth,
+        isRunning: hostGateHealth === 'active',
+        currentTool: null,
+        currentToolTarget: null,
+        wrapUpProgress: null,
+        wrapUpRemainingMs: null,
+        idleText: null,
+        childId: null,
+        subagentMode: 'one-shot',
+        taskId: null,
+        runId: null,
+        routeModel: null,
+        personaText: null,
+        canRescue: false,
+        rescueTarget: null,
+      }
+
+      const lastScrutinyHistory = [...validationHistory].reverse().find(hItem => (hItem?.validatorKind || hItem?.kind) === 'scrutiny') ?? null
+      const scrutinyRecord = mission?.scrutinyValidation
+        || lastScrutinyHistory
+        || ((mission?.lastValidation && (mission.lastValidation.validatorKind === 'scrutiny' || isSingleMode)) ? mission.lastValidation : null)
+      const scrutinyWrap = activeScrutiny ? computeTopoWrapUp(activeScrutiny, mission, ts) : { progress: null, remainingMs: null }
+      const scrutinyHealth = activeScrutiny
+        ? deriveJobHealth(activeScrutiny, scrutinyWrap.progress, hasWrapUpEventFor(activeScrutiny, null))
+        : deriveVerdictHealth(scrutinyRecord?.verdict)
+      const scrutinyIdleMs = activeScrutiny ? resolveIdleMs(activeScrutiny, ts) : null
+      const scrutinyBudget = mission?.validationBudget?.activeKinds?.scrutiny ?? null
+      const scrutinyBudgetText = scrutinyBudget
+        ? `${Math.max(Number(scrutinyBudget.attempts ?? 0), Number(scrutinyBudget.rounds ?? 0))}/${Number(scrutinyBudget.max ?? mission?.maxValidationRounds ?? 3)}`
+        : null
+      const scrutinyChildId = activeScrutiny?.childId
+        ?? scrutinyRecord?.childId
+        ?? mission?.lastValidation?.childIds?.scrutiny
+        ?? (isSingleMode ? mission?.lastValidation?.childId : null)
+        ?? null
+
+      const scrutinyNode = {
+        id: 'val-scrutiny',
+        column: 4,
+        kind: 'scrutiny',
+        x: TOPO_COL4_X,
+        y: valStartY + TOPO_VAL_H + TOPO_VAL_GAP,
+        w: TOPO_COL4_W,
+        h: TOPO_VAL_H,
+        cx: TOPO_COL4_X + Math.round(TOPO_COL4_W / 2),
+        cy: valStartY + TOPO_VAL_H + TOPO_VAL_GAP + Math.round(TOPO_VAL_H / 2),
+        titleKey: 'cockpit.topology.scrutiny',
+        titleFallback: 'Scrutiny',
+        title: 'Scrutiny',
+        subtitle: formatTopoModel(activeScrutiny?.route || scrutinyRecord?.route)
+          || (activeScrutiny?.name ? `@${activeScrutiny.name}` : (scrutinyRecord?.validatorName ? `@${scrutinyRecord.validatorName}` : '')),
+        badge: activeScrutiny ? 'RUNNING' : (scrutinyRecord?.verdict ? String(scrutinyRecord.verdict) : null),
+        budgetText: scrutinyBudgetText,
+        verdict: scrutinyRecord?.verdict ?? null,
+        health: scrutinyHealth,
+        isRunning: Boolean(activeScrutiny && (activeScrutiny.state === 'running' || !activeScrutiny.state)),
+        currentTool: activeScrutiny ? formatTopoToolBadge(activeScrutiny.currentTool) : null,
+        currentToolTarget: activeScrutiny?.currentTool?.target ? String(activeScrutiny.currentTool.target) : null,
+        wrapUpProgress: scrutinyWrap.progress,
+        wrapUpRemainingMs: scrutinyWrap.remainingMs,
+        idleText: activeScrutiny && scrutinyIdleMs !== null && scrutinyIdleMs >= 1_000 ? formatIdleAge(activeScrutiny, ts) : null,
+        childId: scrutinyChildId,
+        subagentMode: activeScrutiny?.subagentMode || 'one-shot',
+        taskId: null,
+        runId: activeScrutiny?.runId ?? null,
+        routeModel: formatTopoModel(activeScrutiny?.route || scrutinyRecord?.route),
+        personaText: formatPersonaBadge(activeScrutiny)?.text ?? null,
+        workerName: activeScrutiny?.name ?? scrutinyRecord?.validatorName ?? null,
+        startedAt: activeScrutiny?.startedAt ?? null,
+        deadlineMs: Number(activeScrutiny?.deadlineMs ?? 0) || 0,
+        stallState: activeScrutiny?.stallState ?? null,
+        stallReason: activeScrutiny?.stallReason ?? null,
+        canRescue: Boolean(activeScrutiny),
+        rescueTarget: activeScrutiny?.runId || activeScrutiny?.childId || activeScrutiny?.name || null,
+      }
+
+      const lastUtHistory = [...validationHistory].reverse().find(hItem => {
+        const k = hItem?.validatorKind || hItem?.kind
+        return k === 'user_testing' || k === 'userTesting'
+      }) ?? null
+      const utRecord = mission?.userTestingValidation || lastUtHistory || null
+      const utSkipped = Boolean(isSingleMode || utRecord?.skipped)
+      const utWrap = activeUserTesting ? computeTopoWrapUp(activeUserTesting, mission, ts) : { progress: null, remainingMs: null }
+      const utHealth = activeUserTesting
+        ? deriveJobHealth(activeUserTesting, utWrap.progress, hasWrapUpEventFor(activeUserTesting, null))
+        : (utSkipped ? 'idle' : deriveVerdictHealth(utRecord?.verdict))
+      const utIdleMs = activeUserTesting ? resolveIdleMs(activeUserTesting, ts) : null
+      const utBudget = mission?.validationBudget?.activeKinds?.user_testing ?? null
+      const utBudgetText = !isSingleMode && utBudget
+        ? `${Math.max(Number(utBudget.attempts ?? 0), Number(utBudget.rounds ?? 0))}/${Number(utBudget.max ?? mission?.maxValidationRounds ?? 3)}`
+        : null
+      const utChildId = activeUserTesting?.childId
+        ?? utRecord?.childId
+        ?? mission?.lastValidation?.childIds?.userTesting
+        ?? null
+
+      const userTestingNode = {
+        id: 'val-user-testing',
+        column: 4,
+        kind: 'user_testing',
+        x: TOPO_COL4_X,
+        y: valStartY + 2 * (TOPO_VAL_H + TOPO_VAL_GAP),
+        w: TOPO_COL4_W,
+        h: TOPO_VAL_H,
+        cx: TOPO_COL4_X + Math.round(TOPO_COL4_W / 2),
+        cy: valStartY + 2 * (TOPO_VAL_H + TOPO_VAL_GAP) + Math.round(TOPO_VAL_H / 2),
+        titleKey: 'cockpit.topology.userTesting',
+        titleFallback: 'User Testing',
+        title: 'User Testing',
+        subtitle: formatTopoModel(activeUserTesting?.route || utRecord?.route)
+          || (activeUserTesting?.name ? `@${activeUserTesting.name}` : (utRecord?.validatorName ? `@${utRecord.validatorName}` : '')),
+        badge: activeUserTesting
+          ? 'RUNNING'
+          : (utRecord?.verdict ? String(utRecord.verdict) : (isSingleMode ? 'SINGLE' : (utRecord?.skipped ? 'SKIPPED' : null))),
+        budgetText: utBudgetText,
+        verdict: utRecord?.verdict ?? null,
+        skipped: utSkipped,
+        singleMode: isSingleMode,
+        health: utHealth,
+        isRunning: Boolean(activeUserTesting && (activeUserTesting.state === 'running' || !activeUserTesting.state)),
+        currentTool: activeUserTesting ? formatTopoToolBadge(activeUserTesting.currentTool) : null,
+        currentToolTarget: activeUserTesting?.currentTool?.target ? String(activeUserTesting.currentTool.target) : null,
+        wrapUpProgress: utWrap.progress,
+        wrapUpRemainingMs: utWrap.remainingMs,
+        idleText: activeUserTesting && utIdleMs !== null && utIdleMs >= 1_000 ? formatIdleAge(activeUserTesting, ts) : null,
+        childId: utChildId,
+        subagentMode: activeUserTesting?.subagentMode || 'one-shot',
+        taskId: null,
+        runId: activeUserTesting?.runId ?? null,
+        routeModel: formatTopoModel(activeUserTesting?.route || utRecord?.route),
+        personaText: formatPersonaBadge(activeUserTesting)?.text ?? null,
+        workerName: activeUserTesting?.name ?? utRecord?.validatorName ?? null,
+        startedAt: activeUserTesting?.startedAt ?? null,
+        deadlineMs: Number(activeUserTesting?.deadlineMs ?? 0) || 0,
+        stallState: activeUserTesting?.stallState ?? null,
+        stallReason: activeUserTesting?.stallReason ?? null,
+        canRescue: Boolean(activeUserTesting),
+        rescueTarget: activeUserTesting?.runId || activeUserTesting?.childId || activeUserTesting?.name || null,
+      }
+
+      const nodes = [leadNode, ...col2Nodes, col3Node, hostGateNode, scrutinyNode, userTestingNode]
+      const nodeById = new Map(nodes.map(n => [n.id, n]))
+
+      // 6. Edges
+      const edges = []
+      const pushEdge = edge => {
+        const fromNode = nodeById.get(edge.from)
+        const toNode = nodeById.get(edge.to)
+        const eventPulse = isEdgeMatchedByFreshEvent(edge, fromNode, toNode, freshEvents)
+        const pulsing = Boolean(edge.pulsing || eventPulse)
+        const active = Boolean(edge.active || pulsing)
+        const tone = edge.tone || (pulsing ? 'active' : (active ? 'active' : 'idle'))
+        edges.push({
+          ...edge,
+          active,
+          pulsing,
+          tone: pulsing && tone === 'idle' ? 'active' : tone,
+        })
+      }
+
+      // Col 1 (Lead) -> Col 2 (Agents/Workers)
+      for (const target of col2Nodes) {
+        const targetRunning = Boolean(target.isRunning)
+        const active = targetRunning || target.health === 'warn' || target.health === 'stalled' || target.health === 'wrapup' || target.health === 'done'
+        const tone = healthToTone(target.health)
+        pushEdge({
+          id: `e-lead-${target.id}`,
+          from: leadNode.id,
+          to: target.id,
+          path: topoCubicHorizontalPath(leadNode.x + leadNode.w, leadNode.cy, target.x - 3, target.cy),
+          kind: 'dispatch',
+          active,
+          pulsing: targetRunning,
+          tone,
+          taskId: target.taskId,
+          childId: target.childId,
+        })
+      }
+
+      // Col 2 (Agents/Workers) -> Col 3 (Integration Hub / Plan Review)
+      for (const source of col2Nodes) {
+        const isDoneOrIntegrated = source.health === 'done' || source.integrationStatus === 'integrated'
+        const isProblem = source.integrationStatus === 'conflict' || source.integrationStatus === 'out_of_scope' || source.health === 'error'
+        const active = Boolean(source.isRunning || isDoneOrIntegrated || isProblem)
+        const tone = isProblem
+          ? (source.integrationStatus === 'conflict' ? 'warn' : 'error')
+          : (source.isRunning ? 'active' : (isDoneOrIntegrated ? 'done' : 'idle'))
+        pushEdge({
+          id: `e-${source.id}-${col3Node.id}`,
+          from: source.id,
+          to: col3Node.id,
+          path: topoCubicHorizontalPath(source.x + source.w, source.cy, col3Node.x - 3, col3Node.cy),
+          kind: isPlanning ? 'review' : 'integrate',
+          active,
+          pulsing: Boolean(source.isRunning),
+          tone,
+          taskId: source.taskId,
+          childId: source.childId,
+        })
+      }
+
+      // Col 3 -> Col 4 (Host Gate)
+      const anyValidatorRunning = Boolean(hostGateNode.isRunning || scrutinyNode.isRunning || userTestingNode.isRunning)
+      const valEntryActive = !isPlanning && (phase === 'validating' || anyValidatorRunning || Boolean(mission?.lastValidation) || col3Node.health === 'done')
+      pushEdge({
+        id: `e-${col3Node.id}-${hostGateNode.id}`,
+        from: col3Node.id,
+        to: hostGateNode.id,
+        path: topoCubicHorizontalPath(col3Node.x + col3Node.w, col3Node.cy, hostGateNode.x - 3, hostGateNode.cy),
+        kind: 'validate_entry',
+        active: valEntryActive,
+        pulsing: !isPlanning && (hostGateNode.isRunning || scrutinyNode.isRunning || userTestingNode.isRunning),
+        tone: hostGateNode.health !== 'idle' ? healthToTone(hostGateNode.health) : (valEntryActive ? 'active' : 'idle'),
+      })
+
+      // Col 4: Host Gate -> Scrutiny
+      const chainActive = !isPlanning && (hostGateNode.health === 'done' || scrutinyNode.health !== 'idle')
+      pushEdge({
+        id: 'e-val-host-gate-scrutiny',
+        from: hostGateNode.id,
+        to: scrutinyNode.id,
+        path: topoVerticalPath(hostGateNode.cx, hostGateNode.y + hostGateNode.h, scrutinyNode.cx, scrutinyNode.y - 3),
+        kind: 'validation_chain',
+        active: chainActive,
+        pulsing: Boolean(scrutinyNode.isRunning),
+        tone: scrutinyNode.health !== 'idle'
+          ? healthToTone(scrutinyNode.health)
+          : (hostGateNode.health === 'error' ? 'error' : (chainActive ? 'done' : 'idle')),
+      })
+
+      // Col 4: Scrutiny -> User Testing (sequential `both` handoff arrow)
+      const handoffActive = !isPlanning && !isSingleMode && (scrutinyNode.health === 'done' || userTestingNode.health !== 'idle')
+      pushEdge({
+        id: 'e-val-scrutiny-user-testing',
+        from: scrutinyNode.id,
+        to: userTestingNode.id,
+        path: topoVerticalPath(scrutinyNode.cx, scrutinyNode.y + scrutinyNode.h, userTestingNode.cx, userTestingNode.y - 3),
+        kind: 'validation_handoff',
+        active: handoffActive,
+        pulsing: Boolean(userTestingNode.isRunning),
+        tone: userTestingNode.health !== 'idle'
+          ? healthToTone(userTestingNode.health)
+          : (handoffActive ? 'done' : 'idle'),
+        labelKey: !isSingleMode ? 'cockpit.topology.handoffBoth' : null,
+        labelFallback: !isSingleMode ? 'both' : null,
+        labelX: scrutinyNode.cx + 26,
+        labelY: scrutinyNode.y + scrutinyNode.h + Math.round(TOPO_VAL_GAP / 2) + 3,
+      })
+
+      // Feedback loop: Validators (or Plan Review in planning) -> Lead Architect
+      const feedbackSource = isPlanning ? col3Node : userTestingNode
+      const lastVerdict = mission?.lastValidation?.verdict ?? null
+      const feedbackActive = isPlanning
+        ? Boolean(mission?.pendingReview || mission?.approved || advisoryView?.verdict)
+        : Boolean(lastVerdict || anyValidatorRunning || phase === 'completed')
+      const feedbackTone = isPlanning
+        ? healthToTone(col3Node.health)
+        : (lastVerdict ? healthToTone(deriveVerdictHealth(lastVerdict)) : (anyValidatorRunning ? 'active' : 'idle'))
+      pushEdge({
+        id: `e-${feedbackSource.id}-lead-feedback`,
+        from: feedbackSource.id,
+        to: leadNode.id,
+        path: topoReturnBusPath(
+          feedbackSource.cx,
+          feedbackSource.y + feedbackSource.h,
+          leadNode.cx,
+          leadNode.y + leadNode.h + 3,
+          feedbackChannelY,
+        ),
+        kind: 'feedback',
+        active: feedbackActive,
+        pulsing: isPlanning
+          ? Boolean(col2Nodes.some(n => n.kind === 'advisor' && n.isRunning))
+          : Boolean(anyValidatorRunning),
+        tone: feedbackTone,
+        labelKey: isPlanning ? 'cockpit.topology.planningFeedback' : 'cockpit.topology.feedbackLoop',
+        labelFallback: isPlanning ? 'review → lead' : 'verdict → lead',
+        labelX: Math.round((leadNode.cx + feedbackSource.cx) / 2),
+        labelY: feedbackChannelY - 6,
+      })
+
+      const stalledFromNodes = nodes.filter(n => n.health === 'stalled').length
+      const stalledCount = Math.max(missionStalledCount(liveActivity), stalledFromNodes)
+      const activeCount = activeJobs.length > 0
+        ? activeJobs.length
+        : col2Nodes.filter(n => n.isRunning).length + (scrutinyNode.isRunning ? 1 : 0) + (userTestingNode.isRunning ? 1 : 0)
+
+      return {
+        phase,
+        width: TOPO_WIDTH,
+        height,
+        nodes,
+        edges,
+        recentEvents,
+        activeCount,
+        stalledCount,
+      }
+    }
+
+    function topoEventToneStyle(ev) {
+      const status = String(ev?.status || '').toLowerCase()
+      const kind = String(ev?.kind || '').toLowerCase()
+      if (status === 'error' || status === 'failed' || status === 'stalled' || kind === 'stall' || kind === 'guard_denial') {
+        return { ...S.pill, ...S.pillError }
+      }
+      if (status === 'warn' || status === 'warning' || status === 'retry' || status === 'conflict' || kind === 'wrapup' || kind === 'escalation') {
+        return { ...S.pill, ...S.pillWarn }
+      }
+      if (status === 'pass' || status === 'ok' || status === 'done' || status === 'completed' || kind === 'worker_complete' || kind === 'integration') {
+        return { ...S.pill, ...S.pillSuccess }
+      }
+      return { ...S.pill, ...S.pillActive }
+    }
+
+    function MissionTopologyGraph({
+      mission,
+      liveActivity,
+      hoveredTaskId,
+      selectedTaskId,
+      onSelectTask,
+      onHoverTask,
+      onOpenSubagent,
+      onRescue,
+      pending = false,
+      t,
+    }) {
+      const idPrefix = usePanelId('mp-topo', mission?.id)
+      const hasLiveJobs = isMissionRunning(mission)
+        || (Array.isArray(liveActivity?.activeJobs) && liveActivity.activeJobs.length > 0)
+      useLiveTick(hasLiveJobs)
+
+      const nowMs = Date.now()
+      const model = buildMissionTopologyModel(mission, liveActivity, nowMs)
+      const isPlanning = model.phase === 'planning'
+      const totalTasksCount = Array.isArray(mission?.tasks) ? mission.tasks.length : 0
+      const shownCol2Count = model.nodes.filter(n => n.column === 2 && n.taskId).length
+
+      const col2Header = isPlanning
+        ? topoT(t, 'cockpit.topology.colPlanningAgents', null, 'Planning Agents')
+        : (totalTasksCount > shownCol2Count && shownCol2Count > 0
+          ? topoT(t, 'cockpit.topology.colWorkersCount', { shown: shownCol2Count, total: totalTasksCount }, 'Workers & Tasks ({shown}/{total})')
+          : topoT(t, 'cockpit.topology.colWorkers', null, 'Workers & Tasks'))
+
+      const columnHeaders = [
+        { x: TOPO_COL1_X + 2, text: topoT(t, 'cockpit.topology.colLead', null, 'Lead Architect') },
+        { x: TOPO_COL2_X + 2, text: col2Header },
+        {
+          x: TOPO_COL3_X + 2,
+          text: isPlanning
+            ? topoT(t, 'cockpit.topology.colPlanReview', null, 'Plan Review')
+            : topoT(t, 'cockpit.topology.colIntegration', null, 'Integration Hub'),
+        },
+        { x: TOPO_COL4_X + 2, text: topoT(t, 'cockpit.topology.colValidation', null, 'Validation Pipeline') },
+      ]
+
+      const renderSvgPill = (x, y, maxW, text, tone, extraProps = null) => {
+        if (!text) return null
+        const clipped = clipTopoText(text, Math.max(4, Math.floor((maxW - 10) / 5.8)))
+        const pillW = Math.min(maxW, Math.max(30, Math.round(clipped.length * 5.8 + 12)))
+        const colors = topoToneColors(tone)
+        return {
+          width: pillW,
+          element: h('g', { ...(extraProps || {}) },
+            h('rect', {
+              x,
+              y,
+              width: pillW,
+              height: 16,
+              rx: 8,
+              fill: colors.pillBg,
+              fillOpacity: colors.pillBgOpacity,
+              stroke: tone === 'error' ? colors.stroke : 'none',
+              strokeOpacity: tone === 'error' ? 0.55 : 0,
+              strokeWidth: tone === 'error' ? 0.9 : 0,
+            }),
+            h('text', {
+              x: x + 6,
+              y: y + 11.2,
+              fontSize: 9.5,
+              fontWeight: 600,
+              fill: colors.pillText,
+            }, clipped)),
+        }
+      }
+
+      const renderStatusIndicator = (node, colors) => {
+        const cx = node.x + node.w - 15
+        const cy = node.y + 16
+        if (typeof node.wrapUpProgress === 'number' && Number.isFinite(node.wrapUpProgress)) {
+          const ringColor = node.wrapUpProgress >= 0.8
+            ? 'var(--dsw-alias-state-error-primary)'
+            : 'var(--dsw-alias-state-warn-label)'
+          const dashOffset = Math.round(TOPO_WRAPUP_RING_C * Math.min(1, Math.max(0, node.wrapUpProgress)) * 100) / 100
+          const remText = node.wrapUpRemainingMs !== null ? formatWireDuration(node.wrapUpRemainingMs) : null
+          return h('g', {
+            'data-mission-topo-wrapup-ring': node.id,
+            'aria-label': remText ? topoT(t, 'cockpit.topology.wrapUpLeft', { time: remText }, 'Wrap-up · {time}') : undefined,
+          },
+            h('circle', {
+              cx,
+              cy,
+              r: TOPO_WRAPUP_RING_R,
+              fill: 'var(--dsw-alias-bg-layer-1)',
+              stroke: 'var(--dsw-alias-border-l2)',
+              strokeWidth: 2.2,
+            }),
+            h('circle', {
+              cx,
+              cy,
+              r: TOPO_WRAPUP_RING_R,
+              fill: 'none',
+              stroke: ringColor,
+              strokeWidth: 2.4,
+              strokeLinecap: 'round',
+              strokeDasharray: `${TOPO_WRAPUP_RING_C.toFixed(2)}`,
+              strokeDashoffset: `${dashOffset}`,
+              transform: `rotate(-90 ${cx} ${cy})`,
+            }),
+            h('circle', {
+              cx,
+              cy,
+              r: 2.5,
+              fill: ringColor,
+            }))
+        }
+        return h('g', { 'aria-hidden': 'true' },
+          (node.health === 'active' || node.health === 'stalled')
+            ? h('circle', {
+              cx,
+              cy,
+              r: 7.5,
+              fill: colors.dot,
+              fillOpacity: 0.2,
+            })
+            : null,
+          h('circle', {
+            cx,
+            cy,
+            r: 4,
+            fill: colors.dot,
+          }))
+      }
+
+      const handleNodeActivate = node => {
+        if (!node) return
+        if (node.taskId && typeof onSelectTask === 'function') {
+          onSelectTask(node.taskId)
+          return
+        }
+        if (node.childId && typeof onOpenSubagent === 'function') {
+          onOpenSubagent(node.childId, node.subagentMode || 'one-shot')
+        }
+      }
+
+      const resolveNodeTitle = node => {
+        if (!node) return ''
+        if (node.titleKey && (node.column !== 2 || !node.workerName)) {
+          return topoT(t, node.titleKey, null, node.titleFallback || node.title)
+        }
+        return node.title || ''
+      }
+
+      const renderNode = node => {
+        const tone = healthToTone(node.health)
+        const colors = topoToneColors(tone)
+        const isSelected = Boolean(node.taskId && selectedTaskId && node.taskId === selectedTaskId)
+        const isHovered = Boolean(node.taskId && hoveredTaskId && node.taskId === hoveredTaskId)
+        const isInteractive = Boolean(
+          (node.taskId && typeof onSelectTask === 'function')
+          || (node.childId && typeof onOpenSubagent === 'function'),
+        )
+        const haloClass = node.health === 'active'
+          ? 'mp-topo-halo-active'
+          : (node.health === 'wrapup' || node.health === 'warn'
+            ? 'mp-topo-halo-warn'
+            : (node.health === 'stalled' || node.health === 'error' ? 'mp-topo-halo-error' : null))
+
+        const resolvedTitle = resolveNodeTitle(node)
+
+        const tooltipParts = [
+          resolvedTitle,
+          node.subtitle || null,
+          node.personaText || null,
+          node.routeModel || null,
+          node.currentTool ? `${node.currentTool}${node.currentToolTarget ? ` · ${node.currentToolTarget}` : ''}` : null,
+          node.idleText ? topoT(t, 'cockpit.topology.idleAge', { time: node.idleText }, 'idle {time}') : null,
+          node.wrapUpRemainingMs !== null && node.wrapUpProgress !== null
+            ? topoT(t, 'cockpit.topology.wrapUpLeft', { time: formatWireDuration(node.wrapUpRemainingMs) || '0s' }, 'Wrap-up · {time}')
+            : null,
+        ].filter(Boolean)
+
+        const nodeClasses = [
+          'mp-topo-node',
+          isInteractive ? 'mp-topo-node-clickable' : null,
+          isSelected ? 'mp-topo-node-selected' : null,
+          isHovered ? 'mp-topo-node-hovered' : null,
+        ].filter(Boolean).join(' ')
+
+        const cardStroke = isSelected || isHovered
+          ? 'var(--dsw-alias-state-business-primary)'
+          : colors.stroke
+
+        const contentChildren = []
+
+        if (node.kind === 'lead') {
+          const phaseLabel = mission ? missionPhaseText(mission, t) : topoT(t, 'cockpit.topology.leadStandby', null, 'Standby')
+          const phasePill = renderSvgPill(node.x + 12, node.y + 34, node.w - 24, phaseLabel, tone)
+          let alertPill = null
+          if (node.blocked) {
+            alertPill = renderSvgPill(node.x + 12, node.y + 56, node.w - 24, topoT(t, 'cockpit.topology.leadBlocked', null, 'Blocked'), 'error')
+          } else if (node.paused) {
+            alertPill = renderSvgPill(node.x + 12, node.y + 56, node.w - 24, topoT(t, 'cockpit.topology.leadPaused', null, 'Paused'), 'warn')
+          } else if (node.awaitingClarification) {
+            alertPill = renderSvgPill(node.x + 12, node.y + 56, node.w - 24, topoT(t, 'cockpit.topology.leadClarification', null, 'Awaiting clarification'), 'warn')
+          } else if (node.pendingReapproval) {
+            alertPill = renderSvgPill(node.x + 12, node.y + 56, node.w - 24, topoT(t, 'cockpit.topology.leadReapproval', null, 'Re-approval needed'), 'warn')
+          } else if (node.totalTasks > 0) {
+            alertPill = renderSvgPill(node.x + 12, node.y + 56, node.w - 24, `${node.doneTasks}/${node.totalTasks} tasks`, node.doneTasks === node.totalTasks ? 'done' : 'idle')
+          }
+          contentChildren.push(
+            h('text', {
+              key: 'title',
+              x: node.x + 12,
+              y: node.y + 21,
+              fontSize: 12,
+              fontWeight: 700,
+              fill: 'var(--dsw-alias-label-primary)',
+            }, clipTopoText(resolvedTitle, 19)),
+            phasePill?.element || null,
+            alertPill?.element || null,
+            node.subtitle
+              ? h('text', {
+                key: 'sub',
+                x: node.x + 12,
+                y: node.y + 92,
+                fontSize: 10,
+                fill: 'var(--dsw-alias-label-secondary)',
+              }, clipTopoText(node.subtitle, 24))
+              : null,
+            h('text', {
+              key: 'meta',
+              x: node.x + 12,
+              y: node.y + 109,
+              fontSize: 9.5,
+              fill: 'var(--dsw-alias-label-tertiary)',
+            }, clipTopoText(
+              node.routeModel || topoT(t, 'cockpit.topology.activeCount', { count: model.activeCount }, '{count} active'),
+              25,
+            )),
+          )
+        } else if (node.kind === 'integration') {
+          const intCountPill = renderSvgPill(
+            node.x + 12,
+            node.y + 72,
+            node.w - 24,
+            node.integratedCount > 0
+              ? topoT(t, 'cockpit.topology.integrationCount', { count: node.integratedCount }, '{count} integrated')
+              : topoT(t, 'cockpit.topology.integrationPending', null, 'Awaiting commits'),
+            node.integratedCount > 0 ? 'done' : 'idle',
+          )
+          const issuePill = node.outOfScopeCount > 0
+            ? renderSvgPill(
+              node.x + 12,
+              node.y + 94,
+              node.w - 24,
+              topoT(t, 'cockpit.topology.integrationOutOfScope', { count: node.outOfScopeCount }, '{count} out-of-scope'),
+              'error',
+            )
+            : (node.conflictCount > 0
+              ? renderSvgPill(
+                node.x + 12,
+                node.y + 94,
+                node.w - 24,
+                topoT(t, 'cockpit.topology.integrationConflicts', { count: node.conflictCount }, '{count} conflicts'),
+                'warn',
+              )
+              : null)
+          contentChildren.push(
+            h('text', {
+              key: 'title',
+              x: node.x + 12,
+              y: node.y + 21,
+              fontSize: 11.5,
+              fontWeight: 700,
+              fill: 'var(--dsw-alias-label-primary)',
+            }, clipTopoText(resolvedTitle, 17)),
+            h('text', {
+              key: 'branch',
+              x: node.x + 12,
+              y: node.y + 41,
+              fontSize: 9.5,
+              fontFamily: 'monospace',
+              fill: 'var(--dsw-alias-label-secondary)',
+            }, clipTopoText(node.subtitle || 'integration', 20)),
+            h('text', {
+              key: 'sha',
+              x: node.x + 12,
+              y: node.y + 57,
+              fontSize: 9.5,
+              fontFamily: 'monospace',
+              fill: 'var(--dsw-alias-label-tertiary)',
+            }, node.headSha ? `HEAD ${node.headSha}` : 'HEAD —'),
+            intCountPill?.element || null,
+            issuePill?.element || null,
+          )
+        } else if (node.kind === 'plan_review') {
+          const statusLabel = node.hasPendingReview
+            ? topoT(t, 'cockpit.topology.planReviewPending', null, 'Awaiting approval')
+            : (node.approved
+              ? topoT(t, 'cockpit.topology.planReviewApproved', { version: node.planVersion || 1 }, 'Approved · v{version}')
+              : topoT(t, 'cockpit.topology.planReviewDrafting', { count: node.taskCount }, 'Drafting · {count} tasks'))
+          const statusPill = renderSvgPill(node.x + 12, node.y + 50, node.w - 24, statusLabel, tone)
+          const hashPill = node.subtitle
+            ? renderSvgPill(node.x + 12, node.y + 74, node.w - 24, node.subtitle, 'idle')
+            : null
+          contentChildren.push(
+            h('text', {
+              key: 'title',
+              x: node.x + 12,
+              y: node.y + 21,
+              fontSize: 11.5,
+              fontWeight: 700,
+              fill: 'var(--dsw-alias-label-primary)',
+            }, clipTopoText(resolvedTitle, 17)),
+            statusPill?.element || null,
+            hashPill?.element || null,
+          )
+        } else if (node.column === 4) {
+          let pillText = node.currentTool || node.badge
+          let pillTone = node.currentTool ? 'active' : tone
+          if (!node.currentTool) {
+            if (node.badge === 'RUNNING') pillText = topoT(t, 'cockpit.topology.statusRunning', null, 'Running')
+            else if (node.badge === 'SINGLE') {
+              pillText = topoT(t, 'cockpit.topology.statusSingle', null, 'Single mode')
+              pillTone = 'idle'
+            } else if (node.badge === 'SKIPPED') {
+              pillText = topoT(t, 'cockpit.topology.statusSkipped', null, 'Skipped')
+              pillTone = 'idle'
+            } else if (!pillText) {
+              if (node.singleMode) pillText = topoT(t, 'cockpit.topology.statusSingle', null, 'Single mode')
+              else if (node.skipped) pillText = topoT(t, 'cockpit.topology.statusSkipped', null, 'Skipped')
+              else pillText = topoT(t, 'cockpit.topology.statusIdle', null, 'Standby')
+              pillTone = 'idle'
+            }
+          }
+          const primaryPill = renderSvgPill(
+            node.x + 11,
+            node.y + 49,
+            node.budgetText ? node.w - 60 : node.w - 22,
+            pillText,
+            pillTone,
+            node.currentTool ? { 'data-mission-topo-tool': node.id } : null,
+          )
+          const budgetPill = node.budgetText
+            ? renderSvgPill(node.x + node.w - 44, node.y + 49, 36, node.budgetText, 'idle')
+            : null
+          contentChildren.push(
+            h('text', {
+              key: 'title',
+              x: node.x + 11,
+              y: node.y + 20,
+              fontSize: 11.5,
+              fontWeight: 700,
+              fill: 'var(--dsw-alias-label-primary)',
+            }, clipTopoText(resolvedTitle, 16)),
+            node.subtitle
+              ? h('text', {
+                key: 'sub',
+                x: node.x + 11,
+                y: node.y + 37,
+                fontSize: 9.5,
+                fill: 'var(--dsw-alias-label-secondary)',
+              }, clipTopoText(node.subtitle, 20))
+              : null,
+            primaryPill?.element || null,
+            budgetPill?.element || null,
+          )
+        } else {
+          // Column 2: Active & Recent Agents / Workers / Scouts / Advisor
+          const showMiniChat = Boolean(node.taskId && node.childId && typeof onOpenSubagent === 'function')
+          const titleMax = showMiniChat ? 21 : 25
+          const subtitleText = node.subtitleKey && !node.subtitle
+            ? topoT(t, node.subtitleKey, null, node.subtitleFallback || '')
+            : (node.subtitle || node.personaText || node.routeModel || '')
+
+          let leftPill = null
+          let rightPill = null
+          let cursorX = node.x + 11
+          const maxPillRowW = node.w - 22
+
+          if (node.currentTool) {
+            leftPill = renderSvgPill(cursorX, node.y + 41, Math.min(118, maxPillRowW), node.currentTool, 'active', {
+              'data-mission-topo-tool': node.id,
+            })
+            if (leftPill) cursorX += leftPill.width + 6
+          }
+
+          let secondaryText = null
+          let secondaryTone = tone
+          if (node.health === 'stalled') {
+            secondaryText = node.idleText
+              ? `${topoT(t, 'cockpit.topology.statusStalled', null, 'Stalled')} · ${node.idleText}`
+              : topoT(t, 'cockpit.topology.statusStalled', null, 'Stalled')
+            secondaryTone = 'error'
+          } else if (node.health === 'wrapup' && node.wrapUpRemainingMs !== null) {
+            secondaryText = topoT(t, 'cockpit.topology.wrapUpLeft', { time: formatWireDuration(node.wrapUpRemainingMs) || '0s' }, 'Wrap-up · {time}')
+            secondaryTone = 'warn'
+          } else if (node.health === 'warn' && node.idleText) {
+            secondaryText = `${topoT(t, 'cockpit.topology.statusSlow', null, 'Slow')} · ${node.idleText}`
+            secondaryTone = 'warn'
+          } else if (node.badge) {
+            secondaryText = node.badge
+            secondaryTone = node.badge === 'CONFLICT' || node.badge === 'BLOCKED'
+              ? 'warn'
+              : (node.badge === 'OUT OF SCOPE' || node.badge === 'FAILED' ? 'error' : tone)
+          } else if (node.personaText && !leftPill) {
+            secondaryText = node.personaText
+            secondaryTone = 'active'
+          } else if (node.routeModel && !leftPill) {
+            secondaryText = node.routeModel
+            secondaryTone = 'idle'
+          } else if (!leftPill) {
+            secondaryText = node.isRunning
+              ? topoT(t, 'cockpit.topology.statusRunning', null, 'Running')
+              : (node.health === 'done'
+                ? topoT(t, 'cockpit.topology.legendDone', null, 'Done')
+                : topoT(t, 'cockpit.topology.statusIdle', null, 'Standby'))
+          }
+
+          const remW = (node.x + node.w - 11) - cursorX
+          if (secondaryText && remW >= 34) {
+            rightPill = renderSvgPill(cursorX, node.y + 41, remW, secondaryText, secondaryTone)
+          }
+
+          contentChildren.push(
+            h('text', {
+              key: 'title',
+              x: node.x + 11,
+              y: node.y + 18,
+              fontSize: 11.5,
+              fontWeight: 700,
+              fill: 'var(--dsw-alias-label-primary)',
+            }, clipTopoText(resolvedTitle, titleMax)),
+            subtitleText
+              ? h('text', {
+                key: 'sub',
+                x: node.x + 11,
+                y: node.y + 33,
+                fontSize: 9.8,
+                fill: 'var(--dsw-alias-label-secondary)',
+              }, clipTopoText(subtitleText, 31))
+              : null,
+            leftPill?.element || null,
+            rightPill?.element || null,
+            showMiniChat
+              ? h('g', {
+                key: 'mini-chat',
+                className: 'mp-topo-node-clickable',
+                role: 'button',
+                tabIndex: 0,
+                'aria-label': topoT(t, 'cockpit.topology.actionChat', null, 'Chat'),
+                'data-mission-topo-chat': node.childId,
+                onClick: event => {
+                  event?.stopPropagation?.()
+                  onOpenSubagent(node.childId, node.subagentMode || 'one-shot')
+                },
+                onKeyDown: event => {
+                  if (event?.key === 'Enter' || event?.key === ' ') {
+                    event.preventDefault?.()
+                    event.stopPropagation?.()
+                    onOpenSubagent(node.childId, node.subagentMode || 'one-shot')
+                  }
+                },
+              },
+                h('rect', {
+                  x: node.x + node.w - 46,
+                  y: node.y + 7,
+                  width: 18,
+                  height: 16,
+                  rx: 4,
+                  fill: 'var(--dsw-alias-bg-layer-3)',
+                  stroke: 'var(--dsw-alias-border-l2)',
+                  strokeWidth: 0.8,
+                }),
+                h('text', {
+                  x: node.x + node.w - 37,
+                  y: node.y + 18.5,
+                  textAnchor: 'middle',
+                  fontSize: 9.5,
+                  fill: 'var(--dsw-alias-label-primary)',
+                }, '💬'))
+              : null,
+          )
+        }
+
+        return h('g', {
+          key: node.id,
+          className: nodeClasses,
+          'data-mission-topo-node': node.id,
+          'data-mission-topo-kind': node.kind,
+          'data-mission-topo-health': node.health,
+          'data-highlighted': (isSelected || isHovered) ? 'true' : undefined,
+          role: isInteractive ? 'button' : undefined,
+          tabIndex: isInteractive ? 0 : undefined,
+          'aria-label': tooltipParts.join(' · '),
+          onMouseEnter: node.taskId && typeof onHoverTask === 'function' ? () => onHoverTask(node.taskId) : undefined,
+          onMouseLeave: node.taskId && typeof onHoverTask === 'function' ? () => onHoverTask(null) : undefined,
+          onClick: isInteractive ? () => handleNodeActivate(node) : undefined,
+          onKeyDown: isInteractive
+            ? event => {
+              if (event?.key === 'Enter' || event?.key === ' ') {
+                event.preventDefault?.()
+                handleNodeActivate(node)
+              }
+            }
+            : undefined,
+        },
+          h('title', null, tooltipParts.join(' · ')),
+          haloClass
+            ? h('rect', {
+              className: haloClass,
+              x: node.x - 3,
+              y: node.y - 3,
+              width: node.w + 6,
+              height: node.h + 6,
+              rx: 12,
+              fill: 'none',
+              stroke: colors.stroke,
+              strokeWidth: 1.8,
+              strokeOpacity: 0.45,
+            })
+            : null,
+          h('rect', {
+            x: node.x,
+            y: node.y,
+            width: node.w,
+            height: node.h,
+            rx: 10,
+            fill: 'var(--dsw-alias-bg-layer-2)',
+            stroke: cardStroke,
+            strokeWidth: isSelected ? 2 : (isHovered ? 1.8 : 1.25),
+          }),
+          tone !== 'idle'
+            ? h('rect', {
+              x: node.x,
+              y: node.y,
+              width: node.w,
+              height: node.h,
+              rx: 10,
+              fill: colors.fill,
+              fillOpacity: colors.fillOpacity * 0.35,
+              pointerEvents: 'none',
+            })
+            : null,
+          h('rect', {
+            x: node.x + 2.5,
+            y: node.y + 6,
+            width: 3.5,
+            height: node.h - 12,
+            rx: 1.8,
+            fill: colors.dot,
+          }),
+          renderStatusIndicator(node, colors),
+          ...contentChildren)
+      }
+
+      const feedAgents = model.nodes.filter(n => (
+        n.column !== 1
+        && n.column !== 3
+        && n.kind !== 'host_gate'
+        && (n.isRunning || n.health === 'stalled' || n.health === 'warn' || n.health === 'wrapup')
+      ))
+      const latestEvents = model.recentEvents.slice(-5).reverse()
+      const showFeed = feedAgents.length > 0 || latestEvents.length > 0
+
+      return h('section', {
+        className: 'mp-topo-shell',
+        'data-mission-topology': '',
+        style: {
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '10px',
+          padding: '12px',
+          borderRadius: '10px',
+          border: '1px solid var(--dsw-alias-border-l1)',
+          background: 'var(--dsw-alias-bg-layer-1)',
+          minWidth: 0,
+        },
+      },
+        h('div', {
+          className: 'mp-topo-header',
+          style: {
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '8px',
+            flexWrap: 'wrap',
+          },
+        },
+          h('div', { style: S.row },
+            h('p', { style: S.title }, topoT(t, 'cockpit.topology.heading', null, 'Live Agent Topology')),
+            h('span', {
+              style: model.activeCount > 0 ? { ...S.pill, ...S.pillActive } : S.pill,
+              'data-mission-topo-active-count': String(model.activeCount),
+            }, topoT(t, 'cockpit.topology.activeCount', { count: model.activeCount }, '{count} active')),
+            model.stalledCount > 0
+              ? h('span', {
+                style: { ...S.pill, ...S.pillError },
+                'data-mission-topo-stalled-count': String(model.stalledCount),
+              }, topoT(t, 'cockpit.topology.stalledCount', { count: model.stalledCount }, '{count} stalled'))
+              : null),
+          h('div', { style: { ...S.row, gap: '10px', fontSize: '11px', color: 'var(--dsw-alias-label-secondary)' } },
+            h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
+              h('span', { style: { ...S.dot, background: 'var(--dsw-alias-state-business-primary)' } }),
+              topoT(t, 'cockpit.topology.legendActive', null, 'Active')),
+            h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
+              h('span', { style: { ...S.dot, background: 'var(--dsw-alias-state-warn-label)' } }),
+              topoT(t, 'cockpit.topology.legendWrapup', null, 'Wrap-up')),
+            h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
+              h('span', { style: { ...S.dot, background: 'var(--dsw-alias-state-error-primary)' } }),
+              topoT(t, 'cockpit.topology.legendWarn', null, 'Warn / Stall')),
+            h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
+              h('span', { style: { ...S.dot, background: 'var(--dsw-alias-state-success-primary)' } }),
+              topoT(t, 'cockpit.topology.legendDone', null, 'Done')))),
+        h('div', {
+          className: 'mp-topo-canvas-wrap',
+          style: {
+            width: '100%',
+            overflowX: 'auto',
+            borderRadius: '8px',
+            border: '1px solid var(--dsw-alias-border-l1)',
+            background: 'var(--dsw-alias-bg-layer-1)',
+          },
+        },
+          h('svg', {
+            className: 'mp-topo-svg',
+            width: '100%',
+            viewBox: `0 0 ${model.width} ${model.height}`,
+            role: 'img',
+            'aria-label': topoT(t, 'cockpit.topology.svgAria', null, 'Mission live agent orchestration topology'),
+            'data-mission-topology-svg': '',
+            style: { display: 'block', width: '100%', minWidth: '680px', height: 'auto' },
+          },
+            h('defs', null,
+              h('pattern', {
+                id: `${idPrefix}-grid`,
+                width: 20,
+                height: 20,
+                patternUnits: 'userSpaceOnUse',
+              },
+                h('circle', {
+                  cx: 2,
+                  cy: 2,
+                  r: 1,
+                  fill: 'var(--dsw-alias-border-l2)',
+                  fillOpacity: 0.45,
+                })),
+              h('filter', {
+                id: `${idPrefix}-glow`,
+                x: '-20%',
+                y: '-20%',
+                width: '140%',
+                height: '140%',
+              },
+                h('feGaussianBlur', { stdDeviation: '2.2', result: 'blur' }),
+                h('feMerge', null,
+                  h('feMergeNode', { in: 'blur' }),
+                  h('feMergeNode', { in: 'SourceGraphic' }))),
+              ...['idle', 'active', 'done', 'warn', 'error'].map(toneKey => {
+                const c = topoToneColors(toneKey)
+                return h('marker', {
+                  key: `mk-${toneKey}`,
+                  id: `${idPrefix}-arrow-${toneKey}`,
+                  viewBox: '0 0 8 7',
+                  refX: 7,
+                  refY: 3.5,
+                  markerWidth: 7,
+                  markerHeight: 6,
+                  orient: 'auto',
+                },
+                  h('path', {
+                    d: 'M 0 0.6 L 7.4 3.5 L 0 6.4 Z',
+                    fill: toneKey === 'idle' ? 'var(--dsw-alias-border-l3)' : c.stroke,
+                  }))
+              })),
+            h('rect', {
+              x: 0,
+              y: 0,
+              width: model.width,
+              height: model.height,
+              fill: `url(#${idPrefix}-grid)`,
+            }),
+            ...columnHeaders.map((col, idx) => h('text', {
+              key: `col-hdr-${idx}`,
+              x: col.x,
+              y: 22,
+              fontSize: 10,
+              fontWeight: 700,
+              letterSpacing: '0.04em',
+              fill: 'var(--dsw-alias-label-tertiary)',
+            }, String(col.text || '').toUpperCase())),
+            h('g', { 'data-mission-topo-edges': '' },
+              ...model.edges.map(edge => {
+                const c = topoToneColors(edge.tone)
+                const isTaskHighlight = Boolean(
+                  edge.taskId && ((hoveredTaskId && edge.taskId === hoveredTaskId) || (selectedTaskId && edge.taskId === selectedTaskId)),
+                )
+                const baseStroke = isTaskHighlight
+                  ? 'var(--dsw-alias-state-business-primary)'
+                  : (edge.tone === 'idle' ? 'var(--dsw-alias-border-l3)' : c.stroke)
+                const baseMarker = `url(#${idPrefix}-arrow-${isTaskHighlight ? 'active' : edge.tone})`
+                const labelText = edge.labelKey
+                  ? topoT(t, edge.labelKey, null, edge.labelFallback || '')
+                  : null
+                return h('g', {
+                  key: edge.id,
+                  'data-mission-topo-edge': edge.id,
+                  'data-pulsing': edge.pulsing ? 'true' : undefined,
+                },
+                  h('path', {
+                    d: edge.path,
+                    fill: 'none',
+                    stroke: baseStroke,
+                    strokeWidth: isTaskHighlight ? 2.2 : (edge.active ? 1.7 : 1.25),
+                    strokeOpacity: isTaskHighlight ? 0.95 : (edge.active ? 0.68 : 0.42),
+                    strokeDasharray: (edge.kind === 'validation_handoff' && !edge.active) ? '4 4' : undefined,
+                    markerEnd: baseMarker,
+                  }),
+                  edge.pulsing
+                    ? h('path', {
+                      className: 'mp-topo-edge-flow',
+                      d: edge.path,
+                      fill: 'none',
+                      stroke: baseStroke,
+                      strokeWidth: 2.4,
+                      strokeDasharray: '6 8',
+                      strokeLinecap: 'round',
+                      filter: `url(#${idPrefix}-glow)`,
+                    })
+                    : null,
+                  labelText && Number.isFinite(edge.labelX) && Number.isFinite(edge.labelY)
+                    ? h('text', {
+                      x: edge.labelX,
+                      y: edge.labelY,
+                      textAnchor: 'middle',
+                      fontSize: 9,
+                      fontWeight: 600,
+                      fill: edge.active ? baseStroke : 'var(--dsw-alias-label-tertiary)',
+                    }, labelText)
+                    : null)
+              })),
+            h('g', { 'data-mission-topo-nodes': '' },
+              ...model.nodes.map(renderNode)))),
+        showFeed
+          ? h('div', {
+            className: 'mp-topo-feed',
+            'data-mission-topo-feed': '',
+            style: {
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '8px',
+              padding: '8px 10px',
+              borderRadius: '8px',
+              border: '1px solid var(--dsw-alias-border-l1)',
+              background: 'var(--dsw-alias-bg-layer-2)',
+              minWidth: 0,
+            },
+          },
+            feedAgents.length > 0
+              ? h('div', {
+                className: 'mp-topo-feed-agents',
+                style: { display: 'flex', flexDirection: 'column', gap: '5px', minWidth: 0 },
+              },
+                h('span', { style: { ...S.label, fontWeight: 600 } },
+                  topoT(t, 'cockpit.topology.feedAgentsHeading', null, 'Live & Stalled Agents')),
+                ...feedAgents.map(agent => {
+                  const tone = healthToTone(agent.health)
+                  const colors = topoToneColors(tone)
+                  const targetId = agent.rescueTarget || agent.runId || agent.taskId || agent.childId || agent.id
+                  const rescueStyle = agent.health === 'stalled'
+                    ? { ...S.buttonCompact, ...S.pillError }
+                    : (agent.health === 'warn' || agent.health === 'wrapup'
+                      ? { ...S.buttonCompact, ...S.pillWarn }
+                      : S.buttonCompact)
+                  return h('div', {
+                    key: `feed-agent-${agent.id}`,
+                    className: 'mp-topo-feed-agent',
+                    'data-mission-topo-feed-agent': agent.id,
+                    style: {
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '8px',
+                      flexWrap: 'wrap',
+                      padding: '4px 8px',
+                      borderRadius: '6px',
+                      border: '1px solid var(--dsw-alias-border-l1)',
+                      background: 'var(--dsw-alias-bg-layer-1)',
+                    },
+                  },
+                    h('div', { style: { ...S.row, gap: '6px', minWidth: 0 } },
+                      h('span', { style: { ...S.dot, background: colors.dot }, 'aria-hidden': 'true' }),
+                      h('strong', { style: { fontSize: '11.5px', color: 'var(--dsw-alias-label-primary)' } }, resolveNodeTitle(agent)),
+                      agent.currentTool
+                        ? h('span', { style: { ...S.pill, ...S.pillActive, fontFamily: 'monospace' } }, agent.currentTool)
+                        : null,
+                      agent.health === 'stalled'
+                        ? h('span', { style: stallStateStyle('stalled') }, topoT(t, 'cockpit.topology.statusStalled', null, 'Stalled'))
+                        : (agent.health === 'wrapup' && agent.wrapUpRemainingMs !== null
+                          ? h('span', { style: { ...S.pill, ...S.pillWarn } },
+                            topoT(t, 'cockpit.topology.wrapUpLeft', { time: formatWireDuration(agent.wrapUpRemainingMs) || '0s' }, 'Wrap-up · {time}'))
+                          : (agent.health === 'warn'
+                            ? h('span', { style: stallStateStyle('warning') }, topoT(t, 'cockpit.topology.statusSlow', null, 'Slow'))
+                            : null)),
+                      agent.idleText
+                        ? h('span', { style: S.pill }, topoT(t, 'cockpit.topology.idleAge', { time: agent.idleText }, 'idle {time}'))
+                        : null,
+                      agent.startedAt
+                        ? h(ElapsedTime, { startedAt: agent.startedAt, active: agent.isRunning, style: S.pill })
+                        : null),
+                    h('div', { style: { ...S.row, gap: '5px' } },
+                      agent.taskId && typeof onSelectTask === 'function'
+                        ? h('button', {
+                          type: 'button',
+                          className: 'mp-control',
+                          style: S.buttonCompact,
+                          'data-mission-topo-feed-inspect': agent.taskId,
+                          onClick: () => onSelectTask(agent.taskId),
+                        }, topoT(t, 'cockpit.topology.actionInspect', null, 'Inspect'))
+                        : null,
+                      agent.childId && typeof onOpenSubagent === 'function'
+                        ? h('button', {
+                          type: 'button',
+                          className: 'mp-control',
+                          style: { ...S.buttonCompact, ...S.dockBtnAccent },
+                          'data-mission-topo-feed-chat': agent.childId,
+                          onClick: () => onOpenSubagent(agent.childId, agent.subagentMode || 'one-shot'),
+                        }, topoT(t, 'cockpit.topology.actionChat', null, 'Chat'))
+                        : null,
+                      typeof onRescue === 'function' && targetId
+                        ? h('button', {
+                          type: 'button',
+                          className: 'mp-control',
+                          style: rescueStyle,
+                          disabled: Boolean(pending),
+                          'data-mission-topo-rescue': targetId,
+                          'aria-label': topoT(t, 'cockpit.topology.actionRescueAria', { target: targetId }, 'Rescue {target}'),
+                          onClick: () => onRescue(targetId),
+                        }, topoT(t, 'cockpit.topology.actionRescue', null, 'Rescue'))
+                        : null))
+                }))
+              : null,
+            latestEvents.length > 0
+              ? h('div', {
+                className: 'mp-topo-feed-events',
+                style: { display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 },
+              },
+                h('span', { style: { ...S.label, fontWeight: 600 } },
+                  topoT(t, 'cockpit.topology.feedEventsHeading', null, 'Live Pulse Feed')),
+                ...latestEvents.map((ev, idx) => {
+                  const ageMs = ev.at > 0 ? Math.max(0, nowMs - ev.at) : null
+                  const ageText = ageMs === null
+                    ? null
+                    : (ageMs < 2_000
+                      ? topoT(t, 'cockpit.topology.eventJustNow', null, 'just now')
+                      : topoT(t, 'cockpit.topology.eventAgo', { time: formatWireDuration(ageMs) || '1s' }, '{time} ago'))
+                  const kindLabel = topoT(t, `cockpit.topology.eventKind.${ev.kind}`, null, ev.kind.replace(/_/g, ' '))
+                  return h('div', {
+                    key: ev.id || `ev-${idx}`,
+                    className: 'mp-topo-feed-event',
+                    'data-mission-topo-event': ev.id || String(idx),
+                    style: {
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '8px',
+                      flexWrap: 'wrap',
+                      fontSize: '11px',
+                      color: 'var(--dsw-alias-label-secondary)',
+                    },
+                  },
+                    h('div', { style: { ...S.row, gap: '6px', minWidth: 0 } },
+                      h('span', { style: topoEventToneStyle(ev) }, kindLabel),
+                      ev.from && ev.to
+                        ? h('span', { style: { fontFamily: 'monospace', fontSize: '10.5px', color: 'var(--dsw-alias-label-primary)' } }, `${ev.from} → ${ev.to}`)
+                        : null,
+                      ev.label
+                        ? h('span', { style: { overflowWrap: 'anywhere' } }, clipTopoText(ev.label, 96))
+                        : null,
+                      ev.taskId && typeof onSelectTask === 'function'
+                        ? h('button', {
+                          type: 'button',
+                          className: 'mp-control',
+                          style: S.chipBtn,
+                          onClick: () => onSelectTask(ev.taskId),
+                        }, ev.taskId)
+                        : null,
+                      ev.childId && !ev.taskId && typeof onOpenSubagent === 'function'
+                        ? h('button', {
+                          type: 'button',
+                          className: 'mp-control',
+                          style: S.chipBtn,
+                          onClick: () => onOpenSubagent(ev.childId, 'one-shot'),
+                        }, topoT(t, 'cockpit.topology.actionChat', null, 'Chat'))
+                        : null),
+                    ageText
+                      ? h('span', { style: { fontSize: '10.5px', color: 'var(--dsw-alias-label-tertiary)', whiteSpace: 'nowrap' } }, ageText)
+                      : null)
+                }))
+              : null)
+          : null)
+    }
+
+    // 63-mission-dag-gantt.js — Task Dependency DAG + Critical Path & Live Gantt Timeline
+    // Pure React h(...) + inline <svg> components (zero external libraries).
+
+    const DAG_NODE_W = 192
+    const DAG_NODE_H = 64
+    const DAG_COL_GAP = 56
+    const DAG_ROW_GAP = 16
+    const DAG_LANE_LABEL_W = 118
+    const DAG_PAD_X = 16
+    const DAG_PAD_Y = 16
+    const DAG_LANE_PAD_Y = 14
+    const DAG_LANE_GAP = 12
+    const DEFAULT_TIMELINE_WRAP_UP_LEAD_MS = 240_000
+    const MIN_WRAP_UP_DEADLINE_MS = 300_000
+    const GANTT_ROW_HEIGHT = 28
+    const GANTT_ROW_PAD = 6
+
+    const PLANNING_JOB_ROLES = Object.freeze(new Set([
+      'research',
+      'planning_critic',
+      'planning_advisor',
+      'plan_advisor',
+      'advise',
+    ]))
+
+    function dagGanttT(t, key, fallback, params) {
+      if (typeof t === 'function') {
+        const res = t(key, params)
+        if (res && res !== key) return res
+      }
+      return interpolate(fallback, params)
+    }
+
+    function clipDagText(value, maxChars) {
+      const text = String(value ?? '').replace(/\s+/g, ' ').trim()
+      if (!text) return ''
+      if (text.length <= maxChars) return text
+      return `${text.slice(0, Math.max(1, maxChars - 1))}…`
+    }
+
+    function roundPct2(value) {
+      if (!Number.isFinite(value)) return 0
+      return Math.round(Math.max(0, Math.min(100, value)) * 100) / 100
+    }
+
+    function parseTimelineTs(value) {
+      if (typeof value === 'number') {
+        return Number.isFinite(value) && value > 0 ? value : null
+      }
+      if (typeof value === 'string') {
+        const trimmed = value.trim()
+        if (!trimmed) return null
+        if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+          const num = Number(trimmed)
+          return Number.isFinite(num) && num > 0 ? num : null
+        }
+        const parsed = Date.parse(trimmed)
+        return Number.isFinite(parsed) && parsed > 0 ? parsed : null
+      }
+      return null
+    }
+
+    function taskMeasuredDurationMs(task) {
+      if (!task || typeof task !== 'object') return 0
+      const direct = Number(task.durationMs)
+      if (Number.isFinite(direct) && direct > 0) return direct
+      const start = parseTimelineTs(task.startedAt)
+      const end = parseTimelineTs(task.finishedAt)
+      if (start !== null && end !== null && end > start) return end - start
+      if (Array.isArray(task.runHistory) && task.runHistory.length > 0) {
+        let total = 0
+        for (const run of task.runHistory) {
+          const rs = parseTimelineTs(run?.startedAt)
+          const re = parseTimelineTs(run?.finishedAt)
+          if (rs !== null && re !== null && re > rs) total += (re - rs)
+        }
+        if (total > 0) return total
+      }
+      return 0
+    }
+
+    function taskHasWarmRetry(task) {
+      if (!task || typeof task !== 'object') return false
+      if (task.reusedWorktree === true) return true
+      return Array.isArray(task.runHistory) && task.runHistory.some(run => run?.reusedWorktree === true)
+    }
+
+    function taskRetryCount(task) {
+      if (!task || typeof task !== 'object') return 0
+      const attempts = Number.isInteger(task.attempts) && task.attempts > 0 ? task.attempts : 0
+      const histLen = Array.isArray(task.runHistory) ? task.runHistory.length : 0
+      return Math.max(attempts, histLen)
+    }
+
+    function dagTaskStatusColor(task) {
+      if (!task || typeof task !== 'object') return 'var(--dsw-alias-label-tertiary)'
+      if (task.status === 'in_progress') return 'var(--dsw-alias-state-business-primary)'
+      if (task.status === 'completed') return 'var(--dsw-alias-state-success-primary)'
+      if (task.status === 'failed' || task.status === 'stalled' || task.integrationStatus === 'failed' || task.integrationStatus === 'out_of_scope') {
+        return 'var(--dsw-alias-state-error-primary)'
+      }
+      if (task.status === 'blocked' || task.integrationStatus === 'conflict' || isProblemTask(task)) {
+        return 'var(--dsw-alias-state-warn-label)'
+      }
+      return 'var(--dsw-alias-label-tertiary)'
+    }
+
+    function dagMilestoneStatusColor(status) {
+      if (status === 'validated') return 'var(--dsw-alias-state-success-primary)'
+      if (status === 'failed') return 'var(--dsw-alias-state-error-primary)'
+      if (status === 'active') return 'var(--dsw-alias-state-business-primary)'
+      return 'var(--dsw-alias-label-tertiary)'
+    }
+
+    function dagTaskSortRank(node) {
+      if (node.critical) return 0
+      const task = node.task
+      if (task.status === 'in_progress') return 1
+      if (isProblemTask(task)) return 2
+      if (task.status === 'pending' || !task.status) return 3
+      if (task.status === 'completed') return 4
+      return 5
+    }
+
+    /**
+     * Pure cycle-safe Task Dependency DAG + Critical Path layout analyzer.
+     * Groups nodes into horizontal Milestone swimlanes with smooth cubic Bezier edges.
+     */
+    function computeTaskDagLayout(tasks, milestones) {
+      const rawTasks = Array.isArray(tasks) ? tasks : []
+      const rawMilestones = Array.isArray(milestones) ? milestones : []
+      const validTasks = []
+      const taskById = new Map()
+      const taskOrder = new Map()
+
+      for (const task of rawTasks) {
+        if (!task || typeof task !== 'object') continue
+        const id = typeof task.id === 'string' ? task.id.trim() : ''
+        if (!id || taskById.has(id)) continue
+        taskById.set(id, task)
+        taskOrder.set(id, validTasks.length)
+        validTasks.push(task)
+      }
+
+      if (validTasks.length === 0) {
+        return {
+          lanes: [],
+          nodes: [],
+          edges: [],
+          criticalTaskIds: [],
+          criticalTaskSet: new Set(),
+          criticalPathLength: 0,
+          criticalWeightMs: 0,
+          width: 640,
+          height: 140,
+        }
+      }
+
+      // Collect directed dependency edges (blockedBy) and supersedes lineage edges.
+      const rawEdges = []
+      const edgeSeen = new Set()
+      const allParents = new Map()
+      const depChildren = new Map()
+      const depParents = new Map()
+      for (const task of validTasks) {
+        allParents.set(task.id, [])
+        depChildren.set(task.id, [])
+        depParents.set(task.id, [])
+      }
+
+      const addEdge = (from, to, kind) => {
+        if (!from || !to || from === to) return
+        if (!taskById.has(from) || !taskById.has(to)) return
+        const key = `${kind}:${from}->${to}`
+        if (edgeSeen.has(key)) return
+        edgeSeen.add(key)
+        rawEdges.push({ id: key, from, to, kind })
+        allParents.get(to).push(from)
+        if (kind === 'dependency') {
+          depChildren.get(from).push(to)
+          depParents.get(to).push(from)
+        }
+      }
+
+      for (const task of validTasks) {
+        if (Array.isArray(task.blockedBy)) {
+          for (const rawDep of task.blockedBy) {
+            const depId = typeof rawDep === 'string' ? rawDep.trim() : ''
+            if (depId) addEdge(depId, task.id, 'dependency')
+          }
+        }
+        const supBy = typeof task.supersededBy === 'string' ? task.supersededBy.trim() : ''
+        if (supBy) addEdge(task.id, supBy, 'supersedes')
+        if (Array.isArray(task.supersedesTaskIds)) {
+          for (const rawOld of task.supersedesTaskIds) {
+            const oldId = typeof rawOld === 'string' ? rawOld.trim() : ''
+            if (oldId) addEdge(oldId, task.id, 'supersedes')
+          }
+        }
+      }
+
+      // 1. Cycle-safe topological depth computation with explicit visited/visiting guards.
+      const depthMemo = new Map()
+      const depthVisiting = new Set()
+
+      function computeDepth(id) {
+        if (depthMemo.has(id)) return depthMemo.get(id)
+        if (depthVisiting.has(id)) return 0
+        depthVisiting.add(id)
+        let maxParent = -1
+        for (const parentId of allParents.get(id) || []) {
+          if (depthVisiting.has(parentId)) continue
+          const d = computeDepth(parentId)
+          if (d > maxParent) maxParent = d
+        }
+        depthVisiting.delete(id)
+        const depth = maxParent + 1
+        depthMemo.set(id, depth)
+        return depth
+      }
+
+      for (const task of validTasks) {
+        computeDepth(task.id)
+      }
+
+      // 2. Break any dependency back-edges via 3-color DFS so longest-path DP is strictly acyclic.
+      const dfsColor = new Map() // 0/undefined: unvisited, 1: visiting, 2: visited
+      const cyclicEdgeKeys = new Set()
+      const acyclicDepChildren = new Map()
+      for (const task of validTasks) acyclicDepChildren.set(task.id, [])
+
+      function visitDeps(id) {
+        dfsColor.set(id, 1)
+        for (const nextId of depChildren.get(id) || []) {
+          const state = dfsColor.get(nextId) || 0
+          if (state === 1) {
+            cyclicEdgeKeys.add(`dependency:${id}->${nextId}`)
+          } else {
+            acyclicDepChildren.get(id).push(nextId)
+            if (state === 0) visitDeps(nextId)
+          }
+        }
+        dfsColor.set(id, 2)
+      }
+
+      for (const task of validTasks) {
+        if (!dfsColor.has(task.id)) visitDeps(task.id)
+      }
+
+      // 3. Longest dependency chain (weighted by duration when started, else task count).
+      const durationById = new Map()
+      let hasAnyDuration = false
+      for (const task of validTasks) {
+        const dur = taskMeasuredDurationMs(task)
+        durationById.set(task.id, dur)
+        if (dur > 0) hasAnyDuration = true
+      }
+
+      const nodeWeight = id => {
+        if (!hasAnyDuration) return 1
+        const dur = durationById.get(id) || 0
+        return dur > 0 ? dur : 1
+      }
+
+      const cpMemo = new Map()
+      const cpVisiting = new Set()
+
+      function longestChainFrom(id) {
+        if (cpMemo.has(id)) return cpMemo.get(id)
+        if (cpVisiting.has(id)) return { weight: 0, count: 0, path: [] }
+        cpVisiting.add(id)
+        let bestChild = null
+        for (const nextId of acyclicDepChildren.get(id) || []) {
+          if (cpVisiting.has(nextId)) continue
+          const candidate = longestChainFrom(nextId)
+          if (
+            !bestChild
+            || candidate.weight > bestChild.weight
+            || (candidate.weight === bestChild.weight && candidate.count > bestChild.count)
+          ) {
+            bestChild = candidate
+          }
+        }
+        cpVisiting.delete(id)
+        const ownWeight = nodeWeight(id)
+        const result = bestChild
+          ? { weight: ownWeight + bestChild.weight, count: 1 + bestChild.count, path: [id, ...bestChild.path] }
+          : { weight: ownWeight, count: 1, path: [id] }
+        cpMemo.set(id, result)
+        return result
+      }
+
+      let bestChain = { weight: 0, count: 0, path: [] }
+      for (const task of validTasks) {
+        const candidate = longestChainFrom(task.id)
+        if (
+          candidate.weight > bestChain.weight
+          || (candidate.weight === bestChain.weight && candidate.count > bestChain.count)
+        ) {
+          bestChain = candidate
+        }
+      }
+
+      const criticalTaskIds = bestChain.path
+      const criticalTaskSet = new Set(criticalTaskIds)
+      const criticalPathLength = criticalTaskIds.length
+      const criticalWeightMs = criticalTaskIds.reduce((sum, id) => sum + (durationById.get(id) || 0), 0)
+      const criticalEdgeKeys = new Set()
+      for (let i = 0; i < criticalTaskIds.length - 1; i++) {
+        criticalEdgeKeys.add(`${criticalTaskIds[i]}->${criticalTaskIds[i + 1]}`)
+      }
+
+      // 4. Organize horizontal Milestone swimlanes.
+      const laneDefs = []
+      const laneDefById = new Map()
+      const sortedMilestones = [...rawMilestones]
+        .filter(ms => ms && typeof ms === 'object' && typeof ms.id === 'string' && ms.id.trim())
+        .sort((a, b) => {
+          const ao = Number.isFinite(Number(a.order)) ? Number(a.order) : Number.MAX_SAFE_INTEGER
+          const bo = Number.isFinite(Number(b.order)) ? Number(b.order) : Number.MAX_SAFE_INTEGER
+          return ao - bo
+        })
+
+      for (const ms of sortedMilestones) {
+        const id = ms.id.trim()
+        if (laneDefById.has(id)) continue
+        const def = {
+          id,
+          title: typeof ms.title === 'string' && ms.title.trim() ? ms.title.trim() : id,
+          status: typeof ms.status === 'string' && ms.status ? ms.status : 'active',
+          tasks: [],
+        }
+        laneDefById.set(id, def)
+        laneDefs.push(def)
+      }
+
+      for (const task of validTasks) {
+        const msId = typeof task.milestoneId === 'string' && task.milestoneId.trim() ? task.milestoneId.trim() : 'M1'
+        let def = laneDefById.get(msId)
+        if (!def) {
+          def = { id: msId, title: msId, status: 'active', tasks: [] }
+          laneDefById.set(msId, def)
+          laneDefs.push(def)
+        }
+        def.tasks.push(task)
+      }
+
+      // Compute max column across the entire DAG so every lane spans the same clean width.
+      let maxCol = 0
+      for (const task of validTasks) {
+        const col = depthMemo.get(task.id) ?? 0
+        if (col > maxCol) maxCol = col
+      }
+
+      const contentRight = DAG_PAD_X + DAG_LANE_LABEL_W + (maxCol + 1) * DAG_NODE_W + maxCol * DAG_COL_GAP
+      const width = Math.max(640, contentRight + DAG_PAD_X)
+      const laneWidth = width - DAG_PAD_X * 2
+
+      const lanes = []
+      const nodes = []
+      const nodeById = new Map()
+      let cursorY = DAG_PAD_Y
+
+      for (const def of laneDefs) {
+        const colsMap = new Map()
+        for (const task of def.tasks) {
+          const col = depthMemo.get(task.id) ?? 0
+          if (!colsMap.has(col)) colsMap.set(col, [])
+          colsMap.get(col).push({
+            id: task.id,
+            task,
+            milestoneId: def.id,
+            col,
+            critical: criticalTaskSet.has(task.id),
+            isFix: task.origin === 'fix',
+            isSuperseded: Boolean(task.supersededBy),
+            hasWarmRetry: taskHasWarmRetry(task),
+            retryCount: taskRetryCount(task),
+            blockedBy: Array.isArray(task.blockedBy) ? task.blockedBy.filter(Boolean) : [],
+            supersededBy: task.supersededBy || null,
+            durationMs: durationById.get(task.id) || 0,
+          })
+        }
+
+        let laneRowCount = 1
+        for (const colItems of colsMap.values()) {
+          colItems.sort((a, b) => {
+            const rankDiff = dagTaskSortRank(a) - dagTaskSortRank(b)
+            if (rankDiff !== 0) return rankDiff
+            return (taskOrder.get(a.id) ?? 0) - (taskOrder.get(b.id) ?? 0)
+          })
+          if (colItems.length > laneRowCount) laneRowCount = colItems.length
+        }
+
+        const laneHeight = DAG_LANE_PAD_Y * 2 + laneRowCount * DAG_NODE_H + Math.max(0, laneRowCount - 1) * DAG_ROW_GAP
+        let done = 0
+        let running = 0
+        let problems = 0
+        for (const task of def.tasks) {
+          if (task.status === 'completed') done += 1
+          else if (task.status === 'in_progress') running += 1
+          else if (isProblemTask(task)) problems += 1
+        }
+
+        lanes.push({
+          id: def.id,
+          title: def.title,
+          status: def.status,
+          x: DAG_PAD_X,
+          y: cursorY,
+          width: laneWidth,
+          height: laneHeight,
+          total: def.tasks.length,
+          done,
+          running,
+          problems,
+          rowCount: laneRowCount,
+        })
+
+        const sortedCols = [...colsMap.keys()].sort((a, b) => a - b)
+        for (const col of sortedCols) {
+          const colItems = colsMap.get(col)
+          for (let row = 0; row < colItems.length; row++) {
+            const item = colItems[row]
+            const x = DAG_PAD_X + DAG_LANE_LABEL_W + col * (DAG_NODE_W + DAG_COL_GAP)
+            const y = cursorY + DAG_LANE_PAD_Y + row * (DAG_NODE_H + DAG_ROW_GAP)
+            const placed = {
+              ...item,
+              row,
+              x,
+              y,
+              w: DAG_NODE_W,
+              h: DAG_NODE_H,
+            }
+            nodes.push(placed)
+            nodeById.set(placed.id, placed)
+          }
+        }
+
+        cursorY += laneHeight + DAG_LANE_GAP
+      }
+
+      const height = Math.max(140, cursorY - DAG_LANE_GAP + DAG_PAD_Y)
+
+      // 5. Build smooth cubic Bezier edges.
+      const edges = []
+      for (const rawEdge of rawEdges) {
+        const src = nodeById.get(rawEdge.from)
+        const dst = nodeById.get(rawEdge.to)
+        if (!src || !dst) continue
+        const isCritical = rawEdge.kind === 'dependency' && criticalEdgeKeys.has(`${rawEdge.from}->${rawEdge.to}`)
+        const isCyclic = cyclicEdgeKeys.has(rawEdge.id)
+        let x1
+        let y1
+        let x2
+        let y2
+        let path
+
+        if (dst.x >= src.x + src.w - 8) {
+          x1 = src.x + src.w
+          y1 = src.y + src.h / 2
+          x2 = dst.x
+          y2 = dst.y + dst.h / 2
+          const dx = Math.max(28, Math.min(110, (x2 - x1) * 0.5))
+          path = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`
+        } else {
+          x1 = src.x + src.w / 2
+          y1 = src.y + src.h
+          x2 = dst.x + dst.w / 2
+          y2 = dst.y + dst.h
+          const archY = Math.max(y1, y2) + 26
+          path = `M ${x1} ${y1} C ${x1} ${archY}, ${x2} ${archY}, ${x2} ${y2}`
+        }
+
+        edges.push({
+          id: rawEdge.id,
+          from: rawEdge.from,
+          to: rawEdge.to,
+          kind: rawEdge.kind,
+          critical: isCritical,
+          cyclic: isCyclic,
+          x1,
+          y1,
+          x2,
+          y2,
+          path,
+        })
+      }
+
+      return {
+        lanes,
+        nodes,
+        edges,
+        criticalTaskIds,
+        criticalTaskSet,
+        criticalPathLength,
+        criticalWeightMs,
+        width,
+        height,
+      }
+    }
+
+    /**
+     * Interactive Task Dependency DAG + Critical Path SVG visualization.
+     */
+    function MissionDagGraph({ tasks, milestones, selectedTaskId, hoveredTaskId, onSelectTask, onHoverTask, t }) {
+      const markerPrefix = usePanelId('mp-dag')
+      const layout = React.useMemo(
+        () => computeTaskDagLayout(tasks, milestones),
+        [tasks, milestones],
+      )
+
+      const title = dagGanttT(t, 'cockpit.dag.title', 'Task Dependency DAG & Critical Path')
+
+      if (layout.nodes.length === 0) {
+        return h('section', {
+          className: 'mp-dag-card',
+          'data-mission-dag': 'empty',
+          style: {
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '8px',
+            padding: '12px 14px',
+            borderRadius: '10px',
+            border: '1px solid var(--dsw-alias-border-l1)',
+            background: 'var(--dsw-alias-bg-layer-1)',
+            minWidth: 0,
+          },
+        },
+          h('p', { style: S.title }, title),
+          h('p', { style: S.note }, dagGanttT(
+            t,
+            'cockpit.dag.empty',
+            'No mission tasks yet. Once the plan defines tasks and milestones, their dependency DAG and critical path appear here.',
+          )))
+      }
+
+      const activeFocusId = hoveredTaskId || selectedTaskId || null
+      const connectedNodeIds = new Set()
+      if (activeFocusId) {
+        connectedNodeIds.add(activeFocusId)
+        for (const edge of layout.edges) {
+          if (edge.from === activeFocusId) connectedNodeIds.add(edge.to)
+          if (edge.to === activeFocusId) connectedNodeIds.add(edge.from)
+        }
+      }
+
+      const criticalDurText = layout.criticalWeightMs > 0 ? formatWireDuration(layout.criticalWeightMs) : null
+      const criticalBadgeText = criticalDurText
+        ? dagGanttT(t, 'cockpit.dag.criticalSummaryWithTime', 'Critical path: {count} task(s) · {duration}', {
+          count: layout.criticalPathLength,
+          duration: criticalDurText,
+        })
+        : dagGanttT(t, 'cockpit.dag.criticalSummary', 'Critical path: {count} task(s)', {
+          count: layout.criticalPathLength,
+        })
+
+      const arrowDefaultId = `${markerPrefix}-arrow`
+      const arrowCriticalId = `${markerPrefix}-arrow-critical`
+      const arrowSupersedesId = `${markerPrefix}-arrow-supersedes`
+
+      const nonCriticalEdges = layout.edges.filter(edge => !edge.critical)
+      const criticalEdges = layout.edges.filter(edge => edge.critical)
+      const orderedEdges = [...nonCriticalEdges, ...criticalEdges]
+
+      const renderLegendSwatch = (kind, label) => {
+        let swatch
+        if (kind === 'critical') {
+          swatch = h('span', {
+            'aria-hidden': 'true',
+            style: {
+              display: 'inline-block',
+              width: '16px',
+              height: '3px',
+              borderRadius: '2px',
+              background: 'var(--dsw-alias-state-warn-label)',
+            },
+          })
+        } else if (kind === 'waiting') {
+          swatch = h('span', {
+            'aria-hidden': 'true',
+            style: {
+              display: 'inline-block',
+              width: '16px',
+              height: '2px',
+              background: 'var(--dsw-alias-border-l3)',
+            },
+          })
+        } else if (kind === 'superseded') {
+          swatch = h('span', {
+            'aria-hidden': 'true',
+            style: {
+              display: 'inline-block',
+              width: '16px',
+              height: '0px',
+              borderTop: '2px dashed var(--dsw-alias-label-tertiary)',
+            },
+          })
+        } else {
+          swatch = h('span', {
+            'aria-hidden': 'true',
+            style: {
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              fontSize: '10px',
+              lineHeight: '12px',
+              padding: '0 4px',
+              borderRadius: '999px',
+              background: 'var(--dsw-alias-state-business-tertiary)',
+              color: 'var(--dsw-alias-state-business-primary)',
+              fontWeight: 600,
+            },
+          }, '↻')
+        }
+        return h('span', {
+          key: kind,
+          className: 'mp-dag-legend-item',
+          style: { display: 'inline-flex', alignItems: 'center', gap: '5px', whiteSpace: 'nowrap' },
+        }, swatch, h('span', null, label))
+      }
+
+      return h('section', {
+        className: 'mp-dag-card',
+        'data-mission-dag': 'ready',
+        style: {
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '8px',
+          padding: '12px 14px',
+          borderRadius: '10px',
+          border: '1px solid var(--dsw-alias-border-l1)',
+          background: 'var(--dsw-alias-bg-layer-1)',
+          minWidth: 0,
+        },
+      },
+        h('div', {
+          className: 'mp-dag-header',
+          style: {
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '8px',
+            flexWrap: 'wrap',
+            minWidth: 0,
+          },
+        },
+          h('div', { style: S.row },
+            h('p', { style: S.title }, title),
+            h('span', { style: S.pill }, dagGanttT(t, 'cockpit.dag.taskCount', '{count} task(s)', { count: layout.nodes.length })),
+            layout.criticalPathLength > 0
+              ? h('span', {
+                style: { ...S.pill, ...S.pillWarn },
+                'data-mission-dag-critical-count': String(layout.criticalPathLength),
+              }, criticalBadgeText)
+              : null),
+          h('div', {
+            className: 'mp-dag-legend',
+            'data-mission-dag-legend': '',
+            style: {
+              display: 'flex',
+              alignItems: 'center',
+              gap: '10px',
+              flexWrap: 'wrap',
+              fontSize: '11px',
+              color: 'var(--dsw-alias-label-secondary)',
+            },
+          },
+            renderLegendSwatch('critical', dagGanttT(t, 'cockpit.dag.legend.critical', 'Critical Path')),
+            renderLegendSwatch('waiting', dagGanttT(t, 'cockpit.dag.legend.waiting', 'Waiting / blockedBy')),
+            renderLegendSwatch('superseded', dagGanttT(t, 'cockpit.dag.legend.superseded', 'Superseded / Fix')),
+            renderLegendSwatch('warm', dagGanttT(t, 'cockpit.dag.legend.warmRetry', 'Warm Retry')))),
+        h('div', {
+          className: 'mp-dag-scroll',
+          style: {
+            width: '100%',
+            overflowX: 'auto',
+            overflowY: 'hidden',
+            borderRadius: '8px',
+            border: '1px solid var(--dsw-alias-border-l1)',
+            background: 'var(--dsw-alias-bg-layer-2)',
+            minWidth: 0,
+          },
+        },
+          h('svg', {
+            className: 'mp-dag-svg',
+            'data-mission-dag-svg': '',
+            viewBox: `0 0 ${layout.width} ${layout.height}`,
+            width: layout.width,
+            height: layout.height,
+            role: 'img',
+            'aria-label': dagGanttT(t, 'cockpit.dag.svgAria', 'Mission task dependency graph grouped by milestone'),
+            style: { display: 'block', minWidth: `${layout.width}px`, height: `${layout.height}px` },
+          },
+            h('defs', null,
+              h('marker', {
+                id: arrowDefaultId,
+                viewBox: '0 0 10 10',
+                refX: '8.5',
+                refY: '5',
+                markerWidth: '6',
+                markerHeight: '6',
+                orient: 'auto-start-reverse',
+              },
+                h('path', { d: 'M 0 1.5 L 8.5 5 L 0 8.5 z', fill: 'var(--dsw-alias-border-l3)' })),
+              h('marker', {
+                id: arrowCriticalId,
+                viewBox: '0 0 10 10',
+                refX: '8.5',
+                refY: '5',
+                markerWidth: '6.5',
+                markerHeight: '6.5',
+                orient: 'auto-start-reverse',
+              },
+                h('path', { d: 'M 0 1.5 L 8.5 5 L 0 8.5 z', fill: 'var(--dsw-alias-state-warn-label)' })),
+              h('marker', {
+                id: arrowSupersedesId,
+                viewBox: '0 0 10 10',
+                refX: '8.5',
+                refY: '5',
+                markerWidth: '6',
+                markerHeight: '6',
+                orient: 'auto-start-reverse',
+              },
+                h('path', { d: 'M 0 1.5 L 8.5 5 L 0 8.5 z', fill: 'var(--dsw-alias-label-tertiary)' }))),
+            // Horizontal Milestone swimlane backgrounds
+            ...layout.lanes.map((lane, idx) => h('g', {
+              key: `lane-${lane.id}`,
+              className: 'mp-dag-lane',
+              'data-mission-dag-lane': lane.id,
+            },
+              h('rect', {
+                x: lane.x,
+                y: lane.y,
+                width: lane.width,
+                height: lane.height,
+                rx: 8,
+                ry: 8,
+                fill: idx % 2 === 0 ? 'var(--dsw-alias-bg-layer-1)' : 'var(--dsw-alias-bg-layer-2)',
+                stroke: 'var(--dsw-alias-border-l1)',
+                strokeWidth: 1,
+              }),
+              h('line', {
+                x1: lane.x + DAG_LANE_LABEL_W - 10,
+                y1: lane.y + 8,
+                x2: lane.x + DAG_LANE_LABEL_W - 10,
+                y2: lane.y + lane.height - 8,
+                stroke: 'var(--dsw-alias-border-l1)',
+                strokeWidth: 1,
+                strokeDasharray: '3 3',
+              }),
+              h('circle', {
+                cx: lane.x + 16,
+                cy: lane.y + 22,
+                r: 4,
+                fill: dagMilestoneStatusColor(lane.status),
+              }),
+              h('text', {
+                x: lane.x + 26,
+                y: lane.y + 26,
+                fontSize: 12,
+                fontWeight: 700,
+                fill: 'var(--dsw-alias-label-primary)',
+              }, clipDagText(lane.id, 10)),
+              h('text', {
+                x: lane.x + 12,
+                y: lane.y + 44,
+                fontSize: 10,
+                fill: 'var(--dsw-alias-label-secondary)',
+              }, clipDagText(lane.title !== lane.id ? lane.title : '', 14)),
+              h('text', {
+                x: lane.x + 12,
+                y: lane.y + 60,
+                fontSize: 10,
+                fill: 'var(--dsw-alias-label-tertiary)',
+              }, `${lane.done}/${lane.total}`))),
+            // Smooth cubic Bezier edges
+            ...orderedEdges.map(edge => {
+              const isConnected = activeFocusId ? (edge.from === activeFocusId || edge.to === activeFocusId) : false
+              const isDimmed = Boolean(activeFocusId && !isConnected && !edge.critical)
+              const stroke = edge.critical
+                ? 'var(--dsw-alias-state-warn-label)'
+                : isConnected
+                  ? 'var(--dsw-alias-state-business-primary)'
+                  : edge.kind === 'supersedes'
+                    ? 'var(--dsw-alias-label-tertiary)'
+                    : 'var(--dsw-alias-border-l3)'
+              const markerEnd = edge.critical
+                ? `url(#${arrowCriticalId})`
+                : edge.kind === 'supersedes'
+                  ? `url(#${arrowSupersedesId})`
+                  : `url(#${arrowDefaultId})`
+              const edgeClass = [
+                'mp-dag-edge',
+                edge.critical ? 'mp-dag-edge-critical' : '',
+                edge.kind === 'supersedes' ? 'mp-dag-edge-supersedes' : '',
+                isDimmed ? 'mp-dag-edge-dim' : '',
+              ].filter(Boolean).join(' ')
+              return h('path', {
+                key: `edge-${edge.id}`,
+                className: edgeClass,
+                'data-mission-dag-edge': edge.id,
+                'data-edge-kind': edge.kind,
+                'data-critical': edge.critical ? 'true' : undefined,
+                d: edge.path,
+                fill: 'none',
+                stroke,
+                strokeWidth: edge.critical ? 2.25 : (isConnected ? 1.8 : 1.35),
+                strokeDasharray: edge.kind === 'supersedes' ? '5 4' : undefined,
+                strokeOpacity: isDimmed ? 0.25 : (edge.critical ? 0.95 : 0.85),
+                markerEnd,
+              })
+            }),
+            // Clickable task nodes
+            ...layout.nodes.map(node => {
+              const task = node.task
+              const isSelected = selectedTaskId === node.id
+              const isHovered = hoveredTaskId === node.id
+              const isDimmed = Boolean(hoveredTaskId && !connectedNodeIds.has(node.id))
+              const statusColor = dagTaskStatusColor(task)
+              const statusText = taskStatusLabel(task.status, t)
+              const durationText = node.durationMs > 0 ? formatWireDuration(node.durationMs) : null
+              const modeBadge = node.isFix
+                ? dagGanttT(t, 'cockpit.dag.badge.fix', 'FIX')
+                : task.mode === 'readonly'
+                  ? dagGanttT(t, 'cockpit.dag.badge.readonly', 'RO')
+                  : task.mode === 'worktree'
+                    ? dagGanttT(t, 'cockpit.dag.badge.worktree', 'WT')
+                    : ''
+
+              const fill = isSelected
+                ? 'var(--dsw-alias-state-business-tertiary)'
+                : isHovered
+                  ? 'var(--dsw-alias-interactive-bg-hover)'
+                  : 'var(--dsw-alias-bg-layer-2)'
+              const stroke = isSelected
+                ? 'var(--dsw-alias-state-business-primary)'
+                : node.critical
+                  ? 'var(--dsw-alias-state-warn-label)'
+                  : isProblemTask(task)
+                    ? 'var(--dsw-alias-state-error-primary)'
+                    : task.status === 'in_progress'
+                      ? 'var(--dsw-alias-state-business-primary)'
+                      : 'var(--dsw-alias-border-l2)'
+              const strokeWidth = isSelected ? 2 : (node.critical ? 1.8 : 1)
+
+              const ariaLabel = node.critical
+                ? dagGanttT(t, 'cockpit.dag.nodeAriaCritical', 'Task {id}: {subject} ({status}, on critical path)', {
+                  id: node.id,
+                  subject: task.subject || node.id,
+                  status: statusText,
+                })
+                : dagGanttT(t, 'cockpit.dag.nodeAria', 'Task {id}: {subject} ({status})', {
+                  id: node.id,
+                  subject: task.subject || node.id,
+                  status: statusText,
+                })
+
+              const tooltipParts = [
+                `${node.id} · ${task.subject || ''}`,
+                `${statusText}${durationText ? ` · ${durationText}` : ''}`,
+                node.critical ? dagGanttT(t, 'cockpit.dag.legend.critical', 'Critical Path') : null,
+                node.hasWarmRetry ? dagGanttT(t, 'cockpit.dag.badge.warmRetry', 'Warm Retry') : null,
+                node.isSuperseded ? `${dagGanttT(t, 'cockpit.dag.badge.superseded', 'Superseded')} → ${node.supersededBy}` : null,
+              ].filter(Boolean)
+
+              const nodeClass = [
+                'mp-dag-node',
+                'mp-control',
+                node.critical ? 'mp-dag-node-critical' : '',
+                isSelected ? 'mp-dag-node-selected' : '',
+                node.isSuperseded ? 'mp-dag-node-superseded' : '',
+              ].filter(Boolean).join(' ')
+
+              const metaParts = [
+                statusText,
+                durationText,
+                node.blockedBy.length > 0 ? `←${node.blockedBy.length}` : null,
+              ].filter(Boolean).join(' · ')
+
+              // Right-aligned markers: compact non-overlapping layout from right edge
+              let rightCursor = node.x + node.w - 8
+              const modeBadgeEl = modeBadge
+                ? (() => {
+                  const rx = rightCursor - 22
+                  rightCursor = rx - 4
+                  return h('g', null,
+                    h('rect', {
+                      x: rx,
+                      y: node.y + 9,
+                      width: 22,
+                      height: 14,
+                      rx: 4,
+                      fill: node.isFix ? 'var(--dsw-alias-state-warn-tertiary)' : 'var(--dsw-alias-bg-layer-3)',
+                    }),
+                    h('text', {
+                      x: rx + 11,
+                      y: node.y + 19,
+                      textAnchor: 'middle',
+                      fontSize: 8.5,
+                      fontWeight: 600,
+                      fill: node.isFix ? 'var(--dsw-alias-state-warn-label)' : 'var(--dsw-alias-label-secondary)',
+                    }, clipDagText(modeBadge, 4)))
+                })()
+                : null
+              const criticalStarEl = node.critical
+                ? (() => {
+                  const tx = rightCursor
+                  rightCursor -= 13
+                  return h('text', {
+                    x: tx,
+                    y: node.y + 20,
+                    textAnchor: 'end',
+                    fontSize: 11,
+                    fontWeight: 700,
+                    fill: 'var(--dsw-alias-state-warn-label)',
+                  }, '★')
+                })()
+                : null
+              const retryMarkerEl = node.hasWarmRetry
+                ? h('text', {
+                  x: rightCursor,
+                  y: node.y + 20,
+                  textAnchor: 'end',
+                  fontSize: 10,
+                  fontWeight: 700,
+                  fill: 'var(--dsw-alias-state-business-primary)',
+                }, node.retryCount > 1 ? `↻${node.retryCount}` : '↻')
+                : (node.retryCount > 1
+                  ? h('text', {
+                    x: rightCursor,
+                    y: node.y + 20,
+                    textAnchor: 'end',
+                    fontSize: 10,
+                    fill: 'var(--dsw-alias-state-warn-label)',
+                  }, `×${node.retryCount}`)
+                  : null)
+
+              return h('g', {
+                key: `node-${node.id}`,
+                className: nodeClass,
+                role: 'button',
+                tabIndex: 0,
+                'aria-label': ariaLabel,
+                'aria-pressed': isSelected,
+                'data-mission-dag-node': node.id,
+                'data-critical': node.critical ? 'true' : undefined,
+                'data-status': task.status || 'pending',
+                'data-selected': isSelected ? 'true' : undefined,
+                'data-superseded': node.isSuperseded ? 'true' : undefined,
+                'data-warm-retry': node.hasWarmRetry ? 'true' : undefined,
+                opacity: isDimmed ? 0.45 : (node.isSuperseded ? 0.72 : 1),
+                style: { cursor: 'pointer' },
+                onClick: () => { if (typeof onSelectTask === 'function') onSelectTask(node.id) },
+                onKeyDown: event => {
+                  if (event.key === 'Enter' || event.key === ' ') {
+                    if (typeof event.preventDefault === 'function') event.preventDefault()
+                    if (typeof onSelectTask === 'function') onSelectTask(node.id)
+                  }
+                },
+                onMouseEnter: () => { if (typeof onHoverTask === 'function') onHoverTask(node.id) },
+                onMouseLeave: () => { if (typeof onHoverTask === 'function') onHoverTask(null) },
+                onFocus: () => { if (typeof onHoverTask === 'function') onHoverTask(node.id) },
+                onBlur: () => { if (typeof onHoverTask === 'function') onHoverTask(null) },
+              },
+                h('title', null, tooltipParts.join('\n')),
+                h('rect', {
+                  className: 'mp-dag-node-rect',
+                  x: node.x,
+                  y: node.y,
+                  width: node.w,
+                  height: node.h,
+                  rx: 8,
+                  ry: 8,
+                  fill,
+                  stroke,
+                  strokeWidth,
+                  strokeDasharray: node.isSuperseded ? '4 3' : undefined,
+                }),
+                // Left status stripe
+                h('rect', {
+                  x: node.x + 1,
+                  y: node.y + 8,
+                  width: 3,
+                  height: node.h - 16,
+                  rx: 1.5,
+                  fill: statusColor,
+                }),
+                // Top row: status dot + task id + markers
+                h('circle', {
+                  cx: node.x + 14,
+                  cy: node.y + 16,
+                  r: 3.5,
+                  fill: statusColor,
+                }),
+                h('text', {
+                  x: node.x + 23,
+                  y: node.y + 20,
+                  fontSize: 11,
+                  fontWeight: 700,
+                  fontFamily: 'monospace',
+                  fill: 'var(--dsw-alias-label-primary)',
+                }, clipDagText(node.id, 12)),
+                // Right-aligned markers: critical star, warm retry, mode/fix badge
+                retryMarkerEl,
+                criticalStarEl,
+                modeBadgeEl,
+                // Middle row: truncated subject
+                h('text', {
+                  x: node.x + 12,
+                  y: node.y + 38,
+                  fontSize: 11,
+                  fontWeight: 500,
+                  fill: 'var(--dsw-alias-label-primary)',
+                }, clipDagText(task.subject || node.id, 25)),
+                // Bottom row: status · duration · deps
+                h('text', {
+                  x: node.x + 12,
+                  y: node.y + 54,
+                  fontSize: 9.5,
+                  fill: 'var(--dsw-alias-label-secondary)',
+                }, clipDagText(metaParts, 28)))
+            }))))
+    }
+
+    function timelinePlanningLabel(job) {
+      if (job?.role === 'research') {
+        if (job.researchRole === 'codebase_scout') return 'Codebase Scout'
+        if (job.researchRole === 'web_researcher') return 'Web Researcher'
+        if (job.researchRole === 'capability_curator') return 'Capability Curator'
+        return 'Research'
+      }
+      if (job?.role === 'planning_advisor' || job?.role === 'plan_advisor' || job?.role === 'advise') {
+        return 'Plan Advisor'
+      }
+      if (job?.role === 'planning_critic') {
+        return job.kind === 'advisor' ? 'Plan Advisor' : 'Plan Critic'
+      }
+      return job?.name ? `@${job.name}` : 'Planning'
+    }
+
+    function timelineValidationLabel(subKind, milestoneId, round) {
+      let base = 'Validator'
+      if (subKind === 'host_gate' || subKind === 'hostGate') base = 'Host Gate'
+      else if (subKind === 'scrutiny') base = 'Scrutiny'
+      else if (subKind === 'user_testing' || subKind === 'userTesting') base = 'User Testing'
+      else if (subKind === 'both') base = 'Dual Validation'
+      const suffix = [
+        milestoneId ? String(milestoneId) : null,
+        Number.isInteger(round) && round > 0 ? `R${round}` : null,
+      ].filter(Boolean).join(' ')
+      return suffix ? `${base} ${suffix}` : base
+    }
+
+    function packSubRows(segments) {
+      const sorted = [...segments].sort((a, b) => (a.startedAt - b.startedAt) || (a.finishedAt - b.finishedAt))
+      const rowEnds = []
+      for (const seg of sorted) {
+        let placedRow = -1
+        for (let i = 0; i < rowEnds.length; i++) {
+          if (rowEnds[i] <= seg.startedAt) {
+            placedRow = i
+            rowEnds[i] = seg.finishedAt
+            break
+          }
+        }
+        if (placedRow < 0) {
+          placedRow = rowEnds.length
+          rowEnds.push(seg.finishedAt)
+        }
+        seg.row = placedRow
+      }
+      return { segments: sorted, rowCount: Math.max(1, rowEnds.length) }
+    }
+
+    function computeTimelineTicks(minTs, maxTs, totalDurationMs, nowMs, hasActive, nowPct) {
+      const candidates = [
+        10_000,
+        15_000,
+        30_000,
+        60_000,
+        120_000,
+        300_000,
+        600_000,
+        900_000,
+        1_800_000,
+        3_600_000,
+        7_200_000,
+      ]
+      let step = candidates[candidates.length - 1]
+      for (const c of candidates) {
+        if (totalDurationMs / c <= 6) {
+          step = c
+          break
+        }
+      }
+      if (totalDurationMs / step > 6) {
+        step = Math.ceil(totalDurationMs / 5 / 60_000) * 60_000
+      }
+
+      const pctOf = ts => roundPct2(((ts - minTs) / totalDurationMs) * 100)
+      const ticks = [{
+        ts: minTs,
+        offsetMs: 0,
+        pct: 0,
+        label: '0s',
+        isNow: false,
+      }]
+
+      for (let offset = step; offset < totalDurationMs * 0.92; offset += step) {
+        const ts = minTs + offset
+        const pct = pctOf(ts)
+        if (hasActive && nowPct !== null && Math.abs(pct - nowPct) < 7) continue
+        ticks.push({
+          ts,
+          offsetMs: offset,
+          pct,
+          label: formatWireDuration(offset) || `${Math.round(offset / 1000)}s`,
+          isNow: false,
+        })
+      }
+
+      if (hasActive && nowPct !== null) {
+        if (nowPct >= 93) {
+          ticks.push({
+            ts: nowMs,
+            offsetMs: Math.max(0, nowMs - minTs),
+            pct: nowPct,
+            label: 'Now',
+            isNow: true,
+          })
+        } else {
+          ticks.push({
+            ts: nowMs,
+            offsetMs: Math.max(0, nowMs - minTs),
+            pct: nowPct,
+            label: 'Now',
+            isNow: true,
+          })
+          ticks.push({
+            ts: maxTs,
+            offsetMs: totalDurationMs,
+            pct: 100,
+            label: formatWireDuration(totalDurationMs) || 'End',
+            isNow: false,
+          })
+        }
+      } else {
+        ticks.push({
+          ts: maxTs,
+          offsetMs: totalDurationMs,
+          pct: 100,
+          label: formatWireDuration(totalDurationMs) || 'End',
+          isNow: false,
+        })
+      }
+
+      ticks.sort((a, b) => a.pct - b.pct)
+      return ticks
+    }
+
+    /**
+     * Pure timeline builder synthesizing horizontal swimlanes for Planning, Worker 1..N, and Validation.
+     */
+    function buildMissionTimelineLanes(mission, liveActivity, nowMs = Date.now()) {
+      const safeNow = typeof nowMs === 'number' && Number.isFinite(nowMs) && nowMs > 0 ? nowMs : Date.now()
+      const rawLead = Number(mission?.workerSoftWrapUpLeadMs)
+      const wrapUpLeadMs = Number.isFinite(rawLead) && rawLead > 0
+        ? rawLead
+        : DEFAULT_TIMELINE_WRAP_UP_LEAD_MS
+
+      const activeJobs = mergeActiveJobs(mission, liveActivity)
+      const recentJobs = Array.isArray(mission?.recentJobs) ? mission.recentJobs : []
+      const tasks = Array.isArray(mission?.tasks) ? mission.tasks : []
+      const validationHistory = Array.isArray(mission?.validationHistory) ? mission.validationHistory : []
+
+      // 1. Planning lane segments (research / planning_critic / planning_advisor)
+      const planningSegments = []
+      const planningActiveKeys = new Set()
+
+      for (let i = 0; i < activeJobs.length; i++) {
+        const job = activeJobs[i]
+        if (!job || !PLANNING_JOB_ROLES.has(job.role)) continue
+        const startedAt = parseTimelineTs(job.startedAt)
+        if (startedAt === null) continue
+        if (job.runId) planningActiveKeys.add(`r:${job.runId}`)
+        if (job.childId) planningActiveKeys.add(`c:${job.childId}`)
+        const deadlineMs = Number.isFinite(Number(job.deadlineMs)) && Number(job.deadlineMs) > 0
+          ? Number(job.deadlineMs)
+          : 0
+        planningSegments.push({
+          id: `plan-active-${job.runId || job.childId || i}`,
+          laneKind: 'planning',
+          subKind: job.researchRole || job.role,
+          label: timelinePlanningLabel(job),
+          status: job.stallState === 'stalled' ? 'stalled' : (job.state || 'running'),
+          verdict: null,
+          active: true,
+          startedAt,
+          finishedAt: Math.max(startedAt, safeNow),
+          durationMs: Math.max(0, safeNow - startedAt),
+          deadlineMs,
+          taskId: null,
+          milestoneId: job.milestoneId || null,
+          childId: job.childId || null,
+          runId: job.runId || null,
+          route: job.route || null,
+          retryAttempt: Number.isInteger(job.retryAttempt) && job.retryAttempt > 0 ? job.retryAttempt : 0,
+          reusedWorktree: false,
+          stallState: job.stallState || 'healthy',
+          currentTool: job.currentTool || null,
+        })
+      }
+
+      for (let i = 0; i < recentJobs.length; i++) {
+        const job = recentJobs[i]
+        if (!job || !PLANNING_JOB_ROLES.has(job.role)) continue
+        if ((job.runId && planningActiveKeys.has(`r:${job.runId}`)) || (job.childId && planningActiveKeys.has(`c:${job.childId}`))) {
+          continue
+        }
+        const startedAt = parseTimelineTs(job.startedAt)
+        if (startedAt === null) continue
+        const rawEnd = parseTimelineTs(job.finishedAt)
+        const finishedAt = rawEnd !== null && rawEnd >= startedAt ? rawEnd : startedAt + 1000
+        planningSegments.push({
+          id: `plan-recent-${job.runId || job.childId || i}`,
+          laneKind: 'planning',
+          subKind: job.researchRole || job.role,
+          label: timelinePlanningLabel(job),
+          status: job.error ? 'failed' : (job.state || 'completed'),
+          verdict: null,
+          active: false,
+          startedAt,
+          finishedAt,
+          durationMs: Math.max(0, finishedAt - startedAt),
+          deadlineMs: 0,
+          taskId: null,
+          milestoneId: job.milestoneId || null,
+          childId: job.childId || null,
+          runId: job.runId || null,
+          route: job.route || null,
+          retryAttempt: 0,
+          reusedWorktree: false,
+          stallState: 'healthy',
+          currentTool: null,
+        })
+      }
+
+      // 2. Worker segments from tasks[].runHistory, tasks[], activeJobs, and recentJobs
+      const workerSegments = []
+      const activeWorkerJobs = activeJobs.filter(job => job && !PLANNING_JOB_ROLES.has(job.role) && job.role !== 'validator')
+      const activeWorkerByTaskId = new Map()
+      const activeWorkerByChildId = new Map()
+      const consumedActiveWorkerJobs = new Set()
+      const coveredWorkerKeys = new Set()
+
+      for (const job of activeWorkerJobs) {
+        if (job.taskId && !activeWorkerByTaskId.has(job.taskId)) activeWorkerByTaskId.set(job.taskId, job)
+        if (job.childId && !activeWorkerByChildId.has(job.childId)) activeWorkerByChildId.set(job.childId, job)
+      }
+
+      for (const task of tasks) {
+        if (!task || typeof task !== 'object' || !task.id) continue
+        const activeJob = activeWorkerByTaskId.get(task.id)
+          || (task.childId ? activeWorkerByChildId.get(task.childId) : null)
+          || null
+        const history = Array.isArray(task.runHistory) ? task.runHistory : []
+        const recordedRunSpans = []
+
+        for (let idx = 0; idx < history.length; idx++) {
+          const run = history[idx]
+          if (!run || typeof run !== 'object') continue
+          const rs = parseTimelineTs(run.startedAt)
+          if (rs === null) continue
+          const rawRe = parseTimelineTs(run.finishedAt)
+          const re = rawRe !== null && rawRe >= rs ? rawRe : rs + 1000
+          const attempt = Number.isInteger(run.attempt) && run.attempt > 0 ? run.attempt : idx + 1
+          recordedRunSpans.push({ start: rs, end: re, childId: run.childId || null })
+          if (run.childId) coveredWorkerKeys.add(`c:${run.childId}`)
+          coveredWorkerKeys.add(`t:${task.id}:${Math.round(rs / 1000)}`)
+
+          workerSegments.push({
+            id: `worker-${task.id}-a${attempt}-${idx}`,
+            laneKind: 'worker',
+            subKind: task.mode || 'worker',
+            label: `${task.id}${task.subject ? ` · ${clipDagText(task.subject, 20)}` : ''}`,
+            shortLabel: task.id,
+            status: run.status || 'failed',
+            verdict: null,
+            active: false,
+            startedAt: rs,
+            finishedAt: re,
+            durationMs: Math.max(0, re - rs),
+            deadlineMs: 0,
+            taskId: task.id,
+            milestoneId: task.milestoneId || 'M1',
+            childId: run.childId || null,
+            runId: null,
+            route: run.route || task.route || null,
+            retryAttempt: attempt > 1 ? attempt : 0,
+            reusedWorktree: Boolean(run.reusedWorktree),
+            stallState: 'healthy',
+            currentTool: null,
+          })
+        }
+
+        const isRunningTask = task.status === 'in_progress' || Boolean(activeJob)
+        if (isRunningTask) {
+          if (activeJob) consumedActiveWorkerJobs.add(activeJob)
+          const startFromJob = parseTimelineTs(activeJob?.startedAt)
+          const startFromTask = parseTimelineTs(task.startedAt)
+          const taskDur = Number.isFinite(Number(task.durationMs)) && Number(task.durationMs) > 0
+            ? Number(task.durationMs)
+            : null
+          const startedAt = startFromJob ?? startFromTask ?? (taskDur !== null ? Math.max(1, safeNow - taskDur) : null)
+          if (startedAt !== null) {
+            const deadlineMs = Number.isFinite(Number(activeJob?.deadlineMs)) && Number(activeJob.deadlineMs) > 0
+              ? Number(activeJob.deadlineMs)
+              : 0
+            const attemptNum = Math.max(
+              Number.isInteger(task.attempts) ? task.attempts : 0,
+              history.length + 1,
+              1,
+            )
+            const retryAttempt = Math.max(
+              Number.isInteger(activeJob?.retryAttempt) && activeJob.retryAttempt > 0 ? activeJob.retryAttempt : 0,
+              attemptNum > 1 ? attemptNum : 0,
+            )
+            const reusedWorktree = Boolean(activeJob?.reusedWorktree ?? task.reusedWorktree)
+            const childId = activeJob?.childId || task.childId || null
+            if (childId) coveredWorkerKeys.add(`c:${childId}`)
+            if (activeJob?.runId) coveredWorkerKeys.add(`r:${activeJob.runId}`)
+            coveredWorkerKeys.add(`t:${task.id}:${Math.round(startedAt / 1000)}`)
+
+            workerSegments.push({
+              id: `worker-${task.id}-live`,
+              laneKind: 'worker',
+              subKind: task.mode || activeJob?.mode || 'worker',
+              label: `${task.id}${task.subject ? ` · ${clipDagText(task.subject, 20)}` : ''}`,
+              shortLabel: task.id,
+              status: activeJob?.stallState === 'stalled' ? 'stalled' : 'in_progress',
+              verdict: null,
+              active: true,
+              startedAt,
+              finishedAt: Math.max(startedAt, safeNow),
+              durationMs: Math.max(0, safeNow - startedAt),
+              deadlineMs,
+              taskId: task.id,
+              milestoneId: task.milestoneId || 'M1',
+              childId,
+              runId: activeJob?.runId || null,
+              route: activeJob?.route || task.route || null,
+              retryAttempt,
+              reusedWorktree,
+              stallState: activeJob?.stallState || 'healthy',
+              currentTool: activeJob?.currentTool || null,
+            })
+          }
+        } else {
+          // Settled task — add its primary run if not already represented in runHistory
+          const rawStart = parseTimelineTs(task.startedAt)
+          const rawEnd = parseTimelineTs(task.finishedAt)
+          const dur = Number.isFinite(Number(task.durationMs)) && Number(task.durationMs) >= 0
+            ? Number(task.durationMs)
+            : null
+          let startedAt = rawStart
+          let finishedAt = rawEnd
+          if (startedAt !== null && (finishedAt === null || finishedAt < startedAt)) {
+            finishedAt = dur !== null ? startedAt + dur : startedAt + 1000
+          } else if (startedAt === null && finishedAt !== null && dur !== null) {
+            startedAt = Math.max(1, finishedAt - dur)
+          }
+
+          if (startedAt !== null && finishedAt !== null) {
+            const alreadyRecorded = recordedRunSpans.some(span =>
+              (task.childId && span.childId && span.childId === task.childId)
+              || Math.abs(span.start - startedAt) <= 1000)
+            if (!alreadyRecorded) {
+              const attemptNum = Number.isInteger(task.attempts) && task.attempts > 0 ? task.attempts : 1
+              if (task.childId) coveredWorkerKeys.add(`c:${task.childId}`)
+              coveredWorkerKeys.add(`t:${task.id}:${Math.round(startedAt / 1000)}`)
+              workerSegments.push({
+                id: `worker-${task.id}-final`,
+                laneKind: 'worker',
+                subKind: task.mode || 'worker',
+                label: `${task.id}${task.subject ? ` · ${clipDagText(task.subject, 20)}` : ''}`,
+                shortLabel: task.id,
+                status: isProblemTask(task) ? (task.status || 'failed') : (task.status || 'completed'),
+                verdict: null,
+                active: false,
+                startedAt,
+                finishedAt,
+                durationMs: Math.max(0, finishedAt - startedAt),
+                deadlineMs: 0,
+                taskId: task.id,
+                milestoneId: task.milestoneId || 'M1',
+                childId: task.childId || null,
+                runId: null,
+                route: task.route || null,
+                retryAttempt: attemptNum > 1 ? attemptNum : 0,
+                reusedWorktree: Boolean(task.reusedWorktree),
+                stallState: 'healthy',
+                currentTool: null,
+              })
+            }
+          }
+        }
+      }
+
+      // Any unconsumed active worker jobs (e.g., task not yet in projection)
+      for (let i = 0; i < activeWorkerJobs.length; i++) {
+        const job = activeWorkerJobs[i]
+        if (consumedActiveWorkerJobs.has(job)) continue
+        const startedAt = parseTimelineTs(job.startedAt)
+        if (startedAt === null) continue
+        const deadlineMs = Number.isFinite(Number(job.deadlineMs)) && Number(job.deadlineMs) > 0
+          ? Number(job.deadlineMs)
+          : 0
+        if (job.childId) coveredWorkerKeys.add(`c:${job.childId}`)
+        if (job.runId) coveredWorkerKeys.add(`r:${job.runId}`)
+        workerSegments.push({
+          id: `worker-job-${job.runId || job.childId || i}`,
+          laneKind: 'worker',
+          subKind: job.mode || 'worker',
+          label: job.taskId || (job.name ? `@${job.name}` : 'Worker'),
+          shortLabel: job.taskId || job.name || 'Worker',
+          status: job.stallState === 'stalled' ? 'stalled' : 'in_progress',
+          verdict: null,
+          active: true,
+          startedAt,
+          finishedAt: Math.max(startedAt, safeNow),
+          durationMs: Math.max(0, safeNow - startedAt),
+          deadlineMs,
+          taskId: job.taskId || null,
+          milestoneId: job.milestoneId || null,
+          childId: job.childId || null,
+          runId: job.runId || null,
+          route: job.route || null,
+          retryAttempt: Number.isInteger(job.retryAttempt) && job.retryAttempt > 0 ? job.retryAttempt : 0,
+          reusedWorktree: Boolean(job.reusedWorktree),
+          stallState: job.stallState || 'healthy',
+          currentTool: job.currentTool || null,
+        })
+      }
+
+      // Any recent settled worker jobs not already covered by tasks[]
+      for (let i = 0; i < recentJobs.length; i++) {
+        const job = recentJobs[i]
+        if (!job || PLANNING_JOB_ROLES.has(job.role) || job.role === 'validator') continue
+        const startedAt = parseTimelineTs(job.startedAt)
+        if (startedAt === null) continue
+        if (
+          (job.runId && coveredWorkerKeys.has(`r:${job.runId}`))
+          || (job.childId && coveredWorkerKeys.has(`c:${job.childId}`))
+          || (job.taskId && coveredWorkerKeys.has(`t:${job.taskId}:${Math.round(startedAt / 1000)}`))
+        ) {
+          continue
+        }
+        const rawEnd = parseTimelineTs(job.finishedAt)
+        const finishedAt = rawEnd !== null && rawEnd >= startedAt ? rawEnd : startedAt + 1000
+        workerSegments.push({
+          id: `worker-recent-${job.runId || job.childId || i}`,
+          laneKind: 'worker',
+          subKind: job.mode || 'worker',
+          label: job.taskId || (job.name ? `@${job.name}` : 'Worker'),
+          shortLabel: job.taskId || job.name || 'Worker',
+          status: job.error ? 'failed' : (job.state || 'completed'),
+          verdict: null,
+          active: false,
+          startedAt,
+          finishedAt,
+          durationMs: Math.max(0, finishedAt - startedAt),
+          deadlineMs: 0,
+          taskId: job.taskId || null,
+          milestoneId: job.milestoneId || null,
+          childId: job.childId || null,
+          runId: job.runId || null,
+          route: job.route || null,
+          retryAttempt: 0,
+          reusedWorktree: Boolean(job.reusedWorktree),
+          stallState: 'healthy',
+          currentTool: null,
+        })
+      }
+
+      // 3. Validation lane segments (validationHistory, lastValidation.hostGate, active/recent validator jobs)
+      const validationSegments = []
+      const validationCoveredKeys = new Set()
+
+      for (let i = 0; i < validationHistory.length; i++) {
+        const entry = validationHistory[i]
+        if (!entry || typeof entry !== 'object') continue
+        const dur = Number.isFinite(Number(entry.durationMs)) && Number(entry.durationMs) >= 0
+          ? Number(entry.durationMs)
+          : null
+        const rawEnd = parseTimelineTs(entry.finishedAt) ?? parseTimelineTs(entry.at)
+        const rawStart = parseTimelineTs(entry.startedAt)
+        let startedAt = rawStart
+        let finishedAt = rawEnd
+        if (startedAt !== null && (finishedAt === null || finishedAt < startedAt)) {
+          finishedAt = dur !== null ? startedAt + dur : startedAt + 5000
+        } else if (startedAt === null && finishedAt !== null) {
+          startedAt = dur !== null ? Math.max(1, finishedAt - dur) : Math.max(1, finishedAt - 5000)
+        }
+        if (startedAt === null || finishedAt === null) continue
+        const subKind = entry.validatorKind || entry.kind || 'validator'
+        const childId = entry.childId || entry.childIds?.scrutiny || entry.childIds?.userTesting || null
+        if (childId) validationCoveredKeys.add(`c:${childId}`)
+        validationCoveredKeys.add(`v:${subKind}:${Math.round(finishedAt / 1000)}`)
+
+        const verdict = entry.verdict || null
+        const status = verdict === 'PASS' || verdict === 'PASS_WITH_NOTES'
+          ? 'completed'
+          : verdict === 'RETRY'
+            ? 'warn'
+            : verdict === 'ERROR'
+              ? 'failed'
+              : 'completed'
+
+        validationSegments.push({
+          id: `val-hist-${subKind}-${entry.round ?? i}-${entry.attempt ?? 0}-${i}`,
+          laneKind: 'validation',
+          subKind,
+          label: timelineValidationLabel(subKind, entry.milestoneId, entry.round),
+          status,
+          verdict,
+          active: false,
+          startedAt,
+          finishedAt,
+          durationMs: Math.max(0, finishedAt - startedAt),
+          deadlineMs: 0,
+          taskId: null,
+          milestoneId: entry.milestoneId || null,
+          round: Number.isInteger(entry.round) && entry.round > 0 ? entry.round : null,
+          childId,
+          runId: null,
+          route: entry.route || null,
+          retryAttempt: Number.isInteger(entry.attempt) && entry.attempt > 1 ? entry.attempt : 0,
+          reusedWorktree: false,
+          stallState: 'healthy',
+          currentTool: null,
+        })
+      }
+
+      const hostGate = mission?.lastValidation?.hostGate && typeof mission.lastValidation.hostGate === 'object'
+        ? mission.lastValidation.hostGate
+        : null
+      if (hostGate) {
+        const hgEnd = parseTimelineTs(hostGate.ranAt)
+        if (hgEnd !== null && !validationCoveredKeys.has(`v:host_gate:${Math.round(hgEnd / 1000)}`)) {
+          const hgDur = Number.isFinite(Number(hostGate.durationMs)) && Number(hostGate.durationMs) >= 0
+            ? Number(hostGate.durationMs)
+            : 2000
+          const hgStart = Math.max(1, hgEnd - hgDur)
+          const hgPass = hostGate.passed === true || hostGate.status === 'pass'
+          const hgFail = hostGate.passed === false || hostGate.status === 'fail' || hostGate.status === 'error'
+          validationSegments.push({
+            id: `val-host-gate-${hostGate.runId || hgEnd}`,
+            laneKind: 'validation',
+            subKind: 'host_gate',
+            label: timelineValidationLabel('host_gate', mission?.lastValidation?.milestoneId, mission?.lastValidation?.round),
+            status: hgPass ? 'completed' : (hgFail ? 'failed' : 'pending'),
+            verdict: hgPass ? 'PASS' : (hgFail ? 'ERROR' : null),
+            active: false,
+            startedAt: hgStart,
+            finishedAt: hgEnd,
+            durationMs: Math.max(0, hgEnd - hgStart),
+            deadlineMs: 0,
+            taskId: null,
+            milestoneId: mission?.lastValidation?.milestoneId || null,
+            round: Number.isInteger(mission?.lastValidation?.round) && mission.lastValidation.round > 0 ? mission.lastValidation.round : null,
+            childId: null,
+            runId: hostGate.runId || null,
+            route: null,
+            retryAttempt: 0,
+            reusedWorktree: false,
+            stallState: 'healthy',
+            currentTool: null,
+          })
+        }
+      }
+
+      for (let i = 0; i < activeJobs.length; i++) {
+        const job = activeJobs[i]
+        if (!job || job.role !== 'validator') continue
+        const startedAt = parseTimelineTs(job.startedAt)
+        if (startedAt === null) continue
+        if (job.childId) validationCoveredKeys.add(`c:${job.childId}`)
+        if (job.runId) validationCoveredKeys.add(`r:${job.runId}`)
+        const deadlineMs = Number.isFinite(Number(job.deadlineMs)) && Number(job.deadlineMs) > 0
+          ? Number(job.deadlineMs)
+          : 0
+        const subKind = job.validatorKind || 'validator'
+        validationSegments.push({
+          id: `val-active-${job.runId || job.childId || i}`,
+          laneKind: 'validation',
+          subKind,
+          label: timelineValidationLabel(subKind, job.milestoneId, null),
+          status: job.stallState === 'stalled' ? 'stalled' : 'in_progress',
+          verdict: null,
+          active: true,
+          startedAt,
+          finishedAt: Math.max(startedAt, safeNow),
+          durationMs: Math.max(0, safeNow - startedAt),
+          deadlineMs,
+          taskId: null,
+          milestoneId: job.milestoneId || null,
+          childId: job.childId || null,
+          runId: job.runId || null,
+          route: job.route || null,
+          retryAttempt: Number.isInteger(job.retryAttempt) && job.retryAttempt > 0 ? job.retryAttempt : 0,
+          reusedWorktree: false,
+          stallState: job.stallState || 'healthy',
+          currentTool: job.currentTool || null,
+        })
+      }
+
+      for (let i = 0; i < recentJobs.length; i++) {
+        const job = recentJobs[i]
+        if (!job || job.role !== 'validator') continue
+        if ((job.runId && validationCoveredKeys.has(`r:${job.runId}`)) || (job.childId && validationCoveredKeys.has(`c:${job.childId}`))) {
+          continue
+        }
+        const startedAt = parseTimelineTs(job.startedAt)
+        if (startedAt === null) continue
+        const rawEnd = parseTimelineTs(job.finishedAt)
+        const finishedAt = rawEnd !== null && rawEnd >= startedAt ? rawEnd : startedAt + 1000
+        const subKind = job.validatorKind || 'validator'
+        validationSegments.push({
+          id: `val-recent-${job.runId || job.childId || i}`,
+          laneKind: 'validation',
+          subKind,
+          label: timelineValidationLabel(subKind, job.milestoneId, null),
+          status: job.error ? 'failed' : (job.state || 'completed'),
+          verdict: null,
+          active: false,
+          startedAt,
+          finishedAt,
+          durationMs: Math.max(0, finishedAt - startedAt),
+          deadlineMs: 0,
+          taskId: null,
+          milestoneId: job.milestoneId || null,
+          childId: job.childId || null,
+          runId: job.runId || null,
+          route: job.route || null,
+          retryAttempt: 0,
+          reusedWorktree: false,
+          stallState: 'healthy',
+          currentTool: null,
+        })
+      }
+
+      // 4. Assemble swimlanes: Planning -> Worker 1..N (interval packed) -> Validation
+      const lanes = []
+
+      if (planningSegments.length > 0) {
+        const packed = packSubRows(planningSegments)
+        lanes.push({
+          id: 'planning',
+          kind: 'planning',
+          index: 0,
+          label: 'Planning',
+          rowCount: packed.rowCount,
+          segments: packed.segments,
+        })
+      }
+
+      if (workerSegments.length > 0) {
+        const sortedWorkers = [...workerSegments].sort((a, b) =>
+          (a.startedAt - b.startedAt)
+          || (a.finishedAt - b.finishedAt)
+          || String(a.taskId || '').localeCompare(String(b.taskId || '')))
+        const workerSlots = []
+        const slotEnds = []
+
+        for (const seg of sortedWorkers) {
+          let chosen = -1
+          for (let i = 0; i < slotEnds.length; i++) {
+            if (slotEnds[i] <= seg.startedAt) {
+              chosen = i
+              slotEnds[i] = seg.finishedAt
+              break
+            }
+          }
+          if (chosen < 0) {
+            chosen = workerSlots.length
+            workerSlots.push([])
+            slotEnds.push(seg.finishedAt)
+          }
+          seg.row = 0
+          workerSlots[chosen].push(seg)
+        }
+
+        for (let i = 0; i < workerSlots.length; i++) {
+          lanes.push({
+            id: `worker-${i + 1}`,
+            kind: 'worker',
+            index: i + 1,
+            label: `Worker ${i + 1}`,
+            rowCount: 1,
+            segments: workerSlots[i],
+          })
+        }
+      }
+
+      if (validationSegments.length > 0) {
+        const packed = packSubRows(validationSegments)
+        lanes.push({
+          id: 'validation',
+          kind: 'validation',
+          index: 0,
+          label: 'Validation',
+          rowCount: packed.rowCount,
+          segments: packed.segments,
+        })
+      }
+
+      if (lanes.length === 0) {
+        return {
+          minTs: null,
+          maxTs: null,
+          totalDurationMs: 0,
+          nowPct: null,
+          wrapUpLeadMs,
+          lanes: [],
+          ticks: [],
+        }
+      }
+
+      // 5. Compute deadlineAt, softWrapUpAt, global [minTs, maxTs], and normalized percentages.
+      let minTs = Number.POSITIVE_INFINITY
+      let maxTs = Number.NEGATIVE_INFINITY
+      let hasActive = false
+
+      for (const lane of lanes) {
+        for (const seg of lane.segments) {
+          if (seg.startedAt < minTs) minTs = seg.startedAt
+          if (seg.finishedAt > maxTs) maxTs = seg.finishedAt
+          if (seg.active) {
+            hasActive = true
+            if (safeNow > maxTs) maxTs = safeNow
+          }
+          if (seg.active && seg.deadlineMs > 0) {
+            seg.deadlineAt = seg.startedAt + seg.deadlineMs
+            if (seg.laneKind === 'worker' && seg.deadlineMs >= MIN_WRAP_UP_DEADLINE_MS) {
+              seg.softWrapUpAt = Math.max(seg.startedAt, seg.deadlineAt - wrapUpLeadMs)
+              seg.wrapUpLeadMs = wrapUpLeadMs
+            } else {
+              seg.softWrapUpAt = null
+              seg.wrapUpLeadMs = 0
+            }
+            seg.inWrapUpWindow = Boolean(seg.softWrapUpAt !== null && safeNow >= seg.softWrapUpAt && safeNow < seg.deadlineAt)
+            seg.pastDeadline = Boolean(safeNow >= seg.deadlineAt)
+            if (seg.deadlineAt > maxTs) maxTs = seg.deadlineAt
+          } else {
+            seg.deadlineAt = null
+            seg.softWrapUpAt = null
+            seg.wrapUpLeadMs = 0
+            seg.inWrapUpWindow = false
+            seg.pastDeadline = false
+          }
+        }
+      }
+
+      const totalDurationMs = Math.max(1000, maxTs - minTs)
+      maxTs = minTs + totalDurationMs
+      const pctOf = ts => roundPct2(((ts - minTs) / totalDurationMs) * 100)
+
+      for (const lane of lanes) {
+        for (const seg of lane.segments) {
+          seg.startPct = pctOf(seg.startedAt)
+          const endPct = pctOf(seg.finishedAt)
+          seg.widthPct = roundPct2(Math.max(0.8, Math.min(100 - seg.startPct, endPct - seg.startPct)))
+          seg.wrapUpPct = seg.softWrapUpAt !== null ? pctOf(seg.softWrapUpAt) : null
+          seg.deadlinePct = seg.deadlineAt !== null ? pctOf(seg.deadlineAt) : null
+        }
+      }
+
+      const nowPct = hasActive && safeNow >= minTs && safeNow <= maxTs ? pctOf(safeNow) : null
+      const ticks = computeTimelineTicks(minTs, maxTs, totalDurationMs, safeNow, hasActive, nowPct)
+
+      return {
+        minTs,
+        maxTs,
+        totalDurationMs,
+        nowPct,
+        wrapUpLeadMs,
+        lanes,
+        ticks,
+      }
+    }
+
+    function ganttBarTone(seg) {
+      if (seg.status === 'failed' || seg.status === 'stalled' || seg.status === 'error' || seg.status === 'timeout' || seg.verdict === 'ERROR' || seg.pastDeadline) {
+        return {
+          className: 'mp-gantt-bar-error',
+          background: 'var(--dsw-alias-bg-layer-1)',
+          color: 'var(--dsw-alias-state-error-primary)',
+          borderColor: 'var(--dsw-alias-state-error-primary)',
+        }
+      }
+      if (seg.status === 'warn' || seg.status === 'blocked' || seg.status === 'retrying' || seg.verdict === 'RETRY' || seg.inWrapUpWindow || seg.stallState === 'warning') {
+        return {
+          className: 'mp-gantt-bar-warn',
+          background: 'var(--dsw-alias-state-warn-tertiary)',
+          color: 'var(--dsw-alias-state-warn-label)',
+          borderColor: 'var(--dsw-alias-state-warn-label)',
+        }
+      }
+      if (seg.active) {
+        return {
+          className: 'mp-gantt-bar-running',
+          background: 'var(--dsw-alias-state-business-primary)',
+          color: 'var(--dsw-alias-label-primary-foreground)',
+          borderColor: 'var(--dsw-alias-state-business-primary)',
+        }
+      }
+      if (seg.laneKind === 'planning') {
+        return {
+          className: 'mp-gantt-bar-planning',
+          background: 'var(--dsw-alias-state-business-tertiary)',
+          color: 'var(--dsw-alias-state-business-primary)',
+          borderColor: 'var(--dsw-alias-state-business-primary)',
+        }
+      }
+      return {
+        className: 'mp-gantt-bar-done',
+        background: 'var(--dsw-alias-state-success-tertiary)',
+        color: 'var(--dsw-alias-state-success-primary)',
+        borderColor: 'var(--dsw-alias-state-success-primary)',
+      }
+    }
+
+    function localizedGanttLaneLabel(lane, t) {
+      if (lane.kind === 'planning') return dagGanttT(t, 'cockpit.gantt.lane.planning', 'Planning')
+      if (lane.kind === 'validation') return dagGanttT(t, 'cockpit.gantt.lane.validation', 'Validation')
+      return dagGanttT(t, 'cockpit.gantt.lane.worker', 'Worker {index}', { index: lane.index })
+    }
+
+    function localizedGanttSegmentLabel(seg, t) {
+      if (seg.laneKind === 'worker') return seg.shortLabel || seg.label
+      if (seg.laneKind === 'validation') {
+        let base = dagGanttT(t, 'cockpit.gantt.validator', 'Validator')
+        if (seg.subKind === 'host_gate' || seg.subKind === 'hostGate') {
+          base = dagGanttT(t, 'cockpit.gantt.hostGate', 'Host Gate')
+        } else if (seg.subKind === 'scrutiny') {
+          base = dagGanttT(t, 'cockpit.gantt.scrutiny', 'Scrutiny')
+        } else if (seg.subKind === 'user_testing' || seg.subKind === 'userTesting') {
+          base = dagGanttT(t, 'cockpit.gantt.userTesting', 'User Testing')
+        }
+        const suffix = [
+          seg.milestoneId ? String(seg.milestoneId) : null,
+          Number.isInteger(seg.round) && seg.round > 0 ? `R${seg.round}` : null,
+        ].filter(Boolean).join(' ')
+        return suffix ? `${base} ${suffix}` : base
+      }
+      if (seg.subKind === 'planning_advisor' || seg.subKind === 'plan_advisor' || seg.subKind === 'planning_critic' || seg.subKind === 'advise') {
+        return dagGanttT(t, 'cockpit.gantt.advisor', 'Advisor')
+      }
+      return seg.label || dagGanttT(t, 'cockpit.gantt.scout', 'Scout')
+    }
+
+    /**
+     * Live Swimlane Gantt Timeline for Planning, Workers, and Validation with Wrap-up & Deadline markers.
+     */
+    function MissionGanttTimeline({ mission, liveActivity, onSelectTask, onOpenSubagent, t, nowMs: propNowMs }) {
+      const mergedLive = mergeActiveJobs(mission, liveActivity)
+      const hasLiveRun = mergedLive.length > 0 || isMissionRunning(mission)
+      useLiveTick(hasLiveRun && propNowMs === undefined)
+
+      const nowMs = typeof propNowMs === 'number' && Number.isFinite(propNowMs) && propNowMs > 0
+        ? propNowMs
+        : Date.now()
+      const timeline = buildMissionTimelineLanes(mission, liveActivity, nowMs)
+      const title = dagGanttT(t, 'cockpit.gantt.title', 'Execution & Validation Timeline')
+
+      if (timeline.lanes.length === 0) {
+        return h('section', {
+          className: 'mp-gantt-card',
+          'data-mission-gantt': 'empty',
+          style: {
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '8px',
+            padding: '12px 14px',
+            borderRadius: '10px',
+            border: '1px solid var(--dsw-alias-border-l1)',
+            background: 'var(--dsw-alias-bg-layer-1)',
+            minWidth: 0,
+          },
+        },
+          h('p', { style: S.title }, title),
+          h('p', { style: S.note }, dagGanttT(
+            t,
+            'cockpit.gantt.empty',
+            'No timestamped agent runs yet. Live planning scouts, workers, and validators will populate this timeline as they run.',
+          )))
+      }
+
+      let activeCount = 0
+      for (const lane of timeline.lanes) {
+        for (const seg of lane.segments) {
+          if (seg.active) activeCount += 1
+        }
+      }
+
+      const leadText = formatWireDuration(timeline.wrapUpLeadMs) || '240s'
+      const spanText = formatWireDuration(timeline.totalDurationMs) || '0s'
+
+      return h('section', {
+        className: 'mp-gantt-card',
+        'data-mission-gantt': 'ready',
+        style: {
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '8px',
+          padding: '12px 14px',
+          borderRadius: '10px',
+          border: '1px solid var(--dsw-alias-border-l1)',
+          background: 'var(--dsw-alias-bg-layer-1)',
+          minWidth: 0,
+        },
+      },
+        h('div', {
+          className: 'mp-gantt-header',
+          style: {
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '8px',
+            flexWrap: 'wrap',
+            minWidth: 0,
+          },
+        },
+          h('div', { style: S.row },
+            h('p', { style: S.title }, title),
+            h('span', { style: S.pill }, dagGanttT(t, 'cockpit.gantt.span', 'Span: {duration}', { duration: spanText })),
+            activeCount > 0
+              ? h('span', { style: { ...S.pill, ...S.pillActive } }, dagGanttT(t, 'cockpit.gantt.activeCount', '{count} live', { count: activeCount }))
+              : null),
+          h('div', {
+            className: 'mp-gantt-legend',
+            'data-mission-gantt-legend': '',
+            style: {
+              display: 'flex',
+              alignItems: 'center',
+              gap: '10px',
+              flexWrap: 'wrap',
+              fontSize: '11px',
+              color: 'var(--dsw-alias-label-secondary)',
+            },
+          },
+            h('span', { className: 'mp-gantt-legend-item', style: { display: 'inline-flex', alignItems: 'center', gap: '4px', whiteSpace: 'nowrap' } },
+              h('span', { 'aria-hidden': 'true', style: { display: 'inline-block', width: '10px', height: '8px', borderRadius: '2px', background: 'var(--dsw-alias-state-business-primary)' } }),
+              dagGanttT(t, 'cockpit.gantt.legend.running', 'Running')),
+            h('span', { className: 'mp-gantt-legend-item', style: { display: 'inline-flex', alignItems: 'center', gap: '4px', whiteSpace: 'nowrap' } },
+              h('span', { 'aria-hidden': 'true', style: { display: 'inline-block', width: '10px', height: '8px', borderRadius: '2px', background: 'var(--dsw-alias-state-success-primary)' } }),
+              dagGanttT(t, 'cockpit.gantt.legend.done', 'Done / Pass')),
+            h('span', { className: 'mp-gantt-legend-item', style: { display: 'inline-flex', alignItems: 'center', gap: '4px', whiteSpace: 'nowrap' } },
+              h('span', { 'aria-hidden': 'true', style: { display: 'inline-block', width: '2px', height: '10px', background: 'var(--dsw-alias-state-warn-label)' } }),
+              dagGanttT(t, 'cockpit.gantt.legend.wrapUp', 'Wrap-up (T-{lead})', { lead: leadText })),
+            h('span', { className: 'mp-gantt-legend-item', style: { display: 'inline-flex', alignItems: 'center', gap: '4px', whiteSpace: 'nowrap' } },
+              h('span', { 'aria-hidden': 'true', style: { display: 'inline-block', width: '2px', height: '10px', background: 'var(--dsw-alias-state-error-primary)' } }),
+              dagGanttT(t, 'cockpit.gantt.legend.deadline', 'Deadline')),
+            h('span', { className: 'mp-gantt-legend-item', style: { display: 'inline-flex', alignItems: 'center', gap: '4px', whiteSpace: 'nowrap' } },
+              h('span', { 'aria-hidden': 'true', style: { fontWeight: 700, color: 'var(--dsw-alias-state-business-primary)' } }, '♨'),
+              dagGanttT(t, 'cockpit.gantt.legend.warmRetry', 'Warm Retry')))),
+        h('div', {
+          className: 'mp-gantt-scroll',
+          style: { width: '100%', overflowX: 'auto', minWidth: 0 },
+        },
+          h('div', {
+            className: 'mp-gantt-board',
+            style: { display: 'flex', flexDirection: 'column', gap: '5px', minWidth: '520px' },
+          },
+            // Time-axis header ticks
+            h('div', {
+              className: 'mp-gantt-axis',
+              'data-mission-gantt-axis': '',
+              style: {
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                paddingBottom: '4px',
+                borderBottom: '1px solid var(--dsw-alias-border-l1)',
+              },
+            },
+              h('div', { style: { flex: '0 0 112px', fontSize: '10px', color: 'var(--dsw-alias-label-tertiary)' } }),
+              h('div', {
+                className: 'mp-gantt-axis-track',
+                style: { position: 'relative', flex: '1 1 auto', height: '18px', minWidth: 0 },
+              },
+                ...timeline.ticks.map((tick, idx) => {
+                  const transform = tick.pct <= 2
+                    ? 'translateX(0)'
+                    : tick.pct >= 98
+                      ? 'translateX(-100%)'
+                      : 'translateX(-50%)'
+                  const label = tick.isNow
+                    ? dagGanttT(t, 'cockpit.gantt.now', 'Now')
+                    : tick.label
+                  return h('span', {
+                    key: `tick-${idx}-${tick.pct}`,
+                    className: tick.isNow ? 'mp-gantt-tick mp-gantt-tick-now' : 'mp-gantt-tick',
+                    'data-mission-gantt-tick': label,
+                    style: {
+                      position: 'absolute',
+                      top: 0,
+                      left: `${tick.pct}%`,
+                      marginLeft: tick.isNow && tick.pct < 5 ? '22px' : undefined,
+                      transform,
+                      fontSize: '10px',
+                      lineHeight: '16px',
+                      fontWeight: tick.isNow ? 600 : 400,
+                      color: tick.isNow ? 'var(--dsw-alias-state-business-primary)' : 'var(--dsw-alias-label-tertiary)',
+                      fontVariantNumeric: 'tabular-nums',
+                      whiteSpace: 'nowrap',
+                    },
+                  }, label)
+                }))),
+            // Swimlane rows
+            ...timeline.lanes.map(lane => {
+              const trackHeight = GANTT_ROW_PAD * 2 + lane.rowCount * GANTT_ROW_HEIGHT
+              const laneLabel = localizedGanttLaneLabel(lane, t)
+              return h('div', {
+                key: lane.id,
+                className: 'mp-gantt-lane',
+                'data-mission-gantt-lane': lane.id,
+                style: { display: 'flex', alignItems: 'stretch', gap: '8px', minHeight: `${trackHeight}px` },
+              },
+                h('div', {
+                  className: 'mp-gantt-lane-label',
+                  style: {
+                    flex: '0 0 112px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '4px',
+                    padding: '4px 8px',
+                    borderRadius: '6px',
+                    border: '1px solid var(--dsw-alias-border-l1)',
+                    background: 'var(--dsw-alias-bg-layer-2)',
+                    fontSize: '11px',
+                    fontWeight: 600,
+                    color: 'var(--dsw-alias-label-secondary)',
+                    boxSizing: 'border-box',
+                  },
+                },
+                  h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, laneLabel),
+                  h('span', { style: { fontSize: '10px', color: 'var(--dsw-alias-label-tertiary)' } }, String(lane.segments.length))),
+                h('div', {
+                  className: 'mp-gantt-track',
+                  style: {
+                    position: 'relative',
+                    flex: '1 1 auto',
+                    minWidth: 0,
+                    height: `${trackHeight}px`,
+                    borderRadius: '6px',
+                    border: '1px solid var(--dsw-alias-border-l1)',
+                    background: 'var(--dsw-alias-bg-layer-2)',
+                    overflow: 'hidden',
+                  },
+                },
+                  // Subtle vertical tick gridlines
+                  ...timeline.ticks
+                    .filter(tick => tick.pct > 0 && tick.pct < 100 && !tick.isNow)
+                    .map((tick, idx) => h('span', {
+                      key: `grid-${idx}`,
+                      className: 'mp-gantt-gridline',
+                      'aria-hidden': 'true',
+                      style: {
+                        position: 'absolute',
+                        top: 0,
+                        bottom: 0,
+                        left: `${tick.pct}%`,
+                        width: '1px',
+                        background: 'var(--dsw-alias-border-l1)',
+                        opacity: 0.55,
+                        pointerEvents: 'none',
+                      },
+                    })),
+                  // Live "Now" vertical cursor
+                  timeline.nowPct !== null
+                    ? h('span', {
+                      className: 'mp-gantt-now-line',
+                      'aria-hidden': 'true',
+                      style: {
+                        position: 'absolute',
+                        top: 0,
+                        bottom: 0,
+                        left: `${timeline.nowPct}%`,
+                        width: '1.5px',
+                        background: 'var(--dsw-alias-state-business-primary)',
+                        opacity: 0.7,
+                        pointerEvents: 'none',
+                        zIndex: 2,
+                      },
+                    })
+                    : null,
+                  // Segment runways, bars, wrap-up & deadline markers
+                  ...lane.segments.flatMap(seg => {
+                    const rowTop = GANTT_ROW_PAD + (seg.row || 0) * GANTT_ROW_HEIGHT + 3
+                    const tone = ganttBarTone(seg)
+                    const barLabel = localizedGanttSegmentLabel(seg, t)
+                    const durText = formatWireDuration(seg.durationMs)
+                    const routeText = formatRouteLabel(seg.route)
+                    const canClickTask = Boolean(seg.taskId && typeof onSelectTask === 'function')
+                    const canClickSubagent = Boolean(seg.childId && typeof onOpenSubagent === 'function')
+                    const interactive = canClickTask || canClickSubagent
+
+                    const segWrapLead = formatWireDuration(seg.wrapUpLeadMs) || leadText
+                    const segDeadlineText = seg.deadlineMs > 0 ? formatWireDuration(seg.deadlineMs) : null
+                    const tooltipLines = [
+                      `${seg.label}${seg.verdict ? ` · ${seg.verdict}` : ''}`,
+                      [durText, routeText].filter(Boolean).join(' · ') || null,
+                      seg.retryAttempt > 0 ? dagGanttT(t, 'cockpit.gantt.retryBadge', '↻×{count}', { count: seg.retryAttempt }) : null,
+                      seg.reusedWorktree ? dagGanttT(t, 'cockpit.gantt.legend.warmRetry', 'Warm Retry') : null,
+                      seg.wrapUpPct !== null ? dagGanttT(t, 'cockpit.gantt.marker.wrapUp', 'Soft wrap-up marker (T-{lead})', { lead: segWrapLead }) : null,
+                      seg.deadlinePct !== null && segDeadlineText
+                        ? dagGanttT(t, 'cockpit.gantt.marker.deadline', 'Hard deadline ({duration})', { duration: segDeadlineText })
+                        : null,
+                    ].filter(Boolean)
+
+                    const elements = []
+
+                    if (seg.active && seg.deadlinePct !== null && seg.deadlinePct > seg.startPct) {
+                      const runwayWidth = roundPct2(Math.max(seg.widthPct, seg.deadlinePct - seg.startPct))
+                      elements.push(h('span', {
+                        key: `${seg.id}-runway`,
+                        className: 'mp-gantt-runway',
+                        'aria-hidden': 'true',
+                        style: {
+                          position: 'absolute',
+                          top: `${rowTop}px`,
+                          left: `${seg.startPct}%`,
+                          width: `${runwayWidth}%`,
+                          height: '22px',
+                          borderRadius: '5px',
+                          background: 'var(--dsw-alias-bg-layer-3)',
+                          opacity: 0.55,
+                          border: '1px dashed var(--dsw-alias-border-l2)',
+                          boxSizing: 'border-box',
+                          pointerEvents: 'none',
+                        },
+                      }))
+                    }
+
+                    elements.push(h('button', {
+                      key: seg.id,
+                      type: 'button',
+                      className: ['mp-gantt-bar', 'mp-control', tone.className, seg.active ? 'mp-gantt-bar-live' : ''].filter(Boolean).join(' '),
+                      'data-mission-gantt-bar': seg.id,
+                      'data-mission-gantt-active': seg.active ? 'true' : undefined,
+                      'data-mission-gantt-task': seg.taskId || undefined,
+                      'data-mission-gantt-child': seg.childId || undefined,
+                      disabled: !interactive,
+                      title: tooltipLines.join('\n'),
+                      'aria-label': dagGanttT(t, 'cockpit.gantt.inspectBar', 'Inspect {label}', { label: seg.label }),
+                      style: {
+                        position: 'absolute',
+                        top: `${rowTop}px`,
+                        left: `${seg.startPct}%`,
+                        width: `${seg.widthPct}%`,
+                        height: '22px',
+                        padding: '0 6px',
+                        borderRadius: '5px',
+                        border: `1px solid ${tone.borderColor}`,
+                        background: tone.background,
+                        color: tone.color,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '4px',
+                        fontSize: '10px',
+                        lineHeight: '1',
+                        fontWeight: 600,
+                        whiteSpace: 'nowrap',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        cursor: interactive ? 'pointer' : 'default',
+                        boxSizing: 'border-box',
+                        zIndex: 3,
+                      },
+                      onClick: () => {
+                        if (canClickTask) onSelectTask(seg.taskId)
+                        else if (canClickSubagent) onOpenSubagent(seg.childId, 'one-shot')
+                      },
+                    },
+                      h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, barLabel),
+                      durText
+                        ? h('span', { style: { opacity: 0.85, fontWeight: 500, flexShrink: 0 } }, durText)
+                        : null,
+                      seg.retryAttempt > 0
+                        ? h('span', {
+                          className: 'mp-gantt-badge',
+                          'data-mission-gantt-retry': String(seg.retryAttempt),
+                          style: {
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            padding: '0 4px',
+                            borderRadius: '999px',
+                            fontSize: '9px',
+                            lineHeight: '14px',
+                            background: 'var(--dsw-alias-bg-layer-1)',
+                            color: 'var(--dsw-alias-label-primary)',
+                            flexShrink: 0,
+                          },
+                        }, dagGanttT(t, 'cockpit.gantt.retryBadge', '↻×{count}', { count: seg.retryAttempt }))
+                        : null,
+                      seg.reusedWorktree
+                        ? h('span', {
+                          className: 'mp-gantt-badge',
+                          'data-mission-gantt-warm-retry': 'true',
+                          title: dagGanttT(t, 'cockpit.gantt.legend.warmRetry', 'Warm Retry'),
+                          style: {
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            padding: '0 3px',
+                            borderRadius: '999px',
+                            fontSize: '9px',
+                            lineHeight: '14px',
+                            background: 'var(--dsw-alias-state-business-tertiary)',
+                            color: 'var(--dsw-alias-state-business-primary)',
+                            flexShrink: 0,
+                          },
+                        }, '♨')
+                        : null))
+
+                    if (seg.active && seg.wrapUpPct !== null) {
+                      const wrapLeft = seg.wrapUpPct >= 99.5 ? 'calc(100% - 2px)' : `${seg.wrapUpPct}%`
+                      elements.push(h('span', {
+                        key: `${seg.id}-wrapup`,
+                        className: 'mp-gantt-marker-wrapup',
+                        'data-mission-gantt-wrapup': seg.id,
+                        title: dagGanttT(t, 'cockpit.gantt.marker.wrapUp', 'Soft wrap-up marker (T-{lead})', { lead: segWrapLead }),
+                        style: {
+                          position: 'absolute',
+                          top: `${rowTop - 2}px`,
+                          left: wrapLeft,
+                          width: '2px',
+                          height: '26px',
+                          background: 'var(--dsw-alias-state-warn-label)',
+                          zIndex: 4,
+                        },
+                      }))
+                    }
+
+                    if (seg.active && seg.deadlinePct !== null) {
+                      const deadlineLeft = seg.deadlinePct >= 99.5 ? 'calc(100% - 2px)' : `${seg.deadlinePct}%`
+                      elements.push(h('span', {
+                        key: `${seg.id}-deadline`,
+                        className: 'mp-gantt-marker-deadline',
+                        'data-mission-gantt-deadline': seg.id,
+                        title: dagGanttT(t, 'cockpit.gantt.marker.deadline', 'Hard deadline ({duration})', { duration: segDeadlineText || '' }),
+                        style: {
+                          position: 'absolute',
+                          top: `${rowTop - 2}px`,
+                          left: deadlineLeft,
+                          width: '2px',
+                          height: '26px',
+                          background: 'var(--dsw-alias-state-error-primary)',
+                          zIndex: 4,
+                        },
+                      }))
+                    }
+
+                    return elements
+                  })))
+            }))))
+    }
+
+    const ANALYTICS_MODEL_PALETTE = Object.freeze([
+      'var(--dsw-alias-state-business-primary)',
+      'var(--dsw-alias-state-success-primary)',
+      'var(--dsw-alias-state-warn-label)',
+      'var(--dsw-alias-label-secondary)',
+      'var(--dsw-alias-state-error-primary)',
+    ])
+
+    function analyticsText(t, key, fallback, params) {
+      if (typeof t === 'function') {
+        const translated = t(key, params)
+        if (typeof translated === 'string' && translated && translated !== key) {
+          return translated
+        }
+      }
+      return interpolate(fallback, params)
+    }
+
+    function normalizeMatrixCellStatus(raw) {
+      const value = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+      if (value === 'pass' || value === 'passed') return 'pass'
+      if (value === 'fail' || value === 'failed' || value === 'error') return 'fail'
+      if (value === 'blocked') return 'blocked'
+      if (value === 'skipped' || value === 'skip') return 'skipped'
+      if (value === 'na' || value === 'n/a') return 'na'
+      if (value === 'pending') return 'pending'
+      return null
+    }
+
+    function isPassingVerdictText(verdict) {
+      const value = typeof verdict === 'string' ? verdict.trim().toUpperCase() : ''
+      return value === 'PASS' || value === 'PASS_WITH_NOTES'
+    }
+
+    function isTaskSupersededResolved(task, taskById) {
+      if (!task || typeof task !== 'object') return false
+      if (task.status === 'completed') return true
+      const visited = new Set([task.id])
+      let cursor = task
+      while (cursor && typeof cursor.supersededBy === 'string' && cursor.supersededBy) {
+        const nextId = cursor.supersededBy
+        if (visited.has(nextId)) return false
+        visited.add(nextId)
+        const replacement = taskById.get(nextId)
+        if (!replacement) return false
+        if (replacement.status === 'completed') return true
+        cursor = replacement
+      }
+      return false
+    }
+
+    function normalizeValidationFindingItem(item, source) {
+      if (!item || typeof item !== 'object') return null
+      const assertionId = typeof (item.assertionId ?? item.assertion_id) === 'string'
+        ? String(item.assertionId ?? item.assertion_id).trim() || null
+        : null
+      const fileLine = typeof (item.fileLine ?? item.file_line) === 'string' && String(item.fileLine ?? item.file_line).trim()
+        ? String(item.fileLine ?? item.file_line).trim()
+        : (typeof item.file === 'string' && item.file.trim()
+          ? (Number.isInteger(item.line) ? `${item.file.trim()}:${item.line}` : item.file.trim())
+          : '')
+      const severity = typeof item.severity === 'string' && item.severity.trim()
+        ? item.severity.trim()
+        : 'P2_EDGE_NOTE'
+      const message = String(item.message ?? item.summary ?? item.detail ?? '').trim()
+      if (!message && !fileLine && !assertionId) return null
+      return {
+        id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : null,
+        assertionId,
+        severity,
+        fileLine,
+        message,
+        source: source || null,
+      }
+    }
+
+    function isBlockingFindingSeverity(severity) {
+      const sev = String(severity || '').trim().toUpperCase()
+      return sev === 'P0_CONTRACT' || sev === 'P1_REGRESSION' || sev === 'BLOCKER' || sev === 'ERROR'
+    }
+
+    function buildAssertionMatrixModel(mission) {
+      const empty = { rows: [], summary: { total: 0, pass: 0, fail: 0, blocked: 0, pending: 0 } }
+      if (!mission || typeof mission !== 'object') return empty
+      const assertions = Array.isArray(mission.validationContract)
+        ? mission.validationContract.filter(item => item && typeof item === 'object' && item.id)
+        : []
+      if (assertions.length === 0) return empty
+
+      const tasks = Array.isArray(mission.tasks)
+        ? mission.tasks.filter(item => item && typeof item === 'object')
+        : []
+      const taskById = new Map(tasks.map(item => [item.id, item]))
+      const milestones = Array.isArray(mission.milestones)
+        ? mission.milestones.filter(item => item && typeof item === 'object')
+        : []
+      const milestoneById = new Map(milestones.map(item => [item.id, item]))
+
+      const lastVal = mission.lastValidation && typeof mission.lastValidation === 'object'
+        ? mission.lastValidation
+        : null
+      const hostGate = lastVal?.hostGate && typeof lastVal.hostGate === 'object'
+        ? lastVal.hostGate
+        : null
+      const scrutinyVal = mission.scrutinyValidation && typeof mission.scrutinyValidation === 'object'
+        ? mission.scrutinyValidation
+        : null
+      const utVal = mission.userTestingValidation && typeof mission.userTestingValidation === 'object'
+        ? mission.userTestingValidation
+        : null
+      const isSingleMode = mission.validationMode === 'single'
+
+      const indexAssertionResults = list => {
+        const map = new Map()
+        if (!Array.isArray(list)) return map
+        for (const entry of list) {
+          if (!entry || typeof entry !== 'object' || !entry.id) continue
+          map.set(String(entry.id), {
+            status: normalizeMatrixCellStatus(entry.status),
+            evidence: typeof entry.evidence === 'string' ? entry.evidence.trim() : '',
+          })
+        }
+        return map
+      }
+
+      const lastArById = indexAssertionResults(lastVal?.assertionResults)
+      const scrutinyArById = indexAssertionResults(scrutinyVal?.assertionResults)
+      const utArById = indexAssertionResults(utVal?.assertionResults)
+
+      const findingsByAssertion = new Map()
+      const seenFindingKeys = new Set()
+      const collectFindings = (list, source) => {
+        if (!Array.isArray(list)) return
+        for (const raw of list) {
+          const norm = normalizeValidationFindingItem(raw, source)
+          if (!norm || !norm.assertionId) continue
+          const dedupKey = `${norm.assertionId}|${norm.severity}|${norm.fileLine}|${norm.message}`
+          if (seenFindingKeys.has(dedupKey)) continue
+          seenFindingKeys.add(dedupKey)
+          const bucket = findingsByAssertion.get(norm.assertionId) || []
+          bucket.push(norm)
+          findingsByAssertion.set(norm.assertionId, bucket)
+        }
+      }
+      collectFindings(lastVal?.findings, lastVal?.validatorKind || 'validation')
+      collectFindings(scrutinyVal?.findings, 'scrutiny')
+      collectFindings(utVal?.findings, 'user_testing')
+
+      const scrutinyFindingsByAssertion = new Map()
+      const utFindingsByAssertion = new Map()
+      for (const raw of Array.isArray(scrutinyVal?.findings) ? scrutinyVal.findings : []) {
+        const norm = normalizeValidationFindingItem(raw, 'scrutiny')
+        if (norm?.assertionId) {
+          const list = scrutinyFindingsByAssertion.get(norm.assertionId) || []
+          list.push(norm)
+          scrutinyFindingsByAssertion.set(norm.assertionId, list)
+        }
+      }
+      for (const raw of Array.isArray(utVal?.findings) ? utVal.findings : []) {
+        const norm = normalizeValidationFindingItem(raw, 'user_testing')
+        if (norm?.assertionId) {
+          const list = utFindingsByAssertion.get(norm.assertionId) || []
+          list.push(norm)
+          utFindingsByAssertion.set(norm.assertionId, list)
+        }
+      }
+
+      const summary = { total: 0, pass: 0, fail: 0, blocked: 0, pending: 0 }
+      const rows = assertions.map(assertion => {
+        const id = String(assertion.id)
+        const milestoneId = String(assertion.milestoneId || 'M1')
+        const rawVerifier = String(assertion.verifier || 'both').trim().toLowerCase()
+        const verifier = rawVerifier === 'scrutiny'
+          ? 'scrutiny'
+          : (rawVerifier === 'user_testing' || rawVerifier === 'usertesting' ? 'user_testing' : 'both')
+        const milestone = milestoneById.get(milestoneId) || null
+        const matchesLastValScope = Boolean(lastVal)
+          && (!lastVal.milestoneId || String(lastVal.milestoneId) === milestoneId)
+
+        const linkedTasks = tasks.filter(task =>
+          (Array.isArray(task.assertionIds) && task.assertionIds.includes(id))
+          || (Array.isArray(task.fixForAssertions) && task.fixForAssertions.includes(id)))
+        const linkedTaskIds = linkedTasks.map(task => String(task.id)).filter(Boolean)
+
+        let workerCell = 'na'
+        if (linkedTasks.length > 0) {
+          const activeLinked = linkedTasks.filter(task =>
+            !(task.supersededBy && isTaskSupersededResolved(task, taskById)))
+          if (activeLinked.length === 0) {
+            workerCell = 'pass'
+          } else if (activeLinked.some(task =>
+            task.status === 'failed'
+            || task.status === 'stalled'
+            || task.integrationStatus === 'failed'
+            || task.integrationStatus === 'out_of_scope')) {
+            workerCell = 'fail'
+          } else if (activeLinked.some(task =>
+            task.status === 'blocked'
+            || task.integrationStatus === 'conflict')) {
+            workerCell = 'blocked'
+          } else if (activeLinked.every(task => task.status === 'completed')) {
+            workerCell = 'pass'
+          } else {
+            workerCell = 'pending'
+          }
+        }
+
+        let hostGateCell = 'pending'
+        if (hostGate && matchesLastValScope) {
+          const hgStatus = normalizeMatrixCellStatus(hostGate.status)
+          if (hgStatus === 'skipped') hostGateCell = 'skipped'
+          else if (hgStatus === 'pass' || (hgStatus === null && hostGate.passed === true)) hostGateCell = 'pass'
+          else if (hgStatus === 'fail' || hostGate.passed === false) hostGateCell = 'fail'
+          else hostGateCell = 'pending'
+        } else if (milestone?.status === 'validated') {
+          hostGateCell = 'na'
+        }
+
+        const lastAr = lastArById.get(id) || null
+        const scrutinyAr = scrutinyArById.get(id) || null
+        const utAr = utArById.get(id) || null
+        const msAssertion = Array.isArray(milestone?.assertionResults)
+          ? milestone.assertionResults.find(item => item && String(item.id) === id) || null
+          : null
+
+        const baseOverall = normalizeMatrixCellStatus(assertion.status)
+        const lastValKind = typeof lastVal?.validatorKind === 'string'
+          ? lastVal.validatorKind.trim().toLowerCase()
+          : ''
+
+        let scrutinyCell = 'pending'
+        if (scrutinyAr?.status) {
+          scrutinyCell = scrutinyAr.status
+        } else if (verifier === 'user_testing') {
+          scrutinyCell = 'na'
+        } else if (matchesLastValScope && scrutinyVal?.skipped === true) {
+          scrutinyCell = 'skipped'
+        } else if (matchesLastValScope && lastAr?.status && (lastValKind === 'scrutiny' || lastValKind === 'single' || (lastValKind === 'both' && !scrutinyVal))) {
+          scrutinyCell = lastAr.status
+        } else if (matchesLastValScope && (scrutinyFindingsByAssertion.get(id) || []).some(f => isBlockingFindingSeverity(f.severity))) {
+          scrutinyCell = 'fail'
+        } else if (milestone?.scrutiny?.skipped === true) {
+          scrutinyCell = 'skipped'
+        } else if (isPassingVerdictText(milestone?.scrutiny?.verdict) && (baseOverall === 'pass' || !matchesLastValScope)) {
+          scrutinyCell = 'pass'
+        } else if (milestone?.scrutiny?.verdict === 'ERROR') {
+          scrutinyCell = 'blocked'
+        } else if (matchesLastValScope && scrutinyVal && isPassingVerdictText(scrutinyVal.verdict) && scrutinyArById.size === 0) {
+          scrutinyCell = 'pass'
+        } else if (matchesLastValScope && scrutinyVal?.verdict === 'ERROR') {
+          scrutinyCell = 'blocked'
+        }
+
+        let userTestingCell = 'pending'
+        if (utAr?.status) {
+          userTestingCell = utAr.status
+        } else if (isSingleMode || verifier === 'scrutiny') {
+          userTestingCell = 'na'
+        } else if (matchesLastValScope && utVal?.skipped === true) {
+          userTestingCell = 'skipped'
+        } else if (matchesLastValScope && lastAr?.status && (lastValKind === 'user_testing' || lastValKind === 'usertesting' || (lastValKind === 'both' && !utVal))) {
+          userTestingCell = lastAr.status
+        } else if (matchesLastValScope && (utFindingsByAssertion.get(id) || []).some(f => isBlockingFindingSeverity(f.severity))) {
+          userTestingCell = 'fail'
+        } else if (milestone?.userTesting?.skipped === true) {
+          userTestingCell = 'skipped'
+        } else if (isPassingVerdictText(milestone?.userTesting?.verdict) && (baseOverall === 'pass' || !matchesLastValScope)) {
+          userTestingCell = 'pass'
+        } else if (milestone?.userTesting?.verdict === 'ERROR') {
+          userTestingCell = 'blocked'
+        } else if (matchesLastValScope && utVal && isPassingVerdictText(utVal.verdict) && utArById.size === 0) {
+          userTestingCell = 'pass'
+        } else if (matchesLastValScope && utVal?.verdict === 'ERROR') {
+          userTestingCell = 'blocked'
+        }
+
+        let overallStatus = baseOverall && baseOverall !== 'pending' && baseOverall !== 'na' && baseOverall !== 'skipped'
+          ? baseOverall
+          : null
+        if (!overallStatus && lastAr?.status && lastAr.status !== 'pending' && lastAr.status !== 'na' && lastAr.status !== 'skipped') {
+          overallStatus = lastAr.status
+        }
+        if (!overallStatus) {
+          const msStatus = normalizeMatrixCellStatus(msAssertion?.status)
+          if (msStatus && msStatus !== 'pending' && msStatus !== 'na' && msStatus !== 'skipped') {
+            overallStatus = msStatus
+          }
+        }
+        if (!overallStatus) {
+          if (scrutinyCell === 'fail' || userTestingCell === 'fail') {
+            overallStatus = 'fail'
+          } else if (verifier === 'scrutiny') {
+            overallStatus = (scrutinyCell === 'pass' || scrutinyCell === 'blocked') ? scrutinyCell : 'pending'
+          } else if (verifier === 'user_testing') {
+            overallStatus = (userTestingCell === 'pass' || userTestingCell === 'blocked') ? userTestingCell : 'pending'
+          } else if (isSingleMode) {
+            overallStatus = (scrutinyCell === 'pass' || scrutinyCell === 'blocked') ? scrutinyCell : 'pending'
+          } else if (userTestingCell === 'pass' && (scrutinyCell === 'pass' || scrutinyCell === 'blocked')) {
+            overallStatus = 'pass'
+          } else if (scrutinyCell === 'blocked' || userTestingCell === 'blocked') {
+            overallStatus = 'blocked'
+          } else {
+            overallStatus = 'pending'
+          }
+        }
+
+        const evidence = (typeof assertion.evidence === 'string' && assertion.evidence.trim())
+          || lastAr?.evidence
+          || utAr?.evidence
+          || scrutinyAr?.evidence
+          || (typeof msAssertion?.evidence === 'string' ? msAssertion.evidence.trim() : '')
+          || ''
+
+        const findings = findingsByAssertion.get(id) || []
+
+        summary.total += 1
+        if (overallStatus === 'pass') summary.pass += 1
+        else if (overallStatus === 'fail') summary.fail += 1
+        else if (overallStatus === 'blocked') summary.blocked += 1
+        else summary.pending += 1
+
+        return {
+          id,
+          description: String(assertion.description || ''),
+          milestoneId,
+          verifier,
+          required: assertion.required !== false,
+          synthesized: assertion.synthesized === true,
+          verifyHint: typeof assertion.verifyHint === 'string' ? assertion.verifyHint.trim() : '',
+          overallStatus,
+          cells: {
+            worker: workerCell,
+            hostGate: hostGateCell,
+            scrutiny: scrutinyCell,
+            userTesting: userTestingCell,
+          },
+          evidence,
+          findings,
+          linkedTaskIds,
+        }
+      })
+
+      return { rows, summary }
+    }
+
+    function parseLedgerRoundNumber(entry) {
+      if (!entry || typeof entry !== 'object') return null
+      const candidates = [entry.roundIntroduced, entry.firstSeenRound, entry.firstRound, entry.round]
+      for (const value of candidates) {
+        if (typeof value === 'number' && Number.isInteger(value) && value >= 1) return value
+      }
+      if (typeof entry.id === 'string') {
+        const match = /^R(\d+)-/i.exec(entry.id.trim())
+        if (match) {
+          const parsed = Number(match[1])
+          if (Number.isInteger(parsed) && parsed >= 1) return parsed
+        }
+      }
+      return null
+    }
+
+    function extractBlockerLedgerSnapshot(mission) {
+      const raw = mission?.lastValidation?.blockerLedger ?? mission?.blockerLedger ?? null
+      if (!raw) return null
+      if (Array.isArray(raw)) {
+        const entries = raw.filter(item => item && typeof item === 'object')
+        return {
+          round: null,
+          entries,
+          counts: null,
+          resolvedCount: null,
+          unresolvedCount: null,
+          scopeDriftWarning: Boolean(mission?.lastValidation?.scopeDriftWarning),
+          scopeDriftReasons: Array.isArray(mission?.lastValidation?.scopeDriftReasons)
+            ? mission.lastValidation.scopeDriftReasons.map(r => String(r ?? '').trim()).filter(Boolean)
+            : [],
+        }
+      }
+      if (typeof raw !== 'object') return null
+      const entries = Array.isArray(raw.entries)
+        ? raw.entries.filter(item => item && typeof item === 'object')
+        : (Array.isArray(raw.items) ? raw.items.filter(item => item && typeof item === 'object') : [])
+      const reasons = Array.isArray(mission?.lastValidation?.scopeDriftReasons) && mission.lastValidation.scopeDriftReasons.length > 0
+        ? mission.lastValidation.scopeDriftReasons
+        : (Array.isArray(raw.scopeDriftReasons) ? raw.scopeDriftReasons : [])
+      return {
+        round: typeof raw.round === 'number' && Number.isInteger(raw.round) && raw.round >= 0 ? raw.round : null,
+        entries,
+        counts: raw.counts && typeof raw.counts === 'object' ? raw.counts : null,
+        resolvedCount: typeof raw.resolvedCount === 'number' && Number.isInteger(raw.resolvedCount) && raw.resolvedCount >= 0 ? raw.resolvedCount : null,
+        unresolvedCount: typeof raw.unresolvedCount === 'number' && Number.isInteger(raw.unresolvedCount) && raw.unresolvedCount >= 0 ? raw.unresolvedCount : null,
+        scopeDriftWarning: Boolean(mission?.lastValidation?.scopeDriftWarning || raw.scopeDriftWarning),
+        scopeDriftReasons: reasons.map(r => String(r ?? '').trim()).filter(Boolean),
+      }
+    }
+
+    function shortValidatorKindTag(kind) {
+      const k = String(kind || '').trim().toLowerCase()
+      if (k === 'scrutiny') return 'S'
+      if (k === 'user_testing' || k === 'usertesting') return 'UT'
+      if (k === 'both') return 'S+UT'
+      if (k === 'single') return 'V'
+      return ''
+    }
+
+    function buildBlockerConvergenceSeries(mission) {
+      const empty = { rounds: [], scopeDriftWarning: false, scopeDriftReasons: [], totalResolved: 0, totalOpen: 0 }
+      if (!mission || typeof mission !== 'object') return empty
+
+      const history = Array.isArray(mission.validationHistory)
+        ? mission.validationHistory.filter(item => item && typeof item === 'object')
+        : []
+      const ledger = extractBlockerLedgerSnapshot(mission)
+      const ledgerEntries = ledger?.entries || []
+      const scopeDriftWarning = Boolean(mission.lastValidation?.scopeDriftWarning || ledger?.scopeDriftWarning)
+      const scopeDriftReasons = ledger?.scopeDriftReasons?.length > 0
+        ? ledger.scopeDriftReasons
+        : (Array.isArray(mission.lastValidation?.scopeDriftReasons)
+          ? mission.lastValidation.scopeDriftReasons.map(r => String(r ?? '').trim()).filter(Boolean)
+          : [])
+
+      const countFromLedgerAtRound = (roundNum, isLatestRound) => {
+        if (ledgerEntries.length > 0) {
+          if (isLatestRound && (ledger?.round === null || ledger.round === roundNum)) {
+            let resolved = 0
+            let open = 0
+            let persistent = 0
+            let newlyIntroduced = 0
+            for (const entry of ledgerEntries) {
+              const st = String(entry.status || 'open').trim().toLowerCase()
+              if (st === 'resolved') resolved += 1
+              else if (st === 'persistent') persistent += 1
+              else if (st === 'newly_introduced' || st === 'newlyintroduced') newlyIntroduced += 1
+              else open += 1
+            }
+            return {
+              resolved,
+              open,
+              persistent,
+              newlyIntroduced,
+              blockersCount: open + persistent + newlyIntroduced,
+            }
+          }
+          let resolved = 0
+          let open = 0
+          let persistent = 0
+          let newlyIntroduced = 0
+          for (const entry of ledgerEntries) {
+            const introRound = parseLedgerRoundNumber(entry) ?? 1
+            if (introRound > roundNum) continue
+            const resolvedIn = typeof entry.resolvedInRound === 'number' && Number.isInteger(entry.resolvedInRound)
+              ? entry.resolvedInRound
+              : null
+            if (entry.status === 'resolved' && resolvedIn !== null && resolvedIn <= roundNum) {
+              resolved += 1
+            } else if (resolvedIn !== null && resolvedIn <= roundNum) {
+              resolved += 1
+            } else if (roundNum === introRound) {
+              if (introRound >= 2 || entry.status === 'newly_introduced') newlyIntroduced += 1
+              else open += 1
+            } else {
+              persistent += 1
+            }
+          }
+          return {
+            resolved,
+            open,
+            persistent,
+            newlyIntroduced,
+            blockersCount: open + persistent + newlyIntroduced,
+          }
+        }
+        if (isLatestRound && ledger?.counts) {
+          const resolved = nonNegInt(ledger.counts.resolved, nonNegInt(ledger.resolvedCount, 0))
+          const persistent = nonNegInt(ledger.counts.persistent, 0)
+          const newlyIntroduced = nonNegInt(ledger.counts.newly_introduced ?? ledger.counts.newlyIntroduced, 0)
+          const totalUnresolved = nonNegInt(ledger.counts.open, nonNegInt(ledger.unresolvedCount, persistent + newlyIntroduced))
+          const open = Math.max(0, totalUnresolved - persistent - newlyIntroduced)
+          return {
+            resolved,
+            open,
+            persistent,
+            newlyIntroduced,
+            blockersCount: open + persistent + newlyIntroduced,
+          }
+        }
+        return null
+      }
+
+      const distinctMilestones = new Set(history.map(h => h.milestoneId).filter(Boolean))
+      const includeMilestonePrefix = distinctMilestones.size > 1
+      const rounds = []
+
+      if (history.length > 0) {
+        const lastIndex = history.length - 1
+        for (let idx = 0; idx < history.length; idx++) {
+          const item = history[idx]
+          const isLatest = idx === lastIndex
+          const kind = String(item.validatorKind || item.kind || 'validator')
+          const verdict = item.verdict ? String(item.verdict) : null
+          const roundNum = typeof item.round === 'number' && Number.isInteger(item.round) && item.round >= 1
+            ? item.round
+            : (idx + 1)
+          const attemptNum = typeof item.attempt === 'number' && Number.isInteger(item.attempt) && item.attempt >= 1
+            ? item.attempt
+            : null
+          const kindTag = shortValidatorKindTag(kind)
+          const baseTag = typeof item.round === 'number' && Number.isInteger(item.round) && item.round >= 1
+            ? `R${item.round}`
+            : (attemptNum !== null ? `A${attemptNum}` : `R${idx + 1}`)
+          const msPrefix = includeMilestonePrefix && item.milestoneId ? `${item.milestoneId} ` : ''
+          const label = `${msPrefix}${baseTag}${kindTag ? ` · ${kindTag}` : ''}`
+
+          let stats = null
+          if (item.blockerLedger && typeof item.blockerLedger === 'object') {
+            const c = item.blockerLedger.counts
+            if (c && typeof c === 'object') {
+              const resolved = nonNegInt(c.resolved, 0)
+              const persistent = nonNegInt(c.persistent, 0)
+              const newlyIntroduced = nonNegInt(c.newly_introduced ?? c.newlyIntroduced, 0)
+              const rawOpen = nonNegInt(c.open, persistent + newlyIntroduced)
+              const open = Math.max(0, rawOpen - persistent - newlyIntroduced)
+              stats = { resolved, open, persistent, newlyIntroduced, blockersCount: open + persistent + newlyIntroduced }
+            }
+          } else if (
+            typeof item.resolved === 'number'
+            || typeof item.open === 'number'
+            || typeof item.persistent === 'number'
+            || typeof item.newlyIntroduced === 'number'
+          ) {
+            const resolved = nonNegInt(item.resolved, 0)
+            const open = nonNegInt(item.open, 0)
+            const persistent = nonNegInt(item.persistent, 0)
+            const newlyIntroduced = nonNegInt(item.newlyIntroduced, 0)
+            const explicitBlockers = typeof item.blockersCount === 'number' && Number.isInteger(item.blockersCount) && item.blockersCount >= 0
+              ? item.blockersCount
+              : (open + persistent + newlyIntroduced)
+            stats = { resolved, open, persistent, newlyIntroduced, blockersCount: explicitBlockers }
+          } else {
+            stats = countFromLedgerAtRound(roundNum, isLatest)
+          }
+
+          if (!stats) {
+            const directBlockers = Array.isArray(item.blockers)
+              ? item.blockers.filter(Boolean).length
+              : (isLatest && Array.isArray(mission.lastValidation?.blockers)
+                ? mission.lastValidation.blockers.filter(Boolean).length
+                : (isLatest && Array.isArray(mission.lastValidation?.findings)
+                  ? mission.lastValidation.findings.filter(f => isBlockingFindingSeverity(f?.severity)).length
+                  : 0))
+            stats = {
+              resolved: 0,
+              open: directBlockers,
+              persistent: 0,
+              newlyIntroduced: 0,
+              blockersCount: directBlockers,
+            }
+          }
+
+          rounds.push({
+            label,
+            kind,
+            verdict,
+            resolved: stats.resolved,
+            open: stats.open,
+            persistent: stats.persistent,
+            newlyIntroduced: stats.newlyIntroduced,
+            blockersCount: stats.blockersCount,
+          })
+        }
+      } else if (ledger && (ledgerEntries.length > 0 || ledger.counts || ledger.resolvedCount !== null || ledger.unresolvedCount !== null)) {
+        let maxRound = ledger.round && ledger.round >= 1 ? ledger.round : 1
+        for (const entry of ledgerEntries) {
+          const intro = parseLedgerRoundNumber(entry) ?? 1
+          const lastSeen = typeof entry.lastSeenRound === 'number' && Number.isInteger(entry.lastSeenRound) ? entry.lastSeenRound : intro
+          const resolvedIn = typeof entry.resolvedInRound === 'number' && Number.isInteger(entry.resolvedInRound) ? entry.resolvedInRound : 0
+          maxRound = Math.max(maxRound, intro, lastSeen, resolvedIn)
+        }
+        for (let r = 1; r <= maxRound; r++) {
+          const isLatest = r === maxRound
+          const stats = countFromLedgerAtRound(r, isLatest) || {
+            resolved: 0,
+            open: 0,
+            persistent: 0,
+            newlyIntroduced: 0,
+            blockersCount: 0,
+          }
+          const kind = isLatest ? String(mission.lastValidation?.validatorKind || 'validator') : 'validator'
+          const verdict = isLatest
+            ? (mission.lastValidation?.verdict ? String(mission.lastValidation.verdict) : null)
+            : (stats.blockersCount > 0 ? 'RETRY' : 'PASS')
+          rounds.push({
+            label: `R${r}`,
+            kind,
+            verdict,
+            resolved: stats.resolved,
+            open: stats.open,
+            persistent: stats.persistent,
+            newlyIntroduced: stats.newlyIntroduced,
+            blockersCount: stats.blockersCount,
+          })
+        }
+      } else if (mission.lastValidation) {
+        const directBlockers = Array.isArray(mission.lastValidation.blockers)
+          ? mission.lastValidation.blockers.filter(Boolean).length
+          : 0
+        const kind = String(mission.lastValidation.validatorKind || 'validator')
+        const kindTag = shortValidatorKindTag(kind)
+        const roundNum = nonNegInt(mission.lastValidation.round, 1) || 1
+        rounds.push({
+          label: `R${roundNum}${kindTag ? ` · ${kindTag}` : ''}`,
+          kind,
+          verdict: mission.lastValidation.verdict ? String(mission.lastValidation.verdict) : null,
+          resolved: 0,
+          open: directBlockers,
+          persistent: 0,
+          newlyIntroduced: 0,
+          blockersCount: directBlockers,
+        })
+      }
+
+      let totalResolved = 0
+      let totalOpen = 0
+      if (ledgerEntries.length > 0) {
+        for (const entry of ledgerEntries) {
+          if (String(entry.status || '').trim().toLowerCase() === 'resolved') totalResolved += 1
+          else totalOpen += 1
+        }
+      } else if (ledger && (ledger.counts || ledger.resolvedCount !== null || ledger.unresolvedCount !== null)) {
+        totalResolved = nonNegInt(ledger.resolvedCount, nonNegInt(ledger.counts?.resolved, 0))
+        totalOpen = nonNegInt(ledger.unresolvedCount, nonNegInt(ledger.counts?.open, 0))
+      } else if (rounds.length > 0) {
+        const latest = rounds[rounds.length - 1]
+        totalResolved = latest.resolved
+        totalOpen = latest.blockersCount
+      }
+
+      return {
+        rounds,
+        scopeDriftWarning,
+        scopeDriftReasons,
+        totalResolved,
+        totalOpen,
+      }
+    }
+
+    function classifyJobTokenBucket(job) {
+      const role = String(job?.role || '').trim().toLowerCase()
+      if (role === 'validator') return 'validators'
+      if (role === 'research' || role === 'planning_critic' || role === 'planning_advisor' || role === 'plan_advisor' || role === 'advise') {
+        return 'planning'
+      }
+      return 'workers'
+    }
+
+    function buildExecutiveKpiModel(mission, liveActivity, tokenTotalFor) {
+      const tasks = Array.isArray(mission?.tasks) ? mission.tasks.filter(item => item && typeof item === 'object') : []
+      const taskProgress = computeTaskProgressSegments(tasks)
+      const activeJobs = mergeActiveJobs(mission, liveActivity)
+
+      const rawPool = liveActivity?.activationPool && typeof liveActivity.activationPool === 'object'
+        ? liveActivity.activationPool
+        : null
+      const poolActive = rawPool ? nonNegInt(rawPool.active, activeJobs.length) : activeJobs.length
+      const poolMax = rawPool ? posInt(rawPool.max, 6) : 6
+      const activationPool = {
+        active: poolActive,
+        max: poolMax,
+        utilizationPct: poolMax > 0 ? Math.min(100, Math.round((poolActive / poolMax) * 100)) : 0,
+      }
+
+      const activeJobsByTaskId = new Map()
+      for (const job of activeJobs) {
+        if (job?.taskId) activeJobsByTaskId.set(String(job.taskId), job)
+      }
+
+      const modelMap = new Map()
+      const countedTaskIds = new Set()
+      const recordModelRoute = (route, { running = false, failed = false, completed = false } = {}) => {
+        const model = typeof route?.model === 'string' ? route.model.trim() : ''
+        if (!model) return
+        const provider = typeof route?.provider === 'string' && route.provider.trim() ? route.provider.trim() : null
+        let entry = modelMap.get(model)
+        if (!entry) {
+          entry = { model, provider, count: 0, runningCount: 0, failedCount: 0, completedCount: 0 }
+          modelMap.set(model, entry)
+        }
+        if (!entry.provider && provider) entry.provider = provider
+        entry.count += 1
+        if (running) entry.runningCount += 1
+        if (failed) entry.failedCount += 1
+        if (completed) entry.completedCount += 1
+      }
+
+      for (const task of tasks) {
+        const liveJob = task.id ? activeJobsByTaskId.get(String(task.id)) : null
+        const route = liveJob?.route || task.route || null
+        if (route?.model) {
+          const running = task.status === 'in_progress'
+            || Boolean(liveJob && (liveJob.state === 'running' || liveJob.state === 'retrying'))
+          recordModelRoute(route, {
+            running,
+            failed: isProblemTask(task),
+            completed: task.status === 'completed',
+          })
+          if (task.id) countedTaskIds.add(String(task.id))
+        }
+      }
+      for (const job of activeJobs) {
+        if (job?.taskId && countedTaskIds.has(String(job.taskId))) continue
+        if (job?.route?.model) {
+          const st = String(job.state || 'running').toLowerCase()
+          recordModelRoute(job.route, {
+            running: st === 'running' || st === 'retrying',
+            failed: st === 'failed' || st === 'stalled' || st === 'timeout' || st === 'error',
+            completed: st === 'completed',
+          })
+        }
+      }
+      const totalModelAssignments = [...modelMap.values()].reduce((sum, item) => sum + item.count, 0)
+      const poolModels = [...modelMap.values()]
+        .sort((a, b) => (b.count - a.count) || (b.runningCount - a.runningCount) || a.model.localeCompare(b.model))
+        .map(item => ({
+          ...item,
+          pct: totalModelAssignments > 0 ? Math.round((item.count / totalModelAssignments) * 100) : 0,
+        }))
+
+      const caps = mission?.capabilities && typeof mission.capabilities === 'object' ? mission.capabilities : null
+      const activeGroups = Array.isArray(caps?.toolGroups)
+        ? caps.toolGroups.map(g => String(g ?? '').trim()).filter(Boolean)
+        : []
+      const hiddenGroups = Array.isArray(caps?.hiddenGroups)
+        ? caps.hiddenGroups.filter(g => g && typeof g === 'object')
+        : []
+      const hiddenGroupsCount = hiddenGroups.length
+      const hiddenToolsCount = hiddenGroups.reduce((sum, group) => sum + nonNegInt(group.toolCount, 0), 0)
+      const estimatedSavedTokens = typeof caps?.estimatedSavedTokens === 'number'
+        && Number.isFinite(caps.estimatedSavedTokens)
+        && caps.estimatedSavedTokens >= 0
+        ? Math.round(caps.estimatedSavedTokens)
+        : null
+      const estimatedActiveTokens = typeof caps?.estimatedActiveTokens === 'number'
+        && Number.isFinite(caps.estimatedActiveTokens)
+        && caps.estimatedActiveTokens >= 0
+        ? Math.round(caps.estimatedActiveTokens)
+        : null
+      const recentDenialsCount = Array.isArray(liveActivity?.recentGuardDenials)
+        ? liveActivity.recentGuardDenials.length
+        : 0
+      const jobDenialsCount = activeJobs.reduce((sum, job) => sum + nonNegInt(job?.guardDenialsCount, 0), 0)
+      const contextShield = {
+        mode: typeof caps?.mode === 'string' && caps.mode.trim() ? caps.mode.trim() : null,
+        activeGroups,
+        activeGroupsCount: activeGroups.length,
+        hiddenGroupsCount,
+        hiddenToolsCount,
+        estimatedSavedTokens,
+        estimatedActiveTokens,
+        guardDenialsCount: Math.max(recentDenialsCount, jobDenialsCount),
+      }
+
+      // Rule R4: strictly real Host-reported usage only; null when absent.
+      const readChildTokens = childId => {
+        if (!childId || typeof tokenTotalFor !== 'function') return null
+        const value = tokenTotalFor(childId)
+        return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
+      }
+      const seenChildIds = new Set()
+      const buckets = { workers: 0, validators: 0, planning: 0 }
+      const hasBucket = { workers: false, validators: false, planning: false }
+      let reportedSources = 0
+
+      for (const task of tasks) {
+        const cid = typeof task.childId === 'string' && task.childId.trim() ? task.childId.trim() : null
+        const taskUsageTokens = sumTokenUsage(task.usage)
+        if (taskUsageTokens !== null) {
+          buckets.workers += taskUsageTokens
+          hasBucket.workers = true
+          reportedSources += 1
+          if (cid) seenChildIds.add(cid)
+        } else if (cid && !seenChildIds.has(cid)) {
+          const liveTokens = readChildTokens(cid)
+          if (liveTokens !== null) {
+            buckets.workers += liveTokens
+            hasBucket.workers = true
+            reportedSources += 1
+            seenChildIds.add(cid)
+          }
+        }
+      }
+
+      for (const job of activeJobs) {
+        const cid = typeof job?.childId === 'string' && job.childId.trim() ? job.childId.trim() : null
+        if (!cid || seenChildIds.has(cid)) continue
+        const liveTokens = readChildTokens(cid)
+        if (liveTokens !== null) {
+          const bucket = classifyJobTokenBucket(job)
+          buckets[bucket] += liveTokens
+          hasBucket[bucket] = true
+          reportedSources += 1
+          seenChildIds.add(cid)
+        }
+      }
+
+      const validatorChildIds = [
+        mission?.lastValidation?.childId,
+        mission?.lastValidation?.childIds?.scrutiny,
+        mission?.lastValidation?.childIds?.userTesting,
+        mission?.scrutinyValidation?.childId,
+        mission?.userTestingValidation?.childId,
+      ]
+      for (const rawCid of validatorChildIds) {
+        const cid = typeof rawCid === 'string' && rawCid.trim() ? rawCid.trim() : null
+        if (!cid || seenChildIds.has(cid)) continue
+        const liveTokens = readChildTokens(cid)
+        if (liveTokens !== null) {
+          buckets.validators += liveTokens
+          hasBucket.validators = true
+          reportedSources += 1
+          seenChildIds.add(cid)
+        }
+      }
+
+      const recentJobs = Array.isArray(mission?.recentJobs) ? mission.recentJobs : []
+      for (const job of recentJobs) {
+        const cid = typeof job?.childId === 'string' && job.childId.trim() ? job.childId.trim() : null
+        if (!cid || seenChildIds.has(cid)) continue
+        const liveTokens = readChildTokens(cid)
+        if (liveTokens !== null) {
+          const bucket = classifyJobTokenBucket(job)
+          buckets[bucket] += liveTokens
+          hasBucket[bucket] = true
+          reportedSources += 1
+          seenChildIds.add(cid)
+        }
+      }
+
+      const hasAnyTokens = reportedSources > 0
+      const roleTokens = {
+        total: hasAnyTokens ? (buckets.workers + buckets.validators + buckets.planning) : null,
+        workers: hasBucket.workers ? buckets.workers : null,
+        validators: hasBucket.validators ? buckets.validators : null,
+        planning: hasBucket.planning ? buckets.planning : null,
+        reportedSources,
+      }
+
+      const milestones = Array.isArray(mission?.milestones)
+        ? mission.milestones.filter(item => item && typeof item === 'object')
+        : []
+      const activeMilestone = milestones.find(m => m.status === 'active')
+        || (mission?.validationBudget?.activeMilestoneId
+          ? milestones.find(m => m.id === mission.validationBudget.activeMilestoneId)
+          : null)
+        || milestones.find(m => m.status !== 'validated')
+        || milestones[milestones.length - 1]
+        || null
+
+      return {
+        taskProgress,
+        activationPool,
+        poolModels,
+        contextShield,
+        roleTokens,
+        activeMilestone: activeMilestone
+          ? {
+            id: String(activeMilestone.id || 'M1'),
+            title: String(activeMilestone.title || ''),
+            status: String(activeMilestone.status || 'pending'),
+            completed: nonNegInt(activeMilestone.completed, 0),
+            total: nonNegInt(activeMilestone.total, 0),
+          }
+          : null,
+      }
+    }
+
+    function renderKpiRadialRing({
+      ratio,
+      centerText,
+      strokeColor,
+      size = 56,
+      strokeWidth = 5.5,
+      ariaLabel,
+      dataAttr,
+    }) {
+      const safeRatio = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 0))
+      const radius = (size - strokeWidth) / 2
+      const circumference = 2 * Math.PI * radius
+      const offset = circumference * (1 - safeRatio)
+      const center = size / 2
+      return h('svg', {
+        className: 'mp-kpi-ring',
+        width: size,
+        height: size,
+        viewBox: `0 0 ${size} ${size}`,
+        role: 'img',
+        'aria-label': ariaLabel || centerText,
+        ...(dataAttr || {}),
+        style: { flexShrink: 0, display: 'block' },
+      },
+        h('circle', {
+          cx: center,
+          cy: center,
+          r: radius,
+          fill: 'none',
+          stroke: 'var(--dsw-alias-bg-layer-3)',
+          strokeWidth,
+        }),
+        safeRatio > 0
+          ? h('circle', {
+            cx: center,
+            cy: center,
+            r: radius,
+            fill: 'none',
+            stroke: strokeColor || 'var(--dsw-alias-state-business-primary)',
+            strokeWidth,
+            strokeLinecap: 'round',
+            strokeDasharray: `${circumference.toFixed(2)}`,
+            strokeDashoffset: `${offset.toFixed(2)}`,
+            transform: `rotate(-90 ${center} ${center})`,
+          })
+          : null,
+        h('text', {
+          x: center,
+          y: center + 4,
+          textAnchor: 'middle',
+          fill: 'var(--dsw-alias-label-primary)',
+          fontSize: size >= 56 ? '12' : '11',
+          fontWeight: '600',
+          style: { fontVariantNumeric: 'tabular-nums' },
+        }, centerText))
+    }
+
+    function budgetGaugeStroke(used, max, exhausted, verdict) {
+      if (isPassingVerdictText(verdict)) return 'var(--dsw-alias-state-success-primary)'
+      if (exhausted || (max > 0 && used >= max)) return 'var(--dsw-alias-state-error-primary)'
+      if (max > 0 && used / max >= 0.67) return 'var(--dsw-alias-state-warn-label)'
+      return 'var(--dsw-alias-state-business-primary)'
+    }
+
+    function MissionExecutiveHud({ mission, liveActivity, tokenTotalFor, t }) {
+      if (!mission || typeof mission !== 'object') return null
+
+      const kpi = buildExecutiveKpiModel(mission, liveActivity, tokenTotalFor)
+      const val = validationMeta(mission, t)
+      const { taskProgress, activationPool, poolModels, contextShield, roleTokens, activeMilestone } = kpi
+
+      const completionStroke = taskProgress.total > 0 && taskProgress.done === taskProgress.total
+        ? 'var(--dsw-alias-state-success-primary)'
+        : (taskProgress.problems > 0
+          ? 'var(--dsw-alias-state-warn-label)'
+          : 'var(--dsw-alias-state-business-primary)')
+
+      const hasDualGauges = Boolean(
+        mission.validationMode !== 'single'
+        && val.scrutinyBudget
+        && val.userTestingBudget,
+      )
+      const sUsed = val.scrutinyBudget ? Math.max(val.scrutinyBudget.attempts, val.scrutinyBudget.rounds) : 0
+      const sMax = val.scrutinyBudget ? val.scrutinyBudget.max : val.maxValidationRounds
+      const utUsed = val.userTestingBudget ? Math.max(val.userTestingBudget.attempts, val.userTestingBudget.rounds) : 0
+      const utMax = val.userTestingBudget ? val.userTestingBudget.max : val.maxValidationRounds
+      const singleUsed = val.budgetScope === 'milestone' ? val.activeUsed : val.roundsUsed
+      const singleMax = val.budgetScope === 'milestone' ? val.activeMax : val.maxValidationRounds
+
+      const slotBarColor = activationPool.active >= activationPool.max
+        ? 'var(--dsw-alias-state-error-primary)'
+        : (activationPool.utilizationPct >= 75
+          ? 'var(--dsw-alias-state-warn-label)'
+          : 'var(--dsw-alias-state-business-primary)')
+
+      const totalGroups = contextShield.activeGroupsCount + contextShield.hiddenGroupsCount
+      const activeGroupPct = totalGroups > 0
+        ? Math.round((contextShield.activeGroupsCount / totalGroups) * 100)
+        : 0
+      const savedTokensText = contextShield.estimatedSavedTokens !== null && contextShield.estimatedSavedTokens > 0
+        ? formatCompactTokens(contextShield.estimatedSavedTokens)
+        : null
+      const realHostTokensText = roleTokens.total !== null
+        ? formatCompactTokens(roleTokens.total)
+        : null
+      const roleTokensTooltip = roleTokens.total !== null
+        ? [
+          roleTokens.workers !== null ? `Workers: ${formatCompactTokens(roleTokens.workers)}` : null,
+          roleTokens.validators !== null ? `Validators: ${formatCompactTokens(roleTokens.validators)}` : null,
+          roleTokens.planning !== null ? `Planning: ${formatCompactTokens(roleTokens.planning)}` : null,
+        ].filter(Boolean).join(' · ')
+        : undefined
+
+      const cardStyle = {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '8px',
+        padding: '10px 12px',
+        borderRadius: '9px',
+        border: '1px solid var(--dsw-alias-border-l1)',
+        background: 'var(--dsw-alias-bg-layer-1)',
+        minWidth: 0,
+      }
+      const cardHeadingStyle = {
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '6px',
+        fontSize: '11px',
+        fontWeight: 600,
+        color: 'var(--dsw-alias-label-secondary)',
+      }
+
+      return h('section', {
+        className: 'mp-kpi-grid',
+        'data-mission-kpi-hud': '',
+        'aria-label': analyticsText(t, 'cockpit.kpi.hudAria', 'Mission executive metrics'),
+        style: {
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(215px, 1fr))',
+          gap: '10px',
+          minWidth: 0,
+        },
+      },
+        // Card 1: Completion & Throughput
+        h('div', { className: 'mp-kpi-card', 'data-mission-kpi-card': 'completion', style: cardStyle },
+          h('div', { style: cardHeadingStyle },
+            h('span', null, analyticsText(t, 'cockpit.kpi.completionTitle', 'Completion & Throughput')),
+            activeMilestone
+              ? h('span', {
+                style: S.pill,
+                title: activeMilestone.title || activeMilestone.id,
+                'data-mission-kpi-milestone': activeMilestone.id,
+              }, analyticsText(t, 'cockpit.kpi.activeMilestone', 'Active: {id}', { id: activeMilestone.id }))
+              : null),
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '12px', minWidth: 0 } },
+            renderKpiRadialRing({
+              ratio: taskProgress.total > 0 ? (taskProgress.done / taskProgress.total) : 0,
+              centerText: `${taskProgress.pct}%`,
+              strokeColor: completionStroke,
+              size: 56,
+              ariaLabel: analyticsText(t, 'cockpit.kpi.tasksDone', '{done}/{total} done', { done: taskProgress.done, total: taskProgress.total }),
+              dataAttr: { 'data-mission-kpi-completion-ring': String(taskProgress.pct) },
+            }),
+            h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px', minWidth: 0, flex: '1 1 auto' } },
+              h('strong', {
+                style: { fontSize: '13px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)', fontVariantNumeric: 'tabular-nums' },
+              }, taskProgress.total > 0
+                ? analyticsText(t, 'cockpit.kpi.tasksDone', '{done}/{total} done', { done: taskProgress.done, total: taskProgress.total })
+                : analyticsText(t, 'cockpit.kpi.noTasks', 'No tasks yet')),
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' } },
+                taskProgress.running > 0
+                  ? h('span', { style: { ...S.pill, ...S.pillActive } },
+                    analyticsText(t, 'cockpit.kpi.running', '{count} running', { count: taskProgress.running }))
+                  : null,
+                taskProgress.problems > 0
+                  ? h('span', { style: { ...S.pill, ...S.pillError } },
+                    analyticsText(t, 'cockpit.kpi.problems', '{count} issues', { count: taskProgress.problems }))
+                  : null,
+                taskProgress.pending > 0
+                  ? h('span', { style: S.pill },
+                    analyticsText(t, 'cockpit.kpi.pending', '{count} pending', { count: taskProgress.pending }))
+                  : null)))),
+
+        // Card 2: Dual Validation Budget Gauges
+        h('div', {
+          className: 'mp-kpi-card',
+          'data-mission-kpi-card': 'validation',
+          'data-mission-budget-gauges': hasDualGauges ? 'dual' : 'single',
+          title: val.tooltip || undefined,
+          style: cardStyle,
+        },
+          h('div', { style: cardHeadingStyle },
+            h('span', null, analyticsText(t, 'cockpit.kpi.validationTitle', 'Validation Budget')),
+            h('span', { style: S.pill }, val.scopeLabel)),
+          hasDualGauges
+            ? h('div', {
+              className: 'mp-kpi-gauges',
+              style: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '8px', alignItems: 'center' },
+            },
+              h('div', {
+                'data-mission-budget-gauge': 'scrutiny',
+                style: { display: 'flex', alignItems: 'center', gap: '7px', minWidth: 0 },
+              },
+                renderKpiRadialRing({
+                  ratio: sMax > 0 ? Math.min(1, sUsed / sMax) : 0,
+                  centerText: `${sUsed}/${sMax}`,
+                  strokeColor: budgetGaugeStroke(sUsed, sMax, val.scrutinyBudget.exhausted, mission.scrutinyValidation?.verdict),
+                  size: 48,
+                  strokeWidth: 5,
+                  ariaLabel: `Scrutiny ${sUsed}/${sMax}`,
+                }),
+                h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 } },
+                  h('span', { style: { fontSize: '11px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } },
+                    analyticsText(t, 'cockpit.kpi.scrutiny', 'Scrutiny')),
+                  mission.scrutinyValidation?.verdict
+                    ? h('span', { style: verdictPillStyle(mission.scrutinyValidation.verdict) }, String(mission.scrutinyValidation.verdict))
+                    : (val.scrutinyBudget.exhausted
+                      ? h('span', { style: { ...S.pill, ...S.pillError } }, analyticsText(t, 'cockpit.kpi.exhausted', 'Exhausted'))
+                      : null))),
+              h('div', {
+                'data-mission-budget-gauge': 'user_testing',
+                style: { display: 'flex', alignItems: 'center', gap: '7px', minWidth: 0 },
+              },
+                renderKpiRadialRing({
+                  ratio: utMax > 0 ? Math.min(1, utUsed / utMax) : 0,
+                  centerText: `${utUsed}/${utMax}`,
+                  strokeColor: budgetGaugeStroke(utUsed, utMax, val.userTestingBudget.exhausted, mission.userTestingValidation?.verdict),
+                  size: 48,
+                  strokeWidth: 5,
+                  ariaLabel: `User Testing ${utUsed}/${utMax}`,
+                }),
+                h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 } },
+                  h('span', { style: { fontSize: '11px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } },
+                    analyticsText(t, 'cockpit.kpi.userTesting', 'User Testing')),
+                  mission.userTestingValidation?.verdict
+                    ? h('span', { style: verdictPillStyle(mission.userTestingValidation.verdict) }, String(mission.userTestingValidation.verdict))
+                    : (mission.userTestingValidation?.skipped
+                      ? h('span', { style: S.pill }, analyticsText(t, 'cockpit.quality.statusSkipped', 'Skipped'))
+                      : (val.userTestingBudget.exhausted
+                        ? h('span', { style: { ...S.pill, ...S.pillError } }, analyticsText(t, 'cockpit.kpi.exhausted', 'Exhausted'))
+                        : null)))))
+            : h('div', {
+              className: 'mp-kpi-gauges',
+              'data-mission-budget-gauge': 'single',
+              style: { display: 'flex', alignItems: 'center', gap: '12px', minWidth: 0 },
+            },
+              renderKpiRadialRing({
+                ratio: singleMax > 0 ? Math.min(1, singleUsed / singleMax) : 0,
+                centerText: `${singleUsed}/${singleMax}`,
+                strokeColor: budgetGaugeStroke(singleUsed, singleMax, val.activeExhausted, mission.lastValidation?.verdict),
+                size: 56,
+                ariaLabel: `Validation ${singleUsed}/${singleMax}`,
+              }),
+              h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 } },
+                h('span', { style: { fontSize: '12px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } },
+                  analyticsText(t, 'cockpit.kpi.singleValidation', 'Validation')),
+                mission.lastValidation?.verdict
+                  ? h('span', { style: verdictPillStyle(mission.lastValidation.verdict) }, String(mission.lastValidation.verdict))
+                  : null,
+                val.activeExhausted
+                  ? h('span', { style: { ...S.pill, ...S.pillError } }, analyticsText(t, 'cockpit.kpi.exhausted', 'Exhausted'))
+                  : null))),
+
+        // Card 3: Worker Pool & Host Quota
+        h('div', { className: 'mp-kpi-card', 'data-mission-kpi-card': 'pool', style: cardStyle },
+          h('div', { style: cardHeadingStyle },
+            h('span', null, analyticsText(t, 'cockpit.kpi.poolTitle', 'Worker Pool & Host Quota')),
+            h('span', {
+              style: activationPool.active >= activationPool.max ? { ...S.pill, ...S.pillError } : S.pill,
+              'data-mission-kpi-slots': `${activationPool.active}/${activationPool.max}`,
+            }, analyticsText(t, 'cockpit.kpi.slotsUsed', '{active}/{max} slots', { active: activationPool.active, max: activationPool.max }))),
+          h('div', {
+            className: 'mp-kpi-bar',
+            role: 'progressbar',
+            'aria-valuenow': activationPool.active,
+            'aria-valuemin': 0,
+            'aria-valuemax': activationPool.max,
+            'aria-label': analyticsText(t, 'cockpit.kpi.slotsAria', 'Host active subagent slots: {active} of {max}', {
+              active: activationPool.active,
+              max: activationPool.max,
+            }),
+            style: {
+              width: '100%',
+              height: '6px',
+              borderRadius: '999px',
+              overflow: 'hidden',
+              background: 'var(--dsw-alias-bg-layer-3)',
+            },
+          },
+            activationPool.utilizationPct > 0
+              ? h('div', {
+                style: {
+                  width: `${activationPool.utilizationPct}%`,
+                  height: '100%',
+                  background: slotBarColor,
+                  transition: 'width 160ms ease',
+                },
+              })
+              : null),
+          poolModels.length > 0
+            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px', minWidth: 0 } },
+              h('div', {
+                className: 'mp-kpi-model-bar',
+                'data-mission-kpi-models': String(poolModels.length),
+                title: analyticsText(t, 'cockpit.kpi.modelsLabel', 'Model distribution'),
+                style: {
+                  display: 'flex',
+                  width: '100%',
+                  height: '6px',
+                  borderRadius: '999px',
+                  overflow: 'hidden',
+                  background: 'var(--dsw-alias-bg-layer-3)',
+                  gap: '1px',
+                },
+              },
+                ...poolModels.map((entry, idx) => h('div', {
+                  key: `mbar-${entry.model}`,
+                  title: `${entry.provider ? `${entry.provider}/` : ''}${entry.model}: ${entry.count} (${entry.pct}%)`,
+                  style: {
+                    width: `${Math.max(entry.pct, 4)}%`,
+                    height: '100%',
+                    background: ANALYTICS_MODEL_PALETTE[idx % ANALYTICS_MODEL_PALETTE.length],
+                  },
+                }))),
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' } },
+                ...poolModels.slice(0, 4).map((entry, idx) => h('span', {
+                  key: `mchip-${entry.model}`,
+                  style: { ...S.pill, gap: '4px' },
+                  title: `${entry.provider ? `${entry.provider}/` : ''}${entry.model} · total ${entry.count}, running ${entry.runningCount}, failed ${entry.failedCount}`,
+                },
+                  h('span', {
+                    style: {
+                      ...S.dot,
+                      background: ANALYTICS_MODEL_PALETTE[idx % ANALYTICS_MODEL_PALETTE.length],
+                    },
+                  }),
+                  h('span', null, `${entry.model} ×${entry.count}`)))))
+            : h('p', { style: { ...S.note, fontSize: '11px' } },
+              analyticsText(t, 'cockpit.kpi.noModels', 'No routed tasks yet'))),
+
+        // Card 4: Context Shield & Security
+        h('div', { className: 'mp-kpi-card', 'data-mission-kpi-card': 'shield', style: cardStyle },
+          h('div', { style: cardHeadingStyle },
+            h('span', null, analyticsText(t, 'cockpit.kpi.shieldTitle', 'Context Shield & Security')),
+            h('span', { style: S.pill }, contextShield.mode || '—')),
+          totalGroups > 0
+            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 } },
+              h('div', {
+                className: 'mp-kpi-bar',
+                style: {
+                  display: 'flex',
+                  width: '100%',
+                  height: '6px',
+                  borderRadius: '999px',
+                  overflow: 'hidden',
+                  background: 'var(--dsw-alias-bg-layer-3)',
+                },
+              },
+                activeGroupPct > 0
+                  ? h('div', {
+                    style: {
+                      width: `${activeGroupPct}%`,
+                      height: '100%',
+                      background: 'var(--dsw-alias-state-business-primary)',
+                    },
+                  })
+                  : null,
+                contextShield.hiddenGroupsCount > 0
+                  ? h('div', {
+                    style: {
+                      width: `${100 - activeGroupPct}%`,
+                      height: '100%',
+                      background: 'var(--dsw-alias-state-success-primary)',
+                      opacity: 0.75,
+                    },
+                  })
+                  : null),
+              h('div', { style: { display: 'flex', justifyContent: 'space-between', gap: '6px', flexWrap: 'wrap', fontSize: '11px', color: 'var(--dsw-alias-label-secondary)' } },
+                h('span', null, analyticsText(t, 'cockpit.kpi.groupsActive', '{active} active', { active: contextShield.activeGroupsCount })),
+                h('span', null, analyticsText(t, 'cockpit.kpi.groupsHidden', '{hidden} hidden ({tools} tools)', {
+                  hidden: contextShield.hiddenGroupsCount,
+                  tools: contextShield.hiddenToolsCount,
+                }))))
+            : null,
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' } },
+            savedTokensText
+              ? h('span', {
+                style: { ...S.pill, ...S.pillSuccess },
+                'data-mission-kpi-saved-tokens': String(contextShield.estimatedSavedTokens),
+              }, analyticsText(t, 'cockpit.kpi.savedTokens', '~{tokens} saved', { tokens: savedTokensText }))
+              : null,
+            h('span', {
+              style: S.pill,
+              'data-mission-kpi-host-tokens': roleTokens.total !== null ? String(roleTokens.total) : 'unavailable',
+              title: roleTokensTooltip,
+            }, `${analyticsText(t, 'cockpit.kpi.hostTokensLabel', 'Host tokens')}: ${realHostTokensText || analyticsText(t, 'cockpit.kpi.hostTokensUnavailable', '— (unreported)')}`),
+            h('span', {
+              style: contextShield.guardDenialsCount > 0
+                ? { ...S.pill, ...S.pillError }
+                : { ...S.pill, ...S.pillSuccess },
+              'data-mission-kpi-guard-denials': String(contextShield.guardDenialsCount),
+            }, contextShield.guardDenialsCount > 0
+              ? analyticsText(t, 'cockpit.kpi.guardDenials', '{count} guard denial(s)', { count: contextShield.guardDenialsCount })
+              : analyticsText(t, 'cockpit.kpi.guardClean', '0 denials')))))
+    }
+
+    function matrixCellVisual(status, t) {
+      if (status === 'pass') {
+        return {
+          glyph: '✓',
+          label: analyticsText(t, 'cockpit.quality.statusPass', 'Pass'),
+          style: {
+            background: 'var(--dsw-alias-state-success-tertiary)',
+            color: 'var(--dsw-alias-state-success-primary)',
+            borderColor: 'transparent',
+          },
+        }
+      }
+      if (status === 'fail') {
+        return {
+          glyph: '✕',
+          label: analyticsText(t, 'cockpit.quality.statusFail', 'Fail'),
+          style: {
+            background: 'var(--dsw-alias-bg-layer-2)',
+            color: 'var(--dsw-alias-state-error-primary)',
+            borderColor: 'var(--dsw-alias-state-error-primary)',
+          },
+        }
+      }
+      if (status === 'blocked') {
+        return {
+          glyph: '!',
+          label: analyticsText(t, 'cockpit.quality.statusBlocked', 'Blocked'),
+          style: {
+            background: 'var(--dsw-alias-state-warn-tertiary)',
+            color: 'var(--dsw-alias-state-warn-label)',
+            borderColor: 'transparent',
+          },
+        }
+      }
+      if (status === 'skipped') {
+        return {
+          glyph: '–',
+          label: analyticsText(t, 'cockpit.quality.statusSkipped', 'Skipped'),
+          style: {
+            background: 'var(--dsw-alias-bg-layer-2)',
+            color: 'var(--dsw-alias-label-tertiary)',
+            borderColor: 'var(--dsw-alias-border-l1)',
+            borderStyle: 'dashed',
+          },
+        }
+      }
+      if (status === 'na') {
+        return {
+          glyph: '·',
+          label: analyticsText(t, 'cockpit.quality.statusNa', 'N/A'),
+          style: {
+            background: 'transparent',
+            color: 'var(--dsw-alias-label-tertiary)',
+            borderColor: 'var(--dsw-alias-border-l1)',
+          },
+        }
+      }
+      return {
+        glyph: '○',
+        label: analyticsText(t, 'cockpit.quality.statusPending', 'Pending'),
+        style: {
+          background: 'var(--dsw-alias-bg-layer-2)',
+          color: 'var(--dsw-alias-label-secondary)',
+          borderColor: 'var(--dsw-alias-border-l1)',
+        },
+      }
+    }
+
+    function MissionQualityPanel({ mission, onSelectTask, t }) {
+      const [expanded, setExpanded] = React.useState(null)
+
+      if (!mission || typeof mission !== 'object') return null
+
+      const matrix = buildAssertionMatrixModel(mission)
+      const series = buildBlockerConvergenceSeries(mission)
+
+      const toggleExpand = (rowId, colKey = null) => {
+        setExpanded(cur => {
+          if (cur && cur.rowId === rowId && (colKey === null || cur.colKey === colKey)) return null
+          return { rowId, colKey }
+        })
+      }
+
+      const matrixColumns = [
+        { key: 'worker', label: analyticsText(t, 'cockpit.quality.colWorker', 'Worker') },
+        { key: 'hostGate', label: analyticsText(t, 'cockpit.quality.colHostGate', 'Host Gate') },
+        { key: 'scrutiny', label: analyticsText(t, 'cockpit.quality.colScrutiny', 'Scrutiny') },
+        { key: 'userTesting', label: analyticsText(t, 'cockpit.quality.colUserTesting', 'User Test') },
+      ]
+
+      const renderBlockerChart = () => {
+        if (series.rounds.length === 0) {
+          return h('p', {
+            style: S.note,
+            'data-mission-blocker-empty': '',
+          }, analyticsText(t, 'cockpit.quality.chartEmpty', 'No validation rounds recorded yet. Run validation to track blocker burn-down.'))
+        }
+
+        const count = series.rounds.length
+        const padLeft = 30
+        const padRight = 14
+        const padTop = 20
+        const padBottom = 34
+        const slotWidth = Math.max(44, Math.min(72, Math.floor(380 / Math.max(1, count))))
+        const plotWidth = Math.max(220, count * slotWidth)
+        const svgWidth = padLeft + plotWidth + padRight
+        const svgHeight = 180
+        const plotHeight = svgHeight - padTop - padBottom
+
+        const barTotals = series.rounds.map(r => r.resolved + r.open + r.persistent + r.newlyIntroduced)
+        const maxVal = Math.max(1, ...barTotals)
+        const midVal = maxVal > 1 ? Math.ceil(maxVal / 2) : null
+        const yFor = val => padTop + plotHeight - (val / maxVal) * plotHeight
+        const barWidth = Math.max(16, Math.min(34, Math.floor(slotWidth * 0.56)))
+
+        const trendPoints = series.rounds.map((r, idx) => {
+          const cx = padLeft + idx * slotWidth + slotWidth / 2
+          const openTotal = r.open + r.persistent + r.newlyIntroduced
+          return { x: cx, y: yFor(openTotal), value: openTotal }
+        })
+
+        return h('div', { className: 'mp-chart-scroll', style: { overflowX: 'auto', minWidth: 0 } },
+          h('svg', {
+            className: 'mp-chart-svg',
+            'data-mission-blocker-svg': '',
+            width: '100%',
+            viewBox: `0 0 ${svgWidth} ${svgHeight}`,
+            role: 'img',
+            'aria-label': analyticsText(t, 'cockpit.quality.chartAria', 'Blocker convergence burn-down across {count} validation rounds', { count }),
+            style: { display: 'block', minWidth: `${Math.min(svgWidth, 280)}px`, maxHeight: '210px' },
+          },
+            // Horizontal gridlines
+            ...[0, ...(midVal !== null && midVal !== maxVal ? [midVal] : []), maxVal].map(tick => {
+              const y = yFor(tick)
+              return h('g', { key: `grid-${tick}` },
+                h('line', {
+                  x1: padLeft,
+                  y1: y,
+                  x2: svgWidth - padRight,
+                  y2: y,
+                  stroke: 'var(--dsw-alias-border-l1)',
+                  strokeWidth: 1,
+                  strokeDasharray: tick === 0 ? undefined : '3 3',
+                }),
+                h('text', {
+                  x: padLeft - 6,
+                  y: y + 3,
+                  textAnchor: 'end',
+                  fontSize: '10',
+                  fill: 'var(--dsw-alias-label-tertiary)',
+                  style: { fontVariantNumeric: 'tabular-nums' },
+                }, String(tick)))
+            }),
+            // Stacked bars per round
+            ...series.rounds.map((round, idx) => {
+              const cx = padLeft + idx * slotWidth + slotWidth / 2
+              const x = cx - barWidth / 2
+              const openPersistent = round.open + round.persistent
+              const newBlockers = round.newlyIntroduced
+              const total = round.resolved + openPersistent + newBlockers
+              const baselineY = padTop + plotHeight
+
+              const segs = []
+              let cursorY = baselineY
+              if (round.resolved > 0) {
+                const segH = (round.resolved / maxVal) * plotHeight
+                cursorY -= segH
+                segs.push({ key: 'resolved', y: cursorY, h: segH, fill: 'var(--dsw-alias-state-success-primary)' })
+              }
+              if (openPersistent > 0) {
+                const segH = (openPersistent / maxVal) * plotHeight
+                cursorY -= segH
+                segs.push({ key: 'open', y: cursorY, h: segH, fill: 'var(--dsw-alias-state-warn-label)' })
+              }
+              if (newBlockers > 0) {
+                const segH = (newBlockers / maxVal) * plotHeight
+                cursorY -= segH
+                segs.push({ key: 'new', y: cursorY, h: segH, fill: 'var(--dsw-alias-state-error-primary)' })
+              }
+
+              const verdictDotColor = isPassingVerdictText(round.verdict)
+                ? 'var(--dsw-alias-state-success-primary)'
+                : (round.verdict === 'ERROR'
+                  ? 'var(--dsw-alias-state-error-primary)'
+                  : (round.verdict === 'RETRY'
+                    ? 'var(--dsw-alias-state-warn-label)'
+                    : 'var(--dsw-alias-label-tertiary)'))
+
+              const tooltip = `${round.label}${round.verdict ? ` (${round.verdict})` : ''} · `
+                + `${analyticsText(t, 'cockpit.quality.legendResolved', 'Resolved')}: ${round.resolved}, `
+                + `${analyticsText(t, 'cockpit.quality.legendOpenPersistent', 'Open / Persistent')}: ${openPersistent}, `
+                + `${analyticsText(t, 'cockpit.quality.legendNewBlockers', 'New / Blockers')}: ${newBlockers}`
+
+              return h('g', { key: `bar-${idx}`, 'data-mission-blocker-bar': String(idx) },
+                h('title', null, tooltip),
+                total > 0
+                  ? segs.map(seg => h('rect', {
+                    key: seg.key,
+                    x,
+                    y: seg.y,
+                    width: barWidth,
+                    height: Math.max(2, seg.h),
+                    rx: 2,
+                    fill: seg.fill,
+                    fillOpacity: 0.88,
+                  }))
+                  : h('rect', {
+                    x,
+                    y: baselineY - 3,
+                    width: barWidth,
+                    height: 3,
+                    rx: 1.5,
+                    fill: verdictDotColor,
+                    fillOpacity: 0.75,
+                  }),
+                h('circle', {
+                  cx,
+                  cy: Math.max(8, (total > 0 ? cursorY : baselineY - 3) - 7),
+                  r: 3,
+                  fill: verdictDotColor,
+                }),
+                h('text', {
+                  x: cx,
+                  y: svgHeight - 12,
+                  textAnchor: 'middle',
+                  fontSize: '10',
+                  fill: 'var(--dsw-alias-label-secondary)',
+                }, round.label.length > 10 ? `${round.label.slice(0, 9)}…` : round.label))
+            }),
+            // Burn-down trendline over unresolved blockers when >= 2 rounds
+            trendPoints.length >= 2
+              ? h('g', { 'data-mission-blocker-trend': '' },
+                h('polyline', {
+                  fill: 'none',
+                  stroke: 'var(--dsw-alias-state-error-primary)',
+                  strokeWidth: 1.5,
+                  strokeDasharray: '4 2',
+                  strokeOpacity: 0.75,
+                  points: trendPoints.map(pt => `${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(' '),
+                }),
+                ...trendPoints.map((pt, idx) => h('circle', {
+                  key: `tp-${idx}`,
+                  cx: pt.x,
+                  cy: pt.y,
+                  r: 2.5,
+                  fill: 'var(--dsw-alias-bg-layer-1)',
+                  stroke: 'var(--dsw-alias-state-error-primary)',
+                  strokeWidth: 1.5,
+                })))
+              : null))
+      }
+
+      return h('section', {
+        className: 'mp-quality-grid',
+        'aria-label': analyticsText(t, 'cockpit.quality.panelAria', 'Mission quality and validation analytics'),
+        style: {
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(310px, 1fr))',
+          gap: '12px',
+          minWidth: 0,
+        },
+      },
+        // Left/Top: Contract Assertion x Verifier Heatmap Matrix
+        h('div', {
+          className: 'mp-matrix-panel',
+          'data-mission-assertion-matrix': String(matrix.rows.length),
+          style: {
+            ...S.section,
+            gap: '8px',
+            minWidth: 0,
+          },
+        },
+          h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+            h('h3', { style: S.title }, analyticsText(t, 'cockpit.quality.matrixTitle', 'Assertion × Verifier Matrix')),
+            matrix.summary.total > 0
+              ? h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' } },
+                matrix.summary.pass > 0
+                  ? h('span', { style: { ...S.pill, ...S.pillSuccess } }, `✓ ${matrix.summary.pass}`)
+                  : null,
+                matrix.summary.fail > 0
+                  ? h('span', { style: { ...S.pill, ...S.pillError } }, `✕ ${matrix.summary.fail}`)
+                  : null,
+                matrix.summary.blocked > 0
+                  ? h('span', { style: { ...S.pill, ...S.pillWarn } }, `! ${matrix.summary.blocked}`)
+                  : null,
+                matrix.summary.pending > 0
+                  ? h('span', { style: S.pill }, `○ ${matrix.summary.pending}`)
+                  : null)
+              : null),
+          matrix.rows.length === 0
+            ? h('p', { style: S.note, 'data-mission-matrix-empty': '' },
+              analyticsText(t, 'cockpit.quality.matrixEmpty', 'No validation contract assertions defined yet.'))
+            : h('div', { className: 'mp-matrix-table-wrap', style: { overflowX: 'auto', minWidth: 0 } },
+              h('div', {
+                className: 'mp-matrix-table',
+                role: 'table',
+                style: { display: 'flex', flexDirection: 'column', gap: '4px', minWidth: '340px' },
+              },
+                h('div', {
+                  className: 'mp-matrix-header',
+                  role: 'row',
+                  style: {
+                    display: 'grid',
+                    gridTemplateColumns: 'minmax(140px, 1fr) repeat(4, 58px)',
+                    gap: '4px',
+                    alignItems: 'center',
+                    padding: '4px 6px',
+                    fontSize: '10px',
+                    fontWeight: 600,
+                    color: 'var(--dsw-alias-label-tertiary)',
+                    borderBottom: '1px solid var(--dsw-alias-border-l1)',
+                  },
+                },
+                  h('span', { role: 'columnheader' }, analyticsText(t, 'cockpit.quality.colAssertion', 'Assertion')),
+                  ...matrixColumns.map(col => h('span', {
+                    key: `hdr-${col.key}`,
+                    role: 'columnheader',
+                    style: { textAlign: 'center' },
+                  }, col.label))),
+                ...matrix.rows.map(row => {
+                  const isExpanded = expanded?.rowId === row.id
+                  const focusedCol = isExpanded ? expanded.colKey : null
+                  return h('div', {
+                    key: `mrow-${row.id}`,
+                    className: 'mp-matrix-row-group',
+                    'data-mission-matrix-row': row.id,
+                    style: { display: 'flex', flexDirection: 'column', gap: '4px' },
+                  },
+                    h('div', {
+                      className: 'mp-matrix-row',
+                      role: 'row',
+                      style: {
+                        display: 'grid',
+                        gridTemplateColumns: 'minmax(140px, 1fr) repeat(4, 58px)',
+                        gap: '4px',
+                        alignItems: 'center',
+                        padding: '4px 6px',
+                        borderRadius: '6px',
+                        border: isExpanded
+                          ? '1px solid var(--dsw-alias-state-business-primary)'
+                          : '1px solid var(--dsw-alias-border-l1)',
+                        background: isExpanded
+                          ? 'var(--dsw-alias-bg-layer-2)'
+                          : 'var(--dsw-alias-bg-layer-1)',
+                      },
+                    },
+                      h('button', {
+                        type: 'button',
+                        className: 'mp-control mp-matrix-row-btn',
+                        'aria-expanded': isExpanded,
+                        'data-mission-matrix-toggle': row.id,
+                        onClick: () => toggleExpand(row.id, null),
+                        style: {
+                          display: 'flex',
+                          flexDirection: 'column',
+                          alignItems: 'flex-start',
+                          gap: '2px',
+                          padding: '2px 4px',
+                          border: 'none',
+                          background: 'transparent',
+                          color: 'var(--dsw-alias-label-primary)',
+                          cursor: 'pointer',
+                          textAlign: 'left',
+                          minWidth: 0,
+                          width: '100%',
+                        },
+                      },
+                        h('div', { style: { display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap', maxWidth: '100%' } },
+                          h('strong', { style: { fontSize: '11px', fontFamily: 'monospace' } }, row.id),
+                          h('span', { style: { ...S.pill, fontSize: '10px', padding: '0 5px' } }, row.milestoneId),
+                          row.synthesized
+                            ? h('span', { style: { ...S.pill, ...S.pillWarn, fontSize: '10px', padding: '0 5px' } },
+                              analyticsText(t, 'cockpit.quality.synthesizedTag', 'synthesized'))
+                            : null),
+                        row.description
+                          ? h('span', {
+                            style: {
+                              fontSize: '11px',
+                              color: 'var(--dsw-alias-label-secondary)',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                              maxWidth: '100%',
+                              display: 'block',
+                            },
+                            title: row.description,
+                          }, row.description)
+                          : null),
+                      ...matrixColumns.map(col => {
+                        const cellStatus = row.cells[col.key] || 'pending'
+                        const vis = matrixCellVisual(cellStatus, t)
+                        const isCellFocused = focusedCol === col.key
+                        return h('button', {
+                          key: `cell-${row.id}-${col.key}`,
+                          type: 'button',
+                          className: 'mp-control mp-matrix-cell',
+                          'data-mission-matrix-cell': `${row.id}:${col.key}`,
+                          'data-cell-status': cellStatus,
+                          'aria-pressed': isCellFocused,
+                          title: `${row.id} · ${col.label}: ${vis.label}`,
+                          onClick: () => toggleExpand(row.id, col.key),
+                          style: {
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            height: '26px',
+                            width: '100%',
+                            padding: '0 4px',
+                            borderRadius: '5px',
+                            border: '1px solid var(--dsw-alias-border-l1)',
+                            fontSize: '12px',
+                            fontWeight: 600,
+                            cursor: 'pointer',
+                            ...vis.style,
+                            ...(isCellFocused
+                              ? { boxShadow: '0 0 0 1px var(--dsw-alias-state-business-primary)' }
+                              : {}),
+                          },
+                        }, vis.glyph)
+                      })),
+                    isExpanded
+                      ? h('div', {
+                        className: 'mp-matrix-detail',
+                        'data-mission-matrix-detail': row.id,
+                        style: {
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '6px',
+                          padding: '8px 10px',
+                          borderRadius: '6px',
+                          border: '1px solid var(--dsw-alias-border-l2)',
+                          background: 'var(--dsw-alias-bg-layer-2)',
+                          fontSize: '11px',
+                        },
+                      },
+                        h('div', { style: S.row },
+                          h('span', { style: assertionStatusStyle(row.overallStatus) }, String(row.overallStatus).toUpperCase()),
+                          h('span', { style: S.pill }, `${row.milestoneId} · ${row.verifier}`),
+                          focusedCol
+                            ? h('span', { style: { ...S.pill, ...S.pillActive } },
+                              `${matrixColumns.find(c => c.key === focusedCol)?.label || focusedCol}: ${matrixCellVisual(row.cells[focusedCol], t).label}`)
+                            : null),
+                        row.description
+                          ? h('p', { style: { ...S.note, color: 'var(--dsw-alias-label-primary)', overflowWrap: 'anywhere' } }, row.description)
+                          : null,
+                        h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+                          h('span', { style: { ...S.label, fontWeight: 600, fontSize: '11px' } },
+                            analyticsText(t, 'cockpit.quality.evidenceLabel', 'Evidence')),
+                          h('p', { style: { ...S.note, overflowWrap: 'anywhere' } },
+                            row.evidence || analyticsText(t, 'cockpit.quality.noEvidence', 'No verification evidence recorded yet.'))),
+                        row.findings.length > 0
+                          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+                            h('span', { style: { ...S.label, fontWeight: 600, fontSize: '11px' } },
+                              analyticsText(t, 'cockpit.quality.findingsLabel', 'Findings ({count})', { count: row.findings.length })),
+                            ...row.findings.map((finding, fIdx) => h('div', {
+                              key: `mf-${row.id}-${finding.id || fIdx}`,
+                              style: { display: 'flex', alignItems: 'flex-start', gap: '5px', flexWrap: 'wrap' },
+                            },
+                              h('span', { style: findingSeverityStyle(finding.severity) }, finding.severity),
+                              finding.fileLine ? h('code', { style: S.codeChip }, finding.fileLine) : null,
+                              finding.message ? h('span', { style: { ...S.note, overflowWrap: 'anywhere' } }, finding.message) : null)))
+                          : null,
+                        row.linkedTaskIds.length > 0
+                          ? h('div', { style: S.row },
+                            h('span', { style: { ...S.label, fontWeight: 600, fontSize: '11px' } },
+                              `${analyticsText(t, 'cockpit.quality.linkedTasksLabel', 'Linked tasks')}:`),
+                            ...row.linkedTaskIds.map(taskId => h('button', {
+                              key: `jump-${row.id}-${taskId}`,
+                              type: 'button',
+                              className: 'mp-control',
+                              style: S.chipBtn,
+                              'data-mission-matrix-task-jump': taskId,
+                              onClick: () => {
+                                if (typeof onSelectTask === 'function') onSelectTask(taskId)
+                              },
+                            }, taskId)))
+                          : null)
+                      : null)
+                })))),
+
+        // Right/Bottom: Blocker Convergence Burn-down Chart
+        h('div', {
+          className: 'mp-chart-panel',
+          'data-mission-blocker-chart': String(series.rounds.length),
+          style: {
+            ...S.section,
+            gap: '8px',
+            minWidth: 0,
+          },
+        },
+          h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+            h('h3', { style: S.title }, analyticsText(t, 'cockpit.quality.chartTitle', 'Blocker Convergence')),
+            h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' } },
+              series.rounds.length > 0
+                ? [
+                  h('span', { key: 'res', style: { ...S.pill, ...S.pillSuccess } },
+                    analyticsText(t, 'cockpit.quality.resolvedTotal', '{count} resolved', { count: series.totalResolved })),
+                  h('span', { key: 'opn', style: series.totalOpen > 0 ? { ...S.pill, ...S.pillError } : S.pill },
+                    analyticsText(t, 'cockpit.quality.openTotal', '{count} open', { count: series.totalOpen })),
+                ]
+                : null,
+              series.scopeDriftWarning
+                ? h('span', {
+                  style: { ...S.pill, ...S.pillWarn },
+                  role: 'alert',
+                  'data-mission-scope-drift-badge': 'true',
+                  title: series.scopeDriftReasons.join(' · ') || undefined,
+                }, `⚠ ${analyticsText(t, 'cockpit.quality.scopeDriftBadge', 'Scope Drift')}`)
+                : null)),
+          series.rounds.length > 0
+            ? h('div', {
+              className: 'mp-chart-legend',
+              style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', fontSize: '11px', color: 'var(--dsw-alias-label-secondary)' },
+            },
+              h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
+                h('span', { style: { ...S.dot, background: 'var(--dsw-alias-state-success-primary)' } }),
+                analyticsText(t, 'cockpit.quality.legendResolved', 'Resolved')),
+              h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
+                h('span', { style: { ...S.dot, background: 'var(--dsw-alias-state-warn-label)' } }),
+                analyticsText(t, 'cockpit.quality.legendOpenPersistent', 'Open / Persistent')),
+              h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
+                h('span', { style: { ...S.dot, background: 'var(--dsw-alias-state-error-primary)' } }),
+                analyticsText(t, 'cockpit.quality.legendNewBlockers', 'New / Blockers')))
+            : null,
+          renderBlockerChart(),
+          series.scopeDriftWarning && series.scopeDriftReasons.length > 0
+            ? h('div', {
+              style: { ...S.warnNotice, padding: '6px 8px', fontSize: '11px', display: 'flex', flexDirection: 'column', gap: '2px' },
+            },
+              ...series.scopeDriftReasons.slice(0, 4).map((reason, idx) => h('span', {
+                key: `drift-${idx}`,
+                style: { overflowWrap: 'anywhere' },
+              }, `• ${reason}`)))
+            : null))
+    }
+
     const EMPTY_TOOL_NODES = Object.freeze([])
     const NOOP_TOOL_SOURCE = Object.freeze({
       subscribe: () => () => {},
@@ -11516,6 +18523,698 @@ window.__ModuleLoader__.load({
           : null)
     }
 
+    const COCKPIT_SUBVIEWS = Object.freeze(['overview', 'topology', 'timeline', 'quality', 'kanban'])
+
+    function openMissionCockpit(ctx, viewLabel) {
+      if (typeof ctx?.conversation?.selectView === 'function') {
+        try {
+          ctx.conversation.selectView(COCKPIT_VIEW_ID)
+          return true
+        } catch { /* fall through to tab strip lookup */ }
+      }
+      if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+        try {
+          const candidates = [
+            typeof viewLabel === 'string' ? viewLabel.trim() : '',
+            DICT_EN['cockpit.viewTab'],
+            DICT_VI['cockpit.viewTab'],
+            COCKPIT_VIEW_ID,
+          ].filter(Boolean)
+          const tabs = document.querySelectorAll('[data-conversation-tabs] button[role="tab"]')
+          for (const btn of tabs) {
+            const label = String(btn?.textContent ?? '').trim()
+            if (label && candidates.includes(label)) {
+              btn.click?.()
+              return true
+            }
+          }
+        } catch { /* ignore */ }
+      }
+      return false
+    }
+
+    function normalizeCockpitSubview(raw) {
+      const value = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+      return COCKPIT_SUBVIEWS.includes(value) ? value : 'overview'
+    }
+
+    function MissionControlView({
+      ctx,
+      sessionId: propSessionId,
+      useProjection,
+      missionFace,
+      sessions,
+      liveActivity: propLiveActivity,
+      openView,
+      viewRequest,
+      completeViewRequest,
+      onRunCommand,
+      onOpenArtifact,
+      onOpenSubagent,
+      onOpenBoard,
+      onOpenModels,
+      t: propT,
+    }) {
+      const t = useMissionT(ctx, propT)
+      const sessionId = useActiveSessionId(ctx, propSessionId)
+      const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
+      const resolvedSessions = sessions ?? readService(ctx, 'sessions')
+      const [activeSubView, setActiveSubView] = React.useState('overview')
+      const [selectedTaskId, setSelectedTaskId] = React.useState(null)
+      const [hoveredTaskId, setHoveredTaskId] = React.useState(null)
+      const [milestoneFilter, setMilestoneFilter] = React.useState('all')
+      const [searchQuery, setSearchQuery] = React.useState('')
+      const [pending, setPending] = React.useState(false)
+      const [actionError, setActionError] = React.useState(null)
+      const rescue = useRescueConfirm(mission)
+      const missionId = mission?.id ?? null
+      const lastResetKeyRef = React.useRef(`${sessionId ?? ''}:${missionId ?? ''}`)
+
+      // Reset transient cockpit selection when switching session or mission.
+      React.useEffect(() => {
+        const resetKey = `${sessionId ?? ''}:${missionId ?? ''}`
+        if (lastResetKeyRef.current === resetKey) return
+        lastResetKeyRef.current = resetKey
+        setActionError(null)
+        setSelectedTaskId(null)
+        setHoveredTaskId(null)
+        setMilestoneFilter('all')
+        setSearchQuery('')
+        setActiveSubView('overview')
+      }, [missionId, sessionId])
+
+      // Honor one-shot DSH conversation.view focus requests (e.g. subview or task:<id>).
+      React.useEffect(() => {
+        if (!viewRequest || viewRequest.view !== COCKPIT_VIEW_ID) return
+        const focus = typeof viewRequest.focus === 'string' ? viewRequest.focus.trim() : ''
+        if (focus.startsWith('task:')) {
+          const id = focus.slice(5).trim()
+          if (id) setSelectedTaskId(id)
+        } else if (COCKPIT_SUBVIEWS.includes(focus)) {
+          setActiveSubView(focus)
+        }
+        if (typeof completeViewRequest === 'function') {
+          completeViewRequest()
+        }
+      }, [viewRequest, completeViewRequest])
+
+      const runningActive = isMissionRunning(mission)
+      const polledLiveActivity = useLiveActivity(sessionId, !propLiveActivity && shouldPollLiveActivity(mission))
+      const liveActivity = propLiveActivity ?? polledLiveActivity
+      const mergedActiveJobs = mergeActiveJobs(mission, liveActivity)
+      const tasks = Array.isArray(mission?.tasks) ? mission.tasks : []
+      const milestones = Array.isArray(mission?.milestones) ? mission.milestones : []
+      const selectedTaskObj = selectedTaskId
+        ? tasks.find(item => item?.id === selectedTaskId) ?? null
+        : null
+
+      const trackedChildIds = React.useMemo(() => {
+        const ids = []
+        for (const job of mergedActiveJobs) {
+          if (job?.childId) ids.push(job.childId)
+        }
+        if (selectedTaskObj?.childId) ids.push(selectedTaskObj.childId)
+        for (const task of tasks) {
+          if (task?.childId && !ids.includes(task.childId)) ids.push(task.childId)
+        }
+        return ids
+      }, [
+        mergedActiveJobs.map(j => j?.childId || '').join(','),
+        selectedTaskObj?.childId,
+        tasks.map(item => item?.childId || '').join(','),
+      ])
+
+      const tokenTotalFor = useChildSessionUsage(resolvedSessions, trackedChildIds, liveActivity?.timestamp ?? 0)
+
+      const run = async line => {
+        if (pending) return
+        setPending(true)
+        setActionError(null)
+        try {
+          const res = onRunCommand
+            ? await onRunCommand(line)
+            : await executeMissionCommand(ctx, sessionId, line)
+          if (res && res.ok === false) setActionError(res.message || 'Command failed')
+        } catch (error) {
+          setActionError(error?.message || String(error))
+        } finally {
+          setPending(false)
+        }
+      }
+
+      const handleRescue = targetId => {
+        const id = typeof targetId === 'string' ? targetId.trim() : ''
+        if (id) {
+          rescue.clear()
+          void run(`/mission rescue ${id}`)
+          return
+        }
+        rescue.trigger(() => { void run('/mission rescue') })
+      }
+
+      const handleOpenArtifact = (kind, name) => {
+        rescue.clear()
+        setActionError(null)
+        const ok = typeof onOpenArtifact === 'function'
+          ? onOpenArtifact(kind, name, null)
+          : openMissionArtifact(ctx, sessionId, kind, name, null)
+        if (ok === false) {
+          setActionError(t('board.artifactOpenFailed'))
+        }
+        return ok
+      }
+
+      const handleOpenSubagent = (childId, mode = 'one-shot') => {
+        rescue.clear()
+        setActionError(null)
+        const ok = typeof onOpenSubagent === 'function'
+          ? onOpenSubagent(childId, null, mode)
+          : openSubagentChat(ctx, sessionId, childId, null, mode)
+        if (ok === false) {
+          setActionError(t('board.subagentOpenFailed'))
+        }
+        return ok
+      }
+
+      const handleOpenSidebarBoard = () => {
+        rescue.clear()
+        setActionError(null)
+        if (typeof onOpenBoard === 'function') {
+          onOpenBoard()
+          return
+        }
+        requestMissionBoardView(sessionId, 'board')
+        if (!openMissionBoard(ctx, sessionId)) {
+          const sidebarRight = readService(ctx, 'sidebarRight')
+          if (typeof sidebarRight?.openTab === 'function') {
+            try { sidebarRight.openTab(BOARD_TAB_KIND) } catch { /* ignore */ }
+          }
+        }
+      }
+
+      const handleOpenSidebarModels = () => {
+        rescue.clear()
+        setActionError(null)
+        if (typeof onOpenModels === 'function') {
+          onOpenModels()
+          return
+        }
+        requestMissionBoardView(sessionId, 'models')
+        if (!openMissionBoard(ctx, sessionId)) {
+          const sidebarRight = readService(ctx, 'sidebarRight')
+          if (typeof sidebarRight?.openTab === 'function') {
+            try { sidebarRight.openTab(BOARD_TAB_KIND) } catch { /* ignore */ }
+          }
+        }
+      }
+
+      const handleBackToChat = () => {
+        rescue.clear()
+        if (typeof openView === 'function') {
+          openView('chat')
+        }
+      }
+
+      const handleSelectTask = taskId => {
+        rescue.clear()
+        if (!taskId) {
+          setSelectedTaskId(null)
+          return
+        }
+        setSelectedTaskId(cur => (cur === taskId ? null : taskId))
+      }
+
+      // Bounded scrollport padding keeps bottom cards clear of DSH's sticky composer card (Rule R8).
+      const cockpitScrollStyle = {
+        paddingBottom: 'calc(var(--dsh-composer-height, 152px) + 28px)',
+      }
+
+      if (!mission) {
+        return h('div', {
+          className: 'mp-cockpit-root',
+          'data-conversation-composer-overlay': '',
+          'data-mission-cockpit': 'empty',
+          'aria-busy': pending,
+        },
+          h('div', { className: 'mp-cockpit-header' },
+            h('div', { className: 'mp-cockpit-header-top' },
+              h('div', { className: 'mp-cockpit-title-block' },
+                h('h2', { className: 'mp-cockpit-title' }, t('cockpit.title')),
+                h('span', { style: S.pill }, t('cockpit.emptyBadge'))),
+              h('div', { className: 'mp-cockpit-actions' },
+                typeof openView === 'function'
+                  ? h('button', {
+                    type: 'button',
+                    className: 'mp-control',
+                    style: S.buttonCompact,
+                    'data-mission-cockpit-back-chat': '',
+                    onClick: handleBackToChat,
+                  }, t('cockpit.backToChat'))
+                  : null,
+                h('button', {
+                  type: 'button',
+                  className: 'mp-control',
+                  style: S.buttonCompact,
+                  'data-mission-cockpit-open-board': '',
+                  onClick: handleOpenSidebarBoard,
+                }, t('cockpit.openSidebarBoard'))))),
+          h('div', { className: 'mp-cockpit-body-row' },
+            h('div', {
+              className: 'mp-cockpit-scroll',
+              style: cockpitScrollStyle,
+              'data-mission-cockpit-scroll': '',
+            },
+              h('div', { className: 'mp-cockpit-empty-card' },
+                h('h3', { className: 'mp-cockpit-empty-title' }, t('cockpit.emptyTitle')),
+                h('p', { style: S.note }, t('cockpit.emptyDesc')),
+                h('p', { style: S.note },
+                  t('cockpit.emptyHintPrefix'),
+                  ' ',
+                  h('code', { style: S.codeChip }, '/mission <objective>'),
+                  ' ',
+                  t('cockpit.emptyHintOr'),
+                  ' ',
+                  h('code', { style: S.codeChip }, '/mission --deep <objective>')),
+                h('div', { style: { ...S.row, marginTop: '8px', justifyContent: 'center' } },
+                  typeof openView === 'function'
+                    ? h('button', {
+                      type: 'button',
+                      className: 'mp-control',
+                      style: { ...S.button, ...S.buttonPrimary },
+                      'data-mission-cockpit-empty-chat': '',
+                      onClick: handleBackToChat,
+                    }, t('cockpit.backToChat'))
+                    : null,
+                  h('button', {
+                    type: 'button',
+                    className: 'mp-control',
+                    style: S.button,
+                    'data-mission-cockpit-open-models': '',
+                    onClick: handleOpenSidebarModels,
+                  }, t('cockpit.openModelsDoctor')),
+                  h('button', {
+                    type: 'button',
+                    className: 'mp-control',
+                    style: S.button,
+                    'data-mission-cockpit-empty-board': '',
+                    onClick: handleOpenSidebarBoard,
+                  }, t('cockpit.openSidebarBoard')))))))
+      }
+
+      const isCompleted = mission.phase === 'completed'
+      const phaseSteps = computeMissionPhaseSteps(mission)
+      const taskProgress = computeTaskProgressSegments(tasks)
+      const blockedText = blockedReasonText(mission)
+      const stalledCount = missionStalledCount(liveActivity)
+      const val = validationMeta(mission, t)
+      const selectedTaskLiveJob = selectedTaskObj
+        ? mergedActiveJobs.find(j => j.taskId === selectedTaskObj.id || (selectedTaskObj.childId && j.childId === selectedTaskObj.childId)) ?? null
+        : null
+
+      const filteredKanbanTasks = filterMissionTasks(tasks, 'all', {
+        milestoneId: milestoneFilter,
+        query: searchQuery,
+      })
+
+      const KANBAN_COLS = [
+        { key: 'pending', dotColor: 'var(--dsw-alias-label-tertiary)' },
+        { key: 'running', dotColor: 'var(--dsw-alias-state-business-primary)' },
+        { key: 'problems', dotColor: 'var(--dsw-alias-state-error-primary)' },
+        { key: 'done', dotColor: 'var(--dsw-alias-state-success-primary)' },
+      ]
+
+      const renderCockpitKanban = () => {
+        const cols = partitionKanbanTasks(filteredKanbanTasks)
+        return h('section', {
+          className: 'mp-cockpit-panel',
+          'data-mission-cockpit-kanban': '',
+        },
+          h('div', { className: 'mp-cockpit-panel-head' },
+            h('div', { style: S.row },
+              h('h3', { className: 'mp-cockpit-panel-title' }, t('cockpit.subview.kanban')),
+              h('span', { style: S.pill }, `${filteredKanbanTasks.length}/${tasks.length}`)),
+            h('div', { style: { ...S.row, flex: '0 1 auto' } },
+              milestones.length > 1
+                ? h('select', {
+                  className: 'mp-control',
+                  style: { ...S.select, width: 'auto', padding: '3px 8px', fontSize: '11px' },
+                  'aria-label': t('board.filterMilestoneAll'),
+                  value: milestoneFilter,
+                  onChange: event => setMilestoneFilter(event.target.value),
+                },
+                  h('option', { value: 'all' }, t('board.filterMilestoneAll')),
+                  ...milestones.map(ms => h('option', { key: ms.id, value: ms.id }, `${ms.id} — ${ms.title || ''}`)))
+                : null,
+              h('input', {
+                type: 'search',
+                className: 'mp-control',
+                style: S.searchInput,
+                'aria-label': t('board.searchPlaceholder'),
+                placeholder: t('board.searchPlaceholder'),
+                value: searchQuery,
+                onChange: event => setSearchQuery(event.target.value),
+              }))),
+          filteredKanbanTasks.length === 0
+            ? h('p', { style: S.note }, t('board.noFilteredTasks'))
+            : h('div', { className: 'mp-kanban-board', 'data-mission-task-kanban': '' },
+              ...KANBAN_COLS.map(col => {
+                const items = cols[col.key] || []
+                return h('div', {
+                  key: col.key,
+                  className: 'mp-kanban-col',
+                  'data-mission-kanban-col': col.key,
+                },
+                  h('div', { style: S.kanbanColHeader },
+                    h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px', minWidth: 0 } },
+                      h('span', { style: { ...S.dot, background: col.dotColor } }),
+                      h('span', { style: { fontSize: '11px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } }, t(`board.kanbanCol.${col.key}`))),
+                    h('span', { style: S.pill }, String(items.length))),
+                  items.length === 0
+                    ? h('p', { style: S.kanbanEmpty }, t('board.kanbanEmptyCol'))
+                    : h('ul', { className: 'mp-kanban-col-list' },
+                      ...items.map(task => {
+                        const persona = formatPersonaBadge(task)
+                        const integration = taskIntegrationBadge(task, t)
+                        const isSelected = selectedTaskId === task.id
+                        const isHighlighted = hoveredTaskId === task.id
+                        return h('li', {
+                          key: `ck-kb-${task.id}`,
+                          role: 'button',
+                          tabIndex: 0,
+                          className: 'mp-control mp-interactive-card',
+                          'data-mission-kanban-card': task.id,
+                          'data-mission-task-card': task.id,
+                          'data-selected': isSelected ? 'true' : undefined,
+                          'data-highlighted': isHighlighted ? 'true' : undefined,
+                          'aria-expanded': isSelected,
+                          style: S.kanbanCard,
+                          onClick: () => handleSelectTask(task.id),
+                          onMouseEnter: () => setHoveredTaskId(task.id),
+                          onMouseLeave: () => setHoveredTaskId(cur => (cur === task.id ? null : cur)),
+                          onKeyDown: event => {
+                            if (event?.key === 'Enter' || event?.key === ' ') {
+                              event.preventDefault?.()
+                              handleSelectTask(task.id)
+                            }
+                          },
+                        },
+                          h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '4px', minWidth: 0 } },
+                            h('strong', { style: { fontSize: '11px', lineHeight: '15px', overflowWrap: 'anywhere' } }, `${task.id} — ${task.subject || ''}`),
+                            col.key === 'problems'
+                              ? h('span', { style: { ...taskStatusStyle(task.status), flexShrink: 0 } },
+                                task.status === 'blocked' && task.blockInfo?.reasonCode
+                                  ? blockReasonLabel(task.blockInfo.reasonCode, t)
+                                  : taskStatusLabel(task.status, t))
+                              : null),
+                          h('div', { style: { ...S.row, gap: '4px' } },
+                            task.milestoneId ? h('span', { style: S.pill }, String(task.milestoneId)) : null,
+                            h('span', { style: S.pill }, String(task.mode || 'readonly')),
+                            persona ? h('span', { style: { ...S.pill, ...S.pillActive }, title: persona.title }, persona.text) : null,
+                            integration ? h('span', { style: integration.style, title: integration.title || '' }, integration.label) : null,
+                            task.workerName ? h('span', { style: S.pill }, `@${task.workerName}`) : null,
+                            h(ElapsedTime, { task, active: runningActive, style: S.pill })),
+                          (task.childId || task.reportName)
+                            ? h('div', { style: { ...S.row, gap: '4px' } },
+                              task.childId
+                                ? h('button', {
+                                  type: 'button',
+                                  className: 'mp-control',
+                                  style: S.buttonCompact,
+                                  'data-mission-kanban-chat': task.id,
+                                  onClick: event => {
+                                    event?.stopPropagation?.()
+                                    handleOpenSubagent(task.childId, 'one-shot')
+                                  },
+                                }, t('board.kanbanChat'))
+                                : null,
+                              task.reportName
+                                ? h('button', {
+                                  type: 'button',
+                                  className: 'mp-control',
+                                  style: S.buttonCompact,
+                                  disabled: typeof onOpenArtifact !== 'function' && !sessionId,
+                                  title: task.reportName,
+                                  onClick: event => {
+                                    event?.stopPropagation?.()
+                                    handleOpenArtifact('report', task.reportName)
+                                  },
+                                }, t('board.taskReport'))
+                                : null)
+                            : null)
+                      })))
+              })))
+      }
+
+      const renderTopologySection = () => (typeof MissionTopologyGraph === 'function'
+        ? h('div', { className: 'mp-cockpit-section', 'data-mission-cockpit-section': 'topology' },
+          h(MissionTopologyGraph, {
+            mission,
+            liveActivity,
+            hoveredTaskId,
+            selectedTaskId,
+            onSelectTask: handleSelectTask,
+            onHoverTask: setHoveredTaskId,
+            onOpenSubagent: handleOpenSubagent,
+            onRescue: handleRescue,
+            pending,
+            t,
+          }))
+        : null)
+
+      const renderHudSection = () => (typeof MissionExecutiveHud === 'function'
+        ? h('div', { className: 'mp-cockpit-hud-wrap', 'data-mission-cockpit-section': 'hud' },
+          h(MissionExecutiveHud, {
+            mission,
+            liveActivity,
+            tokenTotalFor,
+            t,
+          }))
+        : null)
+
+      const renderQualitySection = () => (typeof MissionQualityPanel === 'function'
+        ? h('div', { className: 'mp-cockpit-section', 'data-mission-cockpit-section': 'quality' },
+          h(MissionQualityPanel, {
+            mission,
+            onSelectTask: handleSelectTask,
+            t,
+          }))
+        : null)
+
+      const renderDagSection = () => (typeof MissionDagGraph === 'function'
+        ? h('div', { className: 'mp-cockpit-section', 'data-mission-cockpit-section': 'dag' },
+          h(MissionDagGraph, {
+            tasks,
+            milestones,
+            selectedTaskId,
+            hoveredTaskId,
+            onSelectTask: handleSelectTask,
+            onHoverTask: setHoveredTaskId,
+            t,
+          }))
+        : null)
+
+      const renderGanttSection = () => (typeof MissionGanttTimeline === 'function'
+        ? h('div', { className: 'mp-cockpit-section', 'data-mission-cockpit-section': 'gantt' },
+          h(MissionGanttTimeline, {
+            mission,
+            liveActivity,
+            onSelectTask: handleSelectTask,
+            onOpenSubagent: handleOpenSubagent,
+            t,
+          }))
+        : null)
+
+      const renderSubViewContent = () => {
+        if (activeSubView === 'topology') {
+          return h('div', { className: 'mp-cockpit-stack' },
+            renderTopologySection(),
+            typeof ActiveAgentsStrip === 'function'
+              ? h('section', { className: 'mp-cockpit-panel', 'data-mission-cockpit-section': 'active-agents' },
+                h('div', { className: 'mp-cockpit-panel-head' },
+                  h('h3', { className: 'mp-cockpit-panel-title' }, t('agents.heading', { count: mergedActiveJobs.length }))),
+                h(ActiveAgentsStrip, {
+                  sessionId,
+                  mission,
+                  liveActivity,
+                  tokenTotalFor,
+                  tabInfo: null,
+                  onOpenSubagent: handleOpenSubagent,
+                  onInspectTask: handleSelectTask,
+                  onRescue: handleRescue,
+                  pending,
+                  t,
+                }))
+              : null)
+        }
+        if (activeSubView === 'timeline') {
+          return h('div', { className: 'mp-cockpit-stack' },
+            renderDagSection(),
+            renderGanttSection())
+        }
+        if (activeSubView === 'quality') {
+          return h('div', { className: 'mp-cockpit-stack' },
+            renderQualitySection())
+        }
+        if (activeSubView === 'kanban') {
+          return h('div', { className: 'mp-cockpit-stack' },
+            renderCockpitKanban())
+        }
+        // Default: 'overview'
+        return h('div', { className: 'mp-cockpit-stack' },
+          renderHudSection(),
+          renderTopologySection(),
+          renderQualitySection(),
+          h('div', { className: 'mp-cockpit-grid' },
+            renderDagSection(),
+            renderGanttSection()))
+      }
+
+      return h('div', {
+        className: 'mp-cockpit-root',
+        'data-conversation-composer-overlay': '',
+        'data-mission-cockpit': 'active',
+        'data-mission-cockpit-subview': activeSubView,
+        'aria-busy': pending,
+      },
+        h('div', { className: 'mp-cockpit-header' },
+          h('div', { className: 'mp-cockpit-header-top' },
+            h('div', { className: 'mp-cockpit-title-block' },
+              h('h2', { className: 'mp-cockpit-title' }, mission.title || t('cockpit.title')),
+              h('span', { style: phasePillStyle(mission), role: 'status', 'aria-live': 'polite' }, missionPhaseText(mission, t)),
+              stalledCount > 0
+                ? h('span', { style: { ...S.pill, ...S.pillError }, 'data-mission-cockpit-stalled': String(stalledCount) },
+                  t('dock.stalledCount', { count: stalledCount }))
+                : null,
+              taskProgress.total > 0
+                ? h('span', { style: S.pill }, t('board.progressSummary', { done: taskProgress.done, total: taskProgress.total, pct: taskProgress.pct }))
+                : null),
+            h('div', { className: 'mp-cockpit-actions' },
+              !isCompleted
+                ? h('button', {
+                  type: 'button',
+                  className: 'mp-control',
+                  style: S.buttonCompact,
+                  disabled: pending,
+                  'data-mission-cockpit-pause-resume': mission.paused ? 'resume' : 'pause',
+                  onClick: () => {
+                    rescue.clear()
+                    void run(mission.paused ? '/mission resume' : '/mission pause')
+                  },
+                }, mission.paused ? t('dock.resume') : t('dock.pause'))
+                : null,
+              !isCompleted
+                ? h('button', {
+                  type: 'button',
+                  className: 'mp-control',
+                  style: rescue.armed
+                    ? { ...S.buttonCompact, borderColor: 'var(--dsw-alias-state-error-primary)', color: 'var(--dsw-alias-state-error-primary)' }
+                    : S.buttonCompact,
+                  disabled: pending,
+                  'aria-pressed': rescue.armed ? true : undefined,
+                  'data-mission-cockpit-rescue': rescue.armed ? 'armed' : 'idle',
+                  onClick: () => handleRescue(),
+                }, rescue.armed ? t('dock.rescueConfirm') : t('dock.rescue'))
+                : null,
+              typeof openView === 'function'
+                ? h('button', {
+                  type: 'button',
+                  className: 'mp-control',
+                  style: S.buttonCompact,
+                  'data-mission-cockpit-back-chat': '',
+                  onClick: handleBackToChat,
+                }, t('cockpit.backToChat'))
+                : null,
+              h('button', {
+                type: 'button',
+                className: 'mp-control',
+                style: S.buttonCompact,
+                'data-mission-cockpit-open-board': '',
+                onClick: handleOpenSidebarBoard,
+              }, t('cockpit.openSidebarBoard')))),
+          mission.objective
+            ? h('p', { style: { ...S.note, overflowWrap: 'anywhere' } }, `${t('board.objective')}: ${mission.objective}`)
+            : null,
+          h('div', { className: 'mp-cockpit-header-bottom' },
+            h('div', {
+              className: 'mp-stepper',
+              'data-mission-cockpit-stepper': '',
+              role: 'list',
+              'aria-label': t('board.stepperAria'),
+            },
+              ...phaseSteps.flatMap((step, idx) => {
+                const stepStyle = step.state === 'done'
+                  ? { ...S.stepPill, ...S.stepPillDone }
+                  : step.state === 'active'
+                    ? { ...S.stepPill, ...S.stepPillActive }
+                    : step.state === 'paused'
+                      ? { ...S.stepPill, ...S.stepPillWarn }
+                      : step.state === 'blocked'
+                        ? { ...S.stepPill, ...S.stepPillError }
+                        : S.stepPill
+                const stepLabel = step.state === 'done' ? `✓ ${t(`phase.${step.id}`)}` : t(`phase.${step.id}`)
+                const node = h('span', {
+                  key: `ck-step-${step.id}`,
+                  role: 'listitem',
+                  style: stepStyle,
+                  'data-mission-phase-step': step.id,
+                  'data-mission-phase-state': step.state,
+                  'aria-current': (step.state === 'active' || step.state === 'paused' || step.state === 'blocked') ? 'step' : undefined,
+                }, stepLabel)
+                return idx > 0
+                  ? [h('span', { key: `ck-sep-${step.id}`, style: S.stepConnector, 'aria-hidden': 'true' }, '›'), node]
+                  : [node]
+              })),
+            h('div', {
+              style: S.segmented,
+              role: 'tablist',
+              'aria-label': t('cockpit.subviewAria'),
+              'data-mission-cockpit-subtabs': '',
+            },
+              ...COCKPIT_SUBVIEWS.map(subId => h('button', {
+                key: subId,
+                type: 'button',
+                role: 'tab',
+                className: 'mp-control',
+                'aria-selected': activeSubView === subId,
+                'data-mission-cockpit-tab': subId,
+                style: activeSubView === subId ? { ...S.segBtn, ...S.segBtnActive } : S.segBtn,
+                onClick: () => setActiveSubView(subId),
+              }, t(`cockpit.subview.${subId}`))))),
+          blockedText
+            ? h('p', { style: S.error, role: 'alert' }, t('dock.blocked', { reason: blockedText }))
+            : null,
+          actionError
+            ? h('p', { style: S.error, role: 'alert' }, actionError)
+            : null),
+        h('div', { className: 'mp-cockpit-body-row' },
+          h('div', {
+            className: 'mp-cockpit-scroll',
+            style: cockpitScrollStyle,
+            'data-mission-cockpit-scroll': '',
+          }, renderSubViewContent()),
+          selectedTaskObj
+            ? h(TaskDetailDrawer, {
+              sessionId,
+              mission,
+              task: selectedTaskObj,
+              liveJob: selectedTaskLiveJob,
+              tokenTotalFor,
+              tabInfo: null,
+              onClose: () => setSelectedTaskId(null),
+              onSelectTask: id => setSelectedTaskId(id),
+              onFilterMilestone: id => {
+                setMilestoneFilter(id)
+                setActiveSubView('kanban')
+              },
+              onOpenArtifact: handleOpenArtifact,
+              onOpenSubagent: handleOpenSubagent,
+              onRescue: handleRescue,
+              pending,
+              t,
+            })
+            : null))
+    }
+
     function MissionHeaderAction({ ctx, sessionId, useProjection, missionFace, sessions, onOpenBoard, onOpenModels, t: propT }) {
       const t = useMissionT(ctx, propT)
       const mission = useMissionProjection({ useProjection, missionFace, sessions, sessionId })
@@ -11912,6 +19611,39 @@ window.__ModuleLoader__.load({
           inject: () => ({ sessions: sessionsOf() }),
         }, props => h(MissionStructuredOutputTail, { ...props, ctx })))
 
+        // 6. Full-width Mission Control visual cockpit (`conversation.view`, order: 20).
+        addSlot(ctx, disposers, 'conversation.view', () => ctx.slots.register({
+          name: 'conversation.view',
+          id: COCKPIT_VIEW_ID,
+          order: 20,
+          locale: NS,
+          label: () => translateFor(ctx, 'cockpit.viewTab'),
+          inject: sessionId => {
+            const sidOf = () => resolveSessionIdOf(sessionId)
+            return {
+              missionFace: missionFaceOf(sessionId),
+              sessions: sessionsOf(),
+              onRunCommand: line => executeMissionCommand(ctx, sidOf(), line),
+              onOpenArtifact: (kind, name, tabInfo) => openMissionArtifact(ctx, sidOf(), kind, name, tabInfo),
+              onOpenSubagent: (childId, tabInfo, mode) => openSubagentChat(ctx, sidOf(), childId, tabInfo, mode),
+              onOpenBoard: () => {
+                requestMissionBoardView(sidOf(), 'board')
+                if (!openMissionBoard(ctx, sidOf())) {
+                  return executeMissionCommand(ctx, sidOf(), '/mission board')
+                }
+                return { ok: true }
+              },
+              onOpenModels: () => {
+                requestMissionBoardView(sidOf(), 'models')
+                if (!openMissionBoard(ctx, sidOf())) {
+                  return executeMissionCommand(ctx, sidOf(), '/mission models')
+                }
+                return { ok: true }
+              },
+            }
+          },
+        }, props => h(MissionControlView, { ...props, ctx })))
+
         let disposed = false
         const disposeAll = () => {
           if (disposed) return
@@ -11933,6 +19665,8 @@ window.__ModuleLoader__.load({
         NS,
         BOARD_TAB_ID,
         BOARD_TAB_KIND,
+        COCKPIT_VIEW_ID,
+        COCKPIT_SUBVIEWS,
         ARTIFACT_TAB_ID,
         ARTIFACT_TAB_KIND,
         ARTIFACT_PROTOCOL,
@@ -12065,6 +19799,20 @@ window.__ModuleLoader__.load({
         MissionDock,
         MissionBoardTab,
         MissionBoardTabTitle,
+        buildMissionTopologyModel,
+        MissionTopologyGraph,
+        computeTaskDagLayout,
+        MissionDagGraph,
+        buildMissionTimelineLanes,
+        MissionGanttTimeline,
+        buildAssertionMatrixModel,
+        buildBlockerConvergenceSeries,
+        buildExecutiveKpiModel,
+        MissionExecutiveHud,
+        MissionQualityPanel,
+        MissionControlView,
+        openMissionCockpit,
+        normalizeCockpitSubview,
         MissionHeaderAction,
         MissionSessionBadge,
         MissionStructuredOutputTail,

@@ -1968,6 +1968,7 @@ export const VALIDATOR_RUNNER_PORT_KEYS = Object.freeze([
   'isFsInspectActiveFor',
   'stopJob',
   'transientRetryOptions',
+  'recordMissionEvent',
 ])
 // Narrow port contract (ADR-0011): freeze the exact keys above so
 // renaming a port field breaks loudly in tests instead of silently.
@@ -2014,6 +2015,7 @@ export function createValidatorRunner(svc) {
     isClosed,
     onBudgetExhausted,
   } = svc
+  const recordMissionEvent = typeof svc.recordMissionEvent === 'function' ? svc.recordMissionEvent : null
 
   const notifyBudgetExhausted = (targetPlan, reason, targetAgent) => {
     if (typeof onBudgetExhausted !== 'function') return
@@ -2378,6 +2380,16 @@ export function createValidatorRunner(svc) {
         worktreePath: validatorCwd,
         autoDetect: Boolean(autoDetectGateCommands),
       })
+      if (resolvedGateCommands.length > 0) {
+        recordMissionEvent?.(sessionId, {
+          kind: 'validation_start',
+          from: 'integration',
+          to: 'host_gate',
+          status: 'running',
+          label: `Host Gate started (${resolvedGateCommands.length} cmd${resolvedGateCommands.length === 1 ? '' : 's'})`,
+          milestoneId: targetMilestoneId ?? undefined,
+        })
+      }
       const hostGateRun = await runHostPreValidationGate({
         worktreePath: validatorCwd,
         repoRoot: rootCwd,
@@ -2444,6 +2456,14 @@ export function createValidatorRunner(svc) {
         }))
         persist(agent, plan)
         syncMissionArtifacts(agent, plan, 'validation')
+        recordMissionEvent?.(sessionId, {
+          kind: 'validation_verdict',
+          from: 'host_gate',
+          to: 'lead',
+          status: 'RETRY',
+          label: `Host Gate FAILED (${hostGateRun.failedCommands?.length ?? 0} failed)`,
+          milestoneId: targetMilestoneId ?? undefined,
+        })
         void Promise.resolve(syncRepoMirrorForPlan?.(agent, plan)).catch(() => {})
         const budgetAttemptsNow = budgetState ? budgetState.attempts : currentAttempts
         const budgetRoundsNow = budgetState ? budgetState.rounds : roundsUsed
@@ -2468,6 +2488,18 @@ export function createValidatorRunner(svc) {
           message: `Host Pre-Validation Gate FAILED (0 LLM slots, 0 verdict rounds burned): ${failVerdict.summary} `
             + `${failVerdict.blockers.slice(0, 3).join(' | ')}. Hãy sửa lỗi rồi gọi lại \`mission_validate\`.`,
         }
+      }
+
+      if (hostGateRun.status === 'pass') {
+        const nextStage = kindPlan.kinds[0] ?? 'scrutiny'
+        recordMissionEvent?.(sessionId, {
+          kind: 'validation_handoff',
+          from: 'host_gate',
+          to: nextStage,
+          status: 'pass',
+          label: `Host Gate passed → ${nextStage === 'user_testing' ? 'User Testing' : 'Scrutiny'}`,
+          milestoneId: targetMilestoneId ?? undefined,
+        })
       }
 
       // Per-kind ADR-0001 attempt reservation now occurs inside `startKind(kind)`
@@ -3098,6 +3130,16 @@ export function createValidatorRunner(svc) {
           plan.validatingStarting = false
           persist(agent, plan)
           syncMissionArtifacts(agent, plan, 'validation')
+          const lastStage = activeKinds.length > 0 ? activeKinds[activeKinds.length - 1] : 'validator'
+          recordMissionEvent?.(sessionId, {
+            kind: 'validation_verdict',
+            from: lastStage,
+            to: 'lead',
+            status: combined.verdict,
+            label: `Validation verdict: ${combined.verdict}${targetMilestoneId ? ` (${targetMilestoneId})` : ''}`,
+            milestoneId: targetMilestoneId ?? undefined,
+            childId: plan.lastValidation?.childId ?? undefined,
+          })
           void Promise.resolve(syncRepoMirrorForPlan?.(agent, plan)).catch(() => {})
           if (snapshotPath) {
             try { artifactsFor(sessionId)?.mirrorReport({ kind: 'validator', runId, sourcePath: snapshotPath }) } catch { /* best-effort */ }
@@ -3215,6 +3257,17 @@ export function createValidatorRunner(svc) {
           return finishRound()
         }
         if (nextKind) {
+          recordMissionEvent?.(sessionId, {
+            kind: 'validation_handoff',
+            from: kind,
+            to: nextKind,
+            status: allowHandoff ? 'deferred' : 'pass',
+            label: allowHandoff
+              ? 'Scrutiny deferred shell assertions → User Testing'
+              : `${kind === 'scrutiny' ? 'Scrutiny' : kind} passed → ${nextKind === 'user_testing' ? 'User Testing' : nextKind}`,
+            milestoneId: targetMilestoneId ?? undefined,
+            childId: job?.childId ?? undefined,
+          })
           try {
             await startKind(nextKind)
             return
@@ -3578,6 +3631,21 @@ export function createValidatorRunner(svc) {
         // Refresh the guard entry with the provider-assigned child id, if any.
         untrackChild(job.runId)
         trackChild(job)
+        const fromStage = kind === 'user_testing' && roundState.results.scrutiny
+          ? 'scrutiny'
+          : (conciseHostGate.status === 'pass' ? 'host_gate' : 'integration')
+        const kindLabel = kind === 'user_testing' ? 'User Testing' : 'Scrutiny'
+        recordMissionEvent?.(sessionId, {
+          kind: 'validation_start',
+          from: fromStage,
+          to: kind,
+          status: retryIndex > 0 ? 'retry' : 'running',
+          label: retryIndex > 0
+            ? `${kindLabel} retry #${retryIndex} (@${job.name})`
+            : `${kindLabel} started (@${job.name})`,
+          milestoneId: targetMilestoneId ?? undefined,
+          childId: job.childId ?? undefined,
+        })
 
         if (!usable(agent, plan, startSignal) || job.stopping || plan.generation !== startGen) {
           const stopRes = await svc.stopJob(job, 'gate-closed', live.disposeGraceMs)

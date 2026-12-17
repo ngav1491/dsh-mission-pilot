@@ -49,6 +49,7 @@ export const SESSION_LIFECYCLE_PORT_KEYS = Object.freeze([
   'setChildWrapUpNotice',
   'clearChildWrapUpNotice',
   'settleChildTerminal',
+  'recordMissionEvent',
 ])
 
 export const PLANNING_ORCHESTRATOR_PORT_KEYS = Object.freeze([
@@ -67,4 +68,5 @@ export const WATCHDOG_PORT_KEYS = Object.freeze([
   'syncMissionArtifacts', 'findPlanForTrackedChild',
   'findLiveJobByChildId', 'defaultMaxValidationRounds',
   'globalConfigSnapshot', 'isCurrentPlan',
+  'recordMissionEvent', 'getActivationPoolSnapshot',
 ])

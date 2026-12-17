@@ -8,6 +8,7 @@ import { promisify } from 'node:util'
 import { dispatchRole } from './dispatch.js'
 import {
   ACTIVATION_WAIT_TIMEOUT_MS,
+  DEFAULT_MAX_ACTIVE_CHILDREN,
   canSteerChild,
   createActivationBudget,
   disposeChildBounded,
@@ -552,6 +553,7 @@ export function createController(
     recentChildErrorsByChildId,
     activeInStepRetriesBySession,
     recentGuardDenialsBySession,
+    recentEventsBySession,
     denialStreaksByKey,
     denialStreaksByRef,
     pendingWakes,
@@ -602,6 +604,8 @@ export function createController(
     releaseActivationBudgetTokenNow,
     findLiveJobByChildId,
     getTrackedChildError,
+    recordMissionEvent,
+    clearRecentEvents,
     recordMissionSpillId,
     abortInStepRetries,
     getPlan,
@@ -1216,7 +1220,20 @@ export function createController(
     }
   }
 
-  function recordGuardDenial(sessionId, { agentLabel, role, tool, code, at }) {
+  function getActivationPoolSnapshot() {
+    const max = Number.isSafeInteger(activationBudget?.ceiling) && activationBudget.ceiling > 0
+      ? activationBudget.ceiling
+      : DEFAULT_MAX_ACTIVE_CHILDREN
+    const rawActive = typeof activationBudget?.activeCount === 'function'
+      ? activationBudget.activeCount()
+      : 0
+    return {
+      active: Math.max(0, Number.isSafeInteger(rawActive) ? rawActive : 0),
+      max,
+    }
+  }
+
+  function recordGuardDenial(sessionId, { agentLabel, role, tool, code, at, taskId = null, milestoneId = null, childId = null }) {
     if (!sessionId) return
     let list = recentGuardDenialsBySession.get(sessionId)
     if (!list) {
@@ -1227,6 +1244,22 @@ export function createController(
     if (list.length > MAX_RECENT_GUARD_DENIALS) {
       list.splice(0, list.length - MAX_RECENT_GUARD_DENIALS)
     }
+    const fromNode = role === 'scrutiny' || role === 'user_testing' || role === 'lead' || role === 'research'
+      ? role
+      : (role === 'planning_critic' || role === 'planning_advisor' || role === 'plan_advisor'
+        ? 'advisor'
+        : (role === 'validator' ? 'validator' : 'worker'))
+    recordMissionEvent(sessionId, {
+      kind: 'guard_denial',
+      from: fromNode,
+      to: 'guard',
+      status: 'denied',
+      label: `${agentLabel}: ${tool} (${code})`,
+      at,
+      taskId: taskId ?? undefined,
+      milestoneId: milestoneId ?? undefined,
+      childId: childId ?? undefined,
+    })
   }
 
   /**
@@ -1419,6 +1452,16 @@ export function createController(
               isDelta: Boolean(childPlan?.lastValidation?.headSha),
             }),
           )
+          recordMissionEvent(tracked.sessionId, {
+            kind: 'wrapup',
+            from: 'guard',
+            to: 'scrutiny',
+            status: 'warn',
+            label: `Scrutiny wrap-up notice (${nextCount}/${budget.hardLimit} reads)`,
+            at,
+            milestoneId: tracked.milestoneId ?? undefined,
+            childId: tracked.childId ?? undefined,
+          })
         }
         denialObj = checkScrutinyReadBudget(exec.name, usedReads, budget)
         if (!denialObj) {
@@ -1462,6 +1505,15 @@ export function createController(
             `[DSH Mission] Bạn đã dùng ${nextCount}/${CRITIC_HARD_READ_LIMIT} lượt đọc kiểm tra. `
             + 'Hãy DỪNG mở rộng khảo sát và gọi ngay `structured_output` dựa trên các bằng chứng đã xác minh.',
           )
+          recordMissionEvent(tracked.sessionId, {
+            kind: 'wrapup',
+            from: 'guard',
+            to: 'advisor',
+            status: 'warn',
+            label: `Plan Advisor wrap-up notice (${nextCount}/${CRITIC_HARD_READ_LIMIT} reads)`,
+            at,
+            childId: tracked.childId ?? undefined,
+          })
         }
         denialObj = checkPlanCriticReadBudget(exec.name, nextCount, CRITIC_HARD_READ_LIMIT)
         if (!denialObj) tracked.criticReadCalls = nextCount
@@ -1509,9 +1561,27 @@ export function createController(
         : 1
       tracked.lastErrorSignature = denialSig
       if (tracked.repeatErrorStreak >= currentWatchdogCfg().repeatErrorStreakThreshold && !isChildExemptFromStall(tracked)) {
+        const wasRepeatStalled = tracked.stallState === 'stalled' && tracked.stallReason === 'repeat_tool_errors'
         tracked.stallState = 'stalled'
         tracked.stallReason = 'repeat_tool_errors'
         if (!tracked.stalledAt) tracked.stalledAt = at
+        if (!wasRepeatStalled && tracked.sessionId) {
+          recordMissionEvent(tracked.sessionId, {
+            kind: 'stall',
+            from: tracked.validatorKind === 'scrutiny' || tracked.validatorKind === 'user_testing'
+              ? tracked.validatorKind
+              : (tracked.role === 'validator'
+                ? 'validator'
+                : (isAdvisorJobRole(tracked.role) ? 'advisor' : (tracked.role === 'research' ? 'research' : 'worker'))),
+            to: 'watchdog',
+            status: 'stalled',
+            label: `${tracked.taskId || `@${tracked.name || tracked.runId}`} stalled (repeat_tool_errors)`,
+            at,
+            taskId: tracked.taskId ?? undefined,
+            milestoneId: tracked.milestoneId ?? undefined,
+            childId: tracked.childId ?? undefined,
+          })
+        }
       }
       tracked.recentTools.push({
         name: exec.name,
@@ -1530,6 +1600,9 @@ export function createController(
         tool: exec.name,
         code,
         at,
+        taskId: tracked.taskId ?? null,
+        milestoneId: tracked.milestoneId ?? null,
+        childId: tracked.childId ?? null,
       })
       return applyDenialCircuitBreaker(exec.agent, exec.name, denialObj)
     }
@@ -1609,9 +1682,27 @@ export function createController(
         : 1
       tracked.lastErrorSignature = errSig
       if (tracked.repeatErrorStreak >= currentWatchdogCfg().repeatErrorStreakThreshold && !isChildExemptFromStall(tracked)) {
+        const wasRepeatStalled = tracked.stallState === 'stalled' && tracked.stallReason === 'repeat_tool_errors'
         tracked.stallState = 'stalled'
         tracked.stallReason = 'repeat_tool_errors'
         if (!tracked.stalledAt) tracked.stalledAt = at
+        if (!wasRepeatStalled && tracked.sessionId) {
+          recordMissionEvent(tracked.sessionId, {
+            kind: 'stall',
+            from: tracked.validatorKind === 'scrutiny' || tracked.validatorKind === 'user_testing'
+              ? tracked.validatorKind
+              : (tracked.role === 'validator'
+                ? 'validator'
+                : (isAdvisorJobRole(tracked.role) ? 'advisor' : (tracked.role === 'research' ? 'research' : 'worker'))),
+            to: 'watchdog',
+            status: 'stalled',
+            label: `${tracked.taskId || `@${tracked.name || tracked.runId}`} stalled (repeat_tool_errors)`,
+            at,
+            taskId: tracked.taskId ?? undefined,
+            milestoneId: tracked.milestoneId ?? undefined,
+            childId: tracked.childId ?? undefined,
+          })
+        }
       }
     } else {
       tracked.repeatErrorStreak = 0
@@ -2101,6 +2192,7 @@ export function createController(
       activeInStepRetriesBySession,
       plans,
       recentGuardDenialsBySession,
+      recentEventsBySession,
     },
     ports: {
       isClosed: () => closed,
@@ -2127,6 +2219,8 @@ export function createController(
       isCurrentPlan: (...a) => isCurrentPlan(...a),
       defaultMaxValidationRounds,
       globalConfigSnapshot: (...a) => globalConfigSnapshot(...a),
+      recordMissionEvent: (...a) => recordMissionEvent(...a),
+      getActivationPoolSnapshot: () => getActivationPoolSnapshot(),
     },
   })
   const {
@@ -2146,28 +2240,67 @@ export function createController(
   // observation, planning-stats accounting, stalled-turn detection, and the
   // Unified Planning Advisory registry. `runAdvisor` delegates to `plan-advisor.js`
   // (or an injected override) with the controller svc port.
-  const runUnifiedAdvisoryRunner = (agent, candidatePlan, signal, opts) => {
-    if (typeof planAdvisor === 'function') {
-      return planAdvisor(criticSvcPort, agent, candidatePlan, signal, opts)
+  const runUnifiedAdvisoryRunner = async (agent, candidatePlan, signal, opts) => {
+    const sid = agent?.session?.id ?? null
+    const isCustomRunner = typeof planAdvisor === 'function' || typeof planCritic === 'function'
+    if (isCustomRunner && sid) {
+      recordMissionEvent(sid, {
+        kind: 'dispatch',
+        from: 'lead',
+        to: 'advisor',
+        status: 'running',
+        label: 'Dispatched Plan Advisor',
+      })
     }
-    if (typeof planCritic === 'function') {
-      return planCritic(criticSvcPort, agent, candidatePlan, signal, opts)
-    }
-    if (typeof planAdvisorModule.runPlanAdvisor === 'function') {
-      return planAdvisorModule.runPlanAdvisor(criticSvcPort, agent, candidatePlan, signal, opts)
-    }
-    return {
-      ok: false,
-      verdict: 'SKIPPED',
-      summary: 'Planning advisory module is not available.',
-      verifiedPaths: [],
-      criticalFindings: [],
-      warnings: [],
-      openQuestions: [],
-      childId: null,
-      modelLabel: null,
-      error: null,
-      at: new Date(now()).toISOString(),
+    try {
+      let result
+      if (typeof planAdvisor === 'function') {
+        result = await planAdvisor(criticSvcPort, agent, candidatePlan, signal, opts)
+      } else if (typeof planCritic === 'function') {
+        result = await planCritic(criticSvcPort, agent, candidatePlan, signal, opts)
+      } else if (typeof planAdvisorModule.runPlanAdvisor === 'function') {
+        result = await planAdvisorModule.runPlanAdvisor(criticSvcPort, agent, candidatePlan, signal, opts)
+      } else {
+        result = {
+          ok: false,
+          verdict: 'SKIPPED',
+          summary: 'Planning advisory module is not available.',
+          verifiedPaths: [],
+          criticalFindings: [],
+          warnings: [],
+          openQuestions: [],
+          childId: null,
+          modelLabel: null,
+          error: null,
+          at: new Date(now()).toISOString(),
+        }
+      }
+      if (sid && result) {
+        const verdict = typeof result.verdict === 'string' && result.verdict.trim()
+          ? result.verdict.trim().toUpperCase()
+          : 'ERROR'
+        recordMissionEvent(sid, {
+          kind: 'advisory',
+          from: 'advisor',
+          to: 'lead',
+          status: verdict,
+          label: `Plan Advisor: ${verdict}`,
+          childId: result.childId ?? undefined,
+        })
+      }
+      return result
+    } catch (error) {
+      if (sid) {
+        const status = signal?.aborted ? 'CANCELLED' : 'ERROR'
+        recordMissionEvent(sid, {
+          kind: 'advisory',
+          from: 'advisor',
+          to: 'lead',
+          status,
+          label: status === 'CANCELLED' ? 'Plan Advisor cancelled' : 'Plan Advisor error',
+        })
+      }
+      throw error
     }
   }
 
@@ -2479,6 +2612,18 @@ export function createController(
           })
           if (!res.delivered) {
             ctx.logger?.warn?.(`Mission: không thể gửi soft wrap-up notice tới @${job.name}`)
+          } else {
+            const sid = agent?.session?.id ?? job.sessionId ?? null
+            recordMissionEvent(sid, {
+              kind: 'wrapup',
+              from: 'watchdog',
+              to: 'worker',
+              status: 'warn',
+              label: `Soft wrap-up notice (${remainingSec}s left) → ${job.taskId || `@${job.name}`}`,
+              taskId: job.taskId ?? undefined,
+              milestoneId: job.milestoneId ?? undefined,
+              childId: job.childId ?? undefined,
+            })
           }
         } catch (error) {
           ctx.logger?.warn?.(`Mission: không thể gửi soft wrap-up notice tới @${job.name}: ${error?.message || String(error)}`)
@@ -2607,6 +2752,19 @@ export function createController(
             })
             await syncTeamTaskOnFinish(agent, task, false)
             syncMissionArtifacts(agent, plan, 'plan')
+            const timeoutSid = agent?.session?.id ?? job.sessionId ?? null
+            recordMissionEvent(timeoutSid, {
+              kind: 'worker_complete',
+              from: 'worker',
+              to: 'lead',
+              status: wakeSalvage?.salvageable ? 'salvageable' : 'timeout',
+              label: wakeSalvage?.salvageable
+                ? `Worker ${task.id} timed out (salvageable)`
+                : `Worker ${task.id} timed out (@${job.name})`,
+              taskId: task.id,
+              milestoneId: task.milestoneId ?? job.milestoneId ?? undefined,
+              childId: job.childId ?? undefined,
+            })
           }
         } else if (job.role === 'validator') {
           plan.lastValidation = {
@@ -2696,6 +2854,7 @@ export function createController(
       boundedAdd(missingSessions, sessionId, MAX_SESSION_CACHE_ENTRIES)
       unsupportedVersionSessions.delete(sessionId)
       recentGuardDenialsBySession.delete(sessionId)
+      clearRecentEvents(sessionId)
       missionSessionSpillIds.delete(sessionId)
       store.remove(sessionId)
       removeSessionArtifacts(sessionId)
@@ -2775,6 +2934,7 @@ export function createController(
       unsupportedVersionSessions.delete(sessionId)
       latestViews.delete(sessionId)
       recentGuardDenialsBySession.delete(sessionId)
+      clearRecentEvents(sessionId)
       missionSessionSpillIds.delete(sessionId)
     }
     return res
@@ -3273,6 +3433,15 @@ export function createController(
               violatingPaths: scopeCheck.violatingPaths,
               checkedPaths: scopeCheck.checkedPaths,
             })
+            recordMissionEvent(agent?.session?.id ?? null, {
+              kind: 'integration',
+              from: 'worker',
+              to: 'integration',
+              status: 'out_of_scope',
+              label: `Integration blocked: ${entry.taskId} out of write_scopes`,
+              taskId: entry.taskId,
+              milestoneId: task.milestoneId ?? undefined,
+            })
             continue
           }
         }
@@ -3335,6 +3504,16 @@ export function createController(
               files: task.changedFiles,
               fastForward: Boolean(merged.fastForward),
             })
+            const shortSha = typeof plan.integration?.headSha === 'string' ? plan.integration.headSha.slice(0, 7) : ''
+            recordMissionEvent(agent?.session?.id ?? null, {
+              kind: 'integration',
+              from: 'worker',
+              to: 'integration',
+              status: 'merged',
+              label: `Merged ${entry.taskId} → integration${shortSha ? ` (${shortSha})` : ''}`,
+              taskId: entry.taskId,
+              milestoneId: task.milestoneId ?? undefined,
+            })
           }
         } else if (merged.status === 'conflict') {
           plan.integration.headSha = merged.headSha ?? before
@@ -3353,6 +3532,15 @@ export function createController(
             files: merged.conflictFiles,
             message: merged.message,
             aborted: merged.aborted !== false,
+          })
+          recordMissionEvent(agent?.session?.id ?? null, {
+            kind: 'integration',
+            from: 'worker',
+            to: 'integration',
+            status: 'conflict',
+            label: `Merge conflict on ${entry.taskId} (${merged.conflictFiles?.length ?? 0} file(s))`,
+            taskId: entry.taskId,
+            milestoneId: task.milestoneId ?? undefined,
           })
         } else {
           result.skipped.push({ taskId: entry.taskId, reason: merged.message || 'merge thất bại' })
@@ -4364,6 +4552,7 @@ export function createController(
     clearedSessions.delete(sessionId)
     missingSessions.delete(sessionId)
     unsupportedVersionSessions.delete(sessionId)
+    clearRecentEvents(sessionId)
     plan.generation = gen
     plan.jobs = new Set()
     plan.dispatchingTasks = new Set()
@@ -5527,6 +5716,8 @@ export function createController(
     confirmApprovedScopeExpansion,
     bumpSessionGeneration,
     adoptPlan,
+    recordMissionEvent,
+    getActivationPoolSnapshot,
     isClosed: () => closed,
   }
   const criticSvcPort = buildCriticPort(host)
@@ -5597,6 +5788,7 @@ export function createController(
     noteLeadPlanningActivity,
     grantCapabilities,
     getLiveActivity,
+    recordMissionEvent,
     runStallWatchdogTick,
     isStallWatchdogActive: () => watchdog.isStallWatchdogActive(),
     resolveSessionWorkspaceRoot,

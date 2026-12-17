@@ -1275,7 +1275,7 @@ test('WebUI slots, MissionDock, MissionBoardTab, commandUi.decorate, session bad
   const dispose = mod.apply(ctx)
   assert.ok(injectedStyle && injectedStyle.textContent.includes(':focus-visible'), 'focus-visible CSS must be injected')
 
-  // Verify all 7 slots registered.
+  // Verify all 8 slots registered (including conversation.view Mission Control cockpit).
   for (const name of [
     'plugins.row.config',
     'conversation.input.dock',
@@ -1284,10 +1284,14 @@ test('WebUI slots, MissionDock, MissionBoardTab, commandUi.decorate, session bad
     'conversation.session.header.actions',
     'sidebar.session.row.leading',
     'conversation.chat.turnTail',
+    'conversation.view',
   ]) {
     assert.ok(registeredSlots.has(name), `slot ${name} must be registered`)
   }
   assert.equal(registeredSlots.get('conversation.input.dock').entry.order, 15)
+  assert.equal(registeredSlots.get('conversation.view').entry.id, 'mission-control')
+  assert.equal(registeredSlots.get('conversation.view').entry.order, 20)
+  assert.equal(registeredSlots.get('conversation.view').entry.label(), 'Mission Control')
   assert.equal(registeredTabs.length, 2)
   const boardTab = registeredTabs.find(def => def.kind === 'missionBoard')
   assert.ok(boardTab)
@@ -1409,7 +1413,7 @@ test('WebUI slots, MissionDock, MissionBoardTab, commandUi.decorate, session bad
   assert.equal(decoratedCommand, null)
   assert.equal(injectedStyle, null)
   assert.ok(ctx.disposed.includes('locale:missionPilot'))
-  assert.equal(slotDisposed.length, 9)
+  assert.equal(slotDisposed.length, 10)
 })
 
 test('apply(ctx) degrades gracefully when optional services are absent', () => {
@@ -7707,4 +7711,477 @@ test('MissionBoardTab & MissionDock: additive Kanban view, progress stepper/bars
   assert.equal(findAll(boardView.tree, n => n.props?.['data-mission-milestone-progress'] === 'M1').length, 1)
   assert.ok(textOf(boardView.tree).includes('S 2/3 · UT 1/3'))
   boardView.unmount()
+})
+
+test('ADR-0016 MissionBoardTab Pop-out Float / Dock button and quick Cockpit switcher preserve defaults', () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { MissionBoardTab, DICT_EN, DICT_VI } = mod.__internals
+  assert.deepEqual(Object.keys(DICT_EN).sort(), Object.keys(DICT_VI).sort())
+
+  const floated = []
+  const docked = []
+  let cockpitOpened = 0
+  const ctx = createMockCtx()
+  ctx.sidebarRight = {
+    ...ctx.sidebarRight,
+    float: tabId => floated.push(tabId),
+    dock: paneId => docked.push(paneId),
+  }
+  const missionFace = createObservable({
+    id: 'm-float',
+    title: 'Float Test Mission',
+    objective: 'Verify pop-out float and dock controls',
+    phase: 'executing',
+    approved: true,
+    planVersion: 1,
+    milestones: [{ id: 'M1', title: 'Core', status: 'active', total: 1, completed: 0 }],
+    tasks: [{ id: 't1', subject: 'Build UI', status: 'in_progress', mode: 'worktree', milestoneId: 'M1' }],
+    updatedAt: Date.now(),
+  })
+
+  // 1. Docked tab renders Pop out button and calls sidebarRight.float(tabInfo.tab.id).
+  const dockedTabInfo = { tab: { id: 'tab-mission-1' }, panel: { id: 'pane-dock-1', isFloating: false } }
+  const viewDocked = mount(MissionBoardTab, {
+    ctx,
+    sessionId: 's-float',
+    missionFace,
+    useTabInfo: () => dockedTabInfo,
+    onOpenCockpit: () => { cockpitOpened += 1 },
+  })
+  const floatBtn = findAll(viewDocked.tree, n => n.type === 'button' && n.props?.['data-mission-board-float'] !== undefined)[0]
+  assert.ok(floatBtn, 'docked board must render float button')
+  assert.equal(floatBtn.props.type, 'button')
+  assert.equal(findAll(viewDocked.tree, n => n.type === 'button' && n.props?.['data-mission-board-dock'] !== undefined).length, 0)
+  floatBtn.props.onClick()
+  assert.deepEqual(floated, ['tab-mission-1'])
+
+  // Quick Cockpit button invokes onOpenCockpit without touching milestones collapsed state.
+  const cockpitBtn = findAll(viewDocked.tree, n => n.type === 'button' && n.props?.['data-mission-open-cockpit'] !== undefined)[0]
+  assert.ok(cockpitBtn)
+  cockpitBtn.props.onClick()
+  assert.equal(cockpitOpened, 1)
+  const msToggle = findAll(viewDocked.tree, n => n.type === 'button' && n.props?.['data-mission-board-toggle'] === 'milestones')[0]
+  assert.equal(msToggle.props['aria-expanded'], false)
+  viewDocked.unmount()
+
+  // 2. Floating tab renders Dock button and calls sidebarRight.dock(tabInfo.panel.id).
+  const floatingTabInfo = { tab: { id: 'tab-mission-1' }, panel: { id: 'pane-float-9', isFloating: true } }
+  const viewFloating = mount(MissionBoardTab, {
+    ctx,
+    sessionId: 's-float',
+    missionFace,
+    useTabInfo: () => floatingTabInfo,
+  })
+  const dockBtn = findAll(viewFloating.tree, n => n.type === 'button' && n.props?.['data-mission-board-dock'] !== undefined)[0]
+  assert.ok(dockBtn, 'floating board must render dock button')
+  assert.equal(dockBtn.props.type, 'button')
+  dockBtn.props.onClick()
+  assert.deepEqual(docked, ['pane-float-9'])
+  viewFloating.unmount()
+
+  // 3. Empty pre-mission board also exposes Float and Cockpit buttons cleanly.
+  const emptyFace = createObservable(null)
+  const viewEmpty = mount(MissionBoardTab, {
+    ctx,
+    sessionId: 's-float',
+    missionFace: emptyFace,
+    useTabInfo: () => dockedTabInfo,
+  })
+  assert.equal(viewEmpty.tree.props['data-mission-board'], 'empty')
+  assert.equal(findAll(viewEmpty.tree, n => n.type === 'button' && n.props?.['data-mission-board-float'] !== undefined).length, 1)
+  assert.equal(findAll(viewEmpty.tree, n => n.type === 'button' && n.props?.['data-mission-open-cockpit'] !== undefined).length, 1)
+  viewEmpty.unmount()
+})
+
+test('ADR-0016 MissionTopologyGraph, MissionDagGraph, MissionGanttTimeline, MissionExecutiveHud, and MissionQualityPanel render rich visuals and honor Rule R4', () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const {
+    buildMissionTopologyModel,
+    MissionTopologyGraph,
+    computeTaskDagLayout,
+    MissionDagGraph,
+    buildMissionTimelineLanes,
+    MissionGanttTimeline,
+    buildAssertionMatrixModel,
+    buildBlockerConvergenceSeries,
+    buildExecutiveKpiModel,
+    MissionExecutiveHud,
+    MissionQualityPanel,
+    createLocalTranslator,
+  } = mod.__internals
+  const t = createLocalTranslator('en')
+  const nowMs = 1_750_000_000_000
+
+  const mission = {
+    id: 'm-cockpit',
+    title: 'Visual Cockpit Mission',
+    objective: 'Build animated Mission Control center',
+    phase: 'executing',
+    approved: true,
+    planVersion: 2,
+    maxWorkers: 3,
+    runningWorkers: 1,
+    runningValidators: 1,
+    workerSoftWrapUpLeadMs: 240_000,
+    capabilities: {
+      mode: 'strict',
+      toolGroups: ['core-read', 'core-dev'],
+      hiddenGroups: [{ id: 'mcp:heavy', toolCount: 18, estimatedTokens: 4200 }],
+      estimatedSavedTokens: 4200,
+    },
+    validationBudget: {
+      scope: 'milestone',
+      maxRounds: 3,
+      activeTarget: 'M1',
+      activeKinds: {
+        scrutiny: { attempts: 2, rounds: 2, max: 3, remaining: 1, exhausted: false },
+        user_testing: { attempts: 1, rounds: 1, max: 3, remaining: 2, exhausted: false },
+      },
+    },
+    milestones: [
+      { id: 'M1', title: 'Foundation', status: 'active', total: 3, completed: 1 },
+      { id: 'M2', title: 'Polish', status: 'pending', total: 1, completed: 0 },
+    ],
+    validationContract: [
+      { id: 'A-01', description: 'API schema passes', milestoneId: 'M1', verifier: 'scrutiny', required: true, status: 'pass', evidence: 'Checked types' },
+      { id: 'A-02', description: 'E2E flow passes', milestoneId: 'M1', verifier: 'both', required: true, status: 'fail', evidence: 'Returned 500' },
+    ],
+    lastValidation: {
+      verdict: 'RETRY',
+      milestoneId: 'M1',
+      hostGate: { status: 'pass', passed: true },
+      findings: [{ id: 'f1', assertionId: 'A-02', severity: 'P0_CONTRACT', fileLine: 'api.js:42', message: 'Null guard missing' }],
+      blockerLedger: {
+        entries: [
+          { id: 'b1', status: 'resolved', severity: 'P1_REGRESSION', message: 'Old bug fixed' },
+          { id: 'b2', status: 'newly_introduced', severity: 'P0_CONTRACT', assertionId: 'A-02', message: 'Null guard missing' },
+        ],
+        scopeDriftWarning: true,
+        scopeDriftReasons: ['New blocker outside prior scope'],
+      },
+      assertionResults: [
+        { id: 'A-01', status: 'pass', evidence: 'Verified cleanly' },
+        { id: 'A-02', status: 'fail', evidence: '500 on empty body' },
+      ],
+    },
+    scrutinyValidation: { verdict: 'PASS_WITH_NOTES', round: 2, childId: 'child-scr-2' },
+    userTestingValidation: { verdict: 'RETRY', round: 1, childId: 'child-ut-1' },
+    validationHistory: [
+      { kind: 'scrutiny', verdict: 'RETRY', round: 1, attempt: 1, startedAt: nowMs - 300_000, finishedAt: nowMs - 240_000, durationMs: 60_000, blockers: ['b1'], childId: 'child-scr-1' },
+      { kind: 'scrutiny', verdict: 'PASS_WITH_NOTES', round: 2, attempt: 2, startedAt: nowMs - 180_000, finishedAt: nowMs - 120_000, durationMs: 60_000, blockers: [], childId: 'child-scr-2' },
+    ],
+    integration: { branch: 'mission/cockpit/integration', baseHead: '1111111', headSha: 'abcdef1234', conflictTaskIds: [] },
+    tasks: [
+      {
+        id: 't1', subject: 'Core schema', status: 'completed', mode: 'worktree', milestoneId: 'M1',
+        assertionIds: ['A-01'], route: { provider: 'p1', model: 'm-fast' },
+        startedAt: nowMs - 500_000, finishedAt: nowMs - 380_000, durationMs: 120_000,
+        childId: 'child-t1', usage: { uncachedInputTokens: 1200, outputTokens: 800 },
+      },
+      {
+        id: 't2', subject: 'API handler', status: 'in_progress', mode: 'worktree', milestoneId: 'M1',
+        blockedBy: ['t1'], assertionIds: ['A-02'], workerName: 'mw-t2',
+        route: { provider: 'p1', model: 'm-pro' },
+        startedAt: nowMs - 1_000_000, childId: 'child-t2',
+        runHistory: [{ attempt: 1, startedAt: nowMs - 1_100_000, finishedAt: nowMs - 1_020_000, reusedWorktree: false }, { attempt: 2, startedAt: nowMs - 1_000_000, reusedWorktree: true }],
+      },
+      {
+        id: 't3', subject: 'Fix contract bug', status: 'pending', mode: 'worktree', milestoneId: 'M1',
+        origin: 'fix', blockedBy: ['t2'], supersedesTaskIds: ['t1'],
+      },
+      {
+        id: 't4', subject: 'Final UI pass', status: 'pending', mode: 'readonly', milestoneId: 'M2',
+        blockedBy: ['t3'],
+      },
+    ],
+  }
+
+  const liveActivity = {
+    ok: true,
+    timestamp: nowMs,
+    stalledCount: 1,
+    activationPool: { active: 2, max: 6 },
+    activeJobs: [
+      {
+        runId: 'run-t2', role: 'worker', taskId: 't2', childId: 'child-t2', name: 'mw-t2',
+        status: 'running', currentTool: 'edit', startedAt: nowMs - 1_000_000, deadlineMs: 1_200_000,
+        stallState: 'stalled', stallReason: 'idle_no_stream', idleMs: 195_000,
+        route: { provider: 'p1', model: 'm-pro' },
+      },
+      {
+        runId: 'run-ut', role: 'validator', kind: 'user_testing', childId: 'child-ut-live',
+        status: 'running', currentTool: 'bash', startedAt: nowMs - 60_000, deadlineMs: 600_000,
+      },
+    ],
+    recentGuardDenials: [{ tool: 'bash', code: 'MISSION_TEST_DENY' }],
+    recentEvents: [
+      { id: 'ev-1', at: nowMs - 3_000, kind: 'dispatch', from: 'lead', to: 't2', taskId: 't2', label: 'Dispatched t2', status: 'active' },
+      { id: 'ev-2', at: nowMs - 1_000, kind: 'validation_handoff', from: 'val-scrutiny', to: 'val-user-testing', label: 'Handoff to User Testing', status: 'active' },
+    ],
+  }
+
+  // 1. Topology pure model + SVG + feed + rescue/chat/task callbacks.
+  const topoModel = buildMissionTopologyModel(mission, liveActivity, nowMs)
+  assert.equal(topoModel.activeCount, 2)
+  assert.equal(topoModel.stalledCount, 1)
+  assert.ok(topoModel.nodes.some(n => n.id === 'lead'))
+  assert.ok(topoModel.nodes.some(n => n.taskId === 't2' && n.health === 'stalled'))
+  assert.ok(topoModel.edges.some(e => e.pulsing === true))
+
+  const selectedTasks = []
+  const openedChats = []
+  const rescued = []
+  const topoView = mount(MissionTopologyGraph, {
+    mission,
+    liveActivity,
+    onSelectTask: id => selectedTasks.push(id),
+    onOpenSubagent: (childId, mode) => openedChats.push({ childId, mode }),
+    onRescue: id => rescued.push(id),
+    t,
+  })
+  assert.equal(findAll(topoView.tree, n => n.props?.['data-mission-topology-svg'] !== undefined).length, 1)
+  assert.equal(findAll(topoView.tree, n => n.props?.['data-mission-topo-feed'] !== undefined).length, 1)
+  const rescueBtn = findAll(topoView.tree, n => n.type === 'button' && n.props?.['data-mission-topo-rescue'] !== undefined)[0]
+  assert.ok(rescueBtn)
+  rescueBtn.props.onClick()
+  assert.equal(rescued.length, 1)
+  const chatBtn = findAll(topoView.tree, n => n.type === 'button' && n.props?.['data-mission-topo-feed-chat'] !== undefined)[0]
+  assert.ok(chatBtn)
+  chatBtn.props.onClick()
+  assert.equal(openedChats.length, 1)
+  topoView.unmount()
+
+  // 2. DAG pure layout (including cycle safety & critical path) + SVG click.
+  const dagLayout = computeTaskDagLayout(mission.tasks, mission.milestones)
+  assert.ok(dagLayout.criticalTaskIds.includes('t1'))
+  assert.ok(dagLayout.criticalTaskIds.includes('t4'))
+  assert.equal(dagLayout.lanes.length, 2)
+  const cyclicLayout = computeTaskDagLayout([
+    { id: 'c1', subject: 'Cycle A', status: 'pending', blockedBy: ['c2'] },
+    { id: 'c2', subject: 'Cycle B', status: 'pending', blockedBy: ['c1'] },
+  ], [])
+  assert.equal(cyclicLayout.nodes.length, 2)
+
+  const dagView = mount(MissionDagGraph, {
+    tasks: mission.tasks,
+    milestones: mission.milestones,
+    onSelectTask: id => selectedTasks.push(id),
+    t,
+  })
+  assert.equal(findAll(dagView.tree, n => n.props?.['data-mission-dag-svg'] !== undefined).length, 1)
+  const dagNodeT2 = findAll(dagView.tree, n => n.props?.['data-mission-dag-node'] === 't2')[0]
+  assert.ok(dagNodeT2)
+  dagNodeT2.props.onClick()
+  assert.equal(selectedTasks.at(-1), 't2')
+  dagView.unmount()
+
+  // 3. Gantt timeline pure lanes (wrap-up T-240s + deadline) + rendered bars.
+  const timeline = buildMissionTimelineLanes(mission, liveActivity, nowMs)
+  assert.ok(timeline.lanes.length >= 2)
+  const workerSegs = timeline.lanes.flatMap(l => l.segments).filter(s => s.taskId === 't2')
+  assert.ok(workerSegs.some(s => s.wrapUpPct !== null && s.deadlinePct !== null))
+  const ganttView = mount(MissionGanttTimeline, {
+    mission,
+    liveActivity,
+    nowMs,
+    onSelectTask: id => selectedTasks.push(id),
+    onOpenSubagent: (childId, mode) => openedChats.push({ childId, mode }),
+    t,
+  })
+  assert.equal(ganttView.tree.props['data-mission-gantt'], 'ready')
+  assert.ok(findAll(ganttView.tree, n => n.props?.['data-mission-gantt-wrapup'] !== undefined).length >= 1)
+  assert.ok(findAll(ganttView.tree, n => n.props?.['data-mission-gantt-deadline'] !== undefined).length >= 1)
+  ganttView.unmount()
+
+  // 4. Executive HUD (dual gauges + Rule R4 real Host tokens vs unreported).
+  const kpiWithUsage = buildExecutiveKpiModel(mission, liveActivity, id => (id === 'child-t2' ? 3500 : null))
+  assert.equal(kpiWithUsage.activationPool.active, 2)
+  assert.equal(kpiWithUsage.activationPool.max, 6)
+  assert.equal(kpiWithUsage.roleTokens.total, 5500)
+  const kpiWithoutUsage = buildExecutiveKpiModel(
+    { ...mission, tasks: mission.tasks.map(tk => ({ ...tk, usage: undefined })) },
+    liveActivity,
+    () => null,
+  )
+  assert.equal(kpiWithoutUsage.roleTokens.total, null, 'Rule R4: never fabricate token totals when unreported')
+
+  const hudView = mount(MissionExecutiveHud, {
+    mission,
+    liveActivity,
+    tokenTotalFor: id => (id === 'child-t2' ? 3500 : null),
+    t,
+  })
+  assert.equal(findAll(hudView.tree, n => n.props?.['data-mission-kpi-hud'] !== undefined).length, 1)
+  assert.equal(findAll(hudView.tree, n => n.props?.['data-mission-budget-gauges'] === 'dual').length, 1)
+  assert.equal(findAll(hudView.tree, n => n.props?.['data-mission-kpi-host-tokens'] === '5500').length, 1)
+  hudView.unmount()
+
+  const hudNoUsage = mount(MissionExecutiveHud, {
+    mission: { ...mission, tasks: mission.tasks.map(tk => ({ ...tk, usage: undefined })) },
+    liveActivity,
+    tokenTotalFor: () => null,
+    t,
+  })
+  assert.equal(findAll(hudNoUsage.tree, n => n.props?.['data-mission-kpi-host-tokens'] === 'unavailable').length, 1)
+  hudNoUsage.unmount()
+
+  // 5. Quality Panel (Assertion x Verifier Matrix + Blocker Convergence burn-down + Scope Drift).
+  const matrixModel = buildAssertionMatrixModel(mission)
+  assert.equal(matrixModel.rows.length, 2)
+  assert.equal(matrixModel.summary.pass, 1)
+  assert.equal(matrixModel.summary.fail, 1)
+  const convergence = buildBlockerConvergenceSeries(mission)
+  assert.equal(convergence.scopeDriftWarning, true)
+  assert.ok(convergence.rounds.length >= 2)
+
+  const qualityView = mount(MissionQualityPanel, {
+    mission,
+    onSelectTask: id => selectedTasks.push(id),
+    t,
+  })
+  assert.equal(findAll(qualityView.tree, n => n.props?.['data-mission-assertion-matrix'] === '2').length, 1)
+  assert.equal(findAll(qualityView.tree, n => n.props?.['data-mission-scope-drift-badge'] === 'true').length, 1)
+  const cellBtn = findAll(qualityView.tree, n => n.type === 'button' && n.props?.['data-mission-matrix-cell'] === 'A-02:scrutiny')[0]
+  assert.ok(cellBtn)
+  cellBtn.props.onClick()
+  qualityView.rerender()
+  assert.equal(findAll(qualityView.tree, n => n.props?.['data-mission-matrix-detail'] === 'A-02').length, 1)
+  const taskJumpBtn = findAll(qualityView.tree, n => n.type === 'button' && n.props?.['data-mission-matrix-task-jump'] === 't2')[0]
+  assert.ok(taskJumpBtn)
+  taskJumpBtn.props.onClick()
+  assert.equal(selectedTasks.at(-1), 't2')
+  qualityView.unmount()
+})
+
+test('ADR-0016 MissionControlView (conversation.view) handles empty state, bounded scrollport, all 5 subviews, Rescue 2-click confirm, Drawer, and Back to Chat', async () => {
+  const { React, mount } = createReactHarness()
+  const { mod } = loadClient(React)
+  const { MissionControlView } = mod.__internals
+  const ctx = createMockCtx()
+  const openedViews = []
+  let completedRequests = 0
+
+  // 1. Empty state when no Mission is active.
+  const emptyFace = createObservable(null)
+  const emptyView = mount(MissionControlView, {
+    ctx,
+    sessionId: 's-cockpit',
+    missionFace: emptyFace,
+    openView: viewId => openedViews.push(viewId),
+  })
+  assert.equal(emptyView.tree.props['data-mission-cockpit'], 'empty')
+  assert.equal(emptyView.tree.props['data-conversation-composer-overlay'], '')
+  const emptyScroll = findAll(emptyView.tree, n => n.props?.['data-mission-cockpit-scroll'] !== undefined)[0]
+  assert.ok(String(emptyScroll.props.style?.paddingBottom || '').includes('--dsh-composer-height'))
+  assert.ok(textOf(emptyView.tree).includes('/mission <objective>'))
+  const backBtnEmpty = findAll(emptyView.tree, n => n.type === 'button' && n.props?.['data-mission-cockpit-back-chat'] !== undefined)[0]
+  backBtnEmpty.props.onClick()
+  assert.equal(openedViews.at(-1), 'chat')
+  const openModelsBtn = findAll(emptyView.tree, n => n.type === 'button' && n.props?.['data-mission-cockpit-open-models'] !== undefined)[0]
+  openModelsBtn.props.onClick()
+  assert.equal(ctx.openedTabs.at(-1).kind, 'missionBoard')
+  emptyView.unmount()
+
+  // 2. Active Mission cockpit across all 5 subviews + interactions.
+  const commandsRun = []
+  const openedChats = []
+  const missionFace = createObservable({
+    id: 'm-live',
+    title: 'Cockpit Live Mission',
+    objective: 'Ship visual command center',
+    phase: 'executing',
+    paused: false,
+    approved: true,
+    maxWorkers: 2,
+    runningWorkers: 1,
+    runningValidators: 0,
+    milestones: [{ id: 'M1', title: 'Core', status: 'active', total: 2, completed: 1 }],
+    tasks: [
+      { id: 't1', subject: 'Setup', status: 'completed', mode: 'readonly', milestoneId: 'M1', startedAt: 1000, finishedAt: 4000, durationMs: 3000 },
+      { id: 't2', subject: 'Implement view', status: 'in_progress', mode: 'worktree', milestoneId: 'M1', blockedBy: ['t1'], workerName: 'mw-t2', childId: 'child-live-t2', startedAt: 5000 },
+    ],
+    validationContract: [{ id: 'V1', description: 'Passes tests', milestoneId: 'M1', verifier: 'scrutiny', required: true, status: 'pending' }],
+    updatedAt: Date.now(),
+  })
+  const liveActivity = {
+    ok: true,
+    timestamp: 10_000,
+    stalledCount: 0,
+    activationPool: { active: 1, max: 6 },
+    activeJobs: [{ runId: 'r-t2', role: 'worker', taskId: 't2', childId: 'child-live-t2', name: 'mw-t2', status: 'running', currentTool: 'edit', startedAt: 5000, deadlineMs: 1_200_000 }],
+    recentEvents: [{ id: 'e1', at: 9_000, kind: 'dispatch', from: 'lead', to: 't2', taskId: 't2', label: 'Dispatch t2', status: 'active' }],
+  }
+
+  const cockpitView = mount(MissionControlView, {
+    ctx,
+    sessionId: 's-cockpit',
+    missionFace,
+    liveActivity,
+    openView: viewId => openedViews.push(viewId),
+    viewRequest: { view: 'mission-control', focus: 'kanban' },
+    completeViewRequest: () => { completedRequests += 1 },
+    onRunCommand: async line => { commandsRun.push(line); return { ok: true } },
+    onOpenSubagent: (childId, _ti, mode) => { openedChats.push({ childId, mode }); return true },
+  })
+  assert.equal(cockpitView.tree.props['data-mission-cockpit'], 'active')
+  assert.equal(completedRequests, 1, 'focus viewRequest must be acknowledged')
+  assert.equal(cockpitView.tree.props['data-mission-cockpit-subview'], 'kanban')
+  for (const btn of findAll(cockpitView.tree, n => n.type === 'button')) {
+    assert.equal(btn.props.type, 'button')
+  }
+
+  // Click a task card in Kanban -> inline TaskDetailDrawer opens; click Chat -> subagent chat opens.
+  const kanbanChat = findAll(cockpitView.tree, n => n.type === 'button' && n.props?.['data-mission-kanban-chat'] === 't2')[0]
+  assert.ok(kanbanChat)
+  kanbanChat.props.onClick({ stopPropagation() {} })
+  assert.equal(openedChats.at(-1).childId, 'child-live-t2')
+
+  const kanbanCard = findAll(cockpitView.tree, n => n.props?.['data-mission-kanban-card'] === 't2')[0]
+  kanbanCard.props.onClick()
+  cockpitView.rerender()
+  assert.equal(findAll(cockpitView.tree, n => n.props?.['data-mission-task-drawer'] !== undefined).length, 1)
+
+  // Switch through all 5 subviews and verify expected sections mount cleanly.
+  const clickSubtab = id => {
+    const tab = findAll(cockpitView.tree, n => n.type === 'button' && n.props?.['data-mission-cockpit-tab'] === id)[0]
+    assert.ok(tab, `subview tab ${id} must exist`)
+    tab.props.onClick()
+    cockpitView.rerender()
+  }
+  clickSubtab('overview')
+  assert.equal(findAll(cockpitView.tree, n => n.props?.['data-mission-kpi-hud'] !== undefined).length, 1)
+  assert.equal(findAll(cockpitView.tree, n => n.props?.['data-mission-topology-svg'] !== undefined).length, 1)
+  clickSubtab('topology')
+  assert.equal(findAll(cockpitView.tree, n => n.props?.['data-mission-cockpit-section'] === 'active-agents').length, 1)
+  clickSubtab('timeline')
+  assert.equal(findAll(cockpitView.tree, n => n.props?.['data-mission-dag-svg'] !== undefined).length, 1)
+  assert.equal(findAll(cockpitView.tree, n => n.props?.['data-mission-gantt'] !== undefined).length, 1)
+  clickSubtab('quality')
+  assert.equal(findAll(cockpitView.tree, n => n.props?.['data-mission-assertion-matrix'] !== undefined).length, 1)
+
+  // Pause & 2-click confirmed Rescue & Back to Chat.
+  const pauseBtn = findAll(cockpitView.tree, n => n.type === 'button' && n.props?.['data-mission-cockpit-pause-resume'] === 'pause')[0]
+  pauseBtn.props.onClick()
+  await flush()
+  cockpitView.rerender()
+  assert.equal(commandsRun.at(-1), '/mission pause')
+
+  const rescueBtn1 = findAll(cockpitView.tree, n => n.type === 'button' && n.props?.['data-mission-cockpit-rescue'] === 'idle')[0]
+  rescueBtn1.props.onClick()
+  cockpitView.rerender()
+  assert.equal(commandsRun.includes('/mission rescue'), false, 'first click arms 2-click confirm while worker runs')
+  const rescueBtn2 = findAll(cockpitView.tree, n => n.type === 'button' && n.props?.['data-mission-cockpit-rescue'] === 'armed')[0]
+  assert.ok(rescueBtn2)
+  assert.equal(rescueBtn2.props['aria-pressed'], true)
+  rescueBtn2.props.onClick()
+  await flush()
+  cockpitView.rerender()
+  assert.equal(commandsRun.at(-1), '/mission rescue')
+
+  const backBtn = findAll(cockpitView.tree, n => n.type === 'button' && n.props?.['data-mission-cockpit-back-chat'] !== undefined)[0]
+  backBtn.props.onClick()
+  assert.equal(openedViews.at(-1), 'chat')
+  cockpitView.unmount()
 })

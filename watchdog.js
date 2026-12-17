@@ -16,6 +16,7 @@
 import { existsSync } from 'node:fs'
 import { basename } from 'node:path'
 import {
+  DEFAULT_MAX_ACTIVE_CHILDREN,
   canSteerChild,
   safeSteerChild,
 } from './host-adapter.js'
@@ -60,6 +61,24 @@ const SHELL_TOOL_NAMES = Object.freeze(new Set([
   'pwsh_persistent',
 ]))
 
+const MAX_RECENT_EVENTS_SNAPSHOT = 32
+
+function roleNodeForEntry(entry) {
+  if (!entry || typeof entry !== 'object') return 'worker'
+  if (entry.validatorKind === 'scrutiny') return 'scrutiny'
+  if (entry.validatorKind === 'user_testing') return 'user_testing'
+  if (entry.role === 'validator') return 'validator'
+  if (
+    entry.role === 'planning_critic'
+    || entry.role === 'planning_advisor'
+    || entry.role === 'plan_advisor'
+  ) {
+    return 'advisor'
+  }
+  if (entry.role === 'research') return 'research'
+  return 'worker'
+}
+
 /**
  * Create the watchdog for one controller mount.
  *
@@ -87,6 +106,7 @@ export function createWatchdog(deps) {
     activeInStepRetriesBySession,
     plans,
     recentGuardDenialsBySession,
+    recentEventsBySession = null,
   } = maps
   const {
     isClosed: closedFn,
@@ -117,6 +137,8 @@ export function createWatchdog(deps) {
   const findLiveJobByChildId = ports.findLiveJobByChildId
   const defaultMaxValidationRounds = ports.defaultMaxValidationRounds
   const globalConfigSnapshot = ports.globalConfigSnapshot ?? (() => null)
+  const recordMissionEvent = typeof ports.recordMissionEvent === 'function' ? ports.recordMissionEvent : null
+  const getActivationPoolSnapshot = typeof ports.getActivationPoolSnapshot === 'function' ? ports.getActivationPoolSnapshot : null
   let stallWatchdogTimer = null
 
   function setChildWrapUpNotice(childId, text) {
@@ -195,6 +217,19 @@ export function createWatchdog(deps) {
     }
     if (!claimTerminalSettlement(liveJob)) return
     liveJob.stalledAborted = true
+    const abortSid = ownerAgent?.session?.id ?? entry?.sessionId ?? null
+    if (abortSid && recordMissionEvent) {
+      recordMissionEvent(abortSid, {
+        kind: 'stall',
+        from: roleNodeForEntry(entry ?? liveJob),
+        to: 'watchdog',
+        status: 'aborted',
+        label: `Watchdog aborted ${liveJob.taskId || `@${liveJob.name}`} (${reason})`,
+        taskId: liveJob.taskId ?? entry?.taskId ?? undefined,
+        milestoneId: liveJob.milestoneId ?? entry?.milestoneId ?? undefined,
+        childId: liveJob.childId ?? entry?.childId ?? undefined,
+      })
+    }
     const childAgent = resolveChildAgent(liveJob.childId ?? entry?.childId)
     try { childAgent?.cancel?.({ kind: 'hook', reason: 'mission-stall-watchdog' }) } catch { /* best-effort */ }
 
@@ -440,9 +475,23 @@ export function createWatchdog(deps) {
         continue
       }
 
+      const prevStallState = entry.stallState ?? 'healthy'
+      const prevStallReason = entry.stallReason ?? null
       entry.stallState = nextState
       entry.stallReason = nextReason
       if (!entry.stalledAt) entry.stalledAt = ts
+      if (entry.sessionId && recordMissionEvent && (prevStallState !== nextState || prevStallReason !== nextReason)) {
+        recordMissionEvent(entry.sessionId, {
+          kind: 'stall',
+          from: roleNodeForEntry(entry),
+          to: 'watchdog',
+          status: nextState,
+          label: `${entry.taskId || `@${entry.name || entry.runId}`} ${nextState} (${nextReason})`,
+          taskId: entry.taskId ?? undefined,
+          milestoneId: entry.milestoneId ?? undefined,
+          childId: liveJob?.childId ?? entry.childId ?? undefined,
+        })
+      }
 
       // Stage 1 (Phase 0 scope): Stall Watchdog intervention is limited to
       // approved-execution Worker telemetry. Planning children (research /
@@ -765,7 +814,24 @@ export function createWatchdog(deps) {
       })
     }
     const stalledCount = activeJobs.filter(item => item.stallState === 'stalled').length
-    const recentGuardDenials = (recentGuardDenialsBySession.get(sid) ?? []).map(item => ({ ...item }))
+    const recentGuardDenials = (recentGuardDenialsBySession?.get(sid) ?? []).map(item => ({ ...item }))
+    const recentEvents = (recentEventsBySession?.get(sid) ?? [])
+      .slice(-MAX_RECENT_EVENTS_SNAPSHOT)
+      .map(item => ({ ...item }))
+    const poolSnap = (() => {
+      if (!getActivationPoolSnapshot) return null
+      try { return getActivationPoolSnapshot() } catch { return null }
+    })()
+    const poolMax = Number.isSafeInteger(poolSnap?.max) && poolSnap.max > 0
+      ? poolSnap.max
+      : DEFAULT_MAX_ACTIVE_CHILDREN
+    const poolActiveRaw = Number.isSafeInteger(poolSnap?.active) && poolSnap.active >= 0
+      ? poolSnap.active
+      : 0
+    const activationPool = {
+      active: Math.max(poolActiveRaw, activeJobs.length),
+      max: poolMax,
+    }
     const pendingAskInFlight = Boolean(livePlan?.phase === 'planning' && !livePlan?.approved && livePlan?.pendingAskInFlight)
     return {
       ok: true,
@@ -775,6 +841,8 @@ export function createWatchdog(deps) {
       pendingAskInFlight,
       activeJobs,
       recentGuardDenials,
+      recentEvents,
+      activationPool,
     }
   }
   return {

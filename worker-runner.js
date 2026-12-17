@@ -782,6 +782,7 @@ export const WORKER_RUNNER_PORT_KEYS = Object.freeze([
   'stopJob',
   'transientRetryOptions',
   'confirmApprovedScopeExpansion',
+  'recordMissionEvent',
 ])
 // Narrow port contract (ADR-0011): freeze the exact keys above so
 // renaming a port field breaks loudly in tests instead of silently.
@@ -1835,6 +1836,18 @@ export function createWorkerRunner(svc) {
           expandedPersisted = true
         }
         persist(agent, plan)
+        svc.recordMissionEvent?.(sessionId, {
+          kind: 'dispatch',
+          from: 'lead',
+          to: 'worker',
+          status: reusedWorktree ? 'warm_retry' : 'running',
+          label: reusedWorktree
+            ? `Warm Retry ${task.id} → @${job.name}`
+            : `Dispatched ${task.id} → @${job.name}`,
+          taskId: task.id,
+          milestoneId: task.milestoneId ?? DEFAULT_MILESTONE_ID,
+          childId: job.childId ?? undefined,
+        })
 
         await syncTeamTaskOnStart(agent, task, activation.childId, startSignal)
 
@@ -2020,6 +2033,16 @@ export function createWorkerRunner(svc) {
             armJobDeadline(agent, plan, retryJob, live.workerTimeoutMs, live.disposeGraceMs, { softWrapUpLeadMs })
             syncGoalDisarm?.(agent, plan)
             persist(agent, plan)
+            svc.recordMissionEvent?.(sessionId, {
+              kind: 'dispatch',
+              from: 'lead',
+              to: 'worker',
+              status: 'failover',
+              label: `Pool failover ${task.id} → @${retryJob.name}`,
+              taskId: task.id,
+              milestoneId: task.milestoneId ?? DEFAULT_MILESTONE_ID,
+              childId: retryJob.childId ?? undefined,
+            })
 
             await syncTeamTaskOnStart(agent, task, retryActivation.childId, retryStartSignal)
             attachSettlement(retryJob, retryActivation)
@@ -2254,6 +2277,16 @@ export function createWorkerRunner(svc) {
             armJobDeadline(agent, plan, retryJob, effectiveDeadline, live.disposeGraceMs, { softWrapUpLeadMs })
             syncGoalDisarm?.(agent, plan)
             persist(agent, plan)
+            svc.recordMissionEvent?.(sessionId, {
+              kind: 'dispatch',
+              from: 'lead',
+              to: 'worker',
+              status: 'retry',
+              label: `Transient retry ${task.id} → @${retryJob.name}`,
+              taskId: task.id,
+              milestoneId: task.milestoneId ?? DEFAULT_MILESTONE_ID,
+              childId: retryJob.childId ?? undefined,
+            })
 
             await syncTeamTaskOnStart(agent, task, retryActivation.childId, retryStartSignal)
             attachSettlement(retryJob, retryActivation)
@@ -2371,6 +2404,18 @@ export function createWorkerRunner(svc) {
           })
           await syncTeamTaskOnFinish(agent, task, false).catch(ignore)
           syncMissionArtifacts(agent, plan, 'plan')
+          if (!escalation.__eventRecorded) {
+            svc.recordMissionEvent?.(sessionId, {
+              kind: 'escalation',
+              from: 'worker',
+              to: 'lead',
+              status: escalation.reasonCode || 'blocked',
+              label: `${task.id} escalated (${escalation.reasonCode || 'blocked'})`,
+              taskId: task.id,
+              milestoneId: task.milestoneId ?? DEFAULT_MILESTONE_ID,
+              childId: activeJob.childId ?? undefined,
+            })
+          }
           return {
             handled: true,
             handoffRetried: false,
@@ -2540,6 +2585,21 @@ export function createWorkerRunner(svc) {
                 })
                 await syncTeamTaskOnFinish(agent, task, okRun)
                 syncMissionArtifacts(agent, plan, 'plan')
+                const completeStatus = okRun
+                  ? (task.integrationStatus === INTEGRATION_TASK_STATUS.outOfScope ? 'out_of_scope' : 'completed')
+                  : (sum.reason === 'empty_no_changes'
+                    ? 'empty_no_changes'
+                    : ((sum.reason === 'timeout' || activeJob.timedOut) ? 'timeout' : 'failed'))
+                svc.recordMissionEvent?.(sessionId, {
+                  kind: 'worker_complete',
+                  from: 'worker',
+                  to: 'lead',
+                  status: completeStatus,
+                  label: `Worker ${task.id} ${completeStatus} (@${activeJob.name})`,
+                  taskId: task.id,
+                  milestoneId: task.milestoneId ?? DEFAULT_MILESTONE_ID,
+                  childId: activeJob.childId ?? undefined,
+                })
               } catch (handlerErr) {
                 if (activeJob.finished || (activeJob.terminalSettled && !settledAsBlocked)) {
                   handoffRetried = true
@@ -2672,6 +2732,17 @@ export function createWorkerRunner(svc) {
                 recordRecentJob?.(plan, activeJob, { state: 'failed', finishedAt: task.finishedAt, reportName: null, error: msg || 'error' })
                 await syncTeamTaskOnFinish(agent, task, false)
                 syncMissionArtifacts(agent, plan, 'plan')
+                const rejectStatus = activeJob.timedOut ? 'timeout' : 'failed'
+                svc.recordMissionEvent?.(sessionId, {
+                  kind: 'worker_complete',
+                  from: 'worker',
+                  to: 'lead',
+                  status: rejectStatus,
+                  label: `Worker ${task.id} ${rejectStatus} (@${activeJob.name})`,
+                  taskId: task.id,
+                  milestoneId: task.milestoneId ?? DEFAULT_MILESTONE_ID,
+                  childId: activeJob.childId ?? undefined,
+                })
               } catch (handlerErr) {
                 if (activeJob.finished || (activeJob.terminalSettled && !settledAsBlocked)) {
                   handoffRetried = true

@@ -29,6 +29,23 @@ import { resolveDshInstallRoots, schemaAnchor } from './schema.js'
 
 const MAX_SESSION_CACHE_ENTRIES = 500
 const MAX_RECENT_JOBS = 12
+export const MAX_RECENT_EVENTS = 32
+export const MAX_EVENT_LABEL_CHARS = 120
+export const MISSION_EVENT_KINDS = Object.freeze([
+  'dispatch',
+  'worker_complete',
+  'integration',
+  'validation_start',
+  'validation_handoff',
+  'validation_verdict',
+  'wake',
+  'wrapup',
+  'stall',
+  'escalation',
+  'guard_denial',
+  'advisory',
+])
+const MISSION_EVENT_KIND_SET = new Set(MISSION_EVENT_KINDS)
 const VALID_ESCALATION_REASON_CODES = new Set([
   'needs_scope',
   'needs_capability',
@@ -40,6 +57,45 @@ const DSH_PACKAGE_DEP_ROOTS = Object.freeze(resolveDshInstallRoots({
   schemaAnchor,
   includeDefaults: true,
 }))
+
+function cleanEventField(value, maxLen, fallback = '') {
+  if (typeof value !== 'string') return fallback
+  const singleLine = value.replace(/\s+/gu, ' ').trim()
+  if (!singleLine) return fallback
+  return clipText(singleLine, maxLen)
+}
+
+/**
+ * Pure sanitizer for RAM-only Mission Control transition events (Rule R6).
+ * Enforces allowlisted `kind`, collapses whitespace, caps `label` to <= 120 chars,
+ * and never accepts raw prompt/stream text blobs.
+ */
+export function normalizeMissionEvent(event, { now = Date.now, id = null } = {}) {
+  if (!event || typeof event !== 'object') return null
+  const kind = typeof event.kind === 'string' ? event.kind.trim() : ''
+  if (!MISSION_EVENT_KIND_SET.has(kind)) return null
+  const at = typeof event.at === 'number' && Number.isFinite(event.at) ? event.at : now()
+  const resolvedId = cleanEventField(event.id, 64) || cleanEventField(id, 64) || `ev-${at}`
+  const from = cleanEventField(event.from, 48, 'system')
+  const to = cleanEventField(event.to, 48, 'lead')
+  const label = cleanEventField(event.label, MAX_EVENT_LABEL_CHARS, kind)
+  const status = cleanEventField(event.status, 48, 'info')
+  const taskId = cleanEventField(event.taskId, 80)
+  const milestoneId = cleanEventField(event.milestoneId, 80)
+  const childId = cleanEventField(event.childId, 120)
+  return {
+    id: resolvedId,
+    at,
+    kind,
+    from,
+    to,
+    label,
+    status,
+    ...(taskId ? { taskId } : {}),
+    ...(milestoneId ? { milestoneId } : {}),
+    ...(childId ? { childId } : {}),
+  }
+}
 
 function projectCompactRoute(route) {
   if (!route || typeof route !== 'object' || Array.isArray(route) || !route.provider || !route.model) return null
@@ -100,6 +156,8 @@ export function createSessionLifecycle(deps) {
   const recentChildErrorsByChildId = new Map() // childId -> latest agent/error payload (RAM-only)
   const activeInStepRetriesBySession = new Map() // sessionId -> Set<AbortController>
   const recentGuardDenialsBySession = new Map() // sessionId -> bounded last 20 guard denials
+  const recentEventsBySession = new Map() // sessionId -> bounded last 32 RAM-only transition events
+  let missionEventSeq = 0
   const denialStreaksByKey = new Map() // agentKey -> { key, count }
   const denialStreaksByRef = new WeakMap() // fallback for anonymous agent mocks
   const pendingWakes = new Map() // agent -> { events: [], timer }
@@ -704,6 +762,36 @@ export function createSessionLifecycle(deps) {
     return null
   }
 
+  function recordMissionEvent(sessionId, event) {
+    const sid = typeof sessionId === 'string' ? sessionId.trim() : ''
+    if (!sid || !event || typeof event !== 'object') return null
+    const entry = normalizeMissionEvent(event, {
+      now,
+      id: `ev-${++missionEventSeq}`,
+    })
+    if (!entry) return null
+    let list = recentEventsBySession.get(sid)
+    if (!list) {
+      if (recentEventsBySession.size >= MAX_SESSION_CACHE_ENTRIES) {
+        const oldest = recentEventsBySession.keys().next().value
+        if (oldest !== undefined) recentEventsBySession.delete(oldest)
+      }
+      list = []
+      recentEventsBySession.set(sid, list)
+    }
+    list.push(entry)
+    if (list.length > MAX_RECENT_EVENTS) {
+      list.splice(0, list.length - MAX_RECENT_EVENTS)
+    }
+    return entry
+  }
+
+  function clearRecentEvents(sessionId) {
+    if (typeof sessionId === 'string' && sessionId) {
+      recentEventsBySession.delete(sessionId)
+    }
+  }
+
   function recordMissionSpillId(rootSessionId, id) {
     if (typeof rootSessionId !== 'string' || !rootSessionId.trim()) return
     if (typeof id !== 'string' || !id.trim()) return
@@ -839,6 +927,34 @@ export function createSessionLifecycle(deps) {
         activationBudget.release(previousToken)
       }
       activationBudgetTokensByRunId.set(job.runId, activationToken)
+    }
+    if (!existing && resolvedSessionId) {
+      if (resolvedRole === 'research') {
+        const scoutName = typeof job.researchRole === 'string' && job.researchRole.trim()
+          ? job.researchRole.trim()
+          : (job.name || job.runId)
+        recordMissionEvent(resolvedSessionId, {
+          kind: 'dispatch',
+          from: 'lead',
+          to: 'research',
+          status: 'running',
+          label: `Dispatched research scout: ${scoutName}`,
+          childId: resolvedChildId ?? undefined,
+        })
+      } else if (
+        resolvedRole === 'planning_critic'
+        || resolvedRole === 'planning_advisor'
+        || resolvedRole === 'plan_advisor'
+      ) {
+        recordMissionEvent(resolvedSessionId, {
+          kind: 'dispatch',
+          from: 'lead',
+          to: 'advisor',
+          status: 'running',
+          label: `Dispatched Plan Advisor @${job.name || job.runId}`,
+          childId: resolvedChildId ?? undefined,
+        })
+      }
     }
     ensureStallWatchdogRunning()
   }
@@ -981,6 +1097,19 @@ export function createSessionLifecycle(deps) {
     pendingChildEscalations.set(childId, escalation)
     if (activeJob) {
       activeJob.pendingEscalation = escalation
+    }
+    if (tracked.sessionId) {
+      recordMissionEvent(tracked.sessionId, {
+        kind: 'escalation',
+        from: 'worker',
+        to: 'lead',
+        status: reasonCode,
+        label: `${tracked.taskId || tracked.name || 'Worker'} escalated (${reasonCode})`,
+        taskId: tracked.taskId ?? undefined,
+        milestoneId: tracked.milestoneId ?? undefined,
+        childId,
+      })
+      Object.defineProperty(escalation, '__eventRecorded', { value: true, enumerable: false })
     }
     return {
       ok: true,
@@ -1344,6 +1473,28 @@ export function createSessionLifecycle(deps) {
         plan.queuedWakeIds.add(msg.id)
         plan.queuedWakeEvents.set(msg.id, events)
       }
+      const sid = agent?.session?.id ?? null
+      if (sid) {
+        const firstEv = events[0]
+        const wakeFrom = events.length === 1
+          ? (firstEv?.role === 'validator'
+            ? (firstEv?.validatorKind === 'scrutiny' || firstEv?.validatorKind === 'user_testing'
+              ? firstEv.validatorKind
+              : 'validator')
+            : (firstEv?.role === 'planning_critic' || firstEv?.role === 'planning_advisor'
+              ? 'advisor'
+              : (firstEv?.role === 'research' ? 'research' : 'worker')))
+          : 'mission'
+        recordMissionEvent(sid, {
+          kind: 'wake',
+          from: wakeFrom,
+          to: 'lead',
+          status: 'delivered',
+          label: summaryTitle,
+          taskId: events.length === 1 ? (firstEv?.taskId ?? undefined) : undefined,
+          milestoneId: events.length === 1 ? (firstEv?.milestoneId ?? undefined) : undefined,
+        })
+      }
     } catch (error) {
       ctx.logger?.warn?.(`Mission: không thể đánh thức Lead qua followup: ${error?.message || String(error)}`)
     }
@@ -1435,6 +1586,7 @@ export function createSessionLifecycle(deps) {
       stoppingBudgetReleases.clear()
       missionSessionSpillIds.clear()
       recentChildErrorsByChildId.clear()
+      recentEventsBySession.clear()
       for (const agent of [...pendingWakes.keys()]) clearPendingWake(agent)
       for (const agent of [...plans.keys()]) void forget(agent, { deletePersisted: false })
     }
@@ -1484,6 +1636,7 @@ export function createSessionLifecycle(deps) {
     recentChildErrorsByChildId,
     activeInStepRetriesBySession,
     recentGuardDenialsBySession,
+    recentEventsBySession,
     denialStreaksByKey,
     denialStreaksByRef,
     pendingWakes,
@@ -1536,6 +1689,8 @@ export function createSessionLifecycle(deps) {
     releaseActivationBudgetTokenNow,
     findLiveJobByChildId,
     getTrackedChildError,
+    recordMissionEvent,
+    clearRecentEvents,
     recordMissionSpillId,
     abortInStepRetries,
     getPlan,

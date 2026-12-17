@@ -229,6 +229,39 @@
           inject: () => ({ sessions: sessionsOf() }),
         }, props => h(MissionStructuredOutputTail, { ...props, ctx })))
 
+        // 6. Full-width Mission Control visual cockpit (`conversation.view`, order: 20).
+        addSlot(ctx, disposers, 'conversation.view', () => ctx.slots.register({
+          name: 'conversation.view',
+          id: COCKPIT_VIEW_ID,
+          order: 20,
+          locale: NS,
+          label: () => translateFor(ctx, 'cockpit.viewTab'),
+          inject: sessionId => {
+            const sidOf = () => resolveSessionIdOf(sessionId)
+            return {
+              missionFace: missionFaceOf(sessionId),
+              sessions: sessionsOf(),
+              onRunCommand: line => executeMissionCommand(ctx, sidOf(), line),
+              onOpenArtifact: (kind, name, tabInfo) => openMissionArtifact(ctx, sidOf(), kind, name, tabInfo),
+              onOpenSubagent: (childId, tabInfo, mode) => openSubagentChat(ctx, sidOf(), childId, tabInfo, mode),
+              onOpenBoard: () => {
+                requestMissionBoardView(sidOf(), 'board')
+                if (!openMissionBoard(ctx, sidOf())) {
+                  return executeMissionCommand(ctx, sidOf(), '/mission board')
+                }
+                return { ok: true }
+              },
+              onOpenModels: () => {
+                requestMissionBoardView(sidOf(), 'models')
+                if (!openMissionBoard(ctx, sidOf())) {
+                  return executeMissionCommand(ctx, sidOf(), '/mission models')
+                }
+                return { ok: true }
+              },
+            }
+          },
+        }, props => h(MissionControlView, { ...props, ctx })))
+
         let disposed = false
         const disposeAll = () => {
           if (disposed) return
@@ -250,6 +283,8 @@
         NS,
         BOARD_TAB_ID,
         BOARD_TAB_KIND,
+        COCKPIT_VIEW_ID,
+        COCKPIT_SUBVIEWS,
         ARTIFACT_TAB_ID,
         ARTIFACT_TAB_KIND,
         ARTIFACT_PROTOCOL,
@@ -382,6 +417,20 @@
         MissionDock,
         MissionBoardTab,
         MissionBoardTabTitle,
+        buildMissionTopologyModel,
+        MissionTopologyGraph,
+        computeTaskDagLayout,
+        MissionDagGraph,
+        buildMissionTimelineLanes,
+        MissionGanttTimeline,
+        buildAssertionMatrixModel,
+        buildBlockerConvergenceSeries,
+        buildExecutiveKpiModel,
+        MissionExecutiveHud,
+        MissionQualityPanel,
+        MissionControlView,
+        openMissionCockpit,
+        normalizeCockpitSubview,
         MissionHeaderAction,
         MissionSessionBadge,
         MissionStructuredOutputTail,
