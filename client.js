@@ -5,9 +5,13 @@ window.__ModuleLoader__.load({
     const h = React.createElement
     let uiPrimitives = null
     try {
-      uiPrimitives = require('@deepseek-ai/dsh-client-ui-primitives')
+      uiPrimitives = require('@deepseek-ai/dsh-client-ui-primitives/client')
     } catch {
-      uiPrimitives = null
+      try {
+        uiPrimitives = require('@deepseek-ai/dsh-client-ui-primitives')
+      } catch {
+        uiPrimitives = null
+      }
     }
 
     const ENTRY = 'local-dsh-mission-pilot'
@@ -4271,7 +4275,20 @@ window.__ModuleLoader__.load({
         const reqId = ++reqIdRef.current
         setCatalog(current => ({ ...current, status: 'loading' }))
         try {
-          const response = await ctx.remote.session.modelCatalog()
+          const remoteModels = readService(ctx, 'remote.models')
+          const remote = readService(ctx, 'remote')
+          const remoteSession = readService(ctx, 'remote.session')
+          const fetchCatalog = typeof remoteModels?.catalog === 'function'
+            ? () => remoteModels.catalog()
+            : (typeof remote?.models?.catalog === 'function'
+              ? () => remote.models.catalog()
+              : (typeof remoteSession?.modelCatalog === 'function'
+                ? () => remoteSession.modelCatalog()
+                : (typeof remote?.session?.modelCatalog === 'function'
+                  ? () => remote.session.modelCatalog()
+                  : null)))
+          if (!fetchCatalog) throw new Error('model catalog remote unavailable')
+          const response = await fetchCatalog()
           if (!mountedRef.current || reqIdRef.current !== reqId) return
           if (response?.ok) {
             setCatalog({
@@ -19403,10 +19420,21 @@ window.__ModuleLoader__.load({
         setObjectiveExpanded(false)
       }, [missionId, sessionId])
 
-      // Honor one-shot DSH conversation.view focus requests (e.g. subview or task:<id>).
+      // Honor one-shot DSH conversation.view focus requests (both legacy string
+      // focus on 0.2.2 and object `{ kind, ... }` ConversationFocus on DSH >= 0.3.0).
       React.useEffect(() => {
         if (!viewRequest || viewRequest.view !== COCKPIT_VIEW_ID) return
-        const focus = typeof viewRequest.focus === 'string' ? viewRequest.focus.trim() : ''
+        const rawFocus = viewRequest.focus
+        let focus = ''
+        if (typeof rawFocus === 'string') {
+          focus = rawFocus.trim()
+        } else if (rawFocus && typeof rawFocus === 'object') {
+          if (typeof rawFocus.taskId === 'string' && rawFocus.taskId.trim()) {
+            focus = `task:${rawFocus.taskId.trim()}`
+          } else if (typeof rawFocus.subview === 'string' && rawFocus.subview.trim()) {
+            focus = rawFocus.subview.trim()
+          }
+        }
         if (focus.startsWith('task:')) {
           const id = focus.slice(5).trim()
           if (id) setSelectedTaskId(id)
@@ -19531,7 +19559,7 @@ window.__ModuleLoader__.load({
       const handleBackToChat = () => {
         rescue.clear()
         if (typeof openView === 'function') {
-          openView('chat', '')
+          openView('chat')
         }
       }
 

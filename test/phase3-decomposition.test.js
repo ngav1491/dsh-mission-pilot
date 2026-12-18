@@ -47,7 +47,7 @@ test('phase3 modules: session-lifecycle, planning-orchestrator, watchdog, ports 
     assert.ok(pkg.files.includes(`${mod}.js`), `package.json files must include ${mod}.js`)
     assert.ok(existsSync(join(rootDir, `${mod}.js`)), `${mod}.js must exist`)
   }
-  assert.equal(pkg.version, '0.6.1')
+  assert.equal(pkg.version, '0.6.2')
   assert.ok(!JSON.stringify(pkg.dsh?.client?.inject ?? []).includes('@deepseek-ai/dsh-client-ui-primitives'),
     'dsh.client.inject must never contain dsh-client-ui-primitives (Rule R7)')
 })

@@ -764,7 +764,45 @@ export function pwshInstallHintFor() {
   return 'winget install --id Microsoft.PowerShell -e --source winget'
 }
 
+let toolVisibilityEvalDepth = 0
+let lastObservedHostToolNames = null
+
+/**
+ * Refresh the cached snapshot of live host tool names OUTSIDE `ToolsService.read()`
+ * (at plugin load and on `tools/change`), so `quickNeedsFsFallback` (`fsInspectFallback: "auto"`)
+ * can still detect missing `read`/`glob`/`grep` inside a DSH 0.3.0 tool visibility
+ * predicate without re-entering `ctx.tools`.
+ */
+export function refreshObservedHostToolNames(ctx, agent = null, resolvePresetScope = null) {
+  if (toolVisibilityEvalDepth > 0) return lastObservedHostToolNames
+  const observed = collectLiveToolNames(ctx, agent, resolvePresetScope)
+  if (observed instanceof Set) {
+    lastObservedHostToolNames = observed
+  }
+  return lastObservedHostToolNames
+}
+
+/**
+ * Guard evaluation of per-Agent tool visibility predicates (DSH >= 0.3.0
+ * included `ToolRegistry`) so nested helpers never re-enter `ctx.tools` while
+ * `ToolsService.read()` holds `viewing = true` (which would throw an
+ * inclusion-cycle `ToolCompositionError`).
+ */
+export function runInToolVisibilityPredicate(fn) {
+  toolVisibilityEvalDepth++
+  try {
+    return fn()
+  } finally {
+    toolVisibilityEvalDepth--
+  }
+}
+
+export function isEvaluatingToolVisibility() {
+  return toolVisibilityEvalDepth > 0
+}
+
 function collectLiveToolNames(ctx, agent = null, resolvePresetScope = null) {
+  if (toolVisibilityEvalDepth > 0) return lastObservedHostToolNames
   if (!ctx || typeof ctx !== 'object') return null
   let tools
   try {
@@ -808,6 +846,21 @@ function collectLiveToolNames(ctx, agent = null, resolvePresetScope = null) {
         const agentView = tools.view(targetAgent)
         if (agentView?.visible instanceof Map) { gotAnyList = true; addItems([...agentView.visible.keys()]) }
         if (agentView?.restrictableNames instanceof Set) { gotAnyList = true; addItems([...agentView.restrictableNames]) }
+      }
+    }
+    if (!gotAnyList && typeof tools.getAll === 'function') {
+      const globalAll = tools.getAll()
+      if (Array.isArray(globalAll)) { gotAnyList = true; addItems(globalAll) }
+      if (targetAgent) {
+        const presetScope = typeof resolvePresetScope === 'function' ? resolvePresetScope(targetAgent) : undefined
+        if (presetScope && presetScope !== targetAgent) {
+          addItems(tools.getAll(presetScope))
+        }
+        addItems(tools.getAll(targetAgent))
+      }
+      if (names.size <= 1 && names.has('run_code') && typeof tools.visible === 'function') {
+        const vis = tools.visible(targetAgent ?? undefined)
+        if (vis instanceof Map) { gotAnyList = true; addItems([...vis.keys()]) }
       }
     }
     if (!gotAnyList && typeof tools.list === 'function') {

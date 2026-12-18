@@ -871,28 +871,53 @@ export async function probeHostModuleIdentity(opts = {}) {
     )
   }
 
-  // --- dsh-session identity probe -----------------------------------------
+  // --- dsh-session / dsh-session-store identity probe (DSH 0.2.2 + 0.3.0) ---
+  // In DSH >= 0.3.0 (`session-store-package`), `@deepseek-ai/dsh-session` is an
+  // interface-only library while `Session` (class) and `appendPluginRecord`
+  // live in `@deepseek-ai/dsh-session-store`. Probe `dsh-session-store` first
+  // when resolvable and carrying runtime symbols, falling back to `dsh-session`
+  // on 0.2.2 hosts and single-specifier test harnesses.
+  let sessionSpecifier = '@deepseek-ai/dsh-session'
+  let sessionMod = null
+  let sessionImportError = null
   try {
-    const located = resolveInstall('@deepseek-ai/dsh-session')
-    session.entry = located?.entry ?? null
-  } catch (error) {
-    sessionWarnings.push(`dsh-session: không resolve được từ host install tree (${error?.message || String(error)})`)
+    const storeLocated = resolveInstall('@deepseek-ai/dsh-session-store')
+    const storeMod = await importAnchored('@deepseek-ai/dsh-session-store')
+    if (typeof storeMod?.Session === 'function' || typeof storeMod?.appendPluginRecord === 'function') {
+      sessionSpecifier = '@deepseek-ai/dsh-session-store'
+      session.entry = storeLocated?.entry ?? null
+      sessionMod = storeMod
+    }
+  } catch {
+    /* 0.2.2 host or test harness without dsh-session-store — fall through to dsh-session */
   }
-  try {
-    const mod = await importAnchored('@deepseek-ai/dsh-session')
-    session.hasAppendPluginRecord = typeof mod?.appendPluginRecord === 'function'
-    if (typeof mod?.Session !== 'function') {
-      sessionWarnings.push('dsh-session: module thiếu Session constructor (có thể là bản sao sai/phiên bản khác).')
+  if (!sessionMod) {
+    try {
+      const located = resolveInstall('@deepseek-ai/dsh-session')
+      session.entry = located?.entry ?? null
+    } catch (error) {
+      sessionWarnings.push(`dsh-session: không resolve được từ host install tree (${error?.message || String(error)})`)
+    }
+    try {
+      sessionMod = await importAnchored('@deepseek-ai/dsh-session')
+    } catch (error) {
+      sessionImportError = error
+    }
+  }
+  if (sessionImportError) {
+    sessionWarnings.push(`${sessionSpecifier}: import host-anchored thất bại (${sessionImportError?.message || String(sessionImportError)}).`)
+  } else {
+    session.hasAppendPluginRecord = typeof sessionMod?.appendPluginRecord === 'function'
+    if (typeof sessionMod?.Session !== 'function') {
+      sessionWarnings.push(`${sessionSpecifier}: module thiếu Session constructor (có thể là bản sao sai/phiên bản khác).`)
     }
     if (!session.hasAppendPluginRecord) {
-      sessionWarnings.push('dsh-session: module thiếu appendPluginRecord — projection publishing sẽ tắt âm thầm.')
+      sessionWarnings.push(`${sessionSpecifier}: module thiếu appendPluginRecord — projection publishing sẽ tắt âm thầm.`)
     }
-  } catch (error) {
-    sessionWarnings.push(`dsh-session: import host-anchored thất bại (${error?.message || String(error)}).`)
   }
   if (session.entry && isInsideDir(session.entry, moduleDir)) {
     sessionWarnings.push(
-      `dsh-session: entry "${session.entry}" nằm TRONG thư mục plugin ("${moduleDir}") — `
+      `${sessionSpecifier}: entry "${session.entry}" nằm TRONG thư mục plugin ("${moduleDir}") — `
       + 'đây là bản sao cục bộ thứ hai; appendPluginRecord sẽ reject mọi Session thật của Host (T-10).',
     )
   }
@@ -946,11 +971,12 @@ export function readHostConfigSnapshot(config, inspect) {
 // 6. HMR-overlap registration safety + bounded child disposal (F-06)
 // ---------------------------------------------------------------------------
 
-const DUPLICATE_REGISTRATION_MESSAGE_RE = /already|duplicate|exists/i
+const DUPLICATE_REGISTRATION_MESSAGE_RE = /already|duplicate|exists|several definitions/i
 
 export function isDuplicateRegistrationError(error) {
   if (!error || typeof error !== 'object') return false
   if (error.code === 'DUPLICATE_TOOL' || error.code === 'DUPLICATE_COMMAND' || error.code === 'ALREADY_REGISTERED') return true
+  if (error.code === 'INVALID_TOOL_COMPOSITION' && /several definitions/i.test(String(error.message ?? ''))) return true
   return DUPLICATE_REGISTRATION_MESSAGE_RE.test(String(error.message ?? ''))
 }
 
@@ -1061,6 +1087,25 @@ export function registerToolsSafe(toolsService, tool, options, { ctx = null, log
     eventName: 'tools/change',
     dupMessage: error => `Mission: bỏ qua đăng ký tool trùng trong lúc HMR overlap: ${tool?.name ?? '(unknown)'} (${error?.message ?? String(error)})`,
     failMessage: err => `Mission: đăng ký lại tool ${tool?.name ?? '(unknown)'} sau HMR overlap thất bại: ${err?.message ?? String(err)}`,
+    ctx,
+    logger,
+    retryDelaysMs,
+  })
+}
+
+/**
+ * Include a composable per-Agent tool registry on `ctx.tools` (DSH >= 0.3.0
+ * `tool-registry-roots`), tolerating HMR mount-overlap conflicts (`ToolCompositionError:
+ * tool "..." has several definitions`). On duplicate conflict, retries via
+ * `tools/change` + bounded timers so the surviving fiber reclaims all Mission
+ * tools immediately when the disposing fiber unwinds.
+ */
+export function registerToolRegistrySafe(toolsService, registry, { ctx = null, logger, retryDelaysMs = DEFAULT_HMR_RETRY_DELAYS_MS } = {}) {
+  return registerWithHmrRetry({
+    registerOnce: () => toolsService.include(registry),
+    eventName: 'tools/change',
+    dupMessage: error => `Mission: bỏ qua đăng ký tool registry trùng trong lúc HMR overlap (${error?.message ?? String(error)})`,
+    failMessage: err => `Mission: đăng ký lại tool registry sau HMR overlap thất bại: ${err?.message ?? String(err)}`,
     ctx,
     logger,
     retryDelaysMs,
@@ -1288,14 +1333,23 @@ export function publishHostProjectionRecord({ sessionHost } = {}, session, recor
 }
 
 /**
- * Lazily load (once) the host-anchored `@deepseek-ai/dsh-session` module for
- * projection publishing. Resolves `null` when unavailable — publishing then
- * falls back to the session-method path only.
+ * Lazily load (once) the host-anchored `@deepseek-ai/dsh-session-store` (DSH >= 0.3.0)
+ * or `@deepseek-ai/dsh-session` (DSH 0.2.2) module for projection publishing.
+ * Resolves `null` when unavailable — publishing then falls back to the
+ * session-method path only.
  */
 let cachedSessionHostPromise = null
 export function loadHostSessionModule() {
   if (!cachedSessionHostPromise) {
-    cachedSessionHostPromise = importHostAnchoredModule('@deepseek-ai/dsh-session').catch(() => null)
+    let specifier = '@deepseek-ai/dsh-session'
+    try {
+      if (resolveHostInstallModule('@deepseek-ai/dsh-session-store')?.entry) {
+        specifier = '@deepseek-ai/dsh-session-store'
+      }
+    } catch {
+      specifier = '@deepseek-ai/dsh-session'
+    }
+    cachedSessionHostPromise = importHostAnchoredModule(specifier).catch(() => null)
   }
   return cachedSessionHostPromise
 }

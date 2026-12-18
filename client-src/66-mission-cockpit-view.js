@@ -85,10 +85,21 @@
         setObjectiveExpanded(false)
       }, [missionId, sessionId])
 
-      // Honor one-shot DSH conversation.view focus requests (e.g. subview or task:<id>).
+      // Honor one-shot DSH conversation.view focus requests (both legacy string
+      // focus on 0.2.2 and object `{ kind, ... }` ConversationFocus on DSH >= 0.3.0).
       React.useEffect(() => {
         if (!viewRequest || viewRequest.view !== COCKPIT_VIEW_ID) return
-        const focus = typeof viewRequest.focus === 'string' ? viewRequest.focus.trim() : ''
+        const rawFocus = viewRequest.focus
+        let focus = ''
+        if (typeof rawFocus === 'string') {
+          focus = rawFocus.trim()
+        } else if (rawFocus && typeof rawFocus === 'object') {
+          if (typeof rawFocus.taskId === 'string' && rawFocus.taskId.trim()) {
+            focus = `task:${rawFocus.taskId.trim()}`
+          } else if (typeof rawFocus.subview === 'string' && rawFocus.subview.trim()) {
+            focus = rawFocus.subview.trim()
+          }
+        }
         if (focus.startsWith('task:')) {
           const id = focus.slice(5).trim()
           if (id) setSelectedTaskId(id)
@@ -213,7 +224,7 @@
       const handleBackToChat = () => {
         rescue.clear()
         if (typeof openView === 'function') {
-          openView('chat', '')
+          openView('chat')
         }
       }
 

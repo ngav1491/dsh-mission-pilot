@@ -914,7 +914,20 @@
         const reqId = ++reqIdRef.current
         setCatalog(current => ({ ...current, status: 'loading' }))
         try {
-          const response = await ctx.remote.session.modelCatalog()
+          const remoteModels = readService(ctx, 'remote.models')
+          const remote = readService(ctx, 'remote')
+          const remoteSession = readService(ctx, 'remote.session')
+          const fetchCatalog = typeof remoteModels?.catalog === 'function'
+            ? () => remoteModels.catalog()
+            : (typeof remote?.models?.catalog === 'function'
+              ? () => remote.models.catalog()
+              : (typeof remoteSession?.modelCatalog === 'function'
+                ? () => remoteSession.modelCatalog()
+                : (typeof remote?.session?.modelCatalog === 'function'
+                  ? () => remote.session.modelCatalog()
+                  : null)))
+          if (!fetchCatalog) throw new Error('model catalog remote unavailable')
+          const response = await fetchCatalog()
           if (!mountedRef.current || reqIdRef.current !== reqId) return
           if (response?.ok) {
             setCatalog({

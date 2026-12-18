@@ -4,9 +4,10 @@
 import { importHostModule } from './schema.js'
 import { isHardDeniedGroup, isHardDeniedTool } from './capabilities.js'
 import { checkEscalationCapabilities } from './guard.js'
-import { registerPromptEntrySafe, registerToolsSafe } from './host-adapter.js'
+import { registerPromptEntrySafe, registerToolRegistrySafe, registerToolsSafe } from './host-adapter.js'
 import { ADVISOR_LENSES } from './models.js'
 import { ADVISORY_LENS_IDS } from './plan-advisor.js'
+import { refreshObservedHostToolNames, runInToolVisibilityPredicate } from './platform.js'
 import { resolveWorkspaceGateCommands } from './workspace-config.js'
 
 const { defineTool } = await importHostModule('@deepseek-ai/dsh-tools')
@@ -45,7 +46,7 @@ export const MISSION_PLANNING_POLICY = `Vai trò: **Principal Architect / Techni
    - Công cụ chỉ đọc sẵn có: \`read\`, \`glob\`, \`grep\` (CHỈ nhận \`{ pattern, path?, include? }\` — \`include\` là một glob dương duy nhất như \`*.{ts,tsx}\`, KHÔNG dùng phủ định \`!\` hay danh sách phẩy; dùng cờ inline \`(?i)\` trong \`pattern\` để không phân biệt hoa/thường), \`mission_git_inspect\` (git status/log/diff/show/branch/worktree_list không cần shell), \`mission_inspect_artifact\` (đọc \`research\`, \`plan\`, \`knowledge\`...), \`mission_catalog_search\` (tìm trong 332 Agency persona, Skills và Tool Groups), và các MCP tìm kiếm/tài liệu chỉ đọc đã duyệt (như Exa, Tavily, Context7, Brave hoặc nhóm khai báo trong \`planningMcpGroups\` nếu khả dụng).
    - Với nhiệm vụ vừa/lớn, nhiều mảng hoặc chế độ \`--deep\` / \`planningDepth="deep"\`, BẮT BUỘC gọi \`mission_planning_research\` (1–3 subagent chỉ đọc \`capability_curator\`, \`codebase_scout\`, \`web_researcher\` chạy nền bất đồng bộ qua Worker Pool failover) để khảo sát sâu kiến trúc/caller/test/web (tận dụng cả web search & search MCP chỉ đọc) và tuyển chọn bộ \`tool_groups\`, \`skills\`, \`persona_slug\` tối giản. Tool trả về \`status: "started"\` ngay lập tức: hãy KẾT THÚC LƯỢT để hệ thống đánh thức bạn kèm tóm tắt, đường dẫn \`research-*.md\` (\`mission_inspect_artifact({ kind: "research_report", name })\`) và \`research.md\` khi hoàn tất; không gọi \`ask_user_question\`, \`mission_advise_plan\`, \`mission_critic_plan\` hay \`mission_propose_plan\` khi subagent Research đang chạy.
    - Khi lập \`capabilities\`, BẮT BUỘC rà soát rõ các nhóm \`mcp:*\` đang cài đặt (tài liệu/tìm kiếm/chuyên ngành), \`skills\` và \`persona_slug\` phù hợp thay vì bỏ sót MCP hữu ích; ghi rõ trong \`capabilities.reason\` nhóm MCP/skill nào cần bật và nhóm nào cần giữ ẩn để tiết kiệm token.
-   - Trong pha \`planning\`, mọi công cụ ghi file/chạy shell/delegation đều bị guard chặn tự động — KHÔNG thử lặp lại \`bash\`/\`write\`; \`working_directory()\` không đối số vẫn dùng được để đọc thư mục hiện tại (không truyền \`cd\`).
+   - Trong pha \`planning\`, mọi công cụ ghi file/chạy shell/delegation đều bị guard chặn tự động — KHÔNG thử lặp lại \`bash\`/\`write\`; thư mục làm việc hiện tại đã được cung cấp sẵn trong dòng \`Current working directory:\` của ngữ cảnh phiên (không gọi \`working_directory({ cd })\`).
 
 2. HIẾN CHƯƠNG LẬP KẾ HOẠCH 6 CHIỀU (Evidence-First 6-Dimension Charter):
    Trước khi gọi \`mission_propose_plan\`, hãy đánh giá đầy đủ cả 6 chiều:
@@ -1863,30 +1864,57 @@ export function registerMissionTools(toolCtx, control) {
   const whenMissionWorker = ({ agent }) =>
     !control.isMissionLead(agent) && Boolean(control.isMissionWorkerChild?.(agent))
 
-  // HMR overlap hardening (F-06, ADR-0009): during a plugin reload the old
-  // fiber may still hold registrations when the new fiber mounts; a
-  // duplicate-registration throw must never abort the whole registration
-  // effect. Delegated to `host-adapter.js` `registerToolsSafe`.
-  const registerToolSafe = (tool, options) => registerToolsSafe(toolCtx.tools, tool, options, { ctx: toolCtx, logger: toolCtx.logger })
+  // HMR overlap hardening (F-06, ADR-0009) + DSH 0.3.0 composable ToolRegistry
+  // compatibility (`tool-registry-roots`):
+  // - On DSH >= 0.3.0 (`typeof toolCtx.tools?.include === 'function'`),
+  //   `ToolsService.register(tool)` dropped the `{ when }` option. Including a
+  //   per-scope `ConditionalMissionToolRegistry` preserves exact per-Agent
+  //   visibility (ordinary non-Mission chats see 0 `mission_*` tools, while the
+  //   unscoped view lists all 15 tools for catalog & `tools.restrict({ allow })`
+  //   inheritance checks).
+  // - On DSH 0.2.2 (and single-method test harnesses), fall back to
+  //   `registerToolsSafe(toolCtx.tools, tool, { when })`.
+  const missionToolEntries = [
+    [advisePlanTool, whenLead],
+    [criticPlanTool, whenLead],
+    [proposePlanTool, whenLead],
+    [dispatchTool, whenLead],
+    [integrateTool, whenLead],
+    [validateTool, whenLead],
+    [fixTasksTool, whenLead],
+    [completeTool, whenLead],
+    [gitInspectTool, whenGitInspect],
+    [fsInspectTool, whenFsInspect],
+    [inspectArtifactTool, whenLead],
+    [catalogSearchTool, whenLeadOrCurator],
+    [planningResearchTool, whenLead],
+    [grantCapabilitiesTool, whenLead],
+    [workerEscalateTool, whenMissionWorker],
+  ]
+
   const disposers = [
     disposePolicy,
     disposeContext,
-    registerToolSafe(advisePlanTool, { when: whenLead }),
-    registerToolSafe(criticPlanTool, { when: whenLead }),
-    registerToolSafe(proposePlanTool, { when: whenLead }),
-    registerToolSafe(dispatchTool, { when: whenLead }),
-    registerToolSafe(integrateTool, { when: whenLead }),
-    registerToolSafe(validateTool, { when: whenLead }),
-    registerToolSafe(fixTasksTool, { when: whenLead }),
-    registerToolSafe(completeTool, { when: whenLead }),
-    registerToolSafe(gitInspectTool, { when: whenGitInspect }),
-    registerToolSafe(fsInspectTool, { when: whenFsInspect }),
-    registerToolSafe(inspectArtifactTool, { when: whenLead }),
-    registerToolSafe(catalogSearchTool, { when: whenLeadOrCurator }),
-    registerToolSafe(planningResearchTool, { when: whenLead }),
-    registerToolSafe(grantCapabilitiesTool, { when: whenLead }),
-    registerToolSafe(workerEscalateTool, { when: whenMissionWorker }),
   ]
+
+  if (typeof toolCtx.tools?.include === 'function') {
+    const conditionalRegistry = createConditionalMissionToolRegistry(missionToolEntries)
+    disposers.push(
+      registerToolRegistrySafe(toolCtx.tools, conditionalRegistry, { ctx: toolCtx, logger: toolCtx.logger }),
+    )
+    refreshObservedHostToolNames(toolCtx)
+    if (typeof toolCtx.on === 'function') {
+      const disposeObs = toolCtx.on('tools/change', () => {
+        refreshObservedHostToolNames(toolCtx)
+      })
+      if (typeof disposeObs === 'function') disposers.push(disposeObs)
+    }
+  } else {
+    const registerToolSafe = (tool, options) => registerToolsSafe(toolCtx.tools, tool, options, { ctx: toolCtx, logger: toolCtx.logger })
+    for (const [tool, when] of missionToolEntries) {
+      disposers.push(registerToolSafe(tool, { when }))
+    }
+  }
 
   if (typeof toolCtx.tools?.guard === 'function' && typeof control.checkToolGuard === 'function') {
     disposers.push(toolCtx.tools.guard(exec => control.checkToolGuard(exec)))
@@ -1904,5 +1932,51 @@ export function registerMissionTools(toolCtx, control) {
     for (const dispose of [...disposers].reverse()) {
       try { dispose?.() } catch { /* ignore late disposal */ }
     }
+  }
+}
+
+/**
+ * Build a composable per-Agent `ToolRegistry` (`{ get, getAll }`) for DSH >= 0.3.0
+ * (`ctx.tools.include(registry)`).
+ * - Unscoped queries (`scope === undefined`) return all registered definitions
+ *   so `ToolsService.include()` conflict checks, unscoped catalog lookups, and
+ *   `agent.ctx.tools.restrict({ allow })` inheritance checks see every Mission tool.
+ * - Scoped queries (`scope !== undefined`) evaluate each entry's `when({ agent: scope })`
+ *   under `runInToolVisibilityPredicate` (preventing `ctx.tools` re-entrancy cycles)
+ *   so ordinary non-Mission sessions see 0 `mission_*` tools.
+ */
+export function createConditionalMissionToolRegistry(entries = []) {
+  const normalized = []
+  const byName = new Map()
+  for (const item of Array.isArray(entries) ? entries : []) {
+    const [tool, when] = Array.isArray(item) ? item : [item?.tool, item?.when]
+    if (!tool || typeof tool.name !== 'string' || !tool.name) continue
+    normalized.push([tool, typeof when === 'function' ? when : null])
+    byName.set(tool.name, { tool, when: typeof when === 'function' ? when : null })
+  }
+  const allTools = Object.freeze(normalized.map(([tool]) => tool))
+  const isAdmitted = (when, scope) => {
+    if (scope === undefined) return true
+    if (typeof when !== 'function') return true
+    try {
+      return runInToolVisibilityPredicate(() => Boolean(when({ agent: scope })))
+    } catch {
+      return false
+    }
+  }
+  return {
+    get(name, scope) {
+      const record = byName.get(name)
+      if (!record) return undefined
+      return isAdmitted(record.when, scope) ? record.tool : undefined
+    },
+    getAll(scope) {
+      if (scope === undefined) return allTools
+      const visible = []
+      for (const [tool, when] of normalized) {
+        if (isAdmitted(when, scope)) visible.push(tool)
+      }
+      return visible
+    },
   }
 }

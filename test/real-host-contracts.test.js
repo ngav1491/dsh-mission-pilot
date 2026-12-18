@@ -28,12 +28,23 @@ delete process.env.MISSION_SCHEMA_ANCHOR
 const HOST_INSTALL = process.env.DSH_INSTALL_DIR
 const r = createRequire(import.meta.url)
 const hostImport = name => import(pathToFileURL(r.resolve(name, { paths: [HOST_INSTALL] })))
+const tryHostImport = async name => {
+  try {
+    return await hostImport(name)
+  } catch {
+    return null
+  }
+}
 
 const { Context } = await hostImport('@deepseek-ai/cordis')
 const { SystemPrompt } = await hostImport('@deepseek-ai/dsh-system-prompt')
 const { ToolsService } = await hostImport('@deepseek-ai/dsh-tools')
-const nativeExecutor = await hostImport('@deepseek-ai/dsh-tool-executor-native')
-const { SessionStore } = await hostImport('@deepseek-ai/dsh-session')
+const nativeExecutor = (await tryHostImport('@deepseek-ai/dsh-tool-registry-native'))
+  ?? (await hostImport('@deepseek-ai/dsh-tool-executor-native'))
+const sessionStoreMod = (await tryHostImport('@deepseek-ai/dsh-session-store'))
+  ?? (await hostImport('@deepseek-ai/dsh-session'))
+const SessionStore = sessionStoreMod.SessionStore ?? sessionStoreMod.default
+const sessionDataPersistedPlugin = await tryHostImport('@deepseek-ai/dsh-session-data-persisted')
 const { SessionProjectionRegistry } = await hostImport('@deepseek-ai/dsh-session-projection')
 const { WorkingDirectoryService } = await hostImport('@deepseek-ai/dsh-working-directory')
 const { LocalFileSystem } = await hostImport('@deepseek-ai/dsh-fs-local')
@@ -153,6 +164,8 @@ async function bootRealHost({ maxActiveSubagents = 2 } = {}) {
   state.gateReleasePromise = new Promise(res => { state.gateRelease = res })
   await Promise.all([
     root.plugin(SystemPrompt, {}),
+    root.plugin(persistencePlugin, { root: join(base, 'sessions'), compression: 'none' }),
+    ...(sessionDataPersistedPlugin ? [root.plugin(sessionDataPersistedPlugin, {})] : []),
     root.plugin(SessionStore),
     root.plugin(SessionProjectionRegistry),
     root.plugin(ToolsService),
@@ -160,10 +173,9 @@ async function bootRealHost({ maxActiveSubagents = 2 } = {}) {
     root.plugin(WorkingDirectoryService, { defaultDirectory: repoDir }),
     root.plugin(LlmRuntime),
     root.plugin(AgentRegistry),
-    root.plugin(AgentLoop, { agents: [] }),
+    root.plugin(AgentLoop, sessionDataPersistedPlugin ? {} : { agents: [] }),
     root.plugin(SubagentRuntime, { maxActiveSubagents }),
     root.plugin(spawnProvider, {}),
-    root.plugin(persistencePlugin, { root: join(base, 'sessions'), compression: 'none' }),
     root.plugin(nativeExecutor),
   ])
   await wait(200)

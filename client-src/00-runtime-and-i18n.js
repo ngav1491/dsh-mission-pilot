@@ -2,9 +2,13 @@
     const h = React.createElement
     let uiPrimitives = null
     try {
-      uiPrimitives = require('@deepseek-ai/dsh-client-ui-primitives')
+      uiPrimitives = require('@deepseek-ai/dsh-client-ui-primitives/client')
     } catch {
-      uiPrimitives = null
+      try {
+        uiPrimitives = require('@deepseek-ai/dsh-client-ui-primitives')
+      } catch {
+        uiPrimitives = null
+      }
     }
 
     const ENTRY = 'local-dsh-mission-pilot'

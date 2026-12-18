@@ -1242,19 +1242,40 @@ export function readSubagentModelSelectionSetting(ctx) {
     return null
   }
   if (!service) return null
-  let current
-  try {
-    current = typeof service.current === 'function' ? service.current() : null
-  } catch {
-    return null
+  if (typeof service.current === 'function') {
+    let current
+    try {
+      current = service.current()
+    } catch {
+      return null
+    }
+    if (current && typeof current === 'object') {
+      const allowed = Array.isArray(current.allowedModels)
+        ? current.allowedModels
+          .filter(entry => entry && typeof entry.provider === 'string' && typeof entry.model === 'string')
+          .map(entry => ({ provider: entry.provider, model: entry.model }))
+        : []
+      return { enabled: current.enabled === true, allowedModels: allowed }
+    }
   }
-  if (!current || typeof current !== 'object') return null
-  const allowed = Array.isArray(current.allowedModels)
-    ? current.allowedModels
-      .filter(entry => entry && typeof entry.provider === 'string' && typeof entry.model === 'string')
-      .map(entry => ({ provider: entry.provider, model: entry.model }))
-    : []
-  return { enabled: current.enabled === true, allowedModels: allowed }
+  // DSH >= 0.3.0 (`subagent-model-selection-live-setting`): `allowedRoutes()`
+  // returns the authorized routes array when enabled, or `undefined` when disabled.
+  if (typeof service.allowedRoutes === 'function') {
+    let routes
+    try {
+      routes = service.allowedRoutes()
+    } catch {
+      return null
+    }
+    if (routes === undefined) return { enabled: false, allowedModels: [] }
+    const allowed = Array.isArray(routes)
+      ? routes
+        .filter(entry => entry && typeof entry.provider === 'string' && typeof entry.model === 'string')
+        .map(entry => ({ provider: entry.provider, model: entry.model }))
+      : []
+    return { enabled: true, allowedModels: allowed }
+  }
+  return null
 }
 
 /** True when `route` (provider/model only) is inside a session allowlist. */
@@ -1291,14 +1312,29 @@ export function policyRemediationHint({ allowed = [] } = {}) {
 export function readSessionModelPolicyInfo(ctx, agent) {
   let raw
   let available = false
+  // DSH >= 0.3.0 (`subagent-model-selection-live-setting`): subagent model
+  // selection reads live Host `ctx.subagentModelSelection.allowedRoutes()`
+  // rather than a per-Session projection (`subagentModelSelectionPolicy` was removed).
   try {
-    const projections = ctx?.get?.('sessionProjections')
-    if (agent?.session && typeof projections?.stateOf === 'function') {
-      raw = projections.stateOf(agent.session, SESSION_MODEL_POLICY_KEY)
+    const liveSvc = ctx?.get?.('subagentModelSelection')
+    if (typeof liveSvc?.allowedRoutes === 'function') {
+      raw = liveSvc.allowedRoutes()
       available = true
     }
   } catch {
     raw = undefined
+    available = false
+  }
+  if (!available) {
+    try {
+      const projections = ctx?.get?.('sessionProjections')
+      if (agent?.session && typeof projections?.stateOf === 'function') {
+        raw = projections.stateOf(agent.session, SESSION_MODEL_POLICY_KEY)
+        available = true
+      }
+    } catch {
+      raw = undefined
+    }
   }
   if (!available && agent?.session?.subagentModelSelectionPolicy !== undefined) {
     raw = agent.session.subagentModelSelectionPolicy

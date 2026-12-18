@@ -10,12 +10,26 @@ process.env.DSH_INSTALL_DIR ||= '/usr/lib/node_modules/@deepseek-ai/dsh'
 
 const r = createRequire(import.meta.url)
 const hostImport = name => import(pathToFileURL(r.resolve(name, { paths: [process.env.DSH_INSTALL_DIR] })))
+const tryHostImport = async name => {
+  try {
+    return await hostImport(name)
+  } catch {
+    return null
+  }
+}
 
 const { Context } = await hostImport('@deepseek-ai/cordis')
 const { SystemPrompt } = await hostImport('@deepseek-ai/dsh-system-prompt')
 const { ToolsService } = await hostImport('@deepseek-ai/dsh-tools')
-const nativeExecutor = await hostImport('@deepseek-ai/dsh-tool-executor-native')
-const { SessionStore } = await hostImport('@deepseek-ai/dsh-session')
+const nativeExecutor = (await tryHostImport('@deepseek-ai/dsh-tool-registry-native'))
+  ?? (await hostImport('@deepseek-ai/dsh-tool-executor-native'))
+const sessionStoreMod = (await tryHostImport('@deepseek-ai/dsh-session-store'))
+  ?? (await hostImport('@deepseek-ai/dsh-session'))
+const SessionStore = sessionStoreMod.SessionStore ?? sessionStoreMod.default
+const sessionDataPersistedPlugin = await tryHostImport('@deepseek-ai/dsh-session-data-persisted')
+const persistencePlugin = sessionDataPersistedPlugin
+  ? await tryHostImport('@deepseek-ai/dsh-session-persistence-jsonl')
+  : null
 const { SessionProjectionRegistry } = await hostImport('@deepseek-ai/dsh-session-projection')
 
 const missionPilot = await import('../index.js')
@@ -32,16 +46,20 @@ test('T-10: real @deepseek-ai/cordis Context smoke test mounts mission-pilot, re
   let activeGoal = undefined
 
   try {
-    // Mount real DSH host services into the real Cordis Context.
+    // Mount real DSH host services into the real Cordis Context (0.2.2 + 0.3.0).
     await Promise.all([
       root.plugin(SystemPrompt, {}),
+      ...(persistencePlugin ? [root.plugin(persistencePlugin, { root: join(tempHome, 'sessions'), compression: 'none' })] : []),
+      ...(sessionDataPersistedPlugin ? [root.plugin(sessionDataPersistedPlugin, {})] : []),
       root.plugin(ToolsService),
       root.plugin(nativeExecutor),
       root.plugin(SessionStore),
       root.plugin(SessionProjectionRegistry),
     ])
 
-    const session = root.sessions.create()
+    const session = typeof root.sessions.create === 'function'
+      ? root.sessions.create()
+      : root.sessions.prepare(await root.sessionData.create('smoke-sess-1', {}), { mode: 'create' })
     const agent = {
       id: session.id,
       session,
@@ -140,17 +158,25 @@ test('T-10: real @deepseek-ai/cordis Context smoke test mounts mission-pilot, re
     assert.equal(root.tools.checkGuards({ name: 'update_goal', agent })?.info?.code, 'MISSION_GOAL_MANAGED')
 
     // 5. Real SystemPrompt assembles mission:policy (order 9800) & mission:state!
-    const toolSet = await root.tools.resolve({
-      agent,
-      modelSelection: leadRoute,
-      signal: new AbortController().signal,
-    })
-    const assembly = await root.systemPrompt.assemble({ scope: agent, agent, toolSet })
-    toolSet.dispose()
+    let assembly
+    let visibleTools
+    if (typeof root.tools.resolve === 'function') {
+      const toolSet = await root.tools.resolve({
+        agent,
+        modelSelection: leadRoute,
+        signal: new AbortController().signal,
+      })
+      assembly = await root.systemPrompt.assemble({ scope: agent, agent, toolSet })
+      visibleTools = assembly.tools
+      toolSet.dispose()
+    } else {
+      visibleTools = root.tools.getAll(agent)
+      assembly = await root.systemPrompt.assemble({ scope: agent, agent })
+    }
     assert.ok(assembly.sections.some(s => s.name === 'mission:policy'))
     assert.ok(assembly.contexts.some(c => c.name === 'mission:state' && c.text.includes('maxWorkers="3"')))
     assert.deepEqual(
-      assembly.tools.map(t => t.name).sort(),
+      visibleTools.map(t => t.name).sort(),
       [
         'mission_add_fix_tasks',
         'mission_advise_plan',

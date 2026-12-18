@@ -427,6 +427,23 @@ function collectGlobalToolDefinitions(ctx, scope = undefined) {
         addItems(scopedView?.visible instanceof Map ? [...scopedView.visible.values()] : [])
         if (scopedView?.restrictableNames instanceof Set) addItems([...scopedView.restrictableNames])
       }
+    } else if (typeof tools.getAll === 'function') {
+      addItems(tools.getAll())
+      if (scope) {
+        const presetScope = resolveAgentPresetScope(scope)
+        if (presetScope && presetScope !== scope) {
+          addItems(tools.getAll(presetScope))
+        }
+        addItems(tools.getAll(scope))
+      }
+      if (defByName.size <= 1 && defByName.has('run_code') && typeof tools.visible === 'function') {
+        const globalVis = tools.visible()
+        addItems(globalVis instanceof Map ? [...globalVis.values()] : [])
+        if (scope) {
+          const scopedVis = tools.visible(scope)
+          addItems(scopedVis instanceof Map ? [...scopedVis.values()] : [])
+        }
+      }
     } else if (typeof tools.schemas === 'function') {
       addItems(tools.schemas())
       if (scope) addItems(tools.schemas(scope))
@@ -1173,6 +1190,35 @@ function resolveRestrictableNames(agent, fallbackCtx) {
     }
     if (typeof tools.definitions === 'function') {
       return new Set(tools.definitions().map(d => d?.name).filter(Boolean))
+    }
+    if (typeof tools.names === 'function' && agent) {
+      const info = tools.names(agent)
+      if (info?.restrictable instanceof Set) return info.restrictable
+    }
+    if (typeof tools.getAll === 'function') {
+      const names = new Set()
+      const collect = list => {
+        for (const item of Array.isArray(list) ? list : []) {
+          const name = typeof item === 'string' ? item : item?.name
+          if (typeof name === 'string' && name) names.add(name)
+        }
+      }
+      collect(tools.getAll())
+      if (agent) {
+        const presetScope = resolveAgentPresetScope(agent)
+        if (presetScope && presetScope !== agent) {
+          collect(tools.getAll(presetScope))
+        } else {
+          collect(tools.getAll(agent))
+        }
+      }
+      if (names.size <= 1 && names.has('run_code') && typeof tools.visible === 'function') {
+        const vis = tools.visible(agent ?? undefined)
+        if (vis instanceof Map) {
+          for (const key of vis.keys()) names.add(key)
+        }
+      }
+      return names
     }
     if (typeof tools.list === 'function') {
       return new Set((tools.list() ?? []).map(item => (typeof item === 'string' ? item : item?.name)).filter(Boolean))
