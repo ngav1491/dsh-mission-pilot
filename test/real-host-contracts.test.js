@@ -39,12 +39,13 @@ const tryHostImport = async name => {
 const { Context } = await hostImport('@deepseek-ai/cordis')
 const { SystemPrompt } = await hostImport('@deepseek-ai/dsh-system-prompt')
 const { ToolsService } = await hostImport('@deepseek-ai/dsh-tools')
-const nativeExecutor = (await tryHostImport('@deepseek-ai/dsh-tool-registry-native'))
-  ?? (await hostImport('@deepseek-ai/dsh-tool-executor-native'))
+const unwrapPlugin = mod => (mod && (typeof mod.apply === 'function' || typeof mod === 'function') ? mod : (mod?.default ?? mod))
+const nativeExecutor = unwrapPlugin((await tryHostImport('@deepseek-ai/dsh-tool-registry-native'))
+  ?? (await hostImport('@deepseek-ai/dsh-tool-executor-native')))
 const sessionStoreMod = (await tryHostImport('@deepseek-ai/dsh-session-store'))
   ?? (await hostImport('@deepseek-ai/dsh-session'))
 const SessionStore = sessionStoreMod.SessionStore ?? sessionStoreMod.default
-const sessionDataPersistedPlugin = await tryHostImport('@deepseek-ai/dsh-session-data-persisted')
+const sessionDataPersistedPlugin = unwrapPlugin(await tryHostImport('@deepseek-ai/dsh-session-data-persisted'))
 const { SessionProjectionRegistry } = await hostImport('@deepseek-ai/dsh-session-projection')
 const { WorkingDirectoryService } = await hostImport('@deepseek-ai/dsh-working-directory')
 const { LocalFileSystem } = await hostImport('@deepseek-ai/dsh-fs-local')
@@ -52,8 +53,8 @@ const { LlmRuntime, LlmAdapter, createUserMessage } = await hostImport('@deepsee
 const { AgentRegistry } = await hostImport('@deepseek-ai/dsh-agent')
 const { AgentLoop } = await hostImport('@deepseek-ai/dsh-agent-loop')
 const { SubagentRuntime } = await hostImport('@deepseek-ai/dsh-subagent')
-const spawnProvider = await hostImport('@deepseek-ai/dsh-subagent-spawn-in-process')
-const persistencePlugin = await hostImport('@deepseek-ai/dsh-session-persistence-jsonl')
+const spawnProvider = unwrapPlugin(await hostImport('@deepseek-ai/dsh-subagent-spawn-in-process'))
+const persistencePlugin = unwrapPlugin(await hostImport('@deepseek-ai/dsh-session-persistence-jsonl'))
 
 const missionPilot = await import('../index.js')
 const {
@@ -513,65 +514,76 @@ test('real-host seam 5: mounting a second Mission Pilot fiber before disposing t
     let fiberB = null
     let overlapError = null
     try {
-      fiberB = root.plugin(missionPilot, { lead: {}, worker: { ...ROUTE }, maxWorkers: 1 })
-      await fiberB
-      await wait(250)
-    } catch (error) {
-      overlapError = error
+      try {
+        fiberB = root.plugin(missionPilot, { lead: {}, worker: { ...ROUTE }, maxWorkers: 1 })
+        await fiberB
+        await wait(250)
+      } catch (error) {
+        overlapError = error
+      }
+      assert.equal(overlapError, null, `second mount during overlap must not throw: ${overlapError?.stack || overlapError}`)
+
+      // Both fibers attempted registration; duplicates were tolerated.
+      assert.ok(registeredCommands.length >= 2, 'both mounts attempted /mission registration')
+
+      // Dispose the OLD fiber FIRST (real HMR unwind order): fiberB must keep/reclaim
+      // all Mission tools via registerToolsSafe / registerToolRegistrySafe + tools/change/retry.
+      await fiberA.dispose()
+      await wait(150)
+
+      const ALL_MISSION_TOOLS = [
+        MISSION_PROPOSE_PLAN,
+        MISSION_DISPATCH,
+        MISSION_INTEGRATE,
+        MISSION_VALIDATE,
+        MISSION_COMPLETE,
+        MISSION_ADD_FIX_TASKS,
+        MISSION_GIT_INSPECT,
+        MISSION_FS_INSPECT,
+        MISSION_INSPECT_ARTIFACT,
+        MISSION_CATALOG_SEARCH,
+        MISSION_PLANNING_RESEARCH,
+        MISSION_GRANT_CAPABILITIES,
+        MISSION_WORKER_ESCALATE,
+      ]
+      for (const toolName of ALL_MISSION_TOOLS) {
+        assert.ok(root.tools.get(toolName), `surviving fiber retains/reclaims tool ${toolName}`)
+      }
+      // On DSH >= 0.3.0 (`tools.getAll`), an ordinary non-Mission agent must NOT see any `mission_*` tools.
+      if (typeof root.tools.getAll === 'function') {
+        await root.agents.create({ sessionId: 'ordinary-chat-1', agentOptions: ROUTE })
+        const ordinary = root.agents.get('ordinary-chat-1')
+        assert.deepEqual(
+          root.tools.getAll(ordinary).filter(t => t.name.startsWith('mission_')).map(t => t.name),
+          [],
+          'ordinary non-Mission session sees zero mission_* tools',
+        )
+      }
+
+      // Projection, prompt sections/contexts, and /mission handler still work after fiberA unwind:
+      // start a mission through fiberB's registration and read the durable projection + prompt back.
+      const handler = registeredCommands.at(-1).handler
+      const res = await handler({
+        agent: lead, rawInput: 'Real-host HMR overlap mission',
+        attachments: [], signal: sig(), commandId: 'realhost-hmr-1',
+      })
+      assert.equal(res.kind, 'success')
+      const snap = root.sessionProjections.snapshot(lead.session, ['mission']).values.mission
+      assert.ok(snap, 'projection folded after overlap')
+      assert.equal(snap.phase, 'planning')
+      assert.equal(snap.objective, 'Real-host HMR overlap mission')
+
+      const assembled = typeof root.tools.resolve === 'function'
+        ? await (async () => {
+          const ts = await root.tools.resolve({ agent: lead, modelSelection: ROUTE, signal: sig() })
+          try { return await root.systemPrompt.assemble({ scope: lead, agent: lead, toolSet: ts }) } finally { ts.dispose() }
+        })()
+        : await root.systemPrompt.assemble({ scope: lead, agent: lead })
+      assert.ok(assembled.sections.some(s => s.name === 'mission:policy'), 'surviving fiber reclaimed mission:policy section')
+      assert.ok(assembled.contexts.some(c => c.name === 'mission:state'), 'surviving fiber reclaimed mission:state context')
+    } finally {
+      if (fiberB) await fiberB.dispose().catch(() => {})
     }
-    assert.equal(overlapError, null, `second mount during overlap must not throw: ${overlapError?.stack || overlapError}`)
-
-    // Both fibers attempted registration; duplicates were tolerated.
-    assert.ok(registeredCommands.length >= 2, 'both mounts attempted /mission registration')
-
-    // Dispose the OLD fiber FIRST (real HMR unwind order): fiberB must keep/reclaim
-    // all 13 Mission tools via registerToolsSafe + tools/change/retry.
-    await fiberA.dispose()
-    await wait(150)
-
-    const ALL_MISSION_TOOLS = [
-      MISSION_PROPOSE_PLAN,
-      MISSION_DISPATCH,
-      MISSION_INTEGRATE,
-      MISSION_VALIDATE,
-      MISSION_COMPLETE,
-      MISSION_ADD_FIX_TASKS,
-      MISSION_GIT_INSPECT,
-      MISSION_FS_INSPECT,
-      MISSION_INSPECT_ARTIFACT,
-      MISSION_CATALOG_SEARCH,
-      MISSION_PLANNING_RESEARCH,
-      MISSION_GRANT_CAPABILITIES,
-      MISSION_WORKER_ESCALATE,
-    ]
-    for (const toolName of ALL_MISSION_TOOLS) {
-      assert.ok(root.tools.get(toolName), `surviving fiber retains/reclaims tool ${toolName}`)
-    }
-    assert.throws(
-      () => root.systemPrompt.section({ name: 'mission:policy', order: 9800, text: () => '' }),
-      /already registered/,
-      'surviving fiber reclaimed mission:policy section',
-    )
-    assert.throws(
-      () => root.systemPrompt.context({ name: 'mission:state', order: 650, text: () => '' }),
-      /already registered/,
-      'surviving fiber reclaimed mission:state context',
-    )
-
-    // Projection and /mission handler still work after fiberA unwind: start a mission
-    // through fiberB's registration and read the durable projection back.
-    const handler = registeredCommands.at(-1).handler
-    const res = await handler({
-      agent: lead, rawInput: 'Real-host HMR overlap mission',
-      attachments: [], signal: sig(), commandId: 'realhost-hmr-1',
-    })
-    assert.equal(res.kind, 'success')
-    const snap = root.sessionProjections.snapshot(lead.session, ['mission']).values.mission
-    assert.ok(snap, 'projection folded after overlap')
-    assert.equal(snap.phase, 'planning')
-    assert.equal(snap.objective, 'Real-host HMR overlap mission')
-
-    if (fiberB) await fiberB.dispose().catch(() => {})
   } finally {
     await h.dispose()
   }

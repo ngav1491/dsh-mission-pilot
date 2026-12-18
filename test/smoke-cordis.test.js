@@ -18,17 +18,18 @@ const tryHostImport = async name => {
   }
 }
 
+const unwrapPlugin = mod => (mod && (typeof mod.apply === 'function' || typeof mod === 'function') ? mod : (mod?.default ?? mod))
 const { Context } = await hostImport('@deepseek-ai/cordis')
 const { SystemPrompt } = await hostImport('@deepseek-ai/dsh-system-prompt')
 const { ToolsService } = await hostImport('@deepseek-ai/dsh-tools')
-const nativeExecutor = (await tryHostImport('@deepseek-ai/dsh-tool-registry-native'))
-  ?? (await hostImport('@deepseek-ai/dsh-tool-executor-native'))
+const nativeExecutor = unwrapPlugin((await tryHostImport('@deepseek-ai/dsh-tool-registry-native'))
+  ?? (await hostImport('@deepseek-ai/dsh-tool-executor-native')))
 const sessionStoreMod = (await tryHostImport('@deepseek-ai/dsh-session-store'))
   ?? (await hostImport('@deepseek-ai/dsh-session'))
 const SessionStore = sessionStoreMod.SessionStore ?? sessionStoreMod.default
-const sessionDataPersistedPlugin = await tryHostImport('@deepseek-ai/dsh-session-data-persisted')
+const sessionDataPersistedPlugin = unwrapPlugin(await tryHostImport('@deepseek-ai/dsh-session-data-persisted'))
 const persistencePlugin = sessionDataPersistedPlugin
-  ? await tryHostImport('@deepseek-ai/dsh-session-persistence-jsonl')
+  ? unwrapPlugin(await tryHostImport('@deepseek-ai/dsh-session-persistence-jsonl'))
   : null
 const { SessionProjectionRegistry } = await hostImport('@deepseek-ai/dsh-session-projection')
 
@@ -57,9 +58,15 @@ test('T-10: real @deepseek-ai/cordis Context smoke test mounts mission-pilot, re
       root.plugin(SessionProjectionRegistry),
     ])
 
-    const session = typeof root.sessions.create === 'function'
-      ? root.sessions.create()
-      : root.sessions.prepare(await root.sessionData.create('smoke-sess-1', {}), { mode: 'create' })
+    let detachSession = null
+    let session
+    if (typeof root.sessions.create === 'function') {
+      session = root.sessions.create()
+    } else {
+      session = root.sessions.prepare(await root.sessionData.create('smoke-sess-1', {}), { mode: 'create' })
+      detachSession = root.sessions.enter(session)
+      root.sessions.announce?.(session)
+    }
     const agent = {
       id: session.id,
       session,
@@ -143,6 +150,7 @@ test('T-10: real @deepseek-ai/cordis Context smoke test mounts mission-pilot, re
     assert.equal(followups.length, 1)
     assert.equal(followups[0].source?.kind, 'mission-pilot')
 
+    await new Promise(r => setTimeout(r, 30))
     const snapActive = root.sessionProjections.snapshot(session, ['mission'])
     assert.ok(snapActive.values.mission)
     assert.equal(snapActive.values.mission.phase, 'planning')
@@ -219,6 +227,7 @@ test('T-10: real @deepseek-ai/cordis Context smoke test mounts mission-pilot, re
     // 8. Dispose plugin fiber cleanly unregisters everything.
     unsubscribe()
     await pluginFiber.dispose()
+    try { detachSession?.() } catch { /* ignore */ }
     assert.equal(registeredCommands[0].disposed, true)
     assert.equal(settingsPolicies[0].disposed, true)
     assert.equal(root.tools.checkGuards({ name: 'create_goal', agent }), undefined)
